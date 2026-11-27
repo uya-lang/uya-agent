@@ -11154,3 +11154,96 @@ step 边界检查状态），而消息序列仍然只在一个稳定点被改。
 **没顺手做的**：① 没让人的输入拉起 `paused` / 真实 blocked（明确停止，DSH 同
 口径）；② 没替模型估算剩余轮数（判断不了，「按目标评估」正是用户要的）；
 ③ 没动 P122 的空转刹车（它只收授权、不改 phase，与这里同属「人再开口即续」）。
+
+### 19.45 P139：一次连接 reset 就让整个 TUI 消失 —— SIGPIPE
+
+**症状**（用户报的：「最近 agent 会 crash；回合进行中，进程直接消失、回到 shell」）：
+会话日志最后一条停在 `step/start`，**没有 `turn/end`**；同一目录里下一次运行从
+`turn/start turn=1` 接着写；`journalctl -k` 里没有 segfault、没有 oom-kill；
+`~/.bash_history` 里一条 `reset` / `stty sane` 都没有（只有两条 `clear`）—— 说明
+终端是被程序自己还原的，不是被 SIGKILL 打死。11-17 → 11-27 的会话日志里这种断点
+**19 处**，集中在 superc（`session-92d72e9a`：142 MB 日志、turn 8 step 550）、
+rtos-c6（`session-37300339`：turn 32 step 12）、ersunfu/light 与 voice 等会话。
+
+**排除法**（为什么不是别的）：
+
+| 怀疑 | 判据 | 结论 |
+|---|---|---|
+| 段错误 / OOM | 本 boot 的 journal 里只有一条 uya-agent segfault（11-27 20:59:47，见下），无 oom-kill | 排除 |
+| 应用内退出（ctrl+d / 运行中两次 ctrl+c / `/exit`） | 这三条都会先写 `turn/end reason=aborted`（`ag_request_stream.uya:1787`），现场一条都没有 | 排除 |
+| 关终端（SIGHUP） | 进程直接跑在 deepin-terminal 的 pty 上（无 tmux），关标签连 shell 一起没 —— 用户看不到「回到 shell」 | 不像 |
+| SIGINT | raw 模式清了 `ISIG`（`term/tty.uya`），Ctrl+C 只是 stdin 里的一个字节 | 排除 |
+| **SIGPIPE** | 唯一能**自发**到来、又完全不留日志的信号 | **就是它** |
+
+**根因链**（全部有代码落点）：
+
+1. 旧 `sigx_install_terminal` 把 SIGPIPE 也装成 `sigx_on_term` —— 处理器里直接
+   `sys_exit(128+13)`，退出前只还原终端、**不写会话日志**。
+2. TUI 的请求走异步路：`agent_stream_call(interactive=true)` → `rt_run` →
+   `ahc_open` → TLS 握手 / 请求写；写全是裸 `sys_write(fd)`：
+   `rt/rtio.uya:193`（`rt_write_all`）与工具链 `lib/tls/https.uya:322`
+   （`https_write_all`）—— 没有 `MSG_NOSIGNAL`，Linux 也没有 `SO_NOSIGPIPE`。
+3. 对端一 reset（网关 / 中间盒 / 长上传被超时掐断），下一次 `write` 内核先投递
+   SIGPIPE → `sigx_on_term` 还原 termios、退出备用屏幕、`sys_exit(141)`。
+4. 而网络层**本来是能兜住的**：`allm_error_by_id` 把 `RtIoFailed` 折成
+   `HcIoFailed`（`net/allm.uya:266`），`rtx_retryable_err` 判它可重试
+   （`net/retryx.uya:144`）→ 同一步退避重发（`llm/retry`）。现场也确实有 transport
+   重试：`session-92d72e9a` 在 11-25 23:53:02（死前 5 分钟）、11-27 20:36:32 都有
+   `reason=transport`。SIGPIPE 只是抢在重试之前把进程打死了。
+
+**为什么是「最近」**：连接 reset 本身是随机的，重试层一直能兜住；但一旦 reset 撞在
+`write()` 上（而不是 `read()` 上），进程就直接消失。大会话（142 MB 历史、turn 8
+step 550）请求体大、上传久，撞上的窗口更大 —— 但小会话（voice turn 2 step 9）也中过，
+说明不是尺寸问题，是网络本身在抖。
+
+**顺带排掉的一条真崩溃**：11-27 20:59:47 的 `uya-agent[1972532]` segfault
+（`ip 0x811056`，`error 4`）与上面这条无关 —— 那是当天 `/mp4` 开发时回放读到的
+**事件表 use-after-free**：`cap.ev` 指向的 `evb` 在 `mp4_record` 返回时被
+`buf_free`，`mp4_render` 再去读（开发会话 `session-6ec9bd08` 在 21:00:29 的推理里
+自己抓到了，HEAD 的 `mp4.uya:960` 一带留着注释与修法）。21:05 的 `5935a4a` 已修，
+21:08 之后装上的二进制里没有它。
+
+**修法**：
+
+* `session/sigx.uya`：`sigx_install_terminal` 对 SIGPIPE 装 **`SIG_IGN`**（与 web
+  模式 `sigx_install_web` 早就这么做同口径）—— write 于是返回 EPIPE，交给上面第 4
+  条的重试路；新增 `sigx_ignore_pipe()`。
+* `agent/agent.uya` 的 `main`：入口先 `sigx_ignore_pipe()` —— 一次性任务、`--probe`、
+  行式 REPL 这些路**不装**终止处理器，默认处置下一次 EPIPE 同样静默死亡（141）。
+  入口统一忽略之后，只有 exec 出去的工具 / 子进程还是默认处置。
+* `agent/deleg.uya`：子代理是 **fork 不 exec** 的 agent 进程。`sigx_reset_for_child()`
+  为了 exec 出去的工具把 PIPE 恢复成默认之后，子代理再 `sigx_ignore_pipe()` ——
+  否则它自己一次连接 reset 同样会静默死在 step/start（父进程只看到一个 141）。
+* 工具子进程的管道语义不变：`sigx_reset_for_child()` 仍在 exec 前把 PIPE 恢复成
+  默认（忽略处置会跨 exec 继承，`yes | head` 这类管道要的就是默认）。
+* `sigx_on_term` 在恢复序列之后多写一行**静态**提示（`SIGX_NOTE_TERM`/`INT`/`HUP`，
+  安装时拷进静态数组）：「SIGTERM：终端已还原，历史保留」。走 `g_sigx_out_fd`
+  而不是 fd 2 —— 请求期间 `tls_noise_mute` 把 fd 2 接到 /dev/null，真出事的那一刻
+  它正好是空的。下一次再「消失」，屏幕上直接写着是哪个信号。
+
+**验收**：
+
+| 判据 | 落点 |
+|---|---|
+| agent 处置下往断管写只拿 EPIPE，进程必须活着 | `selftest[sig-pipe-ignore]` |
+| `sigx_reset_for_child()` 之后同一次写必须按默认处置死于 SIGPIPE（工具管道语义不变） | `selftest[sig-pipe-ignore]` |
+| SIGTERM 仍是「42 字节恢复序列 + 提示 + 退出 143」，提示逐字节正确 | `selftest[sig-term-restore]` |
+
+**没顺手做的**：① 没把 `sys_write` 换成 `send(MSG_NOSIGNAL)` —— TLS 记录写 / 握手
+在工具链 std 里，改不到；② 没改 `ulimit -c`（当前是 0、`core_pattern=core`，所以
+历史上一个 core 都没有；排查时可临时 `ulimit -c unlimited`）。
+
+**验证**（本机真机对照：mock 网关 + 真 PTY，子进程先把 SIGPIPE 还原成默认处置 ——
+和真 shell 一样）：
+
+| 二进制 | 场景 | 结果 |
+|---|---|---|
+| 旧 0.1.5 | **一次性任务**（不装处理器）里 `kill -PIPE` | 被默认处置**打死**（WTERMSIG=13）—— 入口级忽略补的就是这个洞 |
+| 新构建 | 同上 | **存活** |
+| 旧 0.1.5 | TUI 里 `kill -PIPE` | **退出 141**、无 turn/end（现场同款；selftest 证明写断管走同一条路） |
+| 新构建 | 同上 | **存活**，`llm/retry reason=transport` 继续重试 |
+| 旧 0.1.5 | 网关 RST（明文） | 存活并走 transport 重试 —— 本地 mock 的 reset 被折成正常错误，**没**复现出写侧 EPIPE |
+| 新构建 | 网关 RST（明文） | 同上：存活，`llm/retry` 继续重试 |
+
+写侧 EPIPE 具体落在哪一处（TLS 记录写 / 工具管道 / 同步路径）现场已不可考 —— 三种
+都可能，且旧处置下**任一处**都会让整个 agent 静默消失。新处置下都不会。
