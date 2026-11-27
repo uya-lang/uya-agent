@@ -40,7 +40,7 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 **顺便，它是用一种没什么人听过的语言写的**：`src/` 下 182 个文件、15.2 万行全是
 [Uya](https://github.com/uya-lang/uya) 源码，**没有一个 `@c_import`**。
 唯一的 C 是 `src/cshim/` 那 840 行 —— 一段 Windows 控制台桥（`make windows` 才用到，
-见 §1.6）和一份给 GCC 15 补的 C 原型头；**Linux 产物不含任何本仓写的 C 逻辑**。
+见 §1.7）和一份给 GCC 15 补的 C 原型头；**Linux 产物不含任何本仓写的 C 逻辑**。
 为什么这不容易、以及这么做的代价，见上面「约束链」。
 
 | 想读什么 | 去哪 |
@@ -83,7 +83,7 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
   `cpu` / `内存` 统计的是**本会话
   进程树**（本进程 + 子代理，P24b），不是机器上所有 uya-agent；滚动模式（`--no-tui`）退回纯文本转录；
   **web 界面**（`--web`）—— 顶栏列会话标题、标题下就是该会话的**真 TTY**、最右边 `+` 新建会话，
-  页面零外部依赖（不引 xterm.js、不走 CDN，终端解释器在服务端，见 §1.3）。
+  页面零外部依赖（不引 xterm.js、不走 CDN，终端解释器在服务端，见 §1.4）。
 * **能力**：会话落盘可恢复（`--continue` / `--resume` / `/sessions` —— 列表只列**有标题的**会话，
   无标题的仍可 `--resume <id>` 直达；恢复后屏幕按日志重放到退出前那一屏，P119）；上下文管理（剪枝 +
   自动压缩）；技能发现 + `skill`；`web_search`；子代理一族（含 `ralph`、`/watch` 实时跟随、
@@ -143,13 +143,14 @@ make link-audit     # 核对产物真是静态链接（无 PT_INTERP / 无 NEEDE
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 make selftest-fast  # 快速档（CI 用）：17 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY
 make shot           # 重出文档首屏那张图（docs/tui-demo.svg/.png）
+make mp4-check      # `/mp4` 的真机验收：PTY 里真录一段，再 ffprobe 查产物（要 ffmpeg）
 make tui-selftest   # 只跑 TUI 那几轮（改界面时最快）
 make sess-selftest  # 只跑 /sessions 与大日志 meta 那几轮
 make diff-selftest  # 只跑 src/diff/
 make shell-selftest # 只跑 bash 工具的进程侧
 make panel-selftest # 只跑子代理面板
 make e2e-portable   # 可搬运性：拷一个二进制到「新机器」（空 HOME/无 DSH/无仓库）跑完整功能
-make windows        # 交叉编译 Windows 产物 build/uya-agent.exe（PE32+ 控制台程序，见 §1.6）
+make windows        # 交叉编译 Windows 产物 build/uya-agent.exe（PE32+ 控制台程序，见 §1.7）
 make win-check      # 核对 Windows 产物的形状（PE32+ / x86-64 / 控制台子系统）
 make codegen-audit  # 扫构建产物：不许出现「切片描述符 → 字节指针」的强转（终端乱码源头）
 make doc-audit      # 扫文本文件：不许留 Git 冲突标记（合并残留）
@@ -279,8 +280,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--debug-dump FILE` | 诊断的**原始字节**（网关错误体 / 坏 payload 头部等）追加落盘；默认关：转录里只有转义预览，全文仍进会话日志 `diag/dump` |
 | `--tui` / `--no-tui` | 全屏 TUI（**TTY 交互模式默认**）/ 退回滚动转录；`UYA_AGENT_TUI=0\|1` 同口径 |
 | `--tui-demo [WxH]` | 打印 TUI 若干屏的纯文本快照后退出（诊断 + 文档；也是 markdown 排版与浮层全屏的自测基准）。**不给 WxH 时画布按眼前终端取小**（上限 160x40）：终端更窄就照终端排 —— 否则 160 列的快照在 80/120 列的终端里每行都会折成两行，脚注与输入行当场散架（Windows 客户机上经 `uya-ssh.exe` 到中文控制台就是这个形态）。stdin 是 TTY 但宽高为 0 时兜 80x24（与真界面 `tty_init` / `tui_size_refresh` 同口径）；重定向/管道（非 TTY）时保持 160x40，输出与从前**逐字节相同** |
-| `--web [ADDR]` | **web 界面**：起一个本地 HTTP 服务，浏览器里用（默认 `127.0.0.1:8787`；`127.0.0.1:0` = 内核分配端口；`UYA_AGENT_WEB=1` / `UYA_AGENT_WEB_ADDR` 同口径）。每个会话是一个**真 PTY 上的 agent 子进程**，跑的就是全屏 TUI；见 §1.3。**会话继承父进程的命令行配置**（`--permission` / `--workspace` / `--agent-home` / `--base-url` / `--model` / `--tls-*` …）；少数没有环境变量口径的开关会由启动日志逐条点名 |
-| `--dsh-web [ADDR]` | **DSH 自己的前端**（默认 `127.0.0.1:8790`）：只读服务本机那份 `dsh-web-frontend/dist`（**一个字节都不改**），并把 `/api` 接到本仓会话上；与 `--web` 并列、可同时给（不同端口）。见 §1.4 |
+| `--web [ADDR]` | **web 界面**：起一个本地 HTTP 服务，浏览器里用（默认 `127.0.0.1:8787`；`127.0.0.1:0` = 内核分配端口；`UYA_AGENT_WEB=1` / `UYA_AGENT_WEB_ADDR` 同口径）。每个会话是一个**真 PTY 上的 agent 子进程**，跑的就是全屏 TUI；见 §1.4。**会话继承父进程的命令行配置**（`--permission` / `--workspace` / `--agent-home` / `--base-url` / `--model` / `--tls-*` …）；少数没有环境变量口径的开关会由启动日志逐条点名 |
+| `--dsh-web [ADDR]` | **DSH 自己的前端**（默认 `127.0.0.1:8790`）：只读服务本机那份 `dsh-web-frontend/dist`（**一个字节都不改**），并把 `/api` 接到本仓会话上；与 `--web` 并列、可同时给（不同端口）。见 §1.5 |
 | `--dsh-assets DIR` | DSH 资源目录（**优先于** `--dsh-root`；给不存在的目录**直接报错**，不静默回退）—— 本机没装 DSH 时指一份取件缓存 |
 | `--dsh-assets-install` | **取件**：`npm install` 到 `--dsh-assets-dir`（解压交给系统工具，本仓不实现）；`--dsh-assets-repo URL` 换源 |
 | `--dsh-token T` | `--dsh-web` 的访问令牌：绑回环**不校验**（本机看页面不需要门槛），绑非回环而不给会**自动生成并打印** |
@@ -303,9 +304,31 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `/sessions` `/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径]`
 `/watch [sub-N|off]` `/stop [sub-N|all]`（叫停子代理：裸命令开**现役清单**，回车停选中的那个；
 `all` 全停；与模型工具 `interrupt_agent` 共用**同一份状态机**，连它起的 bash 一起收）
-`/paste` `/fullscreen [on|off]` `/mouse on|off` `/exit`（`/quit` 同义）。
+`/paste` `/fullscreen [on|off]` `/mouse on|off` `/exit`（`/quit` 同义）
+`/mp4 <提示词>`（**录一段真会话成 mp4**，见 §1.3）。
 
-### 1.3 web 界面（`--web`）
+### 1.3 `/mp4`：把一次会话录成 mp4
+
+```bash
+/mp4 把 hello.uya 的问候语改成 Hello, uya!
+/mp4 --out demo.mp4 --fps 15 --scale 3 --max 90 走一遍 make check
+```
+
+* **录的是真会话**：起一个**子 TUI**（独立 PTY + 独立 agent home），等它画完首屏再把
+  这行提示词送进去 —— 模型照常答、工具照常跑，和你在终端里手敲完全同一条路。
+* **回放按 TUI 自己的时间轴**：子进程吐的每一段字节都带墙上时间戳，收工后按真实间隔
+  切片重放（默认 12 fps），所以「思考 → 工具 → 流式回答」的节奏就是当时的样子。
+* **一帧一张自包含 SVG**，再交给 `ffmpeg` 压成 H.264（`librsvg` 渲染）—— 不需要
+  X / 录屏软件 / 字体环境，纯文本产物，中英文都一样。
+* **什么时候算收工**：子进程在回合收口时往帧流里写一条 OSC 标记，录像方扫到就再留
+  400 ms 尾巴收工；没有标记（老二进制）则回落到「屏幕 4 秒不动」；`--max` 是硬上限。
+* **esc** 随时中止（**不会**留下半截 mp4）；产物路径见回执。
+* 选项：`--out <文件>`（默认 `uya-session.mp4`）· `--fps <1-30>`（12）·
+  `--scale <1-8>`（2：每格 7.8 px 宽 × 3 scale ≈ 1632×1324）· `--idle <秒>`（4）·
+  `--max <秒>`（120，上限 900）· `--keep-svg`（留下临时帧，换参数重压 / 查某一帧用）。
+* 依赖：`ffmpeg`（带 librsvg）。Linux / macOS 走 PTY；Windows 还没接。
+
+### 1.4 web 界面（`--web`）
 
 ```bash
 uya-agent --web                    # http://127.0.0.1:8787/
@@ -350,9 +373,9 @@ uya-agent --web 127.0.0.1:9000     # 指定端口（端口写 0 = 内核分配�
 * 新建会话的尺寸是**页面报上来的**（`POST /api/sessions?cols=&rows=`）：不会先起一屏
   100 列的界面（踩坑 117）。
 
-### 1.4 DSH 自己的前端（`--dsh-web`）
+### 1.5 DSH 自己的前端（`--dsh-web`）
 
-**这条与 §1.3 是两件事**：`--web` 服务的是本仓自己的页面（每个会话一个真 PTY）；
+**这条与 §1.4 是两件事**：`--web` 服务的是本仓自己的页面（每个会话一个真 PTY）；
 `--dsh-web` 服务的是**你本机装的那份 DSH 前端** —— 只读它的 `dist`（**一个字节都不改**），
 复刻它的 `bootInjections()`，并把 `/api` 接到本仓会话上。两者可以同时给（不同端口）。
 
@@ -411,7 +434,7 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 
 ---
 
-### 1.5 环境变量
+### 1.6 环境变量
 
 `UYA_AGENT_BASE_URL`、`UYA_AGENT_MODEL`、
 `UYA_AGENT_PROVIDER`（提供方键 = `settings.yaml` 里 `providers.<key>` 的那个 key，
@@ -468,7 +491,7 @@ TCP 连不上会打出目标 `主机:端口`；TLS 握手失败再单独一档�
 
 ---
 
-### 1.6 Windows 产物（`make windows`）
+### 1.7 Windows 产物（`make windows`）
 
 `make windows` 交叉编译出 `build/uya-agent.exe`（**不需要 Windows 机器，也不需要装
 MinGW**：用 `zig cc -target x86_64-windows-gnu`），产物是 PE32+ 控制台程序，在
@@ -745,7 +768,7 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
 |---|---|
 | DSH 设置 | `$DSH_HOME/settings.yaml`（模型路线 / 权限 `defaultPreset` / 技能根 / preset 旋钮）、`.credentials.yaml`（凭据）、`.env` |
 | **本仓自己的设置** | 同一份 `settings.yaml` 的 `uya-agent:` 节 —— 目前只有 `contextWindows:`（模型 → 上下文窗口，见 §7） |
-| 环境变量 | `UYA_AGENT_*`（见 §1.5） |
+| 环境变量 | `UYA_AGENT_*`（见 §1.6） |
 | 命令行 | `--xxx`（最高优先级） |
 
 `--print-config` 会把**生效值与来源**一起印出来（每个取值带 `cli` / `env` / `dsh-settings` /

@@ -1,0 +1,1124 @@
+// src/term/tui/mp4.uya — `/mp4 <提示词>`：把一个**真会话**录成 mp4（按 TUI 的时间回放）
+//
+// 用户看到的：打一行 `/mp4 用三句话说明这个仓库的构建流程`，等十几秒，拿到
+// `uya-session.mp4`（TUI 的窗口框 + 里面的会话，原样）。
+//
+// 实际发生了什么：
+//   ① 在 PTY 上派生一个**真的 `uya-agent --tui` 子进程**（与 `--web` 每个标签页
+//      同一套派生代码：`web_pty_open` / `web_child_exec` / `web_child_env_cfg`），
+//      所以子进程里跑的就是用户平时看的那个 TUI —— 备用屏幕、帧 diff、浮层、
+//      markdown、审批浮层，一样都不少；
+//   ② 父进程把用户给的**提示词**写进 PTY（等价于在输入框里敲完回车），然后用
+//      `poll` 读回子进程的输出，**每一段字节都带上到达时刻**；
+//   ③ 字节一进来就喂 `emu_feed`（web/ttyemu 的终端仿真器），于是任意时刻都能
+//      重建「那一帧的网格」；
+//   ④ 时间轴回放：按 `1000/fps` 定步长切片，每个时刻的网格画成一张 SVG
+//      （`mp4svg_frame`），落成 `f%05d.svg`；
+//   ⑤ 一遍 `ffmpeg -framerate … -i f%05d.svg …` 把整串 SVG 编成 mp4
+//      （librsvg 在 ffmpeg 里；本机实测 12 fps × 240 帧约 3 秒）。
+//
+// 为什么不像 `make shot` 那样「跑一遍、截一张」：那个办法只能截**静态一帧**。
+// 这里要的是 TUI 的**时间回放**：输入回显、spinner、流式 token、工具调用、diff
+// 面板，全都按子进程自己的节奏出现 —— 所以录制端只记「字节 + 时刻」，一帧不丢。
+//
+// 不变量：
+//   ① 子进程**绝不碰父进程的终端**：PTY 从设备是它的控制终端（`setsid` + 打开
+//      从设备），父进程的 fd 0/1/2 一直是用户的 tty —— 录制期间 TUI 照常刷帧、
+//      照常读键，esc 可中止；
+//   ② 回放**忠实于真实时间**：第 k 帧对应 `first + k * 1000/fps` 毫秒，事件按
+//      到达时刻落位。不做「每帧等长」的均匀化 —— 那会把 spinner 的快慢、流式的
+//      节奏全抹平，看起来是幻灯片而不是会话；
+//   ③ 录制**有终点**：子进程退出、空闲 `--idle`、墙钟 `--max`、用户 esc 四条
+//      任一即收；中止时**不出半截文件**，临时 SVG 全删；
+//   ④ 临时文件全在 `$TMPDIR/uya-mp4/`（没有就 `/tmp/uya-mp4/`），固定目录便于
+//      出问题时人工复现；成功失败都清；
+//   ⑤ ffmpeg 找不到就**明确说「装一个」**，不静默失败（PATH + 几个常见位置，
+//      与 cliphelp 解析 helper 同一口径）。
+//
+// 已知取舍：编码那一步是**阻塞**的（ffmpeg 收完输入才退出，几秒量级）；它不改
+//   父进程的终端状态，只是这几秒里 TUI 不刷帧。
+//
+// 依赖：`use std;`（只为 `std.cfg` 给 Windows 一句明确的人话 —— 那条路上没有
+//   fork/PTY）；其余靠合并命名空间：foundation/bufx、web/ttyemu（`emu_*`）、
+//   web/websrv（PTY 派生，`web_*`）、term/tui/mp4svg（一帧 → SVG）、
+//   tools/shellx（`sh_env_*` / `sh_child_detach_stdio` / `sh_kill_tree`）、
+//   session/sigx（`sigx_reset_for_child`）、term/tui/hook（`tui_abort_check`）。
+//
+// 命名：`agent_cmd_mp4`（入口）/ `mp4_*`（私有）/ `MP4_*`（常量与上限）。
+
+use std;
+
+// ============================================================
+// 常量与结构
+// ============================================================
+
+// 默认值。fps 12 是「够顺滑、帧数又不多」的折中：60 秒的会话 = 720 帧 ≈ 18 秒
+// 编码；scale 2 让 100 列的窗口输出成 ~1632 像素宽，缩放后字形不糊。
+export const MP4_DEF_FPS: usize = 12;
+const MP4_MAX_FPS: usize = 30;
+export const MP4_DEF_SCALE: usize = 2;
+const MP4_MAX_SCALE: usize = 8;
+const MP4_DEF_IDLE_MS: u64 = 4000;
+const MP4_DEF_MAX_MS: u64 = 120000;
+const MP4_MAX_SECS: usize = 900;         // --max / --idle 的上限（15 分钟）
+const MP4_SETTLE_MS: u64 = 1200;         // 首屏画完再送提示词
+const MP4_TAIL_MS: u64 = 400;            // 最后一帧之后再留一拍
+const MP4_FRAME_CAP: usize = 4000;       // 硬上限（防止 --max 900s 撑爆临时目录）
+const MP4_EV_MAX: usize = 8192;          // 事件表容量（一段字节一条）
+const MP4_READ_BYTES: usize = 8192;
+// 子进程（`UYA_AGENT_MP4=1` 的 TUI）在回合收口时写进帧流的 OSC 标记：字符串只有
+// 一份，定义在 term/tui/status.uya（TUI_MP4_MARK）—— 两边各写一份迟早会分叉。
+const MP4_OUT_MAX: usize = 1024;
+const MP4_X_OK: i32 = 1;
+const MP4_POLL_MS: i32 = 50;
+
+// 一段字节的到达记录：在 `cap.data` 里的偏移、长度、到达时刻（ms）。
+struct Mp4Ev {
+    off: usize,
+    len: usize,
+    ts: u64,
+}
+
+// `/mp4` 的参数。out / prompt 是堆上的 Buf（调用方负责 free）。
+struct Mp4Cfg {
+    out: Buf,
+    prompt: Buf,
+    fps: usize,
+    scale: usize,
+    idle_ms: u64,
+    max_ms: u64,
+    // 保留临时 SVG（`--keep-svg`）：想换 fps/编码器重压一遍，或者查「某一帧到底
+    // 画成了什么」时用；默认清掉。
+    keep_svg: bool,
+}
+
+// 一次录制的产物。`ev` 指向 MP4_EV_MAX 条的堆数组。
+struct Mp4Cap {
+    data: Buf,
+    ev: &Mp4Ev,
+    nev: usize,
+    first_ms: u64,
+    last_ms: u64,
+    got: bool,
+    exited: bool,
+    aborted: bool,
+    done: bool,                 // 扫到了回合收口标记
+}
+
+// ============================================================
+// 参数解析
+// ============================================================
+
+fn mp4_ws(b: byte) bool {
+    return b == 32 as byte || b == 9 as byte;
+}
+
+// [from, to) 解析十进制无符号数；不是纯数字返回 false。
+// 上限 10000000 只是给证明器一个界（真实选项都在它之下）。
+fn mp4_num(p: &const byte, from: usize, to: usize, out: &usize) bool {
+    if from >= to {
+        return false;
+    }
+    var v: usize = 0;
+    var i: usize = from;
+    while i < to {
+        const b: byte = p[i];
+        if b < 48 as byte || b > 57 as byte {
+            return false;
+        }
+        v = v * (10 as usize) + (b - 48 as byte) as usize;
+        if v > 10000000 as usize {
+            v = 10000000 as usize;
+        }
+        i = i + 1;
+    }
+    out[0] = v;
+    return true;
+}
+
+fn mp4_word_end(line: &const Buf, at: usize) usize {
+    var e: usize = at;
+    while e < line.len && !mp4_ws(line.ptr[e]) {
+        e = e + 1;
+    }
+    return e;
+}
+
+// p[0..n) 与字面量 lit 相等吗（lit 必须是以 NUL 结尾的 C 串）。
+fn mp4_is(p: &const byte, n: usize, lit: &const byte) bool {
+    const ln: usize = bufx_cstr_len(lit);
+    if n != ln {
+        return false;
+    }
+    var i: usize = 0;
+    while i < n {
+        if p[i] != lit[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 取第 e 段之后的**一个词**。返回词的结束位置（0 = 没有词 / 出错）。
+fn mp4_next_word(line: &const Buf, e: usize, s: &usize, t: &usize) usize {
+    var a: usize = e;
+    while a < line.len && mp4_ws(line.ptr[a]) {
+        a = a + 1;
+    }
+    if a >= line.len {
+        return 0;
+    }
+    const b: usize = mp4_word_end(line, a);
+    s[0] = a;
+    t[0] = b;
+    return b;
+}
+
+// `--out <路径>`
+fn mp4_take_str(line: &const Buf, e: usize, out: &Buf) usize {
+    var s: usize = 0;
+    var t: usize = 0;
+    const next: usize = mp4_next_word(line, e, &s, &t);
+    if next == 0 {
+        return 0;
+    }
+    buf_reset(out);
+    const lp: &const byte = line.ptr as &const byte;
+    if !buf_append(out, lp + s, t - s) {
+        return 0;
+    }
+    return next;
+}
+
+// `--fps N` / `--scale N`：夹到 [1, cap]。
+fn mp4_take_num(line: &const Buf, e: usize, out: &usize, cap: usize) usize {
+    var s: usize = 0;
+    var t: usize = 0;
+    const next: usize = mp4_next_word(line, e, &s, &t);
+    if next == 0 {
+        return 0;
+    }
+    var v: usize = 0;
+    if !mp4_num(line.ptr as &const byte, s, t, &v) {
+        return 0;
+    }
+    if v == 0 {
+        return 0;
+    }
+    if v > cap {
+        v = cap;
+    }
+    out[0] = v;
+    return next;
+}
+
+// `--idle N` / `--max N`（秒 → 毫秒）。
+fn mp4_take_secs(line: &const Buf, e: usize, out_ms: &u64) usize {
+    var v: usize = 0;
+    const next: usize = mp4_take_num(line, e, &v, MP4_MAX_SECS);
+    if next == 0 {
+        return 0;
+    }
+    if v > MP4_MAX_SECS {
+        v = MP4_MAX_SECS;
+    }
+    out_ms[0] = (v as u64) * 1000 as u64;
+    return next;
+}
+
+// 一个 `--xxx` 选项：返回下一段起点；不是选项返回 0（调用方按「提示词起点」处理）。
+fn mp4_opt(line: &const Buf, at: usize, mv: &Mp4Cfg) usize {
+    const e: usize = mp4_word_end(line, at);
+    const lc: &const byte = line.ptr as &const byte;
+    const p: &const byte = lc + at;
+    const n: usize = e - at;
+    if mp4_is(p, n, "--out" as &const byte) {
+        return mp4_take_str(line, e, &mv.out);
+    }
+    if mp4_is(p, n, "--fps" as &const byte) {
+        return mp4_take_num(line, e, &mv.fps, MP4_MAX_FPS);
+    }
+    if mp4_is(p, n, "--scale" as &const byte) {
+        return mp4_take_num(line, e, &mv.scale, MP4_MAX_SCALE);
+    }
+    if mp4_is(p, n, "--idle" as &const byte) {
+        return mp4_take_secs(line, e, &mv.idle_ms);
+    }
+    if mp4_is(p, n, "--max" as &const byte) {
+        return mp4_take_secs(line, e, &mv.max_ms);
+    }
+    if mp4_is(p, n, "--keep-svg" as &const byte) {
+        mv.keep_svg = true;
+        return e;
+    }
+    return 0;
+}
+
+fn mp4_cfg_init(mv: &Mp4Cfg) void {
+    mv.out = buf_new(MP4_OUT_MAX);
+    mv.prompt = buf_new(4096);
+    mv.fps = MP4_DEF_FPS;
+    mv.scale = MP4_DEF_SCALE;
+    mv.idle_ms = MP4_DEF_IDLE_MS;
+    mv.max_ms = MP4_DEF_MAX_MS;
+    mv.keep_svg = false;
+}
+
+fn mp4_cfg_free(mv: &Mp4Cfg) void {
+    buf_free(&mv.out);
+    buf_free(&mv.prompt);
+}
+
+// 解析 `/mp4` 之后的部分：选项在前，第一个非选项词起到行尾**原样**是提示词
+// （提示词里可以有空格）。没有提示词就返回 false（调用方打用法）。
+fn mp4_parse(line: &const Buf, mv: &Mp4Cfg) bool {
+    buf_reset(&mv.out);
+    buf_reset(&mv.prompt);
+    mv.fps = MP4_DEF_FPS;
+    mv.scale = MP4_DEF_SCALE;
+    mv.idle_ms = MP4_DEF_IDLE_MS;
+    mv.max_ms = MP4_DEF_MAX_MS;
+    mv.keep_svg = false;
+    var at: usize = 0;
+    while at < line.len && !mp4_ws(line.ptr[at]) {
+        at = at + 1;                       // 跳过 "/mp4"
+    }
+    while at < line.len {
+        while at < line.len && mp4_ws(line.ptr[at]) {
+            at = at + 1;
+        }
+        if at >= line.len {
+            break;
+        }
+        const next: usize = mp4_opt(line, at, mv);
+        if next > at {
+            at = next;
+            continue;
+        }
+        // 提示词：从这里到行尾（去掉尾空白）
+        var e: usize = line.len;
+        while e > at && mp4_ws(line.ptr[e - 1]) {
+            e = e - 1;
+        }
+        const lp: &const byte = line.ptr as &const byte;
+        if !buf_append(&mv.prompt, lp + at, e - at) {
+            return false;
+        }
+        break;
+    }
+    if mv.prompt.len > 0 && mv.out.len == 0 {
+        _ = buf_append_cstr(&mv.out, "uya-session.mp4" as &const byte);
+    }
+    return mv.prompt.len > 0;
+}
+
+// ============================================================
+// 小工具
+// ============================================================
+
+// 一条 NOTICE（诊断 / 回执）。
+fn mp4_note(s: &const byte) void {
+    tui_add_notice(s, bufx_cstr_len(s));
+}
+
+fn mp4_note_buf(b: &const Buf) void {
+    tui_add_notice(b.ptr as &const byte, b.len);
+}
+
+fn mp4_usage() void {
+    mp4_note("[mp4] 用法：/mp4 [--out 文件] [--fps N] [--scale N]");
+    mp4_note("[mp4]         [--idle 秒] [--max 秒] 提示词");
+    mp4_note("[mp4] 例：/mp4 --out demo.mp4 用三句话说明这个仓库的构建流程");
+    mp4_note("[mp4] 默认：fps 12 · scale 2 · 空闲 4 秒收尾 · 最长 120 秒");
+    mp4_note("[mp4] --keep-svg：留下临时 SVG（换参数重压 / 查某一帧用）");
+    mp4_note("[mp4] 录制中 esc 中止（不出半截文件）");
+}
+
+// 把 `v` 按固定 5 位补零追加（`f%05d` 的序号）。
+fn mp4_pad5(out: &Buf, v0: usize) void {
+    var div: usize = 10000;
+    var v: usize = v0 % (100000 as usize);
+    while div > 0 {
+        const d: usize = (v / div) % (10 as usize);
+        _ = buf_append_byte(out, (48 as usize + d) as byte);
+        v = v % div;
+        div = div / 10;
+    }
+}
+
+fn mp4_frame_path(dir: &const Buf, k: usize, out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append(out, dir.ptr as &const byte, dir.len);
+    _ = buf_append_cstr(out, "/f" as &const byte);
+    mp4_pad5(out, k);
+    _ = buf_append_cstr(out, ".svg" as &const byte);
+    _ = buf_append_byte(out, 0);
+}
+
+// 写一个普通文件（路径必须 NUL 结尾）。
+fn mp4_write_file(path: &const Buf, p: &const byte, n: usize) bool {
+    if path.len == 0 {
+        return false;
+    }
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(path.ptr as *const byte, flags, 420) catch {
+        -1;
+    };
+    if fd < 0 {
+        return false;
+    }
+    const ok: bool = write_all_fd(fd, p, n);
+    _ = sys_close(fd) catch {};
+    return ok;
+}
+
+// ============================================================
+// 找 ffmpeg（PATH + 常见位置；与 cliphelp 解析 helper 同一口径）
+// ============================================================
+
+fn mp4_probe_path(cand: &const Buf) bool {
+    if cand.len == 0 {
+        return false;
+    }
+    const rc: i32 = sys_access(cand.ptr as *const byte, MP4_X_OK) catch {
+        -1;
+    };
+    return rc == 0;
+}
+
+// 试一个目录：拼 `<dir>/<name>` 并补 NUL；命中返回 true。
+fn mp4_try_dir(dir: &const byte, dn: usize, name: &const byte,
+    out: &Buf) bool {
+    if dn == 0 {
+        return false;
+    }
+    buf_reset(out);
+    _ = buf_append(out, dir, dn);
+    if out.ptr[out.len - 1] != 47 as byte {
+        _ = buf_append_byte(out, 47);
+    }
+    _ = buf_append_cstr(out, name);
+    _ = buf_append_byte(out, 0);
+    return mp4_probe_path(out);
+}
+
+fn mp4_find(name: &const byte, out: &Buf) bool {
+    buf_reset(out);
+    if bufx_cstr_len(name) == 0 {
+        return false;
+    }
+    var cand: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&cand); }
+    // PATH 用 getenv 读（自测能把假目录前置进 PATH），补 NUL 后靠 NUL 找段尾。
+    var pv: Buf = buf_new(4096);
+    defer { buf_free(&pv); }
+    const pe: &byte = getenv("PATH");
+    if (pe as usize) != 0 {
+        const pn: usize = bufx_cstr_len(pe as &const byte);
+        _ = buf_append(&pv, pe as &const byte, pn);
+    }
+    _ = buf_append_byte(&pv, 0);
+    const pathv: &const byte = pv.ptr as &const byte;
+    var seg: usize = 0;
+    while true {
+        var e: usize = seg;
+        while pathv[e] != 58 as byte && pathv[e] != 0 as byte {    // ':'
+            e = e + 1;
+        }
+        if e > seg && mp4_try_dir(pathv + seg, e - seg, name, &cand) {
+            _ = buf_append(out, cand.ptr as &const byte, cand.len);
+            return true;
+        }
+        if pathv[e] == 0 as byte {
+            break;
+        }
+        seg = e + 1;
+    }
+    // 常见位置兜底（PATH 被清空：systemd 服务、GUI 启动器）
+    var dirs: [&const byte: 4] = [
+        "/usr/bin" as &const byte,
+        "/usr/local/bin" as &const byte,
+        "/bin" as &const byte,
+        null as &const byte,
+    ];
+    var i: usize = 0;
+    while (dirs[i] as usize) != 0 {
+        const d: &const byte = dirs[i];
+        if mp4_try_dir(d, bufx_cstr_len(d), name, &cand) {
+            _ = buf_append(out, cand.ptr as &const byte, cand.len);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ============================================================
+// 派生 TUI 子进程（与 `--web` 每个标签页同一条路径）
+// ============================================================
+
+// 子进程环境：模型 / 端点 / 凭据 / 权限 / 沙箱跟父进程一致（`web_child_env_cfg`），
+// 但**不带** web 标记、也不继承任何会话 id —— 否则新会话会顶掉父进程那个。
+// 为什么 `env_set_kv`（覆盖已有槽）而不是 `sh_env_prepare_kv` 的追加：`getenv`
+// 取第一个匹配，追加出来的重复项永远看不见（与 websrv 同一处坑）。
+fn mp4_env_init(cfg: &const Config) void {
+    sh_env_prepare_kv("UYA_AGENT_MP4" as &const byte, "1" as &const byte,
+        "UYA_AGENT_WEB" as &const byte, "0" as &const byte);
+    env_set_kv("UYA_AGENT_WEB" as &const byte, "0" as &const byte, 1);
+    env_set_kv("UYA_AGENT_FORCE_SESSION_ID" as &const byte,
+        "" as &const byte, 0);
+    env_set_kv("UYA_AGENT_WEB_RESUME" as &const byte, "" as &const byte, 0);
+    web_child_env_cfg(cfg);
+    web_child_env_cfg2(cfg);
+}
+
+// 起一个 `uya-agent --tui` 子进程。成功时 pid/master 有效。
+fn mp4_spawn(cfg: &const Config, cols: usize, rows: usize, pid: &i32,
+    master: &i32) bool {
+    pid[0] = -1;
+    master[0] = -1;
+    var slave: Buf = buf_new(256);
+    defer { buf_free(&slave); }
+    const m: i32 = web_pty_open(&slave, cols, rows);
+    if m < 0 {
+        return false;
+    }
+    var exe: Buf = buf_new(4096);
+    defer { buf_free(&exe); }
+    if !web_self_exe(&exe) {
+        _ = sys_close(m) catch {};
+        return false;
+    }
+    mp4_env_init(cfg);
+    // `--no-save`：录像是演示，不往会话列表里塞垃圾；`--no-title-auto`：别再打
+    // 一次模型只为起标题（那会让录像的时间轴多出一段与提示词无关的等待）。
+    var argv: [&const byte: 5] = [
+        exe.ptr as &const byte,
+        "--tui" as &const byte,
+        "--no-title-auto" as &const byte,
+        "--no-save" as &const byte,
+        null as &const byte,
+    ];
+    const child64: i64 = sys_fork() catch { -1 as i64; };
+    const child: i32 = i64_to_i32(child64);
+    if child < 0 {
+        _ = sys_close(m) catch {};
+        return false;
+    }
+    if child == 0 {
+        web_child_exec(m, &slave, exe.ptr as &const byte, &argv[0]);
+    }
+    pid[0] = child;
+    master[0] = m;
+    return true;
+}
+
+// 往 PTY 写满（非阻塞：EAGAIN 就 poll 等 10ms 再试；上限 500 次 = 5 秒）。
+fn mp4_write_all(fd: i32, p: &const byte, n: usize) bool {
+    var off: usize = 0;
+    var tries: usize = 0;
+    while off < n && tries < 500 {
+        const w: isize = sys_write(fd, p + off, n - off) catch {
+            -1 as isize;
+        };
+        if w > 0 {
+            const uw: usize = w as usize;
+            if uw > n - off {
+                break;
+            }
+            off = off + uw;
+            tries = 0;
+            continue;
+        }
+        tries = tries + 1;
+        var pfds: [PollFd: 1] = [
+            PollFd { fd: fd, events: POLLOUT, revents: 0 },
+        ];
+        _ = sys_poll(&pfds[0], 1, 10) catch { 0; };
+    }
+    return off == n;
+}
+
+// ============================================================
+// 录制：读字节 + 记时刻
+// ============================================================
+
+// 追加一段字节。同一毫秒内的连续读合并成一条事件（帧粒度只有 ~83ms）。
+fn mp4_push(cap: &Mp4Cap, p: &const byte, n: usize, ts: u64) void {
+    const off: usize = cap.data.len;
+    if !buf_append(&cap.data, p, n) {
+        return;
+    }
+    if cap.nev > 0 && cap.nev <= MP4_EV_MAX {
+        const li: usize = cap.nev - 1;
+        if cap.ev[li].ts == ts {
+            cap.ev[li].len = cap.ev[li].len + n;
+            return;
+        }
+    }
+    if cap.nev < MP4_EV_MAX {
+        cap.ev[cap.nev].off = off;
+        cap.ev[cap.nev].len = n;
+        cap.ev[cap.nev].ts = ts;
+        cap.nev = cap.nev + 1;
+        const fi: usize = cap.nev - 1;
+        if !cap.got {
+            cap.first_ms = cap.ev[fi].ts;
+            cap.got = true;
+        }
+        cap.last_ms = cap.ev[fi].ts;
+        return;
+    }
+    // 事件表满了：并进最后一条（时间轴略失准，但一个字节都不丢）
+    const li2: usize = MP4_EV_MAX - 1;
+    cap.ev[li2].len = cap.ev[li2].len + n;
+    cap.last_ms = ts;
+    if !cap.got {
+        cap.first_ms = ts;
+        cap.got = true;
+    }
+}
+
+// 读空当前可读字节；返回读到的字节数（> 0 表示有进展）。
+// 在刚追加的那一段（+ 标记长度-1 的重叠）里找收口标记。
+// 只看尾巴：标记最多跨两次 read，滑动窗口取「本段 + 前 15 字节」就够；全量扫描
+// 在长会话里是 O(总字节) 的浪费。
+fn mp4_scan_mark(cap: &Mp4Cap, from: usize) void {
+    if cap.done {
+        return;
+    }
+    const ml: usize = bufx_cstr_len(TUI_MP4_MARK);
+    if cap.data.len < ml {
+        return;
+    }
+    var at: usize = from;
+    while at + ml <= cap.data.len {
+        if mp4_seg_eq(cap.data.ptr, at, TUI_MP4_MARK, ml) {
+            cap.done = true;
+            return;
+        }
+        at = at + 1;
+    }
+}
+
+// `p[at..at+n]` 与 `q[0..n]` 逐字节相等
+fn mp4_seg_eq(p: &const byte, at: usize, q: &const byte, n: usize) bool {
+    var i: usize = 0;
+    while i < n {
+        if p[at + i] != q[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn mp4_pump_read(m: i32, cap: &Mp4Cap) usize {
+    var chunk: [byte: MP4_READ_BYTES] = [0: MP4_READ_BYTES];
+    var got: usize = 0;
+    var rounds: usize = 0;
+    while rounds < 64 {
+        const n: isize = sys_read(m, &chunk[0], MP4_READ_BYTES) catch {
+            0 as isize;
+        };
+        if n <= 0 {
+            break;
+        }
+        const un: usize = n as usize;
+        if un > MP4_READ_BYTES {
+            break;
+        }
+        const before: usize = cap.data.len;
+        // 标记长度 - 1：标记跨两次 read 时也能接上
+        const ovh: usize = 15;
+        mp4_push(cap, &chunk[0] as &const byte, un, tui_now_ms());
+        var from: usize = 0;
+        if before > ovh {
+            from = before - ovh;
+        }
+        mp4_scan_mark(cap, from);
+        got = got + un;
+        rounds = rounds + 1;
+    }
+    return got;
+}
+
+// 录制主循环：等首屏 → 送提示词 → 一直读到「子进程退出 / 空闲 / 超时 / esc」。
+fn mp4_capture(m: i32, pid: i32, prompt: &const Buf, mv: &const Mp4Cfg,
+    cap: &Mp4Cap) void {
+    const start: u64 = tui_now_ms();
+    var last: u64 = start;
+    var sent: bool = false;
+    var done: bool = false;
+    var mark_ms: u64 = 0;
+    while !done {
+        const now0: u64 = tui_now_ms();
+        if !sent && (now0 -| start) >= MP4_SETTLE_MS {
+            _ = mp4_write_all(m, prompt.ptr as &const byte, prompt.len);
+            _ = mp4_write_all(m, "\r" as &const byte, 1);
+            sent = true;
+        }
+        if mp4_pump_read(m, cap) > 0 {
+            last = tui_now_ms();
+        }
+        var st: i32 = 0;
+        const w: i32 = sys_waitpid(pid, &st, 1) catch { 0; };    // WNOHANG
+        if w > 0 {
+            cap.exited = true;
+            done = true;
+        }
+        const now: u64 = tui_now_ms();
+        if cap.done && mark_ms == 0 {
+            mark_ms = now;
+        }
+        // 收口标记之后再录一小段尾巴（MP4_TAIL_MS）：最后那帧的状态行改动
+        // 往往比标记晚几毫秒 flush，不录就把「刚跑完」那一版画面丢了。
+        if mark_ms != 0 && (now -| mark_ms) >= MP4_TAIL_MS {
+            done = true;
+        }
+        if cap.got && (now -| last) >= mv.idle_ms {
+            done = true;
+        }
+        if (now -| start) >= mv.max_ms {
+            done = true;
+        }
+        if !done && tui_abort_check() != TUI_ABORT_NONE {
+            cap.aborted = true;
+            done = true;
+        }
+        if !done {
+            var pfds: [PollFd: 1] = [
+                PollFd { fd: m, events: POLLIN, revents: 0 },
+            ];
+            _ = sys_poll(&pfds[0], 1, MP4_POLL_MS) catch { 0; };
+        }
+    }
+    // 收尾再读一次：子进程退出时 PTY 缓冲里可能还有最后一屏，不读掉的话视频会
+    // 停在「差半行」的地方。
+    _ = mp4_pump_read(m, cap);
+}
+
+// ============================================================
+// 回放：时间轴切片 → 每帧一张 SVG
+// ============================================================
+
+fn mp4_render(cap: &const Mp4Cap, cols: usize, rows: usize, mv: &const Mp4Cfg,
+    dir: &const Buf, frames: &usize) bool {
+    frames[0] = 0;
+    var gb: Buf = buf_new(@size_of(EmuGrid));
+    defer { buf_free(&gb); }
+    if !buf_valid(&gb) {
+        return false;
+    }
+    const g: &EmuGrid = gb.ptr as &EmuGrid;
+    _ = emu_init(g, cols, rows);
+    defer { emu_free(g); }
+    var fps: usize = mv.fps;
+    if fps == 0 {
+        fps = MP4_DEF_FPS;
+    }
+    if fps > MP4_MAX_FPS {
+        fps = MP4_MAX_FPS;
+    }
+    const step: u64 = 1000 as u64 / (fps as u64);
+    var span: u64 = 0;
+    if cap.last_ms > cap.first_ms {
+        span = cap.last_ms - cap.first_ms;
+    }
+    // 兜底：真实跨度不可能超过 --max 的上限（MP4_MAX_SECS）。这一条是给「事件表
+    // 被写坏 / 时间戳回跳」留的最后一道闸 —— 否则回放会一直画到帧数上限。
+    const span_cap: u64 = (MP4_MAX_SECS * 1000) as u64;
+    if span > span_cap {
+        span = span_cap;
+    }
+    var total: u64 = (span +| MP4_TAIL_MS) / step;
+    if total > MP4_FRAME_CAP as u64 {
+        total = MP4_FRAME_CAP as u64;
+    }
+    var svg: Buf = buf_new(65536);
+    defer { buf_free(&svg); }
+    var path: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&path); }
+    var ei: usize = 0;
+    var k: usize = 0;
+    while k < (total as usize) {
+        const t: u64 = cap.first_ms +| ((k as u64) *| step);
+        while ei < cap.nev && ei < MP4_EV_MAX {
+            const ev: Mp4Ev = cap.ev[ei];
+            if ev.ts > t {
+                break;
+            }
+            if ev.off <= cap.data.len && ev.len <= cap.data.len - ev.off {
+                const dp: &const byte = cap.data.ptr as &const byte;
+                emu_feed(g, dp + ev.off, ev.len);
+            }
+            ei = ei + 1;
+        }
+        mp4svg_frame(g, mv.scale, &svg);
+        mp4_frame_path(dir, k, &path);
+        if !mp4_write_file(&path, svg.ptr as &const byte, svg.len) {
+            return false;
+        }
+        k = k + 1;
+    }
+    frames[0] = k;
+    return k > 0;
+}
+
+// ============================================================
+// 编码：ffmpeg 收一串 SVG
+// ============================================================
+
+// 一条命令（argv 以 null 结尾）。成功看**退出码**，失败时 err 里是它的 stderr。
+fn mp4_encode(tool: &const Buf, dir: &const Buf, fps: usize,
+    out_path: &const Buf, err: &Buf) bool {
+    buf_reset(err);
+    var pattern: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&pattern); }
+    _ = buf_append(&pattern, dir.ptr as &const byte, dir.len);
+    _ = buf_append_cstr(&pattern, "/f%05d.svg" as &const byte);
+    _ = buf_append_byte(&pattern, 0);
+    var fpsz: Buf = buf_new(16);
+    defer { buf_free(&fpsz); }
+    _ = buf_append_u64(&fpsz, fps as u64);
+    _ = buf_append_byte(&fpsz, 0);
+    // librsvg 是 ffmpeg 内置的 svg 解码器（image2 demuxer + 文件序列）；
+    // `svg_pipe` / `image2pipe` 走不通（ffmpeg 认不出流里的 svg 帧），实测过。
+    var argv: [&const byte: 21] = [
+        tool.ptr as &const byte,
+        "-y" as &const byte,
+        "-hide_banner" as &const byte,
+        "-loglevel" as &const byte,
+        "error" as &const byte,
+        "-framerate" as &const byte,
+        fpsz.ptr as &const byte,
+        "-i" as &const byte,
+        pattern.ptr as &const byte,
+        "-c:v" as &const byte,
+        "libx264" as &const byte,
+        "-preset" as &const byte,
+        "veryfast" as &const byte,
+        "-crf" as &const byte,
+        "20" as &const byte,
+        "-pix_fmt" as &const byte,
+        "yuv420p" as &const byte,
+        "-movflags" as &const byte,
+        "+faststart" as &const byte,
+        out_path.ptr as &const byte,
+        null as &const byte,
+    ];
+    var op: [i32: 2] = [0: 2];
+    if (sys_pipe2(&op[0], 0) catch { -1; }) != 0 {
+        return false;
+    }
+    const pid64: i64 = sys_fork() catch {
+        _ = sys_close(op[0]) catch {};
+        _ = sys_close(op[1]) catch {};
+        return false;
+    };
+    if pid64 == 0 {
+        _ = sys_close(op[0]) catch {};
+        sigx_reset_for_child();
+        sh_child_detach_stdio();
+        _ = sys_dup2(op[1], 1) catch {};
+        _ = sys_dup2(op[1], 2) catch {};
+        if op[1] > 2 {
+            _ = sys_close(op[1]) catch {};
+        }
+        _ = sys_execve(tool.ptr as &const byte, &argv[0], sh_env_array())
+            catch {};
+        sys_exit(127);
+    }
+    const pid: i32 = i64_to_i32(pid64);
+    _ = sys_close(op[1]) catch {};
+    var chunk: [byte: 1024] = [0: 1024];
+    var guard: usize = 0;
+    while err.len < 8192 && guard < 8192 {
+        const n: isize = sys_read(op[0], &chunk[0], 1024) catch {
+            0 as isize;
+        };
+        if n <= 0 {
+            break;
+        }
+        const un: usize = n as usize;
+        if un > 1024 {
+            break;
+        }
+        _ = buf_append(err, &chunk[0] as &const byte, un);
+        guard = guard + 1;
+    }
+    _ = sys_close(op[0]) catch {};
+    var st: i32 = 0;
+    _ = sys_waitpid(pid, &st, 0) catch { 0; };
+    return st == 0;
+}
+
+// ============================================================
+// 收尾与入口
+// ============================================================
+
+fn mp4_tmp_dir(out: &Buf) void {
+    buf_reset(out);
+    const t: &byte = getenv("TMPDIR");
+    if (t as usize) != 0 {
+        const tn: usize = bufx_cstr_len(t as &const byte);
+        if tn > 0 && tn < 512 {
+            _ = buf_append(out, t as &const byte, tn);
+        }
+    }
+    if out.len == 0 {
+        _ = buf_append_cstr(out, "/tmp" as &const byte);
+    }
+    _ = buf_append_cstr(out, "/uya-mp4" as &const byte);
+}
+
+// 删掉这一轮写的 SVG（目录留着：固定路径便于人工复现，`mkdir` 也省了清理）。
+fn mp4_clean(dir: &const Buf, frames: usize) void {
+    var path: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&path); }
+    var k: usize = 0;
+    while k < frames {
+        mp4_frame_path(dir, k, &path);
+        if path.len > 0 {
+            _ = sys_unlink(path.ptr as *const byte) catch {};
+        }
+        k = k + 1;
+    }
+}
+
+// 时长写成「12.3」：毫秒 / 1000，保留一位小数。
+fn mp4_append_secs(out: &Buf, ms: u64) void {
+    _ = buf_append_u64(out, ms / 1000 as u64);
+    _ = buf_append_byte(out, 46);                       // '.'
+    _ = buf_append_u64(out, (ms % 1000 as u64) / 100 as u64);
+}
+
+// 起子进程、录到底、把它收干净。录到的字节在 `cap` 里（调用方负责 buf_free）。
+// 返回 false = 没必要往下走（起不来 / 被中止 / 一个字节都没有）。
+fn mp4_record(cfg: &const Config, mv: &const Mp4Cfg, cols: usize,
+    rows: usize, cap: &Mp4Cap) bool {
+    var pid: i32 = -1;
+    var master: i32 = -1;
+    if !mp4_spawn(cfg, cols, rows, &pid, &master) {
+        mp4_note("[mp4] 起不来：PTY 派生失败（没有 /dev/ptmx，或 fork 不可用）");
+        return false;
+    }
+    cap.data = buf_new(65536);
+    if !buf_valid(&cap.data) {
+        mp4_note("[mp4] 内存不够：缓冲区分配失败");
+        return false;
+    }
+    cap.nev = 0;
+    cap.first_ms = 0;
+    cap.last_ms = 0;
+    cap.got = false;
+    cap.exited = false;
+    cap.aborted = false;
+    cap.done = false;
+    mp4_note("[mp4] 录制中：子进程画完首屏就送出提示词（esc 中止）");
+    mp4_capture(master, pid, &mv.prompt, mv, cap);
+    if !cap.exited {
+        sh_kill_tree(pid);
+        var st: i32 = 0;
+        _ = sys_waitpid(pid, &st, 0) catch { 0; };
+    }
+    _ = sys_close(master) catch {};
+    if cap.aborted {
+        tui_interrupt_clear();
+        mp4_note("[mp4] 已取消：没有产出文件");
+        return false;
+    }
+    if !cap.got {
+        mp4_note("[mp4] 一个字节都没读到：子进程没起来（看 `uya-agent --tui` 能否跑）");
+        return false;
+    }
+    return true;
+}
+
+fn mp4_run(cfg: &const Config, mv: &const Mp4Cfg, tool: &const Buf) void {
+    var cols: usize = tui_cols();
+    var rows: usize = tui_rows();
+    if cols < 40 {
+        cols = 40;
+    }
+    if rows < 10 {
+        rows = 10;
+    }
+    var cap: Mp4Cap = Mp4Cap {
+        data: buf_empty(),
+        ev: null as &Mp4Ev,
+        nev: 0,
+        first_ms: 0,
+        last_ms: 0,
+        got: false,
+        exited: false,
+        aborted: false,
+        done: false,
+    };
+    defer { buf_free(&cap.data); }
+    // 事件表在整个录制 + 回放期间都得活着：render 按偏移直接读它
+    // （踩过：把它建在 mp4_record 里、函数一 return 就 free —— 回放读到脏数据，
+    //  时间轴变成天文数字，一帧帧画到帧数上限才停，看起来就是「卡住不动」）。
+    var evb: Buf = buf_new(@size_of(Mp4Ev) *| MP4_EV_MAX);
+    defer { buf_free(&evb); }
+    if !buf_valid(&evb) {
+        mp4_note("[mp4] 内存不够：事件表分配失败");
+        return;
+    }
+    cap.ev = evb.ptr as &Mp4Ev;
+    if !mp4_record(cfg, mv, cols, rows, &cap) {
+        return;
+    }
+    mp4_note("[mp4] 回放中：按真实时间切片…");
+    var dir: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&dir); }
+    mp4_tmp_dir(&dir);
+    var dirz: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&dirz); }
+    _ = buf_append(&dirz, dir.ptr as &const byte, dir.len);
+    _ = buf_append_byte(&dirz, 0);
+    // 目录可能已经在那儿（固定路径）—— EEXIST 不是错误
+    _ = sys_mkdir(dirz.ptr as *const byte, 493 as u32) catch {};
+    var frames: usize = 0;
+    if !mp4_render(&cap, cols, rows, mv, &dir, &frames) {
+        if !mv.keep_svg {
+            mp4_clean(&dir, frames);
+        }
+        mp4_note("[mp4] 回放失败：写不出 SVG（临时目录不可写？）");
+        return;
+    }
+    var outz: Buf = buf_new(MP4_OUT_MAX);
+    defer { buf_free(&outz); }
+    _ = buf_append(&outz, mv.out.ptr as &const byte, mv.out.len);
+    _ = buf_append_byte(&outz, 0);
+    var err: Buf = buf_new(4096);
+    defer { buf_free(&err); }
+    const ok: bool = mp4_encode(tool, &dir, mv.fps, &outz, &err);
+    if !mv.keep_svg {
+        mp4_clean(&dir, frames);
+    }
+    var msg: Buf = buf_new(512);
+    defer { buf_free(&msg); }
+    if !ok {
+        _ = buf_append_cstr(&msg, "[mp4] ffmpeg 失败：" as &const byte);
+        if err.len > 0 {
+            _ = buf_append_cstr(&msg,
+                "\n" as &const byte);
+            _ = buf_append(&msg, err.ptr as &const byte, err.len);
+        }
+        mp4_note_buf(&msg);
+        return;
+    }
+    _ = buf_append_cstr(&msg, "[mp4] 完成 " as &const byte);
+    _ = buf_append(&msg, mv.out.ptr as &const byte, mv.out.len);
+    _ = buf_append_cstr(&msg, " · " as &const byte);
+    mp4_append_secs(&msg, cap.last_ms -| cap.first_ms);
+    _ = buf_append_cstr(&msg, "s · " as &const byte);
+    _ = buf_append_u64(&msg, frames as u64);
+    _ = buf_append_cstr(&msg, " 帧 · " as &const byte);
+    _ = buf_append_u64(&msg, cols as u64);
+    _ = buf_append_byte(&msg, 120);                     // 'x'
+    _ = buf_append_u64(&msg, rows as u64);
+    _ = buf_append_cstr(&msg, " · fps " as &const byte);
+    _ = buf_append_u64(&msg, mv.fps as u64);
+    mp4_note_buf(&msg);
+    if mv.keep_svg {
+        var kd: Buf = buf_new(MP4_OUT_MAX);
+        defer { buf_free(&kd); }
+        _ = buf_append_cstr(&kd, "[mp4] SVG 帧在 " as &const byte);
+        _ = buf_append(&kd, dir.ptr as &const byte, dir.len);
+        mp4_note_buf(&kd);
+    }
+}
+
+// `/mp4 <提示词>` 的入口：`agent_tui_command` 的命令表直接调它。
+export fn agent_cmd_mp4(cfg: &const Config, line: &const Buf) void {
+    std.cfg(std.target_os == .tos_windows, {
+        mp4_note("[mp4] Windows 上还没有 PTY（/mp4 只在 Linux / macOS 可用）");
+    }, {
+        var mv: Mp4Cfg = Mp4Cfg {
+            out: buf_empty(),
+            prompt: buf_empty(),
+            fps: MP4_DEF_FPS,
+            scale: MP4_DEF_SCALE,
+            idle_ms: MP4_DEF_IDLE_MS,
+            max_ms: MP4_DEF_MAX_MS,
+            keep_svg: false,
+        };
+        mp4_cfg_init(&mv);
+        defer { mp4_cfg_free(&mv); }
+        if !buf_valid(&mv.out) || !buf_valid(&mv.prompt) {
+            mp4_note("[mp4] 内存不够");
+            return;
+        }
+        if !mp4_parse(line, &mv) {
+            mp4_usage();
+            return;
+        }
+        var tool: Buf = buf_new(MP4_OUT_MAX);
+        defer { buf_free(&tool); }
+        if !mp4_find("ffmpeg" as &const byte, &tool) {
+            mp4_note("[mp4] 找不到 ffmpeg：装一个再试（apt install ffmpeg）");
+            return;
+        }
+        tui_interrupt_clear();
+        mp4_run(cfg, &mv, &tool);
+        tui_interrupt_clear();
+    })
+}
+
+
+// 自测用：在一段字节里找收口标记（与 mp4_scan_mark 同一条判据 —— 那边带 cap 的
+// 包装只是省一次长度计算）。
+export fn mp4_mark_probe(p: &const byte, n: usize) bool {
+    const ml: usize = bufx_cstr_len(TUI_MP4_MARK);
+    if n < ml {
+        return false;
+    }
+    var at: usize = 0;
+    while at + ml <= n {
+        if mp4_seg_eq(p, at, TUI_MP4_MARK, ml) {
+            return true;
+        }
+        at = at + 1;
+    }
+    return false;
+}
+
+// 自测用：把一行 `/mp4 ...` 的解析结果规范化成四行 —— 输出文件 / `fps scale` /
+// `idle max`（毫秒）/ 提示词。返回 false = 没有提示词（与生产路径同一个判据）。
+// 为什么要有这个探针：`Mp4Cfg` 是这一层的私有结构，不能为了测试把它导出；
+// 而复制一份解析规则去对拍等于「改坏了也绿」—— 所以让**真实现**把结果打成文本。
+export fn mp4_parse_probe(line: &const Buf, out: &Buf) bool {
+    buf_reset(out);
+    var mv: Mp4Cfg = Mp4Cfg {
+        out: buf_empty(),
+        prompt: buf_empty(),
+        fps: MP4_DEF_FPS,
+        scale: MP4_DEF_SCALE,
+        idle_ms: MP4_DEF_IDLE_MS,
+        max_ms: MP4_DEF_MAX_MS,
+        keep_svg: false,
+    };
+    mp4_cfg_init(&mv);
+    defer { mp4_cfg_free(&mv); }
+    if !buf_valid(&mv.out) || !buf_valid(&mv.prompt) {
+        return false;
+    }
+    if !mp4_parse(line, &mv) {
+        return false;
+    }
+    _ = buf_append(out, mv.out.ptr as &const byte, mv.out.len);
+    _ = buf_append_byte(out, 10);
+    _ = buf_append_u64(out, mv.fps as u64);
+    _ = buf_append_byte(out, 32);
+    _ = buf_append_u64(out, mv.scale as u64);
+    _ = buf_append_byte(out, 10);
+    _ = buf_append_u64(out, mv.idle_ms);
+    _ = buf_append_byte(out, 32);
+    _ = buf_append_u64(out, mv.max_ms);
+    _ = buf_append_byte(out, 10);
+    _ = buf_append(out, mv.prompt.ptr as &const byte, mv.prompt.len);
+    return true;
+}

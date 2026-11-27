@@ -122,6 +122,13 @@ milliseconds, zero dependencies.
   message at session start so the prompt prefix cache survives.
 * **Images and clipboard**: image attachments (`/image`, `ctrl+v`, `/paste`)
   through a clipboard client written in pure Uya over X11.
+* **Screen recording**: `/mp4 <prompt>` runs one real session in a child TUI
+  (own PTY, own agent home), replays its byte stream on the session's own
+  timeline (`--fps`, 12 by default) as one self-contained SVG per frame, and
+  pipes the frames through `ffmpeg`/librsvg into an H.264 mp4. No X server, no
+  screen grabber, no font setup; `esc` aborts without leaving a half-written
+  file. The child flags the end of its turn in the frame stream, so a recording
+  stops when the session does instead of running to `--max`.
 
 ### 1.3 Known limits worth reading up front
 
