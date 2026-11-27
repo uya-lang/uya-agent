@@ -1,8 +1,9 @@
 // src/selftest/sigselftest.uya — 信号层（src/sigx.uya）的离线自测轮次（P0 / P1）
 //
-// 本文件：信号层的四个离线轮：`SigxAction` 的 libc 布局与恢复序列四种形状（sig-abi）、处理器真被
+// 本文件：信号层的五个离线轮：`SigxAction` 的 libc 布局与恢复序列四种形状（sig-abi）、处理器真被
 //   调用且返回后进程存活（sig-basic）、SIGTERM 先写恢复序列再退出 143（sig-term-restore）、fork
-//   子进程重置处置后不写父进程终端（sig-child-reset），以及它们用的输出/断言小工具。
+//   子进程重置处置后不写父进程终端（sig-child-reset）、断管只拿 EPIPE 而不退出（sig-pipe-ignore），
+//   以及它们用的输出/断言小工具。
 // 不变量：① `SigxAction` 必须是**宿主 libc** 的布局（glibc 152 字节：handler@0、flags@136、
 //   restorer@144；Darwin 16 字节：handler@0、mask@8、flags@12 —— 没有 restorer）
 //   —— 布局错了等于把垃圾交给 sigaction，进程可能直接 139；② 恢复序列必须**逐字节**等于期望的
@@ -23,6 +24,8 @@
 //                      再退出 143 —— 终端不会烂在备用屏幕/raw 模式
 //   sig-child-reset    fork 子进程重置处置后：SIGTERM 按**默认处置**死掉，且一个字节都不
 //                      往父进程的输出 fd 上写（否则子代理被杀会把父进程的终端擦掉）
+//   sig-pipe-ignore    agent 处置下往断管写只拿到 EPIPE（进程必须活着）；先
+//                      `sigx_reset_for_child()` 再写，则按默认处置死于 SIGPIPE
 //
 // 全部离线、不联网；需要 fork 的两轮在子进程里做，子进程用 sys_exit 收尾。
 
@@ -363,7 +366,8 @@ fn sig_basic_round(tag: &const byte) bool {
 // ============================================================
 
 // sig-term-restore 轮：fork 子进程装终止处理器 + 登记恢复信息后给自己发 SIGTERM。
-// 父进程断言子进程以 143 退出，且往管道写出的恢复序列**恰好 42 字节**（先恢复终端再退出）。
+// 父进程断言子进程以 143 退出，且往管道写出的**恰好是** 42 字节恢复序列 + 一行退出
+// 提示（先恢复终端再退出；提示让「进程消失」在现场能分清是哪个信号）。
 fn sig_term_round(tag: &const byte) bool {
     var ok: bool = true;
     var fds: [i32: 2] = [0: 2];
@@ -410,19 +414,32 @@ fn sig_term_round(tag: &const byte) bool {
         sigw_num(code as usize);
         sigw_puts("（139 = 处理器路径崩了；7 = 处理器根本没跑）\n" as &const byte);
     }
-    if payload.len != 42 {
-        sigw_fail(tag, "恢复序列字节数不是 42", &ok);
+    const want: usize = (42 as usize) + sigx_note_len();
+    if payload.len != want {
+        sigw_fail(tag, "恢复序列 + 退出提示的字节数不对", &ok);
         sigw_puts("  实际 = " as &const byte);
         sigw_num(payload.len);
         sigw_puts("\n" as &const byte);
     } else if !bufx_mem_eq(payload.ptr as &const byte, &SIGW_SEQ[0], 42) {
         sigw_fail(tag, "恢复序列内容不对", &ok);
+    } else {
+        var ni: usize = 0;
+        var note_ok: bool = true;
+        while ni < sigx_note_len() {
+            if payload.ptr[(42 as usize) + ni] != sigx_note_at(ni) {
+                note_ok = false;
+            }
+            ni = ni + 1;
+        }
+        if !note_ok {
+            sigw_fail(tag, "退出提示内容不对", &ok);
+        }
     }
 
     if ok {
         sigw_puts("selftest[");
         sigw_puts(tag);
-        sigw_puts("] ok（SIGTERM → 42 字节恢复序列 + 退出 143）\n");
+        sigw_puts("] ok（SIGTERM → 42 字节恢复序列 + 提示 + 退出 143）\n");
     }
     return ok;
 }
@@ -532,11 +549,90 @@ fn sig_child_reset_round(tag: &const byte) bool {
 }
 
 // ============================================================
+// sig-pipe-ignore：断管只拿 EPIPE，不许把进程打死
+// ============================================================
+
+// 跑一个「往断管写一次」的子进程，返回原始 wait 状态（-1 = fork/管道失败）。
+//
+// reset=true：装完 agent 处置后再按 exec 前的约定 `sigx_reset_for_child()`（工具
+// 子进程那条路）—— 它必须死；reset=false：只装 agent 的处置 —— 它必须活着回来。
+fn sigw_run_pipe_child(reset: bool) i32 {
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        return -1;
+    }
+    // 读端在 fork **之前**就关掉：管道从一出生就没有读者，子进程那一次写必定拿到
+    // EPIPE。留到 fork 之后再关的话父子各有一份，写可能先成功 —— 这条腿会假红。
+    _ = sys_close(fds[0]) catch {};
+    const pid64: i64 = sys_fork() catch {
+        _ = sys_close(fds[1]) catch {};
+        return -1;
+    };
+    if pid64 == 0 {
+        _ = sigx_install_terminal(0);
+        if reset {
+            sigx_reset_for_child();
+        }
+        const one: [byte: 1] = [88];   // 'X'
+        _ = sys_write(fds[1], &one[0] as *const byte, 1) catch {};
+        sys_exit(0);                   // 活着回来 = PIPE 被忽略了
+        return -1;
+    }
+    _ = sys_close(fds[1]) catch {};
+    const pid: i32 = sigw_i32(pid64);
+    var st: i32 = 0;
+    if !sigw_wait_raw(pid, &st, 20000) {
+        _ = sys_kill(pid as i64, SIGKILL) catch {};
+        return -1;
+    }
+    return st;
+}
+
+// sig-pipe-ignore 轮：agent 进程里 SIGPIPE 必须是**忽略**（不是退出）：
+// 子进程 A 装上终止处理器后往断管写，必须活着回来（退出码 0）；子进程 B 先
+// `sigx_reset_for_child()`（exec 前的约定）再写，必须按默认处置死于 SIGPIPE ——
+// 两条合起来证明「agent 不被断管打死，而 shell 管道语义没变」。
+fn sig_pipe_ignore_round(tag: &const byte) bool {
+    var ok: bool = true;
+    const st_agent: i32 = sigw_run_pipe_child(false);
+    if st_agent < 0 {
+        sigw_fail(tag, "断管子进程 fork/等待失败（agent 处置腿）", &ok);
+    } else if (st_agent & 127) != 0 {
+        sigw_fail(tag, "装好处置的 agent 被 SIGPIPE 打死了（PIPE 没忽略）", &ok);
+        sigw_puts("  信号 = " as &const byte);
+        sigw_num((st_agent & 127) as usize);
+        sigw_puts("\n" as &const byte);
+    } else if ((st_agent >> 8) & 255) != 0 {
+        sigw_fail(tag, "写断管的 agent 子进程退出码不是 0", &ok);
+        sigw_puts("  退出码 = " as &const byte);
+        sigw_num(((st_agent >> 8) & 255) as usize);
+        sigw_puts("\n" as &const byte);
+    }
+
+    const st_tool: i32 = sigw_run_pipe_child(true);
+    if st_tool < 0 {
+        sigw_fail(tag, "断管子进程 fork/等待失败（reset 腿）", &ok);
+    } else if (st_tool & 127) != SIGX_SIGPIPE {
+        sigw_fail(tag, "重置处置后没有按默认处置死于 SIGPIPE（工具管道语义变了）", &ok);
+        sigw_puts("  信号 = " as &const byte);
+        sigw_num((st_tool & 127) as usize);
+        sigw_puts("\n" as &const byte);
+    }
+
+    if ok {
+        sigw_puts("selftest[");
+        sigw_puts(tag);
+        sigw_puts("] ok（agent 忽略 PIPE；exec 前的子进程仍按默认处置死）\n");
+    }
+    return ok;
+}
+
+// ============================================================
 // 对外入口：selftest_main 里一行调用
 // ============================================================
 
-// 对外入口：按序跑 sig-abi / sig-basic / sig-term-restore / sig-child-reset 四轮，
-// 任一红即返回 false。selftest_main 里一行调用。
+// 对外入口：按序跑 sig-abi / sig-basic / sig-term-restore / sig-child-reset /
+// sig-pipe-ignore 五轮，任一红即返回 false。selftest_main 里一行调用。
 export fn sigx_selftest_all() bool {
     var ok: bool = true;
     if !sig_abi_round("sig-abi" as &const byte) {
@@ -550,6 +646,7 @@ export fn sigx_selftest_all() bool {
         out_err("selftest[sig-basic] SKIP（Windows 没有 POSIX 信号）\n");
         out_err("selftest[sig-term-restore] SKIP（同上：没有 SIGTERM）\n");
         out_err("selftest[sig-child-reset] SKIP（同上，且 Windows 没有 fork）\n");
+        out_err("selftest[sig-pipe-ignore] SKIP（同上：没有 SIGPIPE）\n");
         return ok;
     }
     if !sig_basic_round("sig-basic" as &const byte) {
@@ -559,6 +656,9 @@ export fn sigx_selftest_all() bool {
         ok = false;
     }
     if !sig_child_reset_round("sig-child-reset" as &const byte) {
+        ok = false;
+    }
+    if !sig_pipe_ignore_round("sig-pipe-ignore" as &const byte) {
         ok = false;
     }
     return ok;
