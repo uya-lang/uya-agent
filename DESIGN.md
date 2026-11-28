@@ -11361,3 +11361,102 @@ scratch 缓冲在栈上）。所以只换「谁去等 I/O」，不碰任何判�
 **验证**：`make lint-size` + `make build` +
 `UYA_SELFTEST_ASYNC_ONLY=1 ./build/uya-agent --selftest`（`async-net` 的
 F 段）；`proxy` / `tls-pin` / `tls-ca` / `interrupt` 等既有轮不回归。
+
+### 19.48 P142：「思考中」为什么还卡 —— 位串行取模 / 指纹库满 / 每步重握手
+
+**起点（用户问的）**：「为什么还是会卡呢，在思考中」。P140/P141 之后 spinner
+确实一直转了（帧回调在跑），但**单核 100% 用户态**：`/proc/<pid>/wchan` 只在
+空闲时是 `ep_poll`，思考那几秒 `syscall` 为空 —— 不是等 I/O，是在算。用户给了
+「213 全做」，即上一轮诊断里的三条：② 系统 EC 域乘的位串行取模、① TOFU 指纹
+库满、③ 连接复用。
+
+**根因（三条叠在一起）**：
+
+1. **位串行取模**。`uya/stdlib/lib/tls/base/mpi.uya` 的 `mpi_mod` 是逐位做的
+   （每位扫全部 limb、比较、再减），复杂度 O(bits × limbs)，单次毫秒级。而
+   P-256 / P-384 的**每一次域乘、域加、标量模乘**都从它过：`ec_p256` 的
+   `fe256_mul`、`fe384` 的 `fe384_add` / `fe384_sub` / `fe384_mul`。perf 采样
+   （`--probe`，99 Hz，带调用栈）：**62.05% `ecdsa_verify_p384`、18.62%
+   `ecdsa_verify_p256`、9.32% `ecdh_p256`**，几乎全部落在
+   `tls_base_mpi_mpi_mod`。同一份 `--probe`：默认档 `user 5.097s`，
+   `--tls-verify=none` 只 `user 0.968s` —— 也就是 **4.1s 全在链校验**里，
+   而那正是「思考中」这一段。
+2. **指纹库满了就再也不学**。`~/.uya-agent/tls_pins` 里 `opencode.ai` 已经
+   4 条（`TP_MAX_PER_HOST = 4`），当前 leaf
+   `553caae7…` 不在库中 ⇒ 每次连接都 MISMATCH ⇒ 每次都跑**整条链校验**
+   （Gate 的 `WE1`：leaf 是 P-256、中间 CA 是 P-384，两条曲线都躲不开）。
+   库是只追加的，满了就 `return TP_VERDICT_LEARNED` 什么都不记 —— 于是这个
+   「永远 MISMATCH」是**永久**的。
+3. **每步一条新连接**。`build_request` 固定发 `Connection: close`，响应体按
+   EOF 收尾，所以每一步都要重做 TCP + TLS 握手（ECDH P-256，约 30–40 ms
+   用户态）。这条在 ①② 之后已经是小头，但它是「卡顿」的一部分。
+
+**关键判断**：不动任何判据，只换「怎么算」和「怎么记账」。
+
+- **换算法，不换判据**：新增 `uya/stdlib/lib/tls/base/mont.uya`
+  （`mont_mul64` / `mont_mul_wide` / `mont_ge` / `mont_add_c` /
+  `mont_sub_c` / `mont_redc` / `mont_mul_mod`）：CIOS 式蒙哥马利约简，
+  `mont_mul_mod` = 宽乘 → REDC → 乘 `R²` → REDC，两次约简得到普通模乘。
+  四个模数的 `n0 = -m^-1 mod 2^64` 与 `R² = 2^(128n) mod m` 作为常量落在
+  `ec_p256` / `ec_p384`（P-256 p/n、P-384 p/n 各一组）。**判据一个字没改**：
+  输入输出仍是「a·b mod m」，调用点仍是原来那几个函数。
+- `ec_p256.uya`：`fe256_mul` → 蒙哥马利；`sc256_add` → 原生进位 + 条件减
+  `n`（两数各 < n，和 < 2n，一次减法就够）；`sc256_mul_mod_n` → 蒙哥马利。
+- `ec_p384.uya`：`fe384_add` / `fe384_sub` 改原生 limb 加减（原先连**加法**
+  都要过一次位串行取模，这是 P-384 占 62% 的另一半）；`fe384_mul`、
+  `sc384_add`、`sc384_mul_mod_n` 同上。
+- **库满则轮换**（`src/net/tlspin.uya` 的 `tp_rotate_text` /
+  `tp_line_is_entry`）：只删**该主机最旧的一行**，别的主机的条目、注释行、
+  空行逐字节照抄，末尾追加新指纹 —— 总条数不变，所以不会顶破
+  `TP_MAX_ENTRIES`。落盘在 `src/net/httpc.uya` 的 `tls_tofu_rotate` /
+  `tls_tofu_write_all`：先写 `<path>.tmp` 再 `rename` 覆盖（库是安全判据，
+  中途崩了不能截成半截），`tls_tofu_read_all` 与 `tls_tofu_load` 共用。
+- **顺手补的坑**：`tls_tofu_learn` 现在先过 `tp_norm_hex`，不是 64 位 hex
+  就**不记账**（以前会把一行解析器永远跳过的内容写进库 —— 见「防假绿」）。
+
+**判据（都是离线可复现的硬数字）**：
+
+1. `--probe` 默认档 **user 5.097s → 0.186s**（real 5.884s → 1.939s；
+   剩下的 real 是网络 RTT）。`--tls-verify=none`：user 0.968s → 0.034s。
+   输出的 `leaf_sha256` 与 HTTP 状态码逐字节不变。
+2. `tls-ca` 轮（含 ECDSA 链）/ `tls-pin` 轮（含新增的「格满轮换」）全绿：
+   后者钉的是「最旧那条被淘汰 / 新指纹真的落盘 / **别的主机不受影响** /
+   该主机条数仍等于 `TP_MAX_PER_HOST` / 轮换后判据命中 TRUSTED」。
+3. 真机轮换：临时 `UYA_AGENT_HOME` + `--probe`，`opencode.ai` 从「4 条、
+   不含新 leaf」变成「4 条、含 `553caae7…`、丢掉最旧的 `6ceeee…`」；第二次
+   `--probe` **user 0.038s**（pin 命中，不再整链重验）。
+
+**防假绿**：
+
+- 变异体（真做了）：把 `mont_redc` 末尾的条件减从 `||` 改成 `&&`
+  （等价于「低位 ≥ m 时不做纠正」）⇒ `tls-ca` 的「ECDSA 链（ec.test）
+  应当通过」**当场红**；还原后绿。所以那条轮子确实压在新算法的结果上。
+- 轮换自测第一版用 `'g'` 当指纹 ⇒ 红在「最新指纹仍未命中」：解析器只认
+  hex，`'g'` 的行会被整行跳过。这暴露的是**真坑**（记账写的是未校验的
+  hex），产品代码因此补了 `tp_norm_hex` 闸门，自测改用 `'a'…'e'`。
+- 蒙哥马利另用一份独立的 Python 模型交叉验：四个模数 × 5000 组随机值 +
+  边界（0 / 1 / m-1 / m-2 / m/2），`mulmod` 与 `a*b mod m` 逐位一致
+  （这份模型不在仓内，只作为换算法时的一次性对照）。
+
+**没动的边界（如实记）**：
+
+1. **③ 连接复用没做**：每步仍是新连接 + 一次握手。改后这条成本约 40 ms
+   用户态（`--probe` 0.034–0.038 s/次），是原来 5 s 的 0.8%；而
+   `Connection: close` 是客户端与 `httpsrv` 的既有约定（**响应体按 EOF
+   收尾**，没有 Content-Length 也能读），改 keep-alive 要同时改响应分帧
+   判据，风险大于收益 —— 单独一轮再做，判据应当是「同一条连接上两次请求
+   的 body 边界逐字节正确 + 服务端提前关闭时能退回新连接」。
+2. 「链校验结果缓存」这半边**由 ① 的轮换达成**（pin 命中即跳过整条链），
+   没有另建缓存层。
+3. 整库满（`TP_MAX_ENTRIES`）且该主机一条都没有时，仍不记账（不动别的主机
+   的 pin —— 淘汰别人的信任等于把别人的 TOFU 重置成「首次」）。这条路径
+   仍是「每次重验」，如实留着。
+4. 改的是**仓内 stdlib 源码**（`uya/stdlib/lib/…`）：编译器升级/替换时要
+   重新打这个补丁；`mpi_mod` 本身没改（RSA 模式幂等还用它，不在这条热路径
+   上），`mpi.uya` 的 `fe256_mul_wide` / `fe256_reduce_fold` 是先前就有的
+   死代码，本轮没删。
+
+**验证**：`rm -rf build && make build`、`make check`、
+`UYA_SELFTEST_TLS_ONLY=1 ./build/uya-agent --selftest`（`tls-pin` 四段 +
+`tls-ca`）、`make lint-size`；`proxy` / `interrupt` / `async-net` 等既有轮
+不回归。
