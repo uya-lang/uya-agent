@@ -14,7 +14,7 @@
 #   make e2e-tasks  # /tasks：报告头 / 空态串 / open / toggle / 非法参数（离线）
 #   make e2e-tasks-resume # 清单跨进程恢复：一个进程写、另一个进程 --resume 还看得到（离线）
 #   make e2e-goal   # /goal：看状态 / 创建 / 拒绝顶掉 / edit / pause / resume / clear（离线）
-#   make e2e-sessions  # /sessions 三列 / 最新的在最后一行 / 同 id 取最后一条 / id 完整（离线）
+#   make e2e-sessions  # /sessions 默认只看当前工作区 / all 看全部 / 搬家会话只属于新目录（离线）
 #   make e2e-resume-big # ~3 MiB 会话日志 --resume 不段错误 + 最后一条 workspace 取到（离线）
 #   make e2e TASK="..." PIN=<leaf sha256> [STEPS=N]   # 真实调用（需要 DEEPSEEK_API_KEY；STEPS 不给就不限步数）
 #   make e2e-watch  # /watch：子代理实时过程消息（真终端 + 假网关，离线）
@@ -2353,47 +2353,76 @@ e2e-watch-pick: build
 # **P35 起最新的排最后一行**（`--list-sessions` 与 `/sessions` 同一份）。
 # TUI 浮层那条腿（宽箱体 / 逐行宽度不变量 / 默认游标落在最新那条 / 选中项取完整 id）
 # 在 selftest 的 tui-sessions 轮里断言。
+# P143：默认口径 = 当前工作区。夹具里有两条搬家记录（同一 id：先 ws_b 后 ws_a）：
+#   * ws_a 的默认口径只看得见它自己那条（空标题那条被渲染层过滤）；
+#   * `/sessions all` 看得见 ws_b 的 CTITLE，且搬家的 id 只出现一次、最新排最后一行；
+#   * ws_b 的默认口径里**看不到**已经搬走的 id（过滤在去重之后 —— 否则两边都出现）；
+#   * `--list-sessions` / `--list-sessions-all` 两条 CLI 入口各钉一次。
 e2e-sessions: build
 	@set -e; \
-	home=build/selftest_sess_e2e; rm -rf $$home; mkdir -p $$home; \
+	home=build/selftest_sess_e2e; rm -rf $$home; \
+	mkdir -p $$home/ws-a $$home/ws-b $$home/ws-empty; \
+	ws_a=$$(cd $$home/ws-a && pwd -P); \
+	ws_b=$$(cd $$home/ws-b && pwd -P); \
+	ws_e=$$(cd $$home/ws-empty && pwd -P); \
 	ida=session-aaaa1111-1111-4111-8111-111111111111; \
 	idb=session-cccc3333-3333-4333-8333-333333333333; \
 	idc=session-dddd4444-4444-4444-8444-444444444444; \
 	{ \
-	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"/w/old-a\",\"lastActiveAt\":1000,\"title\":\"OLDTITLE-旧会话第一次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
-	  printf '%s\n' "{\"id\":\"$$idb\",\"cwd\":\"/w/none\",\"lastActiveAt\":7000,\"title\":\"CTITLE-中间会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
-	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"/w/new-a\",\"lastActiveAt\":9000,\"title\":\"NEWTITLE-最新会话第二次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
-	  printf '%s\n' "{\"id\":\"$$idc\",\"cwd\":\"/w/notitle\",\"lastActiveAt\":11000,\"title\":\"\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
+	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"$$ws_b\",\"lastActiveAt\":1000,\"title\":\"OLDTITLE-旧会话第一次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
+	  printf '%s\n' "{\"id\":\"$$idb\",\"cwd\":\"$$ws_b\",\"lastActiveAt\":7000,\"title\":\"CTITLE-中间会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
+	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":9000,\"title\":\"NEWTITLE-最新会话第二次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
+	  printf '%s\n' "{\"id\":\"$$idc\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":11000,\"title\":\"\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	} > $$home/index.jsonl; \
-	out=$$(printf '/sessions\n/exit\n' | $(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home 2>&1); \
+	run() { printf '%s\n' "$$1" '/exit' | $(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$2" 2>&1; }; \
+	out=$$(run /sessions "$$ws_a"); \
 	echo "$$out" | grep -qF "NEWTITLE" \
-		|| { echo "FAIL: 列表里没有最新会话的标题（第一列不是标题？）"; echo "$$out"; exit 1; }; \
-	echo "$$out" | grep -qF "OLDTITLE-旧会话第一次记录" \
+		|| { echo "FAIL: 默认口径里没有当前工作区的会话"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c 'session-')" -eq 1 ] \
+		|| { echo "FAIL: 默认口径不是 1 行（别的工作区的会话混进来了？）"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "CTITLE" \
+		&& { echo "FAIL: 默认口径里混进了别的工作区的会话"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "OLDTITLE" \
 		&& { echo "FAIL: 被取代的旧记录还在列表里（同 id 没取最后一条）"; echo "$$out"; exit 1; }; \
-	[ "$$(echo "$$out" | grep -c "$$ida")" -eq 1 ] \
-		|| { echo "FAIL: 同一个 session id 出现次数 != 1（去重没生效）"; echo "$$out"; exit 1; }; \
-	[ "$$(echo "$$out" | grep -c 'session-')" -eq 2 ] \
-		|| { echo "FAIL: 列表行数不是 2（空标题的会话应当被过滤掉）"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "$$idc" \
-		&& { echo "FAIL: 空标题的会话（lastActiveAt 最大）还在列表里"; echo "$$out"; exit 1; }; \
+		&& { echo "FAIL: 空标题的会话还在列表里"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "(无标题)" \
 		&& { echo "FAIL: 空标题的会话还在列表里（占位串又出现了）"; echo "$$out"; exit 1; }; \
-	echo "$$out" | grep -qF "CTITLE-中间会话" \
-		|| { echo "FAIL: 有标题的中间会话不在列表里"; echo "$$out"; exit 1; }; \
-	echo "$$out" | grep -qE "/w/new-a +session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$$" \
+	echo "$$out" | grep -qE "ws-a +session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$$" \
 		|| { echo "FAIL: 工作区列与完整 session id 没有排成「工作区在前、id 在行尾」"; echo "$$out"; exit 1; }; \
-	echo "$$out" | grep -q "session-" || { echo "FAIL: 列表里一个会话都没有"; echo "$$out"; exit 1; }; \
+	out=$$(run '/sessions all' "$$ws_a"); \
+	echo "$$out" | grep -qF "CTITLE-中间会话" \
+		|| { echo "FAIL: all 口径里没有别的工作区的会话"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c 'session-')" -eq 2 ] \
+		|| { echo "FAIL: all 口径不是 2 行（一侧漏了？）"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c "$$ida")" -eq 1 ] \
+		|| { echo "FAIL: all 口径里同一个 id 出现次数 != 1（去重没生效）"; echo "$$out"; exit 1; }; \
 	n_new=$$(echo "$$out" | grep -n "NEWTITLE" | head -1 | cut -d: -f1); \
 	n_mid=$$(echo "$$out" | grep -n "CTITLE" | head -1 | cut -d: -f1); \
 	[ -n "$$n_new" ] && [ -n "$$n_mid" ] && [ "$$n_new" -gt "$$n_mid" ] \
 		|| { echo "FAIL: 最新的没有排在最后一行（P35 的展示序）"; echo "$$out"; exit 1; }; \
 	last_id=$$(echo "$$out" | grep "session-" | tail -1 | sed 's/.*\(session-[0-9a-f-]*\).*/\1/'); \
 	[ "$$last_id" = "$$ida" ] \
-		|| { echo "FAIL: 最后一行不是「有标题的会话里 lastActiveAt 最大」的那条（实际 $$last_id）"; echo "$$out"; exit 1; }; \
+		|| { echo "FAIL: 最后一行不是 NEWTITLE 的 id（实际 $$last_id）"; echo "$$out"; exit 1; }; \
 	first_id=$$(echo "$$out" | grep "session-" | head -1 | sed 's/.*\(session-[0-9a-f-]*\).*/\1/'); \
 	[ "$$first_id" = "$$idb" ] \
-		|| { echo "FAIL: 第一行不是最旧的有标题会话（实际 $$first_id）"; echo "$$out"; exit 1; }; \
-	echo "e2e-sessions: 通过（只列有标题的会话 / 三列 / 最新的在最后一行 / 同 id 取最后一条 / id 完整）"
+		|| { echo "FAIL: 第一行不是最旧的 CTITLE（实际 $$first_id）"; echo "$$out"; exit 1; }; \
+	out=$$(run /sessions "$$ws_b"); \
+	echo "$$out" | grep -qF "CTITLE" \
+		|| { echo "FAIL: 第二个工作区的默认口径里没有它自己的会话"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -q "$$ida" \
+		&& { echo "FAIL: 搬走的会话还留在旧工作区的列表里（过滤在去重之前？）"; echo "$$out"; exit 1; }; \
+	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_a" --list-sessions 2>&1); \
+	echo "$$out" | grep -qF "NEWTITLE" \
+		|| { echo "FAIL: --list-sessions 没列出当前工作区的会话"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "CTITLE" \
+		&& { echo "FAIL: --list-sessions 混进了别的工作区的会话"; echo "$$out"; exit 1; }; \
+	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_e" --list-sessions-all 2>&1); \
+	echo "$$out" | grep -qF "NEWTITLE" \
+		|| { echo "FAIL: --list-sessions-all 没列出全部工作区"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "CTITLE" \
+		|| { echo "FAIL: --list-sessions-all 里没有别的工作区的会话"; echo "$$out"; exit 1; }; \
+	echo "e2e-sessions: 通过（默认只看当前工作区 / all 看全部 / 搬家会话只属于新目录 / 只列有标题的 / 三列 / 最新在最后一行 / 同 id 取最后一条 / id 完整）"
 
 # P35：恢复会话段错误回归（离线，真二进制）：造一份 ~3 MiB 的会话日志，末尾再补一条
 # **没有换行**的残行，然后 --resume --dry-run。未修版本在这里稳定 SIGSEGV（退出码 139），

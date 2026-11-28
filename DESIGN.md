@@ -1669,7 +1669,14 @@ plan 审阅的四条裁决：`PLAN_KEEP=0` / `PLAN_APPROVE=1` / `PLAN_NO_CHANNEL
 （`sess_rows_render` 的两趟都套 `sess_cell_has_title`）被整条跳过；数据层
 （`sess_index_rows_sorted`）照旧交出全部记录，所以 `--resume <id>` / `sess_find` /
 `--continue` 仍能回到没起过名字的会话。三个入口（`/sessions` 浮层、`--list-sessions`、
-滚动模式的 `/sessions`）共用这一份；一条有标题的都没有时给 `(没有找到已命名会话)`。
+滚动模式的 `/sessions`）共用这一份；一条有标题的都没有时给一句空态话术
+（P143 起分两种口径，见 §19.49）。
+
+**P143 起默认只看当前工作区**：`agent_sess_list_items` 在**去重之后**用
+`sess_rows_filter_cwd` 按索引里的 `cwd` 与 `cfg.workspace` 逐字节过滤（两边同源，
+都是 `chdir + getcwd` 的规范化绝对路径）；看全部的入口是浮层里 `ctrl+s`、
+`/sessions all` 与 `--list-sessions-all`。`cfg.workspace` 为空（自测的 `cfg_default`）
+时按「没有可限定的目录」处理 = 不过滤。
 
 **索引什么时候写**（`lastActiveAt` = 最后一次**活动**，不是最后一次正常退出）：
 
@@ -11460,3 +11467,64 @@ F 段）；`proxy` / `tls-pin` / `tls-ca` / `interrupt` 等既有轮不回归。
 `UYA_SELFTEST_TLS_ONLY=1 ./build/uya-agent --selftest`（`tls-pin` 四段 +
 `tls-ca`）、`make lint-size`；`proxy` / `interrupt` / `async-net` 等既有轮
 不回归。
+
+### 19.49 P143：`/sessions` 默认只看当前工作区，`ctrl+s` 切全部
+
+**起点（用户说的）**：「`/sessions` 默认只显示当前目录下的会话，快捷方式显示
+所有会话」。改之前三处入口（TUI 浮层、滚动模式 `/sessions`、`--list-sessions`）
+都把索引里**所有**工作区的会话混在一张表里，第二列才是工作区 —— 同一台机器上
+做过十几个项目之后，列表就是一本流水账，「选一个恢复」变成先人肉扫路径。
+
+**口径（三个判断，都是踩过的形状）**：
+
+1. **比什么**：索引里的 `cwd` 与 `cfg.workspace` 逐字节比。两边同源 —— 索引
+   `cwd` 由 `agent_workspace_log` 从 `cfg.workspace` 抄来，而 `cfg.workspace`
+   是 `chdir + getcwd` 的规范化绝对路径（`agent_workspace_switch`）。所以不需要
+   再 realpath 一次，也不会被 `..` / 符号链接骗。
+2. **在哪一层过滤**：`sess_index_rows_sorted` 的**输出**上，也就是去重之后。
+   索引是追加写的，搬过工作区的会话在旧目录下还留着旧记录；先按 id 取最后一条
+   （那条记录的 `cwd` 就是「现在在哪」）再过滤，会话才只属于它现在待的目录。
+   把过滤塞进数据层（读索引时顺手跳过）会拿到**旧 cwd**，同一会话在两边的列表
+   里都出现一次 —— 这是本轮唯一真正会写错结果的坑。
+3. **`cfg.workspace` 为空怎么办**：不过滤（自测里的 `cfg_default` 就是空）。
+   真机上它永远非空（启动时 `agent_workspace_default` 落到 getcwd），所以这条
+   只在自测里生效；写成「空 = 一条都不给」会让所有用 `cfg_default` 的 TUI 轮
+   假红，也会把「读不到工作区」变成一个静默的空列表。
+
+**入口与话术**：
+
+| 入口 | 默认 | 看全部 |
+|---|---|---|
+| TUI `/sessions` | 当前工作区 | 浮层里 `ctrl+s` 当场切；`/sessions all` 直接以全部口径打开 |
+| 滚动模式 `/sessions` | 当前工作区 | `/sessions all` |
+| `--list-sessions` | 当前工作区 | `--list-sessions-all`（同一份排版） |
+
+两种口径的空态话术不同：浮层默认档给 `(当前工作区没有已命名会话；/sessions all
+看全部工作区)`，滚动模式与 `--list-sessions` 默认档给同一句 + `用
+--list-sessions-all 或 /sessions all 看全部`，全部档一律是 `(没有找到已命名会话)`。
+切换时如果目标那一侧**空着**（例如全部会话都在别的目录），浮层**保持原样**并落一条
+notice —— 换成一张空表会让人以为会话被删了。
+
+**`ctrl+s` 的分工**（与 ctrl+v / ctrl+z 一字不差）：键层只置 `TUI_REQ_SESS_ALL`
+（`tui_request_sess_all`），过滤与重开浮层都在 agent 侧（`agent_sess_overlay_toggle`
+→ `agent_sess_overlay_open`）—— 键层不认识 `cfg.workspace`，也不该认识。消费口
+**两个**：空闲主循环（`tui_take_request` 拿到 `TUI_REQ_SESS_ALL`）与泵点
+（`agent_pump_sess_all_request`，只认这一个请求，理由同 P137）；回合运行中主循环
+整段不跑，而「跑着工具时翻一眼别的目录的会话」正是这个键的用法，不在这里收就是
+「按了没反应」。
+
+**重开浮层的两条不变量**：`tui_overlay_list` 会把全屏态清回默认、把游标打回 0，
+所以 `agent_sess_overlay_open` 重开前记下 `tui_overlay_full(-2)` 与
+`tui_overlay_sel_index()`，开完再按原样恢复 —— `ctrl+s` 只是换口径，不该顺手把
+浮层缩小、把光标弹到最后一行。首次打开才按 P35 的口径把游标落到**最后一行**
+（最新的那条）。
+
+**安全集**：`agent_tui_cmd_safe` 里 `/sessions` 那条改成 head 上匹配带参形态
+（`/sessions all`）。不改成 head 匹配的话，回合运行中手敲的 `/sessions all` 在
+`agent_tui_cmd_safe_steer` 里整行比不过 ⇒ 被当成**发给模型的一句话**（与踩坑 96
+的 `/model <名字>` 同族）。
+
+**验收**：`e2e-sessions` 加了两侧对照（默认只列 `/w/ws-a`、`all` 才出现搬过家的
+那条），`selftest` 的 `sess-list` 轮加 `sess_rows_filter_cwd` 的纯函数断言（含
+「搬过工作区的会话只在最后一处出现」），`tui-sessions` 轮加默认过滤 / `ctrl+s`
+请求 / 切回 / 空态四段；`make lint-size` 守新增行。
