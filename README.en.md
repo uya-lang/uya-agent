@@ -111,7 +111,9 @@ milliseconds, zero dependencies.
   gateway), uses DSH's original tool names, honours the read-before-write
   observation policy, and can import DSH's own sessions, including zstd.
 * **Sessions**: on disk and resumable (`--continue` / `--resume` /
-  `/sessions`), with pruning and automatic compaction.
+  `/sessions`), with pruning and automatic compaction. `/sessions` lists the
+  current workspace by default; `ctrl+s` in the picker (or `/sessions all`)
+  widens it to every workspace (`--list-sessions-all` on the CLI).
 * **Delegation**: subagents, `ralph` loops, `/watch` live following, and
   `workflow` (orchestration from a `.ush` script).
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree

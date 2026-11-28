@@ -339,7 +339,7 @@ export fn agent_tui_commands(out: &Buf) void {
     _ = buf_append_cstr(out, "/stop sub-N · /stop all）\n");
     _ = buf_append_cstr(out, "/goal      会话目标（查看/创建/编辑/暂停/恢复/清除；");
     _ = buf_append_cstr(out, "裸命令开选择框）\n");
-    _ = buf_append_cstr(out, "/sessions  会话列表（选一个恢复）\n");
+    _ = buf_append_cstr(out, "/sessions [all]  会话列表（默认当前工作区；浮层里 ctrl+s 切全部）\n");
     _ = buf_append_cstr(out, "/diff      查看 git 修改（左文件列表 · 右双列全文比对）\n");
     _ = buf_append_cstr(out, "/workspace [目录]  看/切当前会话的工作区（切换记进会话日志）\n");
     _ = buf_append_cstr(out, "/model [名字|提供方/名字]  看/切模型（按提供方分组；同名模型用 提供方/名字 指定；/effort 管推理强度）\n");
@@ -432,10 +432,14 @@ fn sess_cell_fill(out: &Buf, src: &const byte, n: usize, width: usize, head: boo
     if width == 0 {
         return;
     }
-    var clean: Buf = buf_new(512);
+    // 预算必须覆盖**整份源**：尾部模式（工作区列）要显示的是结尾，只清洗开头
+    // 那个 `width*4+16` 字节的窗口会让「尾巴」落进路径中段（实测：111 字节的绝对
+    // 路径显示成 `…8-4177-b0ef-cf`，恰好是 worktree 目录名的中间那截）。
+    // 源长度 n 这里已经有，内存上界就是这份输入自己；头部模式的结果不受影响
+    // （清洗对前缀是单调的，后面仍按列硬裁）。
+    var clean: Buf = buf_new(n + 32);
     defer { buf_free(&clean); }
-    // 每显示列最多 4 字节（emoji/宽字符），这个上限足够填满列宽；再长的由下面的裁剪兜住
-    _ = tty_title_clean_into(&clean, src, n, width * 4 + 16);
+    _ = tty_title_clean_into(&clean, src, n, n + 16);
     var body: &const byte = clean.ptr as &const byte;
     var blen: usize = clean.len;
     if blen == 0 {
@@ -635,8 +639,10 @@ fn sess_rows_render(rows: &Buf, body_cols: usize, out: &Buf, newest_last: bool) 
     }
 }
 
-// 读索引 → 三列排版（浮层与 --list-sessions / 滚动模式共用这一份）
-fn agent_sess_list_items(cfg: &const Config, body_cols: usize, out: &Buf) void {
+// 读索引 → 三列排版（浮层与 --list-sessions / 滚动模式共用这一份）。
+// all = false 时只留**当前工作区**（cfg.workspace）的会话；P143 起这是默认口径。
+fn agent_sess_list_items(cfg: &const Config, body_cols: usize, all: bool,
+    out: &Buf) void {
     buf_reset(out);
     var home: Buf = buf_new(1024);
     defer { buf_free(&home); }
@@ -652,8 +658,121 @@ fn agent_sess_list_items(cfg: &const Config, body_cols: usize, out: &Buf) void {
     if !sess_index_rows_sorted(hz.ptr as &const byte, &rows) {
         return;
     }
-    // P35：最新的排最后一行（浮层与滚动模式都吃这一份）
-    sess_rows_render(&rows, body_cols, out, true);
+    // P143：默认只看当前工作区。过滤在**去重之后**（sess_index_rows_sorted 的输出）：
+    // 搬过工作区的会话按最后一条记录的 cwd 归属，不会在旧目录里再出现一次。
+    // cfg.workspace 为空（自测里的 cfg_default）时按「没有可限定的目录」处理 = 全部，
+    // 与 --list-sessions 的老口径逐字节相同。
+    if all || cfg.workspace.len == 0 {
+        // P35：最新的排最后一行（浮层与滚动模式都吃这一份）
+        sess_rows_render(&rows, body_cols, out, true);
+        return;
+    }
+    var kept: Buf = buf_new(65536);
+    defer { buf_free(&kept); }
+    sess_rows_filter_cwd(&rows, cfg.workspace.ptr as &const byte,
+        cfg.workspace.len, &kept);
+    sess_rows_render(&kept, body_cols, out, true);
+}
+
+// ============================================================
+// P143：会话浮层的两种口径 —— 当前工作区（默认）/ 全部工作区
+// ============================================================
+// 口径只由 `/sessions [all]` 与浮层里的 ctrl+s 改；/resume、--continue、sess_find
+// 走的是数据层的另一条腿，一个字节都不受影响（它们必须能回到任何目录的会话）。
+var g_sess_all: bool = false;
+
+// 浮层标题（两种口径各一句）。关键键位写在前面：标题太长时显示层会裁尾巴。
+fn agent_sess_title(all: bool) &const byte {
+    if all {
+        return "会话 · 全部工作区（ctrl+s 切当前 · enter 恢复 · esc 取消）" as &const byte;
+    }
+    return "会话 · 当前工作区（ctrl+s 切全部 · enter 恢复 · esc 取消）" as &const byte;
+}
+
+// 打开 / 重开会话浮层。all = false：只看当前工作区；true：全部工作区。
+// 返回 false = 这一侧一条有标题的会话都没有：此时**不动**浮层也不动 g_sess_all，
+// 只落一条 notice（把浮层换成一张空表会让人以为会话丢了）。
+fn agent_sess_overlay_open(cfg: &const Config, all: bool) bool {
+    // P33：列表铺满终端宽度（三列要地方）；want = 0 表示默认档（窄终端走那条路）。
+    var want: usize = 0;
+    if tui_cols() > 30 {
+        want = tui_cols() - 6;
+    }
+    var items: Buf = buf_new(16384);
+    defer { buf_free(&items); }
+    agent_sess_list_items(cfg, tui_overlay_body_cols(want), all, &items);
+    if items.len == 0 {
+        const opened: bool = tui_overlay_open()
+            && tui_overlay_kind() == TUI_OVK_SESSIONS;
+        // 行宽豁免：给用户看的整句提示（一句话，拆成两半就读不懂了）
+        var m: &const byte = "(当前工作区没有已命名会话；/sessions all 看全部工作区)" as &const byte;
+        if opened && all {
+            m = "(没有找到已命名会话 —— 仍显示当前工作区)" as &const byte;
+        } else if opened {
+            m = "(当前工作区没有已命名会话 —— 仍显示全部工作区)" as &const byte;
+        } else if all {
+            m = "(没有找到已命名会话)" as &const byte;
+        }
+        tui_add_notice(m, bufx_cstr_len(m));
+        return false;
+    }
+    // 重开之前记下游标与全屏态：ctrl+s 只是换口径，不该把光标打回最后一行，也不该
+    // 把浮层全屏悄悄关掉（tui_overlay_list 会把全屏态清回默认）。
+    const was_open: bool = tui_overlay_open()
+        && tui_overlay_kind() == TUI_OVK_SESSIONS;
+    const prev_sel: usize = if was_open {
+        tui_overlay_sel_index()
+    } else {
+        0 as usize
+    };
+    const was_full: bool = tui_overlay_full(-2);
+    const title: &const byte = agent_sess_title(all);
+    tui_overlay_list_wide(TUI_OVK_SESSIONS, title, strlen(title),
+        items.ptr as &const byte, items.len, want);
+    if was_full {
+        _ = tui_overlay_full(1);
+    }
+    g_sess_all = all;
+    if was_open {
+        tui_overlay_sel_set(prev_sel);     // 越界夹取交给它
+    } else {
+        // P35：最新的那条画在最后一行 —— 游标跟着落最后一项，否则「打开就回车」
+        // 会恢复到最旧的会话。
+        const n_items: usize =
+            tui_ov_line_count(items.ptr as &const byte, items.len);
+        if n_items > 0 {
+            tui_overlay_sel_set(n_items - 1);
+        }
+    }
+    return true;
+}
+
+// ctrl+s 的落点：把口径翻过去；翻过去那一侧空着就保持原样（notice 由 open 给）。
+fn agent_sess_overlay_toggle(cfg: &const Config) void {
+    if !tui_overlay_open() || tui_overlay_kind() != TUI_OVK_SESSIONS {
+        return;
+    }
+    _ = agent_sess_overlay_open(cfg, !g_sess_all);
+}
+
+// `/sessions all` 才算「全部工作区」；裸命令与其它参数都按默认口径（当前工作区）。
+// 参数判定容忍两端空白；只认小写 all（命令表不因大小写裂成两种写法）。
+fn agent_sessions_arg_all(line: &const Buf) bool {
+    var at: usize = 9;                     // strlen("/sessions")
+    while at < line.len
+        && (line.ptr[at] == 32 as byte || line.ptr[at] == 9 as byte) {
+        at = at + 1;
+    }
+    var end: usize = line.len;
+    while end > at
+        && (line.ptr[end - 1] == 32 as byte || line.ptr[end - 1] == 9 as byte) {
+        end = end - 1;
+    }
+    if end - at != 3 {
+        return false;
+    }
+    return line.ptr[at] == 97 as byte && line.ptr[at + 1] == 108 as byte
+        && line.ptr[at + 2] == 108 as byte;
 }
 
 // 行级硬裁（**只给滚动模式 / --list-sessions 用**）：每行最多 body_cols 显示列，裁了就补 '…'。
@@ -1158,7 +1277,13 @@ fn agent_tui_cmd_safe(head: &const Buf) bool {
     if sv_eq_cstr(head, "/fullscreen") || arg_starts_with(head.ptr as &const byte, "/fullscreen ") {
         return true;
     }
-    if sv_eq_cstr(head, "/sessions") {
+    // P143：`/sessions all` 也是只读（只读索引 + 开浮层，不改历史）—— 与 /watch
+    // 同一条口径，在 head 上匹配带参形态；否则回合运行中手敲的 `all` 会被当成
+    // 发给模型的一句话（踩坑 96 那族的形状）。按长度先卡一道：`Sv.ptr` 不保证
+    // 以 NUL 结尾，不卡长度就是拿尾后的脏字节跟字面量比。
+    if sv_eq_cstr(head, "/sessions")
+        || (head.len > 10
+            && bufx_eq_cstr(head.ptr as &const byte, 10, "/sessions ")) {
         return true;
     }
     return false;
