@@ -1849,10 +1849,11 @@ fn tls_tofu_decide(c: &TlsConn, host: &const byte, host_len: usize) !void {
     return;
 }
 
-// 「学一条新指纹」：库里有这台主机但指纹没记过，且链校验已过 ⇒ 追加一行
-// （库是**只追加**的：上限 TP_MAX_PER_HOST 到了就不再追加，但仍然放行 —— 判据是
-// 「这张证书可不可信」，不是「能不能记账」）。
-// 返回 TP_VERDICT_LEARNED（学成了；或已满上限但链验过）/ MISMATCH（学习关着）。
+// 「学一条新指纹」：库里有这台主机但指纹没记过，且链校验已过 ⇒ 追加一行。
+// 这台主机格满（TP_MAX_PER_HOST）时**轮换最旧的一条**：库原先只追加、满了就再也不记，
+// 于是换过几次 leaf 的站点永远停在 MISMATCH、每次连接整条链重验（P142 实测的卡顿）。
+// 判据仍是「这张证书可不可信」而不是「能不能记账」，所以学不成也放行。
+// 返回 TP_VERDICT_LEARNED（学成了；或链验过但没记成）/ MISMATCH（学习关着）。
 export fn tls_tofu_learn(
     host: &const byte,
     host_len: usize,
@@ -1865,14 +1866,31 @@ export fn tls_tofu_learn(
     if !hc_tofu_enabled {
         return TP_VERDICT_MISMATCH;      // 没有库路径：不记账也不放行（失败要显式）
     }
+    // 只认合法的 64 位 hex：写进去一行非 hex 的话，解析器下次会整行跳过 —— 等于
+    // 「学成了」却什么都没记住（轮换里还会把它当成最旧的一条被淘汰）。
+    var norm: [byte: TP_HEX_LEN] = [0: TP_HEX_LEN];
+    if !tp_norm_hex(hex, hex_len, &norm[0]) {
+        return TP_VERDICT_LEARNED;
+    }
     var store: TpStore = tp_empty();
     defer { tp_free(&store); }
     tls_tofu_load(&store);
     const have: usize = tp_count_host(&store, host, host_len);
-    if have >= TP_MAX_PER_HOST || store.n >= TP_MAX_ENTRIES {
-        return TP_VERDICT_LEARNED;       // 满了：不追加（库只追加，不淘汰），链验过就放行
+    if have >= TP_MAX_PER_HOST {
+        // 本主机的格子满了：轮换掉最旧的一条再记新的。不轮换的话，站点每次换 leaf
+        // 都永远停在 MISMATCH —— 每次连接都要整条链重验（P142 实测的卡顿根源）。
+        _ = tls_tofu_rotate(host, host_len, &norm[0]);
+        return TP_VERDICT_LEARNED;
     }
-    _ = tls_tofu_append(host, host_len, hex);
+    if store.n >= TP_MAX_ENTRIES {
+        // 整库满：只有本主机已有条目时才能轮换（总条数不变）；否则不动别的主机
+        // （淘汰别人的 pin = 把别人的信任重置成「首次」，那是另一种伤害）。
+        if have > 0 {
+            _ = tls_tofu_rotate(host, host_len, &norm[0]);
+        }
+        return TP_VERDICT_LEARNED;
+    }
+    _ = tls_tofu_append(host, host_len, &norm[0]);
     return TP_VERDICT_LEARNED;
 }
 
@@ -1911,15 +1929,13 @@ fn tls_tofu_verdict(
     return TP_VERDICT_FRESH;
 }
 
-// 从指纹库文件读全部文本并解析进 store（文件不存在/读不动 ⇒ 空库，不是错误）。
-fn tls_tofu_load(store: &TpStore) void {
-    var text: Buf = buf_new(HC_PIN_FILE_MAX);
-    defer { buf_free(&text); }
+// 读指纹库全文（最多 HC_PIN_FILE_MAX 字节）。返回 false = 打不开 / 空文件。
+fn tls_tofu_read_all(text: &Buf) bool {
     const pz: &const byte = hc_tofu_path.ptr as &const byte;
     const fd: i32 = sys_open(pz as *const byte, O_RDONLY as i32, 0) catch {
-        return;
+        return false;
     };
-    while text.len < HC_PIN_FILE_MAX {
+    while text.len < text.cap {
         const room: usize = text.cap - text.len;
         const got: isize = sys_read(fd, &text.ptr[text.len], room) catch {
             break;
@@ -1930,7 +1946,14 @@ fn tls_tofu_load(store: &TpStore) void {
         text.len = text.len + (got as usize);
     }
     _ = sys_close(fd) catch {};
-    if text.len == 0 {
+    return text.len > 0;
+}
+
+// 从指纹库文件读全部文本并解析进 store（文件不存在/读不动 ⇒ 空库，不是错误）。
+fn tls_tofu_load(store: &TpStore) void {
+    var text: Buf = buf_new(HC_PIN_FILE_MAX);
+    defer { buf_free(&text); }
+    if !tls_tofu_read_all(&text) {
         return;
     }
     _ = tp_parse(store, text.ptr, text.len);
@@ -1965,6 +1988,70 @@ fn tls_tofu_append(host: &const byte, host_len: usize, hex: &const byte) bool {
     }
     _ = sys_close(fd) catch {};
     return ok;
+}
+
+// 整份重写指纹库：先写 `<path>.tmp` 再 rename 覆盖 —— 中途崩了也不会把库截成半截
+// （库是安全判据，写废了会让用户连不上任何站点）。
+fn tls_tofu_write_all(text: &const Buf) bool {
+    var base_len: usize = hc_tofu_path.len;
+    if base_len > 0 && hc_tofu_path.ptr[base_len - 1] == (0 as byte) {
+        base_len = base_len - 1;
+    }
+    var tmp: Buf = buf_new(base_len + 8);
+    defer { buf_free(&tmp); }
+    if !buf_append(&tmp, hc_tofu_path.ptr, base_len) {
+        return false;
+    }
+    if !buf_append_cstr_z(&tmp, ".tmp" as &const byte) {
+        return false;
+    }
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(
+        &tmp.ptr[0] as *const byte, flags, 420 as i32) catch {
+        return false;
+    };
+    var off: usize = 0;
+    var ok: bool = true;
+    while off < text.len {
+        const w: isize = sys_write(fd, &text.ptr[off], text.len - off) catch {
+            ok = false;
+            break;
+        };
+        if w <= 0 {
+            ok = false;
+            break;
+        }
+        off = off + (w as usize);
+    }
+    _ = sys_close(fd) catch {};
+    if !ok {
+        _ = sys_unlink(&tmp.ptr[0] as *const byte) catch {};
+        return false;
+    }
+    sys_rename(&tmp.ptr[0] as *const byte,
+               hc_tofu_path.ptr as *const byte) catch {
+        _ = sys_unlink(&tmp.ptr[0] as *const byte) catch {};
+        return false;
+    };
+    return true;
+}
+
+// 库满时的轮换：删掉该主机**最旧**的一条 + 追加新的，然后整份重写。返回是否落盘成功。
+//
+// 为什么必须落盘：判据每次连接都从文件重读（tls_tofu_verdict ⇒ tls_tofu_load），
+// 只改内存等于没改 —— 下一次照样 MISMATCH、照样整条链重验。
+fn tls_tofu_rotate(host: &const byte, host_len: usize, hex: &const byte) bool {
+    var text: Buf = buf_new(HC_PIN_FILE_MAX);
+    defer { buf_free(&text); }
+    if !tls_tofu_read_all(&text) {
+        return tls_tofu_append(host, host_len, hex);   // 读不到：退化成追加
+    }
+    var out: Buf = buf_new(text.len + 256);
+    defer { buf_free(&out); }
+    if !tp_rotate_text(text.ptr, text.len, host, host_len, hex, &out) {
+        return false;
+    }
+    return tls_tofu_write_all(&out);
 }
 
 // 链校验：把 stdlib 的失败原因翻译成**能指路的**错误码，而不是一律 `HcTlsUnsupported`。
