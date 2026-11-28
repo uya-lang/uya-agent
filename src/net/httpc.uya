@@ -33,6 +33,7 @@
 // ssl_init / ssl_set_* / ssl_write / ssl_read / trust_store_load_system。
 
 use libc.syscall;
+use libc.errno;
 use libc.unistd;
 use libc.heap;
 use libc.stdlib;
@@ -83,6 +84,19 @@ export error HcTlsNoLeaf;       // 握手成功但没从 flight 里拿到 leaf �
 // 判据在 net/proxyx 的 `hpx_retryable`（一处定义，两处用：这里抛码、retryx 分类）。
 export error HcProxyUnavailable;
 export error HcProxyFailed;
+// 用户按了 esc / ctrl+c（交互模式下**同步等待**里的取消）。
+//
+// 为什么不能复用 `error.Cancelled`：那是 rt 事件循环的原生码，而同步路（工具请求 /
+// `--no-stream` / 滚动 REPL）根本没进事件循环，拿不到那个码；也不能复用超时 ——
+// 「人叫停」与「网络没回」在显示层是两句话，且超时会被 retryx 重发（人叫停绝不能）。
+// 上层唯一该做的映射：`ag_request_stream` 把它折成 AGENT_INTERRUPTED（与
+// `error.LlmInterrupted` 同一档），retryx 默认按「不可重试」处理。
+export error HcAborted;
+// 隧道失败的分类结果（`hc_proxy_fail_class` 的返回值）。判据本体仍是
+// `hpx_retryable`，这里只是把「记一笔账 + 分两档」收成一个落点，供同步
+// `hc_proxy_tunnel` 与 async `ahc_proxy_tunnel_run` 共用。
+export const HC_PROXY_FAIL_HARD: i32 = 0;
+export const HC_PROXY_FAIL_RETRY: i32 = 1;
 
 // ============================================================
 // 常量
@@ -91,6 +105,9 @@ const HC_TLS_CHUNK: usize = 16384;              // RECORD_MAX_PLAIN
 const HC_TLS_BUF: usize = 16896;                // > 5 + 8 + 16384 + 16
 const HC_READ_CHUNK: usize = 16896;
 const HC_HEAD_MAX: usize = 65536;
+// 同步等待的 poll 切片（毫秒）。**与 httpstream 的 `HC_PUMP_POLL_MS` 同值**
+// （两处同值改一处要改两处）：一个切片 = 一次「读键 + 刷帧 + 问取消」的机会。
+const HC_WAIT_POLL_MS: i32 = 50;
 
 // 客户身份（P71）。全仓唯一一处 User-Agent，chat / responses / webx 三条路都从
 // `build_request` 走这里发出去。
@@ -1204,9 +1221,112 @@ export fn hc_set_rw_timeout(fd: i32, timeout_ms: u32) void {
     set_sock_timeout(fd, SO_SNDTIMEO, timeout_ms);
 }
 
+// 交互模式吗=要不要在同步等待里服务键盘（TUI 与滚动 REPL 两种）。
+//
+// 子代理 / 管道 / 一次性运行 / `--probe` 一律**不**碰键盘：那里没有要服务的人，
+// 泵点只会在别人的终端里抢字节（P30 定下的边界，别为「统一」把这条放宽）。
+fn hc_pump_active() bool {
+    return tui_active() || tty_is_interactive();
+}
+
+// 同步等待里的取消判据。**只在交互模式问**：非交互进程的 `tui_abort_state` 恒为
+// NONE，但万一将来有别的入口置了它，也不该让一个管道任务莫名其妙地中止。
+fn hc_abort_now() bool {
+    return hc_pump_active() && tui_abort_state() != TUI_ABORT_NONE;
+}
+
+// 同步拨号：**非阻塞 connect + 切片等可写**。
+//
+// 为什么不用 `https_connect_fd`：它发出的是**阻塞** `connect(2)`，而 Linux 的
+// `SO_SNDTIMEO` 管不到 connect —— 目标（或代理）把 SYN 丢了的时候，内核按
+// `tcp_syn_retries` 重传（默认约 127 s），`--timeout-ms` 在这一步等于没写，
+// 交互模式里界面与键盘也一起停住。这里改成「一次 sys_connect 拿到 EINPROGRESS，
+// 之后 poll(≤50 ms) + `SO_ERROR`」，超时与取消都在切片之间判。
+//
+// 返回：连上 = void；超时 / 被拒 = `HcConnectFailed`（与阻塞版同一档，retryx 可重试）；
+// 用户取消 = `HcAborted`。
+fn hc_dial(fd: i32, addr: &const byte, addr_len: u32, timeout_ms: u32) !void {
+    const rr: !i32 = sys_connect(fd, addr as &const void, addr_len);
+    var eid: i32 = 0;
+    const rc: i32 = rr catch |err| {
+        eid = (@error_id(err) as! i32).value;
+        0 - 1;
+    };
+    if rc == 0 {
+        return;
+    }
+    if !(eid == EINPROGRESS || eid == EAGAIN || eid == EWOULDBLOCK) {
+        return error.HcConnectFailed;
+    }
+    const t0: u64 = ua_now_ms();
+    while true {
+        if hc_abort_now() {
+            return error.HcAborted;
+        }
+        var pfds: [PollFd: 1] =
+            [PollFd{ fd: fd, events: POLLOUT, revents: 0 }];
+        const pr: i32 = sys_poll(&pfds[0], 1, HC_WAIT_POLL_MS) catch { 0; };
+        if pr > 0 {
+            if rt_socket_error(fd) != 0 {
+                return error.HcConnectFailed;
+            }
+            return;
+        }
+        if timeout_ms > 0 && (ua_now_ms() - t0) >= (timeout_ms as u64) {
+            return error.HcConnectFailed;
+        }
+        if hc_pump_active() {
+            agent_pump_light();
+        }
+    }
+}
+
+// 一次隧道失败的**唯一**折码口：记账 + 按 `hpx_retryable` 分两档。
+//
+// 同步 `hc_proxy_tunnel` 与 async `ahc_proxy_tunnel_run`（net/ahttp）都从这里取档 ——
+// 「什么时候记 TIMEOUT、什么时候记 BADRESP、哪一档可重试」只写一遍。调用方的映射
+// 只有两行（档位 → 两个 error 值），刻意不抽成返回 error 的函数：Uya 的 error 值
+// 不能当数据跨函数搬（`@error_id` 只对当前错误值有效）。
+export fn hc_proxy_fail_class(fail: i32, status: i32) i32 {
+    hpx_note_fail(fail, status);
+    if hpx_retryable(fail, status) {
+        return HC_PROXY_FAIL_RETRY;
+    }
+    return HC_PROXY_FAIL_HARD;
+}
+
+// 同步等一段可读：交互模式下 poll(≤50 ms) 分片（片间泵点 + 取消 + 墙上超时），
+// 非交互模式直接回 1，把等待交给阻塞读（fd 上有 `SO_RCVTIMEO`，行为与从前相同）。
+//
+// 返回 1 = 可以读；0 = 到点；`error.HcAborted` = 用户取消。
+fn hc_wait_readable_sync(fd: i32, t0: u64, timeout_ms: u32) !i32 {
+    if !hc_pump_active() {
+        return 1 as i32;
+    }
+    while true {
+        if hc_abort_now() {
+            return error.HcAborted;
+        }
+        var pfds: [PollFd: 1] =
+            [PollFd{ fd: fd, events: POLLIN, revents: 0 }];
+        const pr: i32 = sys_poll(&pfds[0], 1, HC_WAIT_POLL_MS) catch { 0; };
+        if pr > 0 {
+            return 1 as i32;
+        }
+        if timeout_ms > 0 && (ua_now_ms() - t0) >= (timeout_ms as u64) {
+            return 0 as i32;
+        }
+        agent_pump_light();
+    }
+}
+
 // DNS + TCP 一步到位：`localhost` 硬编码 127.0.0.1，能 scan_ipv4 就直连，否则先由
 // `hc_dns_resolve` 找解析器（P80：整份读 resolv.conf，见本节上面那一节）再走 std.net.dns。
-// timeout_ms > 0 时同时设读写超时。
+//
+// 拨号走 `hc_dial`（非阻塞 connect，超时/取消可判，见它的注释）；连上之后**切回阻塞**
+// 并打上收发超时 —— 同步路的上层（conn_read / tls_read_some / 各读循环）就是按
+// 「阻塞 fd + SO_RCVTIMEO」写的，这里切非阻塞会让他们全变成 EAGAIN。
+//
 // **名字解析失败返回 `HcDnsFailed`**，socket/connect 失败才是 `HcConnectFailed` ——
 // 这两条路的修法不同（看解析器 vs 看网络），共用一个码就是把答案丢掉（踩坑 133）。
 export fn tcp_connect(host: &const byte, host_len: usize, port: u16, timeout_ms: u32) !i32 {
@@ -1216,13 +1336,14 @@ export fn tcp_connect(host: &const byte, host_len: usize, port: u16, timeout_ms:
     const fd: i32 = sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch {
         return error.HcConnectFailed;
     };
-    if timeout_ms > 0 {
-        hc_set_rw_timeout(fd, timeout_ms);
-    }
-    https_connect_fd(fd, &addr[0], 16 as u32) catch {
+    rt_set_nonblock(fd);
+    const dr: !void = hc_dial(fd, &addr[0], 16 as u32, timeout_ms);
+    dr catch |err| {
         _ = sys_close(fd) catch {};
-        return error.HcConnectFailed;
+        return err;
     };
+    rt_set_blocking(fd);
+    hc_set_rw_timeout(fd, timeout_ms);
     return fd;
 }
 
@@ -1248,6 +1369,8 @@ export fn tcp_connect(host: &const byte, host_len: usize, port: u16, timeout_ms:
 //
 // 失败分两档（判据在 `hpx_retryable`，一处定义）：可重试的抛 `HcProxyUnavailable`，
 // 其余抛 `HcProxyFailed`。**两种情况都会记账**（`hpx_note_fail`），显示层据此说人话。
+// 交互模式下每一步都问「人是不是已经按了 esc」（`hc_abort_now`）：取消抛
+// `HcAborted`，**不记代理的账**（人按的键不是代理的错）。
 fn hc_proxy_tunnel(host: &const byte, host_len: usize, port: u16,
     timeout_ms: u32) !i32 {
     hpx_note_target(host, host_len, port);
@@ -1256,6 +1379,9 @@ fn hc_proxy_tunnel(host: &const byte, host_len: usize, port: u16,
         const eid: i32 = (@error_id(err) as! i32).value;
         if eid == @error_id(error.HcDnsFailed) {
             return error.HcDnsFailed;   // 代理主机名没解开：还是「看解析器」那条路
+        }
+        if eid == @error_id(error.HcAborted) {
+            return error.HcAborted;
         }
         hpx_note_fail(HPX_E_DIAL, 0);
         return error.HcProxyUnavailable;
@@ -1267,12 +1393,18 @@ fn hc_proxy_tunnel(host: &const byte, host_len: usize, port: u16,
         hpx_note_fail(HPX_E_BADRESP, 0);
         return error.HcProxyFailed;
     }
-    https_write_all(fd, req.ptr as &const byte, req.len) catch {
+    https_write_all(fd, req.ptr as &const byte, req.len) catch |err| {
         _ = sys_close(fd) catch {};
+        if (@error_id(err) as! i32).value == @error_id(error.HcAborted) {
+            return error.HcAborted;
+        }
         hpx_note_fail(HPX_E_TIMEOUT, 0);
         return error.HcProxyUnavailable;
     };
-    const st: i32 = hc_tunnel_read_head(fd, timeout_ms);
+    const st: i32 = hc_tunnel_read_head(fd, timeout_ms) catch |err| {
+        _ = sys_close(fd) catch {};
+        return err;   // HcAborted：同上，不记代理的账
+    };
     if st == 0 {
         _ = sys_close(fd) catch {};
         const e: i32 = hpx_err_now();
@@ -1283,8 +1415,7 @@ fn hc_proxy_tunnel(host: &const byte, host_len: usize, port: u16,
     }
     if st != 200 {
         _ = sys_close(fd) catch {};
-        hpx_note_fail(HPX_E_STATUS, st);
-        if hpx_retryable(HPX_E_STATUS, st) {
+        if hc_proxy_fail_class(HPX_E_STATUS, st) == HC_PROXY_FAIL_RETRY {
             return error.HcProxyUnavailable;
         }
         return error.HcProxyFailed;
@@ -1293,12 +1424,18 @@ fn hc_proxy_tunnel(host: &const byte, host_len: usize, port: u16,
     return fd;
 }
 
-// 读 CONNECT 的应答头，返回状态码（0 = 失败，原因已由 hpx_note_fail 记账）。
+// 读 CONNECT 的应答头，返回状态码（0 = 失败，原因已由 hpx_note_fail 记账；
+// `error.HcAborted` = 用户取消，**没有**记账）。
 //
 // 「读完之后 rx 里还剩字节」= 代理在隧道建立之后又发了数据。这种情形**当失败**处理：
 // 那些字节属于隧道，丢掉它们会让随后的 TLS 握手中途错位（症状是「握手失败」，
 // 而真话是代理乱发东西）—— 报错比静默吃掉强。
-fn hc_tunnel_read_head(fd: i32, timeout_ms: u32) i32 {
+//
+// 超时归口：交互模式由 `hc_wait_readable_sync` 按墙上时间判（记 TIMEOUT）；
+// 非交互模式靠 `SO_RCVTIMEO`，`ReadWouldBlock` 也必须记 **TIMEOUT 而不是 BADRESP**
+// —— 两档的可重试判定不同（TIMEOUT 重试、BADRESP 不重试），同一种代理卡住不能
+// 「TUI 说可重试、管道说配置错」。
+fn hc_tunnel_read_head(fd: i32, timeout_ms: u32) !i32 {
     var rx: Buf = buf_new(1024);
     defer { buf_free(&rx); }
     if !buf_valid(&rx) {
@@ -1319,22 +1456,18 @@ fn hc_tunnel_read_head(fd: i32, timeout_ms: u32) i32 {
             hpx_note_fail(HPX_E_BADRESP, 0);
             return 0;
         }
-        // 与 httpc 的其它读循环同一套：TUI 里 poll(≤50ms) + 泵点，非 TUI 阻塞读。
-        if tui_active() {
-            var pfds: [PollFd: 1] =
-                [PollFd{ fd: fd, events: POLLIN, revents: 0 }];
-            const pr: i32 = sys_poll(&pfds[0], 1, 50) catch { 0; };
-            if pr <= 0 {
-                if timeout_ms > 0 && (ua_now_ms() - t0) >= (timeout_ms as u64) {
-                    hpx_note_fail(HPX_E_TIMEOUT, 0);
-                    return 0;
-                }
-                agent_pump_light();
-                continue;
-            }
+        const can: i32 = try hc_wait_readable_sync(fd, t0, timeout_ms);
+        if can == 0 {
+            hpx_note_fail(HPX_E_TIMEOUT, 0);
+            return 0;
         }
-        const n: usize = https_read_some(fd, &tmp[0], 1024) catch {
-            hpx_note_fail(HPX_E_BADRESP, 0);
+        const n: usize = https_read_some(fd, &tmp[0], 1024) catch |err| {
+            if (@error_id(err) as! i32).value
+                == @error_id(error.ReadWouldBlock) {
+                hpx_note_fail(HPX_E_TIMEOUT, 0);   // 到点，不是畸形应答
+            } else {
+                hpx_note_fail(HPX_E_BADRESP, 0);
+            }
             return 0;
         };
         if n == 0 {
@@ -1429,6 +1562,9 @@ export fn hc_connect(u: &const Url, timeout_ms: u32, route: &u8) !i32 {
         const eid: i32 = (@error_id(err) as! i32).value;
         if eid == @error_id(error.HcDnsFailed) {
             return error.HcDnsFailed;
+        }
+        if eid == @error_id(error.HcAborted) {
+            return error.HcAborted;   // 人按的键不是代理的错，不记账
         }
         hpx_note_fail(HPX_E_DIAL, 0);
         return error.HcProxyUnavailable;
@@ -1835,8 +1971,14 @@ export fn tls_write_all(c: &TlsConn, p: &const byte, n: usize) !void {
     while off < n {
         // P31：请求体在「大上下文 + 慢上行」时要写好几秒 —— 每写一条 TLS 记录（≤16 KiB）
         // 就泵一次，于是「刚发请求」这段也能当场收到 /status 与 esc/ctrl+c。
-        // 非 TUI（子代理 / 一次性运行 / 管道 / --probe）不泵，行为不变。
-        if tui_active() {
+        // 非交互（子代理 / 一次性运行 / 管道 / --probe）不泵，行为不变。
+        //
+        // 泵了还不够：泵点是**读键**的地方，用户按的 esc 要有人消费 —— 这里问一句再走，
+        // 否则带大请求体的工具请求（web_search 之类）按了 esc 也只会一路写完。
+        if hc_abort_now() {
+            return error.HcAborted;
+        }
+        if hc_pump_active() {
             agent_pump_light();
         }
         var take: usize = n - off;
@@ -2234,15 +2376,13 @@ export fn http_request(
     // 与流式那条路（httpstream 的 hc_fill_wait）同一套做法，TLS 也一样是先 poll 再读。
     const t0: u64 = ua_now_ms();
     while true {
-        if tui_active() {
-            var pfds: [PollFd: 1] = [PollFd{ fd: fd, events: POLLIN, revents: 0 }];
-            const pr: i32 = sys_poll(&pfds[0], 1, 50) catch { 0; };
-            if pr <= 0 {
-                if timeout_ms > 0 && (ua_now_ms() - t0) >= (timeout_ms as u64) {
-                    return error.HcTimeout;
-                }
-                agent_pump_light();
-                continue;
+        // 交互模式（TUI 与滚动 REPL）先切片等可读：等待期间泵点照常读键/刷帧，
+        // 超时按墙上时间判，按了 esc 则当场收口（`HcAborted` 由 agent 层折成中断）。
+        // 非交互模式这一句直接放行，下面的 `conn_read` 仍是阻塞读 + `SO_RCVTIMEO`。
+        if hc_pump_active() {
+            const can: i32 = try hc_wait_readable_sync(fd, t0, timeout_ms);
+            if can == 0 {
+                return error.HcTimeout;
             }
         }
         const n: usize = try conn_read(&conn, &tmp[0], HC_READ_CHUNK);

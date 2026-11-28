@@ -7596,7 +7596,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `tls-ca` | P92 链校验与 TOFU 学习（**离线**，夹具是 `testdata/tls_ca` 里自签测试 CA 出的证书，不跑 openssl）：好链（leaf+inter，库里只有根）必须过；SAN 通配 `*.wild.test` 匹配 `a.wild.test`、**不**匹配 `a.b.wild.test` 与 `wild.test`；`SAN=other.test` 的证书不授权 `good.test`；缺中间证书 / 空库+服务端自带自签根 / 库里没有根 三种断链都必须拒（且原因指向对的那一条）；**签名改一个字节必须拒**（改的是签名值本身，不是 TBS —— 改 TBS 会先撞上「扩展畸形」那条更早的判据，签名腿就被别的检查顶替了）；ECDSA P-256 链必须过；有效期三态（现在有效 / notAfter 在过去 / notBefore 在未来 / **拿不到系统时间（now=0）必须判无效** —— 有效期是硬条件，时钟缺失等于这条没验过）；TOFU 学习五态 —— 首次 FRESH、换指纹 MISMATCH、学习关着仍 MISMATCH、学习开着 LEARNED 且**新行真的落盘**（学过之后该指纹变成 TRUSTED）、到 4 条上限只放行不追加。防假绿对照：拆掉 `rv_check_em` 的 DigestInfo 比对 ⇒ 签名腿红；拆掉主机名检查 ⇒ 通配腿红 |
 | `e2e-portable` | `make e2e-portable`（P73，踩坑 124）：把 `build/uya-agent` **拷到一个空目录**、`HOME` 也是空目录、**没有 DSH、没有仓库**（真新机器的样子），只带一个二进制。① 内嵌 preset 兜底：`--print-config` 报 `knobs (source: embedded)` 且旋钮值 == 内置缺省（逐字节）；跑一轮 `--plan` ⇒ 假网关收到的请求里必须有 `Make the plan decision-complete`（**该串只存在于上游 preset**，工作树与编译器树 0 命中 ⇒ 判据不可能假绿）；② **反向断言**：`--dsh-root testdata/preset-root` 时必须是 `source: preset` + `readLimit=1777`（内嵌不许夺磁盘的权）；③ web 会话子进程：只走命令行给 `--base-url/--model/--permission read-only/--agent-home`，断言假网关**收到**请求、请求里的模型是父进程给的那个、会话日志落在 `--agent-home` 下；④ `--no-dsh-config` 这类没有 env 口径的开关必须被启动日志点名。防假绿对照（两条都做过）：把内嵌兜底改成恒 `false` ⇒ 红在①；只停 plan 段的抽取（来源/旋钮照旧）⇒ 红在「plan 策略段缺失」；摘掉 `web_child_env_cfg(cfg)` ⇒ 红在③ |
 | `dns-resolv` | P80 名字解析（踩坑 133，离线、不联网、不需要证书）：**四段**。① 纯扫描：夹具**特意造出** >512 字节的注释头（并断言 `ns_off > 512`，把「现场的形状」钉进断言）——老实现只读前 512 字节 ⇒ 判成「文件里没有 nameserver」；另加注释行/`;` 注释/`nameserverX`/关键字后必须空白/行尾注释/tab/CRLF/末行无换行/先 v6 后 v4/只有 v6/畸形行不中止/空与纯注释；② 真文件闭环：写一份同形状的临时 `resolv.conf`、把路径钉进去 ⇒ 解析器串**逐字节** `127.0.0.53`、来源 = 文件、删掉文件后**不再**声称来自文件（原因 = 打不开）；③ 覆盖：`$UYA_AGENT_DNS` 合法值优先、非法值**不采用**且记 `ENV_BAD`、端口越界同判、清掉后不报 env。**防假绿对照两处（都真做过）**：① 把整份读退回 `buf_new(512)` ⇒ **真文件轮 4 条红**（扫描轮那两条**不红** —— 纯函数对、接线错也算坏，所以回归腿必须打在读文件那一层）；这条对照顺带抓出产品里一个真缺陷：原因记账没有优先级，`TRUNC` 会盖掉「变量值非法」（修成 `hc_dns_err_rank`）。② 关键字改回「整行按前缀找 + 参数取下一个 token」⇒ 扫描轮 3 条红 |
-| `proxy` | P92 出站代理（离线，只打 127.0.0.1）：**四段**。① 形状：`host:port` / `http://host:port` / 带 `user:pass@` 三种合法 + 省端口按 8080 + 末尾一个 `/` 容忍；② 凭据头**逐字节**（`Proxy-Authorization: Basic dXNlcjpwYXNz\r\n`，期望值在自测里独立写死 —— 用产品代码拼期望值等于让判据与实现共享同一个错误）；③ 回环绕过九条（`localhost`/`127.0.0.1`/`127.9.9.9`/`::1` 真；`127.example.com`/`128.0.0.1`/`127.256.0.1`/`127.1` 假）；④ 七类非法值**各指原因**（scheme / host / port / userinfo / extra / toobig / 空）、非法值**不许半采纳**、清空后不报 active、失败分档（可重试与不可重试）。**现地假代理轮**（回环套接字 + fork，verdict 走退出码）：CONNECT 请求行与 `Host` 逐字节 + 隧道**回显透明** / 绝对形式请求行 + `Host` 是目标 + 凭据头在 / 407 ⇒ `HcProxyFailed` 且状态码记对 / 502 ⇒ `HcProxyUnavailable` / 回环绕过。**防假绿对照三处（都真做过）**：CONNECT 目标写成代理自己 ⇒ 隧道步红；绝对形式退回相对形式 ⇒ 假代理步红；删掉回环绕过 ⇒ 回环腿红。另一条记在踩坑里的：`url_host(&u)`（`u` 已是 `&const Url`）会让自测**直接 SIGSEGV**，而编译器全绿 |
+| `proxy` | P92 出站代理（离线，只打 127.0.0.1）：**四段**。① 形状：`host:port` / `http://host:port` / 带 `user:pass@` 三种合法 + 省端口按 8080 + 末尾一个 `/` 容忍；② 凭据头**逐字节**（`Proxy-Authorization: Basic dXNlcjpwYXNz\r\n`，期望值在自测里独立写死 —— 用产品代码拼期望值等于让判据与实现共享同一个错误）；③ 回环绕过九条（`localhost`/`127.0.0.1`/`127.9.9.9`/`::1` 真；`127.example.com`/`128.0.0.1`/`127.256.0.1`/`127.1` 假）；④ 七类非法值**各指原因**（scheme / host / port / userinfo / extra / toobig / 空）、非法值**不许半采纳**、清空后不报 active、失败分档（可重试与不可重试）。**现地假代理轮**（回环套接字 + fork，verdict 走退出码）：CONNECT 请求行与 `Host` 逐字节 + 隧道**回显透明** / 绝对形式请求行 + `Host` 是目标 + 凭据头在 / 407 ⇒ `HcProxyFailed` 且状态码记对 / 502 ⇒ `HcProxyUnavailable` / 回环绕过。**防假绿对照三处（都真做过）**：CONNECT 目标写成代理自己 ⇒ 隧道步红；绝对形式退回相对形式 ⇒ 假代理步红；删掉回环绕过 ⇒ 回环腿红。另一条记在踩坑里的：`url_host(&u)`（`u` 已是 `&const Url`）会让自测**直接 SIGSEGV**，而编译器全绿。**async 隧道轮（P140）**：另一台假代理（回包 / 407 / 502 / 不回包 ×2），`ahc_connect` 打通后回显逐字节相同；407 与 502 落同一对档位（`hc_proxy_fail_class`）；不回包那条腿第二帧置取消意图 ⇒ `error.Cancelled`、≤600ms 收口、**不记代理的账**；同一条不回包腿走同步 `hc_connect` + `timeout_ms=300` ⇒ `HPX_E_TIMEOUT` / `HcProxyUnavailable` 且 ≤2s（钉「timeout_ms 真的管到隧道」） |
 | `e2e-proxy` | `make e2e-proxy`（P92，离线，全程只打 127.0.0.1）：假代理（`testdata/mock_proxy.py`，**真转发**：解析绝对形式请求行、或建 CONNECT 隧道后双向搬字节）+ 假网关 + `.invalid` 域名（目标名只用于**断言**，真连接经代理的 `--upstream` 落到假网关 —— 与 `e2e-dns` 用假解析器把 `.invalid` 指到本机是同一手法）。① 正腿：`UYA_AGENT_PROXY` ⇒ 退出 0、答复上屏、**假网关真收到**（`req.bin` 非空 + 模型名）**且**代理日志是绝对形式；② 流式那条路（`hc_open`）另起 SSE 网关 + 第二个代理，答复与代理日志都断言；③ 凭据腿断言 `Proxy-Authorization: Basic dXNlcjpwYXNz`；④ `--proxy` CLI 档同效；⑤ `--no-proxy` 之后代理日志**行数不增**（真直连）；⑥⑦ 反腿：代理死端口 / CONNECT 被回 407 ⇒ 退出 2、说「代理没打通」、指名 `UYA_AGENT_PROXY`、**不许出现 TLS/DNS 字样**（407 那条另断言文案带状态码）；⑧ 反腿：值非法（env 与 CLI 各一次）⇒ 退出 1 + 为什么 + 点名来源；⑨ `--print-config` 四种来源（default / env / cli / `--no-proxy`）；⑩ 回环绕过（代理指死端口，目标 `127.0.0.1` 照样通） |
 | `e2e-dns` | `make e2e-dns`（P80，踩坑 133，离线，全程只打 127.0.0.1）：假 DNS（`testdata/mock_dns.py`）+ 假网关 + `.invalid` 域名（**RFC 2606 保留域，真解析器必然解不出来** ⇒ 跑绿只可能来自自家解析器）。① 正腿：`UYA_AGENT_DNS` 指向假 DNS ⇒ 退出 0、答复上屏、网关真收到；①b 同一条在 responses 协议上；②③ 反腿：解析器换成一个没人听的端口 ⇒ 退出 2、「域名解析失败」、给出 `UYA_AGENT_DNS` 这条路，**且 stderr 里不许出现 TLS**（流式与非流式各一条腿 —— 两条路的档位映射以前是各写一份的）；④ `--print-config` 的 `dns = … (source: …)` 两种来源各验一条 |
 | `tui-full` | P53 浮层全屏四组：**A** 非全屏仍是居中框（不顶格、`≤16` 行上限、第 30 项看不见）→ 全屏框 = 转录区（顶边第 0 行、左右边框 0 与 `cols-1`、标题 ` · 全屏`、行偏移表口径的逐行闭合、底边**正好**在 `panel_top-1`）+ 16 行上限解除（第 20 项可见、第 30 项仍不可见）；**B** `ctrl+f`（`0x06`）与 `F11`（`ESC[23~`）都切换，且**四种形态各认一次**（列表 / reader / ask / input）；**C** 不吃面板 / 状态区 / 脚注；**D** 没浮层时只落 notice、全屏态不跨浮层残留、`esc` 关掉后转录回来，终端太矮时 fail-closed 判据不变；**F** `/fullscreen` 四态（裸报状态 / `on` / `off` / 非法值只报错且状态不动、重复 `off` 幂等） |
@@ -9533,6 +9533,8 @@ env 档，**只有提供方键没有** —— 而它恰恰是「请求打到哪�
    与 `HcProxyFailed`（407 凭据错 / 403 / 应答畸形，**不可重试**）是两个码 —— 判据是
    retryx 那条「重发一次会不会变好」（代理刚起来那几秒正是要救的现场；凭据错重发只会刷屏）。
    显示层是**同一档**（`kind 9`），按 `hpx_err_now()` 说人话，且**不提 TLS/DNS**。
+   分档函数只有一份（`hc_proxy_fail_class`）：同步隧道 `hc_proxy_tunnel` 与交互路
+   async 隧道 `ahc_proxy_tunnel_run` 共用，档位不会在两条路上漂（P140）。
 5. **子进程覆盖三条路**：`--proxy X` 注入值；`UYA_AGENT_PROXY=X` 走 `env_set_kv` **换掉**
    继承来的同名项；`--no-proxy` 注入**空值**挡住继承 —— 与 `UYA_AGENT_WEB=0` 同款双保险
    （踩坑 103/124）。注入点只有 `websrv` 的 `web_child_env_cfg2` 一处，`--web` 与
@@ -9919,7 +9921,8 @@ SSE/body」搬到事件循环上（`ahc_open` / `ahc_fill` / `ahc_connect` / `ah
 | 阶段 | 谁在等 | 能不能被 esc 打断 | 为什么 |
 |---|---|---|---|
 | 名字解析 | 同步（`hc_addr_into` 内部的解析器） | 不能（≤5 s） | 这是 `lib/tls`/解析器调用内部，插不进泵点；DESIGN §15.1 早就记着 |
-| TCP 连接 | **async**（非阻塞 connect + 等可写 + `SO_ERROR`） | **能** | `rt_connect` 的 EINPROGRESS 循环，片间判取消 |
+| TCP 连接（直连） | **async**（非阻塞 connect + 等可写 + `SO_ERROR`） | **能** | `rt_connect` 的 EINPROGRESS 循环，片间判取消 |
+| CONNECT 隧道（配了代理） | **async**（非阻塞拨号 + `rt_write` 写 CONNECT + `rt_read` 读应答头） | **能** | P140：P99 时这里整段回落同步 `hc_connect`，配了代理就把阻塞请回来；现在与直连同形状，失败判据仍只有 `hc_proxy_fail_class` 一份 |
 | TLS 握手 | 同步（阻塞 fd + `SO_RCVTIMEO`，握完切回非阻塞） | 不能（≤`timeout_ms`） | **`https_client_handshake` 不可续**：它每次调用都从 ClientHello 重来，非阻塞 fd 上遇到 EAGAIN 之后重试会**重发 ClientHello**（std 的 `https_handshake_async` 就是这条路，所以本仓不用它）。要真正异步，得先把那个函数改成可续 —— 单独一轮 |
 | 写请求 / 读头 / 读体（SSE） | **async** | **能** | 这才是用户感知的那一段：网关 prefill 与逐 token 流式 |
 
@@ -11247,3 +11250,39 @@ step 550）请求体大、上传久，撞上的窗口更大 —— 但小会话�
 
 写侧 EPIPE 具体落在哪一处（TLS 记录写 / 工具管道 / 同步路径）现场已不可考 —— 三种
 都可能，且旧处置下**任一处**都会让整个 agent 静默消失。新处置下都不会。
+
+### 19.46 P140：CONNECT 隧道不再回落同步（以及同步等待里那几个不认人按键的点）
+
+**起点（用户问的）**：「http connect 是不是阻塞的？」—— 是，而且有两处：
+① 交互路 `ahc_connect` 的 `HC_ROUTE_TUNNEL` 分支整段 `try hc_connect(...)`，P99
+只搬了直连那条腿；② 即使走同步路，`tcp_connect` 用的是阻塞 `connect(2)`，
+`SO_SNDTIMEO` 管不到 connect —— 丢 SYN 时按 `tcp_syn_retries` 等约 127 s，
+`--timeout-ms` 形同虚设。
+
+**改掉的阻塞点（逐条给落点）**：
+
+| 阻塞点 | 以前 | 现在 |
+|---|---|---|
+| CONNECT 隧道（async 路） | `ahc_connect_run` 回落 `hc_connect`：解析→connect→写→读全在事件循环外 | `ahc_proxy_dial`（`rt_connect`）+ `ahc_proxy_handshake`（`rt_write` / `rt_read` 读应答头）+ `ahc_proxy_tunnel_run`（只汇总，不抛错）；折码仍只在 `ahc_connect_run` 一处 |
+| 同步拨号 | 阻塞 `connect(2)`（超时管不到，丢 SYN ≈127 s） | `hc_dial`：非阻塞 connect + `poll(POLLOUT, 50ms)` + `rt_socket_error`；到点报 `HcConnectFailed`，片间泵点并认 esc |
+| 同步隧道读应答头 | 只 `tui_active()` 泵点（滚动 REPL 漏）；`ReadWouldBlock` 记 `HPX_E_BADRESP`（与 TUI 的 TIMEOUT 不一致） | 统一 `hc_wait_readable_sync`（`hc_pump_active` = TUI 或交互终端）；到点与 `ReadWouldBlock` 都记 `HPX_E_TIMEOUT` |
+| 同步取消 | 泵点读了键，却没人消费 esc：隧道 / 写请求 / 读头都能「按了也没用」地挂住 | 等待边界上 `hc_abort_now()` ⇒ `error.HcAborted`；`agent_step_*` 折成 `AGENT_INTERRUPTED`，`rtx_retryable_err` 不当可重试，且**不记代理的账** |
+| `httpstream` 读头 | 自带一份 `tui_active()` 的 poll 循环（滚动 REPL 漏，常量与 httpc 重复） | 调 `hc_wait_readable_sync`；删掉本文件那份 `HC_PUMP_POLL_MS` |
+
+**判据（`proxy` 轮的 async 段，离线、只打 127.0.0.1）**：隧道回显逐字节相同 /
+407→`HcProxyFailed`、502→`HcProxyUnavailable`（与同步同一份 `hc_proxy_fail_class`）/
+不回包 + 第二帧取消 ⇒ `Cancelled` 且 ≤600ms、`hpx_err_now()` 仍是 `HPX_E_NONE` /
+同一条不回包腿走同步 `hc_connect` + `timeout_ms=300` ⇒ `HPX_E_TIMEOUT` +
+`HcProxyUnavailable` 且 ≤2s。**防假绿**：把 TUNNEL 分支改回 `try hc_connect`
+前两条照样绿（线上字节本来一样），但取消那条会挂满 8 s（用例里 `ahc_connect` 的
+`timeout_ms` 是 8000）—— 这正是这轮要钉的；把 `ReadWouldBlock` 改回 BADRESP，
+同步超时腿当场红在「原因不是隧道超时」。
+
+**没动的边界（如实记）**：① 代理主机名的解析仍同步（`hc_addr_into`，≤5 s，同
+§19.22）；② TLS 握手仍同步（不可续，同 §19.22）；③ `hc_wait_readable_sync` 的取消
+闸门只在**交互**（TUI / 滚动 REPL）下开 —— 管道 / CI / 子代理没有人按键，保持原样
+阻塞。
+
+**验证**：`make lint-size` + `make build` +
+`UYA_SELFTEST_PROXY_ONLY=1 ./build/uya-agent --selftest`（含新 async 段）；
+`async-net` / `interrupt` 等既有轮不回归。
