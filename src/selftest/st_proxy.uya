@@ -765,6 +765,29 @@ fn pxr_parent_bypass(ok: &bool, target_port: u16) void {
     }
 }
 
+// 把「假代理」钉进传输层（`host:port` 形状；回环 host 是 clash 那种本机代理的常态，
+// 目标用 `.invalid` 域名 ⇒ 不会被回环绕过规则放行）。
+//
+// ⚠ 拼接纪律：`hpx_set` 收的是 **C 串**（`bufx_cstr_len` 要扫到 NUL），而
+// `buf_append_cstr` **不补 NUL**、`buf_append_cstr_z` 会把 NUL 补在**值中间**
+// （端口就丢了）—— 只有「cstr + 端口 + 显式补一个 0」这一种拼法是对的。
+// 本文件第一版先后踩了这两个（症状都是「合法值被 hpx_set 拒掉」，看原因码毫无道理）。
+fn pxr_pin_proxy(port: u16, ok: &bool) bool {
+    var pv: Buf = buf_new(64);
+    defer { buf_free(&pv); }
+    _ = buf_append_cstr(&pv, "http://user:pass@127.0.0.1:");
+    _ = buf_append_u64(&pv, port as u64);
+    _ = buf_append_byte(&pv, 0);
+    if !hpx_set(pv.ptr as &const byte) {
+        out_err("selftest[proxy] note: hpx_set 失败，原因码 = ");
+        out_err_dec(hpx_err_now() as usize);
+        out_err("\n");
+        pxr_fail("夹具：把假代理钉进传输层失败", ok);
+        return false;
+    }
+    return true;
+}
+
 // 现地假代理轮：起假代理 → 五个步骤逐条断言 → 收子进程的判定码。
 fn pxr_live_round(tag: &const byte) bool {
     var ok: bool = true;
@@ -784,22 +807,8 @@ fn pxr_live_round(tag: &const byte) bool {
     }
     const pid: i32 = i64_to_i32(pid64);
     _ = sys_close(lfd) catch {};   // 父进程不需要这个监听套接字
-    // 假代理地址就是**真代理**地址：`host:port` 形状里 host 用回环（clash 那种本机代理
-    // 的常态），目标用 `.invalid` 域名 ⇒ 不会被回环绕过规则放行。
-    // ⚠ 拼接纪律：`hpx_set` 收的是 **C 串**（`bufx_cstr_len` 要扫到 NUL），而
-    // `buf_append_cstr` **不补 NUL**、`buf_append_cstr_z` 会把 NUL 补在**值中间**
-    // （端口就丢了）—— 只有「cstr + 端口 + 显式补一个 0」这一种拼法是对的。
-    // 本轮第一版先后踩了这两个（症状都是「合法值被 hpx_set 拒掉」，看原因码毫无道理）。
-    var pv: Buf = buf_new(64);
-    defer { buf_free(&pv); }
-    _ = buf_append_cstr(&pv, "http://user:pass@127.0.0.1:");
-    _ = buf_append_u64(&pv, proxy_port as u64);
-    _ = buf_append_byte(&pv, 0);
-    if !hpx_set(pv.ptr as &const byte) {
-        out_err("selftest[proxy] note: hpx_set 失败，原因码 = ");
-        out_err_dec(hpx_err_now() as usize);
-        out_err("\n");
-        pxr_fail("夹具：把假代理钉进传输层失败", &ok);
+    // 假代理地址就是**真代理**地址（拼法见 `pxr_pin_proxy` 的注释）。
+    if !pxr_pin_proxy(proxy_port, &ok) {
         _ = sys_kill(pid as i64, SIGKILL) catch {};
         _ = wait_child(pid);
         return ok;
@@ -828,11 +837,291 @@ fn pxr_live_round(tag: &const byte) bool {
     return ok;
 }
 
-// 两段的合体入口（selftest.uya 里一行调用）。
+// 各段的合体入口（selftest.uya 里一行调用）。
 fn pxr_rounds(tag: &const byte) bool {
     const a: bool = pxr_parse_round(tag);
     const b: bool = pxr_bypass_round();
     const c: bool = pxr_reject_round(tag);
     const d: bool = pxr_live_round(tag);
-    return a && b && c && d;
+    const e: bool = pxr_async_round(tag);
+    return a && b && c && d && e;
+}
+
+// ============================================================
+// async 隧道轮（P140）
+// ============================================================
+// 钉的是「配了代理之后，交互那条路（`ahc_connect`）的整段建连都在事件循环上」：
+//   A. 打通 + 回显逐字节相同 —— 搬上来的隧道必须还是**透明**的；
+//   B. 407 → 「代理失败（不可重试）」，502 → 「代理暂时不可用（可重试）」：
+//      与同步 `hc_connect` 同一份判据（`hc_proxy_fail_class`）；
+//   C. 代理收下 CONNECT 却不回包：按 esc 必须在 ≤600ms 内收口成 `Cancelled`，
+//      而且**不记代理的账**（人按的键不是代理的错）；
+//   D. 同一条「不回包」腿走同步 `hc_connect` + `timeout_ms = 300`：必须按
+//      `HPX_E_TIMEOUT`（可重试那一档）收口，且用时远小于 127s —— 这条钉的是
+//      「阻塞 connect / 阻塞读只认 SO_RCVTIMEO，超时参数等于没写」那笔老账。
+//
+// 假代理只服务 5 条连接（A / 407 / 502 / C / D）。
+const PXR_ASYNC_CONNS: i32 = 5;
+
+// 不回包步（async 轮的 C / D）：收下 CONNECT 就**停住**（请求可能因取消而没发全，
+// 不算错）。停 600ms：足够覆盖 200ms 级的取消与 300ms 的超时，又不拖慢整轮。
+fn pxr_step_stall(cfd: i32, rx: &Buf) i32 {
+    var head_n: usize = 0;
+    _ = pxr_take_request(cfd, rx, &head_n);
+    var p: [PollFd: 1] = [PollFd{ fd: 0 - 1, events: 0, revents: 0 }];
+    _ = sys_poll(&p[0], 1, 600) catch { 0; };
+    return 0;
+}
+
+// async 轮的假代理：按脚本服务 PXR_ASYNC_CONNS 条连接。
+fn pxr_fake_proxy_async(lfd: i32) i32 {
+    var rx: Buf = buf_new(4096);
+    defer { buf_free(&rx); }
+    if !buf_valid(&rx) {
+        return 90;
+    }
+    const t0: u64 = ua_now_ms();
+    var served: i32 = 0;
+    while served < PXR_ASYNC_CONNS {
+        if (ua_now_ms() - t0) > PXR_ACCEPT_BUDGET_MS {
+            return 91;
+        }
+        var pfds: [PollFd: 1] = [PollFd{ fd: lfd, events: POLLIN, revents: 0 }];
+        const pr: i32 = sys_poll(&pfds[0], 1, 200) catch { 0; };
+        if pr <= 0 {
+            continue;
+        }
+        var peer: [byte: 16] = [0: 16];
+        var plen: u32 = 16;
+        const cfd: i32 =
+            sys_accept(lfd, &peer[0] as &void, &plen) catch { -1; };
+        if cfd < 0 {
+            continue;
+        }
+        var rc: i32 = 0;
+        if served == 0 {
+            rc = pxr_step_tunnel(cfd, &rx);
+        } else if served == 1 {
+            rc = pxr_step_reject(cfd, &rx, PXR_REPLY_407);
+        } else if served == 2 {
+            rc = pxr_step_reject(cfd, &rx, PXR_REPLY_502);
+        } else {
+            rc = pxr_step_stall(cfd, &rx);
+        }
+        _ = sys_close(cfd) catch {};
+        if rc != 0 {
+            return rc;
+        }
+        served = served + 1;
+    }
+    return 0;
+}
+
+// 一条 async 腿的观测（判据只落在这几个全局上；失败时能一眼看出是哪一步）。
+var g_pxa_rc: i32 = 0;      // 探针自身的判定码（0 = 好）
+var g_pxa_eid: i32 = 0;     // `ahc_connect` 抛的错误 id（0 = 没抛）
+var g_pxa_fd: i32 = 0 - 1;  // 连上的 fd（-1 = 没连上）
+var g_pxa_ms: u64 = 0;      // `ahc_connect` 的耗时
+
+// 取消探针：第二帧置取消意图（模拟用户按 esc）。
+struct PxaAbortFrame : RtFrame {
+    hits: i64,
+    fn rt_frame(self: &Self, now_ms: u64) void {
+        _ = now_ms;
+        self.hits = self.hits + 1;
+        if self.hits >= 2 {
+            rt_abort(RT_ABORT_TURN);
+        }
+    }
+}
+
+var g_pxa_abort: PxaAbortFrame = PxaAbortFrame{ hits: 0 };
+var g_pxa_abort_i: RtFrame = g_pxa_abort;
+
+// 一条腿：只调产品入口 `ahc_connect`；`echo` = 连上后走一遍隧道回显。
+@async_fn fn pxa_leg_run(url: &[byte], echo: bool) Future<!i32> {
+    var u: Url = url_empty();
+    defer { url_free(&u); }
+    const pr: !void = url_parse(url, &u);
+    pr catch { return 1; };
+    var route: u8 = HC_ROUTE_DIRECT;
+    const t0: u64 = ua_now_ms();
+    const fr: !i32 = @await ahc_connect(&u, 8000, &route);
+    g_pxa_ms = ua_now_ms() - t0;
+    const fd: i32 = fr catch |err| {
+        g_pxa_eid = (@error_id(err) as! i32).value;
+        return 0;
+    };
+    g_pxa_fd = fd;
+    if !echo {
+        _ = sys_close(fd) catch {};
+        return 0;
+    }
+    var dl: u64 = 0;
+    dl = deadline_after_ms(8000 as u32) catch { 0 as u64; };
+    const body: &const byte = PXR_ECHO;
+    const bn: usize = bufx_cstr_len(body);
+    const wr: !usize = @await rt_write(fd, body, bn, dl);
+    _ = wr catch {
+        _ = sys_close(fd) catch {};
+        return 2;
+    };
+    var back: [byte: 64] = [0: 64];
+    var got: usize = 0;
+    while got < bn {
+        var n: usize = 0;
+        const rr: !usize = @await rt_read(fd, &back[got], bn - got, dl, &n);
+        const f: usize = rr catch {
+            _ = sys_close(fd) catch {};
+            return 3;
+        };
+        if f == 0 || n == 0 {
+            _ = sys_close(fd) catch {};
+            return 4;
+        }
+        got = got + n;
+    }
+    _ = sys_close(fd) catch {};
+    if !pxr_eq_ptr(&back[0], bn, body) {
+        return 5;   // 隧道不透明
+    }
+    return 0;
+}
+
+// 跑一条腿：清观测 → 跑事件循环 → 把探针判定码写进 g_pxa_rc。
+fn pxa_leg(url: &[byte], echo: bool) void {
+    g_pxa_rc = 0;
+    g_pxa_eid = 0;
+    g_pxa_fd = 0 - 1;
+    g_pxa_ms = 0;
+    g_pxa_rc = rt_run(pxa_leg_run(url, echo));
+}
+
+// async 隧道轮入口。
+fn pxr_async_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var proxy_port: u16 = 0;
+    const lfd: i32 = pxr_listen(&proxy_port);
+    if lfd < 0 {
+        pxr_fail("async 轮：假代理没监听起来", &ok);
+        return ok;
+    }
+    const pid64: i64 = sys_fork() catch {
+        _ = sys_close(lfd) catch {};
+        pxr_fail("async 轮：fork 假代理失败", &ok);
+        return ok;
+    };
+    if pid64 == 0 {
+        sys_exit(pxr_fake_proxy_async(lfd));
+    }
+    const pid: i32 = i64_to_i32(pid64);
+    _ = sys_close(lfd) catch {};
+    if !pxr_pin_proxy(proxy_port, &ok) {
+        _ = sys_kill(pid as i64, SIGKILL) catch {};
+        _ = wait_child(pid);
+        return ok;
+    }
+    var u: Buf = buf_new(128);
+    defer { buf_free(&u); }
+    pxr_url(&u, "https://" as &const byte,
+        "proxy-selftest.invalid" as &const byte, 8443,
+        "/v1/chat" as &const byte);
+    // A：打通 + 回显透明
+    rt_frame_clear();
+    rt_abort_reset();
+    pxa_leg(u.ptr[0: u.len], true);
+    if g_pxa_rc != 0 {
+        out_err("selftest[proxy] note: async A 探针判定码 = ");
+        out_err_dec(g_pxa_rc as usize);
+        out_err("\n");
+        pxr_fail("async A：隧道没打通或回显不透明", &ok);
+    }
+    if hc_last_route_now() != HC_ROUTE_TUNNEL {
+        pxr_fail("async A：https 目标配了代理，路由却不是隧道", &ok);
+    }
+    if g_pxa_fd < 0 {
+        pxr_fail("async A：`ahc_connect` 没交出 fd", &ok);
+    }
+    // B：407 / 502 两档（判据与同步路同一份）
+    hpx_note_ok();
+    pxa_leg(u.ptr[0: u.len], false);
+    if g_pxa_eid != @error_id(error.HcProxyFailed) {
+        pxr_fail("async B：407 应当报「代理失败（不可重试）」", &ok);
+    }
+    if hpx_status_now() != 407 {
+        pxr_fail("async B：407 的状态码没记对", &ok);
+    }
+    hpx_note_ok();
+    pxa_leg(u.ptr[0: u.len], false);
+    if g_pxa_eid != @error_id(error.HcProxyUnavailable) {
+        pxr_fail("async B：502 应当报「代理暂时不可用（可重试）」", &ok);
+    }
+    if hpx_status_now() != 502 {
+        pxr_fail("async B：502 的状态码没记对", &ok);
+    }
+    // C：不回包 ⇒ esc 收口成 Cancelled，且不记代理的账
+    hpx_note_ok();
+    g_pxa_abort.hits = 0;
+    rt_frame_clear();
+    rt_abort_reset();
+    rt_set_frame(g_pxa_abort_i);
+    pxa_leg(u.ptr[0: u.len], false);
+    rt_frame_clear();
+    rt_abort_reset();
+    if g_pxa_eid != @error_id(error.Cancelled) {
+        pxr_fail("async C：隧道等待中按 esc 没按取消收口", &ok);
+    }
+    if g_pxa_ms > (600 as u64) {
+        pxr_fail("async C：取消收口太慢（>600ms）", &ok);
+    }
+    if hpx_err_now() != HPX_E_NONE {
+        pxr_fail("async C：人按的取消被记成了代理的错", &ok);
+    }
+    // D：同一条不回包腿走同步路，`timeout_ms` 必须真的管到隧道
+    var pu: Url = url_empty();
+    defer { url_free(&pu); }
+    var parsed: bool = true;
+    const pr: !void = url_parse(u.ptr[0: u.len], &pu);
+    pr catch { parsed = false; };
+    if !parsed {
+        pxr_fail("async D：URL 没解析出来（夹具自己坏了）", &ok);
+    } else {
+        hpx_note_ok();
+        var route: u8 = HC_ROUTE_DIRECT;
+        const t1: u64 = ua_now_ms();
+        const sres: !i32 = hc_connect(&pu, 300 as u32, &route);
+        const sync_ms: u64 = ua_now_ms() - t1;
+        var unavail: bool = false;
+        _ = sres catch |err| {
+            const eid: i32 = (@error_id(err) as! i32).value;
+            if eid == @error_id(error.HcProxyUnavailable) {
+                unavail = true;
+            }
+            0 as i32;
+        };
+        if !unavail {
+            pxr_fail("async D：不回包的隧道没按「可重试」档收口", &ok);
+        }
+        if hpx_err_now() != HPX_E_TIMEOUT {
+            pxr_fail("async D：失败原因不是隧道超时", &ok);
+        }
+        if sync_ms > (2000 as u64) {
+            pxr_fail("async D：timeout_ms 没管到隧道（>2s）", &ok);
+        }
+    }
+    const rc: i32 = wait_child(pid);
+    if rc != 0 {
+        out_err("selftest[proxy] note: async 假代理判定码 = ");
+        out_err_dec(rc as usize);
+        out_err("（90 = 内存；91 = 等连接超时）\n");
+        pxr_fail("async 假代理侧的断言没过", &ok);
+    }
+    _ = hpx_set(null as &const byte);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（async 隧道透明 / 407 与 502 同档 / 取消 ≤600ms 且不记账 / ");
+        out_err("同步 timeout_ms 管到隧道）\n");
+    }
+    return ok;
 }
