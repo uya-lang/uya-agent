@@ -1,0 +1,305 @@
+// src/net/tlsa.uya — 异步 TLS 客户端握手（P141）：四步握手搬到事件循环上
+//
+// 为什么要有这个文件（用户能看见的症状）：交互模式下按一次发送，转圈图标要愣
+// 一瞬才动。那一瞬是**同步 TLS 握手**：`ahc_open_run` 把 fd 切回阻塞、调
+// `https_client_handshake`，ServerHello/Certificate/Finished 这几趟往返全在一条
+// 阻塞 read 里等 —— 帧回调一次都跑不到，于是转圈停住、esc 也要等握手结束才认。
+//
+// 为什么不能直接改用 stdlib 的 `https_handshake_async`：它每次 poll 都从
+// ClientHello 重来（暂存缓冲在函数栈上），非阻塞 fd 上会**重发** ClientHello；
+// 对端收到第二条 ClientHello 只能掐连接。这条路要的是「**可续跑的驱动**」，
+// 不是「把同一个函数包成 future」。
+//
+// 可续跑的东西本来就有：`HandshakeCtx` 的状态机（`ssl_handshake_step`）把每一步
+// 的进度都存进 ctx，缺的只是「谁去等 I/O」。所以四步照搬
+// `https_client_handshake`，只把三条阻塞等待换成 `rt_read` / `rt_write`：
+//   ① 发 ClientHello（写满）；
+//   ② 读服务器首次 flight（ServerHello/Certificate/SKE/ServerHelloDone，
+//      读到 ServerHelloDone 为止）；
+//   ③ 发 ClientKeyExchange + Finished；
+//   ④ 读服务器第二次 flight（ChangeCipherSpec + Finished）。
+//
+// 不变量（与同步路逐条对齐，判据只有一份）：
+//   ① 发/收的**字节**由同一支 `ssl_handshake_step` 产生与解析 —— 本文件不碰
+//      明文内容，只搬 I/O，所以两条路不可能在协议层分叉；
+//   ② 「一段 flight 读到哪里为止」全部调 stdlib 的两支判据谓词
+//      （`https_record_contains_handshake_type` 与
+//      `https_is_toy_client_second_flight`）；
+//      `async-net` 轮的 TLS 腿拿同步路做**逐字节等价**对照，分叉当场红；
+//   ③ 会话复用（带不带会话 ID / 成功后写缓存）调 stdlib 的
+//      `https_client_resume_load` / `https_client_store_session` —— 复用不能只在
+//      同步路上生效；
+//   ④ **超时语义与同步路一一对应**：同步路是每次系统调用一份 `SO_RCVTIMEO` /
+//      `SO_SNDTIMEO`，这里每次 `rt_read` / `rt_write` 现算一个 deadline
+//      （`timeout_ms = 0` ⇒ 不设上限）；
+//   ⑤ 取消（esc）照 `rt_read` / `rt_write` 的收口：`error.Cancelled` **原样上抛**，
+//      由 `tls_open_async` 转成同名的 `error.Cancelled` —— 用户按的 esc，不能记成
+//      「握手谈崩」（那是两条不同的修法），更不能重试。
+//
+// 依赖：src/rt/rtio.uya（`rt_read` / `rt_write`）、src/net/httpc.uya（`TlsConn`）、
+//   lib/tls/ssl/{context,handshake}.uya（`ssl_handshake_step` / 会话缓存）、
+//   lib/tls/https.uya（flight 判据与会话助手）。
+// 命名：`tlsa_*`。
+
+use std.async;
+use tls.common;
+use tls.ssl.context;
+use tls.ssl.handshake;
+use tls.https;
+
+// 记录头里的大端 16 位长度。stdlib 的 `hs_read_u16` 不对外，而这里只取两根字节，
+// 不构成第二份「判据」（判据是那两支谓词）。
+fn tlsa_u16(src: &const byte) usize {
+    return ((src[0] as usize) << (8 as i32)) | (src[1] as usize);
+}
+
+// 一次等待的预算：与同步路的 `SO_RCVTIMEO` / `SO_SNDTIMEO` 同义（每次系统调用
+// 一份），0 = 不设上限。取时间失败时退回 0（不设上限）：宁可多等，也不要在
+// 握手中途因为时钟读不到而误判超时。
+fn tlsa_deadline(timeout_ms: u32) u64 {
+    if timeout_ms == 0 {
+        return 0 as u64;
+    }
+    return deadline_after_ms(timeout_ms) catch { 0 as u64; };
+}
+
+// 读满 need 字节。1 = 读满；0 = 对端关闭（EOF）。
+@async_fn fn tlsa_read_exact(
+    fd: i32,
+    out: &byte,
+    need: usize,
+    timeout_ms: u32
+) Future<!usize> {
+    var off: usize = 0;
+    while off < need {
+        const p: &byte =
+            @ptr_from_usize(@usize_from_ptr(out as &void) + off) as &byte;
+        var got: usize = 0;
+        const rr: !usize = @await rt_read(
+            fd, p, need - off, tlsa_deadline(timeout_ms), &got);
+        const flag: usize = try rr;
+        if flag == 0 || got == 0 {
+            return 0 as usize;
+        }
+        off = off + got;
+    }
+    return 1 as usize;
+}
+
+// 写满整段（ClientHello / ClientKeyExchange + Finished）。返回已写字节数。
+@async_fn fn tlsa_write_all(
+    fd: i32,
+    src: &const byte,
+    len: usize,
+    timeout_ms: u32
+) Future<!usize> {
+    if len == 0 {
+        return 0 as usize;
+    }
+    const w: !usize = @await rt_write(
+        fd, src, len, tlsa_deadline(timeout_ms));
+    const n: usize = try w;
+    if n != len {
+        return error.ConnectionClosed;
+    }
+    return n;
+}
+
+// 读服务器首次 flight。**与 stdlib 的 `https_read_handshake_burst` 逐条对应**：
+// 何时算「这一段收完了」全部交给那两支 export 谓词，本函数只负责等 I/O。
+// 收齐长度写进 `out_len`（首条记录不是握手记录时，与同步路同口径只交回 5 字节）。
+@async_fn fn tlsa_read_flight(
+    fd: i32,
+    out: &byte,
+    out_max: usize,
+    timeout_ms: u32,
+    out_len: &usize
+) Future<!usize> {
+    if out_max < 5 {
+        return error.TlsBadInput;
+    }
+    const h0: usize = try @await tlsa_read_exact(fd, out, 5, timeout_ms);
+    if h0 == 0 {
+        return error.ConnectionClosed;
+    }
+    if out[0] != (TLS_RECORD_HANDSHAKE as byte) {
+        out_len[0] = 5;
+        return 0 as usize;
+    }
+    const first_total: usize = 5 +% tlsa_u16(&out[3]);
+    if first_total > out_max {
+        return error.TlsBadInput;
+    }
+    const b0: usize = try @await tlsa_read_exact(
+        fd, &out[5], first_total - 5, timeout_ms);
+    if b0 == 0 {
+        return error.ConnectionClosed;
+    }
+    if https_is_toy_client_second_flight(out as &const byte, first_total) {
+        out_len[0] = first_total;
+        return 0 as usize;
+    }
+    // 8 字节及以下的记录 + 含 ServerHelloDone 的记录 = 首次 flight 到此为止。
+    var first_done: bool = first_total <= 8;
+    if !first_done {
+        first_done = https_record_contains_handshake_type(
+            out as &const byte, first_total, HS_MSG_SERVER_HELLO_DONE);
+    }
+    if first_done {
+        out_len[0] = first_total;
+        return 0 as usize;
+    }
+    // 继续按记录边界精确读，直到某条记录里出现 ServerHelloDone。
+    var pos: usize = first_total;
+    while true {
+        if pos + 5 > out_max {
+            return error.TlsBadInput;
+        }
+        const h: usize = try @await tlsa_read_exact(
+            fd, &out[pos], 5, timeout_ms);
+        if h == 0 {
+            return error.ConnectionClosed;
+        }
+        if out[pos] != (TLS_RECORD_HANDSHAKE as byte) {
+            out_len[0] = pos;
+            return 0 as usize;
+        }
+        const rec_total: usize = 5 +% tlsa_u16(&out[pos + 3]);
+        if pos + rec_total > out_max {
+            return error.TlsBadInput;
+        }
+        const bb: usize = try @await tlsa_read_exact(
+            fd, &out[pos + 5], rec_total - 5, timeout_ms);
+        if bb == 0 {
+            return error.ConnectionClosed;
+        }
+        const found: bool = https_record_contains_handshake_type(
+            &out[pos], rec_total, HS_MSG_SERVER_HELLO_DONE);
+        pos = pos + rec_total;
+        if found {
+            out_len[0] = pos;
+            return 0 as usize;
+        }
+    }
+    return 0 as usize;
+}
+
+// 读服务器第二次 flight：ChangeCipherSpec（恰好 6 字节、体是 1）+ Finished。
+// 与 stdlib 的 `https_read_server_second_flight` 同一套校验（顺序都一样）。
+@async_fn fn tlsa_read_second(
+    fd: i32,
+    out: &byte,
+    out_max: usize,
+    timeout_ms: u32,
+    out_len: &usize
+) Future<!usize> {
+    if out_max < 11 {
+        return error.TlsBadInput;
+    }
+    const h0: usize = try @await tlsa_read_exact(fd, out, 5, timeout_ms);
+    if h0 == 0 {
+        return error.ConnectionClosed;
+    }
+    const first_total: usize = 5 +% tlsa_u16(&out[3]);
+    if first_total > out_max {
+        return error.TlsBadInput;
+    }
+    const b0: usize = try @await tlsa_read_exact(
+        fd, &out[5], first_total - 5, timeout_ms);
+    if b0 == 0 {
+        return error.ConnectionClosed;
+    }
+    if out[0] != (TLS_RECORD_CHANGE_CIPHER_SPEC as byte) ||
+        first_total != 6 || out[5] != 1 {
+        return error.TlsBadInput;
+    }
+    const h1: usize = try @await tlsa_read_exact(
+        fd, &out[first_total], 5, timeout_ms);
+    if h1 == 0 {
+        return error.ConnectionClosed;
+    }
+    const second_total: usize = 5 +% tlsa_u16(&out[first_total + 3]);
+    if first_total + second_total > out_max {
+        return error.TlsBadInput;
+    }
+    const b1: usize = try @await tlsa_read_exact(
+        fd, &out[first_total + 5], second_total - 5, timeout_ms);
+    if b1 == 0 {
+        return error.ConnectionClosed;
+    }
+    if out[first_total] != (TLS_RECORD_HANDSHAKE as byte) {
+        return error.TlsBadInput;
+    }
+    out_len[0] = first_total + second_total;
+    return 0 as usize;
+}
+
+// 四步握手本体。**报错口径**：协议层失败（状态机报错 / 握手没完成）在
+// `tls_open_async` 里统一折成 `HcHandshakeFailed`，与同步路逐字一致；
+// `error.Cancelled` 原样上抛，由那一层单独认。
+@async_fn fn tlsa_run(
+    c: &TlsConn,
+    timeout_ms: u32
+) Future<!usize> {
+    const ctx: &SslContext = c.ctx;
+    var send_buf: [byte: HTTPS_HANDSHAKE_SCRATCH] =
+        [0: HTTPS_HANDSHAKE_SCRATCH];
+    var recv_buf: [byte: HTTPS_HANDSHAKE_SCRATCH] =
+        [0: HTTPS_HANDSHAKE_SCRATCH];
+    var send_len: usize = 0;
+    var recv_len: usize = 0;
+
+    https_client_resume_load(ctx);
+
+    // ① ClientHello
+    var status: i32 = ssl_handshake_step(ctx, &recv_buf[0], 0,
+        &send_buf[0], HTTPS_HANDSHAKE_SCRATCH, &send_len);
+    if status == HS_STATUS_ERROR {
+        return error.HcHandshakeFailed;
+    }
+    _ = try @await tlsa_write_all(
+        c.fd, &send_buf[0], send_len, timeout_ms);
+
+    // ② 服务器首次 flight（ServerHello … ServerHelloDone）
+    _ = try @await tlsa_read_flight(
+        c.fd, &recv_buf[0], HTTPS_HANDSHAKE_SCRATCH, timeout_ms, &recv_len);
+
+    // ③ ClientKeyExchange + Finished
+    status = ssl_handshake_step(ctx, &recv_buf[0], recv_len,
+        &send_buf[0], HTTPS_HANDSHAKE_SCRATCH, &send_len);
+    if status == HS_STATUS_ERROR {
+        return error.HcHandshakeFailed;
+    }
+    _ = try @await tlsa_write_all(
+        c.fd, &send_buf[0], send_len, timeout_ms);
+
+    // ④ 服务器第二次 flight（记录帧 TLS 才有；CCS + Finished）
+    if ctx.hs.record_framed {
+        recv_len = 0;
+        _ = try @await tlsa_read_second(
+            c.fd, &recv_buf[0], HTTPS_HANDSHAKE_SCRATCH, timeout_ms,
+            &recv_len);
+        status = ssl_handshake_step(ctx, &recv_buf[0], recv_len,
+            &send_buf[0], HTTPS_HANDSHAKE_SCRATCH, &send_len);
+        if status == HS_STATUS_ERROR {
+            return error.HcHandshakeFailed;
+        }
+    }
+
+    if !ssl_is_handshake_done(ctx) {
+        return error.HcHandshakeFailed;
+    }
+    // 会话复用只有「完整握手成功」才记账（与同步路同一支）。
+    https_client_store_session(ctx);
+    return 0 as usize;
+}
+
+// 对外入口：`c.fd` 必须是非阻塞的（`rt_read` / `rt_write` 的前提），
+// `c.ctx` / `c.hs` / `c.rec` 必须已经 `ssl_init` 过（由 httpc 的
+// `tls_conn_prepare` 准备，与同步路共用同一份准备代码）。
+export fn tlsa_client_handshake(
+    c: &TlsConn,
+    timeout_ms: u32
+) Future<!usize> {
+    return tlsa_run(c, timeout_ms);
+}

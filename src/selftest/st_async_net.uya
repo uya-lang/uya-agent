@@ -65,6 +65,54 @@ var g_anet_sync_half_ms: u64 = 0;
 // 服务端的单一回合：读掉请求头，回一段固定响应，然后关连接。
 // `second` 的第一段写完歇 120ms 再写第二段 —— 专门造「分片到达」。
 fn anet_serve_one(cfd: i32, which: i32) void {
+    // TLS 三条腿（5/6/7）都要**先于**读请求头：TLS 的 ClientHello 里没有
+    // "\r\n\r\n"，等它等到天荒地老 —— 客户端会卡死在「读服务端 flight」上。
+    //
+    // 关连接也有讲究：客户端会写两次（ClientHello、ClientKeyExchange +
+    // Finished）。只要接收队列里还有没读走的字节，close 就发 RST，客户端第二次
+    // 写当场拿到 ECONNRESET —— 于是每条腿都：①把客户端两段都读掉，②发完
+    // 第二段先 `SHUT_WR` 送 FIN，③再读到 EOF 才退。有 FIN 在前，客户端读得到
+    // 干净的数据尾；它读完就关 fd，我们这边正好读到 0 收工。
+    if which >= 5 {
+        var f: [byte: 512] = [0: 512];
+        var tmp: [byte: 2048] = [0: 2048];
+        const n: usize = anet_tls_flight(&f[0]);
+        _ = n;
+        // ① ClientHello —— 客户端写完就等我们开口，这一读一定拿得到
+        _ = sys_read(cfd, &tmp[0], 2048) catch { 0 as isize; };
+        if which == 6 {
+            // 6：一个字都不回，挂着（取消 / 超时两条腿用）
+            _ = anet_msleep(3000);
+            return;
+        }
+        if which == 7 {
+            // 7：flight **分两段、中间歇 150ms** —— T2 要在这段空隙里数帧。
+            // 切点 100 落在 ServerKeyExchange 的记录体中间（47 + 18 = 65 之后），
+            // 客户端在那里真的会停住等。
+            _ = write_all_fd(cfd, &f[0], 100);
+            _ = anet_msleep(150);
+            _ = write_all_fd(cfd, &f[100], 52);
+        } else {
+            // 5：一段发到 ServerHelloDone（前 152 字节）为止 —— 客户端读到它就
+            // 停，生成 ClientKeyExchange + Finished 发回来。
+            _ = write_all_fd(cfd, &f[0], 152);
+        }
+        // ② 客户端第二段（ClientKeyExchange + CCS + Finished）
+        _ = sys_read(cfd, &tmp[0], 2048) catch { 0 as isize; };
+        // ③ 第二段 flight：ChangeCipherSpec + Finished（最后 27 字节）
+        _ = write_all_fd(cfd, &f[152], 27);
+        _ = sys_shutdown(cfd, 1) catch {};
+        // ④ 读到 EOF 再退（客户端读完数据就会关 fd）
+        var d: usize = 0;
+        while d < 8 {
+            const r: isize = sys_read(cfd, &tmp[0], 2048) catch { 0 as isize; };
+            if r <= 0 {
+                break;
+            }
+            d = d + 1;
+        }
+        return;
+    }
     var tmp: [byte: 2048] = [0: 2048];
     var seen: usize = 0;
     while seen < 2048 {
@@ -104,7 +152,7 @@ fn anet_serve_one(cfd: i32, which: i32) void {
             "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" as &const byte,
             40);
         _ = anet_msleep(3000);
-    } else {
+    } else if which == 4 {
         // which == 4：发**一条** SSE 事件就半开（不发 [DONE]、不关连接）。
         // 这正是「偶尔卡住」的现场：上游还活着、连接还在，但永远不再吐字节。
         _ = write_all_fd(cfd, ANET_RESP_SSE_HEAD, bufx_cstr_len(ANET_RESP_SSE_HEAD));
@@ -173,7 +221,7 @@ fn anet_spawn_server(which: i32) u16 {
         // 每个用例要几条连接：定长/chunked/404 各两条（同步 + 异步），
         // 取消那条只连一次就取消 —— 少服务一条，子进程才能及时退出（不留僵尸）。
         var limit: i32 = 2;
-        if which == 3 || which == 4 {
+        if which == 3 || which == 4 || which == 6 || which == 7 {
             limit = 1;
         }
         var keep: i32 = 0;
@@ -481,6 +529,11 @@ fn async_net_round(tag: &const byte) bool {
     g_anet_404_ok = 0;
     g_anet_cancel_eid = 0;
     g_anet_cancel_ms = 0;
+    g_anet_tls_sync_ok = 0;
+    g_anet_tls_eq = 0;
+    g_anet_tls_live_ok = 0;
+    g_anet_tls_cancel_ok = 0;
+    g_anet_tls_to_ok = 0;
     rt_frame_clear();
     rt_abort_reset();
     // A：定长体
@@ -571,6 +624,15 @@ fn async_net_round(tag: &const byte) bool {
             }
         }
     }
+    // F：TLS 握手（P141）—— 等价 / 存活 / 取消 / 超时四条腿
+    anet_tls_legs(tag, &ok);
+    if g_anet_tls_sync_ok != 1 || g_anet_tls_eq != 1 {
+        ty_fail(tag, "TLS 两条路没有给出同一份 leaf 指纹", &ok);
+    }
+    if g_anet_tls_live_ok != 1 || g_anet_tls_cancel_ok != 1 ||
+        g_anet_tls_to_ok != 1 {
+        ty_fail(tag, "TLS 腿（存活 / 取消 / 超时）没有全绿", &ok);
+    }
     // 汇总：三条用例都要「头/体/状态码/chunked」四项一致
     if g_anet_head_eq != 3 {
         ty_fail(tag, "响应头逐字节相等的用例数不是 3", &ok);
@@ -590,6 +652,363 @@ fn async_net_round(tag: &const byte) bool {
     out_err("selftest[");
     out_err(tag);
     out_err("] ok: 同步/异步逐字节一致（定长 · chunked 分片 · 404）");
-    out_err("+ 流式等待可取消 + 半开上游按空闲预算收口\n");
+    out_err("+ 流式等待可取消 + 半开上游按空闲预算收口");
+    out_err(" + TLS 握手（等价 / 存活 / 取消 / 超时）\n");
     return true;
+}
+
+// ============================================================
+// P141：TLS 握手搬进事件循环 —— 四条腿
+//
+// 为什么这里能**离线**测：客户端握手只依赖「服务器发来的 flight 字节」。
+// 本文件因此合成一个服务端：服务器 flight 由固定字节拼成，ServerKeyExchange 里
+// 的公钥用 secp256r1 的生成点 G（客户端只做 ECDH、不验签），Finished 记录按实现
+// 「任意加密内容都接受」的口径填固定字节。于是「握手谈完」本身就是硬判据 ——
+// 喂错一个字节，`ssl_handshake_step` 当场报错。
+//
+// 四条腿钉四件事：
+//   T1 同步 `tls_open` 与异步 `tls_open_async` 都谈完，且两端 leaf 指纹**逐字节
+//      相同**（同一份证书字节 ⇒ 同一份判据 ⇒ 同一个指纹）；
+//   T2 服务端把 flight **分两段、中间歇 150 ms** 发：握手中帧回调必须跑起来
+//      （≥3 帧）—— 这就是用户看见的「转圈不停」；
+//   T3 服务端一个字都不回：第二帧置取消意图 ⇒ `error.Cancelled` 且 ≤600 ms；
+//   T4 同一条不回包的服务端，不取消、`timeout_ms = 300` ⇒ `HcHandshakeFailed`
+//      且 ≤2 s（每次等待一份预算，与同步路的 `SO_RCVTIMEO` 一一对应）。
+// ============================================================
+
+// 合成服务端 flight 的六个分段（长度全是常量，含 5 字节记录头，依次由下面的
+// 函数返回）：47 / 18 / 78 / 9 / 27，合计 179 字节。
+//
+// 为什么全是字面字节、不用「写 u16/u24」的助手：这个编译器（uya 0.14.0）对
+// 「把 usize 表达式 as byte」要求 `as!`（可失败转换），而每段长度都是常量 ——
+// 直接把长度字节写出来，既没有转换、也没有第二份「长度算错」的可能。
+
+// ① ServerHello：record 头 5（22, 0303, 42）+ 消息头 4（2, 38）+
+//    body 38 = 版本 2 + 随机 32 + 会话 ID 长度 1 + 套件 2 + 压缩 1。
+fn anet_tls_server_hello(out: &byte, off: usize) usize {
+    const shp: usize = off + 9;
+    out[off] = 22;
+    out[off + 1] = 3;
+    out[off + 2] = 3;
+    out[off + 3] = 0;
+    out[off + 4] = 42;
+    out[off + 5] = 2;
+    out[off + 6] = 0;
+    out[off + 7] = 0;
+    out[off + 8] = 38;
+    out[shp] = 3;
+    out[shp + 1] = 3;
+    var i: usize = 0;
+    while i < 32 {
+        out[shp + 2 + i] = 7;      // server_random：内容不参与任何判据
+        i = i + 1;
+    }
+    out[shp + 34] = 0;             // session_id 长度 0
+    out[shp + 35] = 192;           // C02F = ECDHE_RSA_AES_128_GCM_SHA256
+    out[shp + 36] = 47;
+    out[shp + 37] = 0;             // compression: null
+    return 47;
+}
+
+// ② Certificate：record(22, 13) + msg(11, 9) +
+//    body 9 = 列表长度 3 + 单证书长度 3 + 3 字节假 DER。
+//    verify = NONE 时这张证书只被 `tls_capture_leaf` 当字节搬（不解析 DER），
+//    但两条路必须把**同一份字节**算成同一个指纹 —— T1 比的就是这个。
+fn anet_tls_cert(out: &byte, off: usize) usize {
+    const cep: usize = off + 9;
+    out[off] = 22;
+    out[off + 1] = 3;
+    out[off + 2] = 3;
+    out[off + 3] = 0;
+    out[off + 4] = 13;
+    out[off + 5] = 11;
+    out[off + 6] = 0;
+    out[off + 7] = 0;
+    out[off + 8] = 9;
+    out[cep] = 0;
+    out[cep + 1] = 0;
+    out[cep + 2] = 6;              // 证书列表长度 6
+    out[cep + 3] = 0;
+    out[cep + 4] = 0;
+    out[cep + 5] = 3;              // 单张证书长度 3
+    out[cep + 6] = 48;             // 假 DER（verify = NONE 下不解析）
+    out[cep + 7] = 3;
+    out[cep + 8] = 2;
+    return 18;
+}
+
+// ③ ServerKeyExchange：record(22, 73) + msg(12, 69) +
+//    body 69 = 曲线类型 1 + 命名曲线 2 + 公钥长度 1 + 公钥 65。
+//    公钥用 secp256r1 的生成点 G —— 客户端只做 ECDH，不验签。
+fn anet_tls_ske(out: &byte, off: usize) usize {
+    // secp256r1 生成点 G（未压缩 65 字节）。客户端拿它做 ECDH：不需要私钥、
+    // 也不需要签名 —— `hs_parse_server_flight_tls_record` 只校验曲线号与长度。
+    const g: [byte: 65] = [
+        4, 107, 23, 209, 242, 225, 44, 66,
+        71, 248, 188, 230, 229, 99, 164, 64,
+        242, 119, 3, 125, 129, 45, 235, 51,
+        160, 244, 161, 57, 69, 216, 152, 194,
+        150, 79, 227, 66, 226, 254, 26, 127,
+        155, 142, 231, 235, 74, 124, 15, 158,
+        22, 43, 206, 51, 87, 107, 49, 94,
+        206, 203, 182, 64, 104, 55, 191, 81,
+        245];
+    const skp: usize = off + 9;
+    out[off] = 22;
+    out[off + 1] = 3;
+    out[off + 2] = 3;
+    out[off + 3] = 0;
+    out[off + 4] = 73;
+    out[off + 5] = 12;
+    out[off + 6] = 0;
+    out[off + 7] = 0;
+    out[off + 8] = 69;
+    out[skp] = 3;                  // curve_type: named_curve
+    out[skp + 1] = 0;              // named_curve: secp256r1 (23)
+    out[skp + 2] = 23;
+    out[skp + 3] = 65;             // 公钥长度
+    var k: usize = 0;
+    while k < 65 {
+        out[skp + 4 + k] = g[k];
+        k = k + 1;
+    }
+    return 78;
+}
+
+// ④ ServerHelloDone（body 0）—— 客户端读到它就停（「一段 flight」的边界）。
+fn anet_tls_shd(out: &byte, off: usize) usize {
+    out[off] = 22;
+    out[off + 1] = 3;
+    out[off + 2] = 3;
+    out[off + 3] = 0;
+    out[off + 4] = 4;
+    out[off + 5] = 14;
+    out[off + 6] = 0;
+    out[off + 7] = 0;
+    out[off + 8] = 0;
+    return 9;
+}
+
+// ⑤⑥ 第二段 flight：ChangeCipherSpec（6）+ Finished（21）。
+fn anet_tls_tail(out: &byte, off: usize) usize {
+    // ⑤ ChangeCipherSpec（6 字节，体是 1）
+    out[off] = 20;
+    out[off + 1] = 3;
+    out[off + 2] = 3;
+    out[off + 3] = 0;
+    out[off + 4] = 1;
+    out[off + 5] = 1;
+    // ⑥ Finished（16 字节：实现按「任意加密内容都接受」的口径收下）
+    out[off + 6] = 22;
+    out[off + 7] = 3;
+    out[off + 8] = 3;
+    out[off + 9] = 0;
+    out[off + 10] = 16;
+    var f: usize = 0;
+    while f < 16 {
+        out[off + 11 + f] = 90;
+        f = f + 1;
+    }
+    return 27;
+}
+
+// 拼出服务端整段 flight：ServerHello → Certificate → ServerKeyExchange →
+// ServerHelloDone → ChangeCipherSpec → Finished，返回总字节数（179）。
+fn anet_tls_flight(out: &byte) usize {
+    var off: usize = 0;
+    off = off + anet_tls_server_hello(out, off);
+    off = off + anet_tls_cert(out, off);
+    off = off + anet_tls_ske(out, off);
+    off = off + anet_tls_shd(out, off);
+    off = off + anet_tls_tail(out, off);
+    return off;
+}
+
+// TLS 腿的探针：数帧；`at > 0` 时第 `at` 帧置取消意图（模拟用户按 esc）。
+struct AnetTlsFrame : RtFrame {
+    hits: i64,
+    at: i64,
+    fn rt_frame(self: &Self, now_ms: u64) void {
+        _ = now_ms;
+        self.hits = self.hits + 1;
+        if self.at > 0 && self.hits >= self.at {
+            rt_abort(RT_ABORT_TURN);
+        }
+    }
+}
+
+var g_anet_tls_frame: AnetTlsFrame = AnetTlsFrame{ hits: 0, at: 0 };
+var g_anet_tls_frame_i: RtFrame = g_anet_tls_frame;
+var g_anet_tls_eid: i32 = 0;
+var g_anet_tls_last_ms: u64 = 0;
+var g_anet_tls_last_frames: i64 = 0;
+var g_anet_tls_sync_ok: i32 = 0;
+var g_anet_tls_eq: i32 = 0;
+var g_anet_tls_live_ok: i32 = 0;
+var g_anet_tls_cancel_ok: i32 = 0;
+var g_anet_tls_to_ok: i32 = 0;
+
+// 连 127.0.0.1:<port>（阻塞 connect；要不要切非阻塞由调用方决定）。
+fn anet_tls_connect(port: u16) i32 {
+    const fd: i32 = sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch {
+        return 0 - 1;
+    };
+    var addr: [byte: 16] = [0: 16];
+    anet_sockaddr(port, &addr[0]);
+    const cr: !i32 = sys_connect(fd, &addr[0] as &void, 16 as u32);
+    _ = cr catch {
+        _ = sys_close(fd) catch {};
+        return 0 - 1;
+    };
+    return fd;
+}
+
+// T1 同步腿：阻塞 fd 上跑产品路径 `tls_open`。返回 1 = 谈完。
+fn anet_tls_sync_open(port: u16, tc: &TlsConn) i32 {
+    const fd: i32 = anet_tls_connect(port);
+    if fd < 0 {
+        return 0;
+    }
+    defer { _ = sys_close(fd) catch {}; }
+    tc.fd = fd;
+    const r: !void = tls_open(tc, &"127.0.0.1"[0: 9], 9, HC_VERIFY_NONE,
+        &""[0: 0]);
+    _ = r catch { return 0; };
+    return 1;
+}
+
+// 异步腿的驱动：一次 `rt_run` 跑完 `tls_open_async`。
+// `flag_out` 1 = 谈完；错误码记在 `g_anet_tls_eid`（0 = 没报错）。
+@async_fn fn anet_tls_open_run(
+    tc: &TlsConn,
+    fd: i32,
+    timeout_ms: u32,
+    flag_out: &i32
+) Future<!i32> {
+    tc.fd = fd;
+    flag_out[0] = 0;
+    g_anet_tls_eid = 0;
+    const r: !usize = @await tls_open_async(tc, &"127.0.0.1"[0: 9], 9,
+        HC_VERIFY_NONE, &""[0: 0], timeout_ms);
+    r catch |err| {
+        g_anet_tls_eid = (@error_id(err) as! i32).value;
+        return 0;
+    };
+    flag_out[0] = 1;
+    return 0;
+}
+
+// 连上给定端口，跑一次异步握手（`abort_at > 0` 时装取消探针）。
+// 返回 1 = 谈完；耗时与帧数记进全局位。
+fn anet_tls_async_conn(
+    port: u16,
+    timeout_ms: u32,
+    abort_at: i64,
+    tc: &TlsConn
+) i32 {
+    const fd: i32 = anet_tls_connect(port);
+    if fd < 0 {
+        return 0;
+    }
+    defer { _ = sys_close(fd) catch {}; }
+    rt_set_nonblock(fd);
+    var flag: i32 = 0;
+    const t0: u64 = ua_now_ms();
+    g_anet_tls_frame.hits = 0;
+    g_anet_tls_frame.at = abort_at;
+    rt_set_frame(g_anet_tls_frame_i);
+    rt_abort_reset();
+    const rc: i32 = rt_run(anet_tls_open_run(tc, fd, timeout_ms, &flag));
+    _ = rc;
+    rt_frame_clear();
+    rt_abort_reset();
+    g_anet_tls_last_ms = ua_now_ms() - t0;
+    g_anet_tls_last_frames = g_anet_tls_frame.hits;
+    return flag;
+}
+
+// 起一个指定 mode 的服务端，再跑一次异步握手。
+fn anet_tls_async_leg(
+    mode: i32,
+    timeout_ms: u32,
+    abort_at: i64,
+    tc: &TlsConn
+) i32 {
+    const port: u16 = anet_spawn_server(mode);
+    if port == 0 {
+        return 0 - 1;
+    }
+    return anet_tls_async_conn(port, timeout_ms, abort_at, tc);
+}
+
+// 四条腿的汇总（被 `async_net_round` 调一次；每个 `ty_fail` 都是一条判据）。
+fn anet_tls_legs(tag: &const byte, ok: &bool) void {
+    var s_tc: TlsConn = tls_conn_empty();
+    defer { tls_conn_free(&s_tc); }
+    var a_tc: TlsConn = tls_conn_empty();
+    defer { tls_conn_free(&a_tc); }
+    var l_tc: TlsConn = tls_conn_empty();
+    defer { tls_conn_free(&l_tc); }
+    var c_tc: TlsConn = tls_conn_empty();
+    defer { tls_conn_free(&c_tc); }
+    var t_tc: TlsConn = tls_conn_empty();
+    defer { tls_conn_free(&t_tc); }
+
+    // T1：同步 vs 异步（同一个服务端，两条连接）
+    const p1: u16 = anet_spawn_server(5);
+    if p1 == 0 {
+        ty_fail(tag, "起服务端失败（TLS 等价用例）", ok);
+        return;
+    }
+    const s_ok: i32 = anet_tls_sync_open(p1, &s_tc);
+    const a_ok: i32 = anet_tls_async_conn(p1, 3000 as u32, 0, &a_tc);
+    if s_ok != 1 {
+        ty_fail(tag, "TLS 同步腿握手没谈完", ok);
+    }
+    if a_ok != 1 {
+        ty_fail(tag, "TLS 异步腿握手没谈完", ok);
+    }
+    if s_ok == 1 && a_ok == 1 {
+        g_anet_tls_sync_ok = 1;
+        if s_tc.observed_len == 64 && a_tc.observed_len == 64 &&
+            bufx_mem_eq(&s_tc.observed[0] as &const byte,
+                &a_tc.observed[0] as &const byte, 64) {
+            g_anet_tls_eq = 1;
+        } else {
+            ty_fail(tag, "TLS 两条路的 leaf 指纹不是逐字节相同", ok);
+        }
+    }
+
+    // T2：flight 分两段到达 —— 握手期间帧回调必须跑起来（转圈不停）
+    const v2: i32 = anet_tls_async_leg(7, 3000 as u32, 0, &l_tc);
+    if v2 != 1 {
+        ty_fail(tag, "TLS 握手（flight 分片到达）没谈完", ok);
+    } else if g_anet_tls_last_frames < 3 {
+        ty_fail(tag, "TLS 握手期间帧回调没跑起来（转圈会停）", ok);
+    } else {
+        g_anet_tls_live_ok = 1;
+    }
+
+    // T3：服务端不回包 + 第二帧取消 ⇒ Cancelled，且很快
+    const v3: i32 = anet_tls_async_leg(6, 30000 as u32, 2, &c_tc);
+    const cancel_id: i32 = (@error_id(error.Cancelled) as! i32).value;
+    if v3 != 0 || g_anet_tls_eid != cancel_id {
+        ty_fail(tag, "TLS 握手等待中没有按取消收口（应当 error.Cancelled）",
+            ok);
+    } else if g_anet_tls_last_ms > (600 as u64) {
+        ty_fail(tag, "TLS 握手的取消收口太慢（>600ms）", ok);
+    } else {
+        g_anet_tls_cancel_ok = 1;
+    }
+
+    // T4：不回包 + 不取消 + timeout_ms = 300 ⇒ 与同步路同码，且不是无限等
+    const v4: i32 = anet_tls_async_leg(6, 300 as u32, 0, &t_tc);
+    const hs_id: i32 = (@error_id(error.HcHandshakeFailed) as! i32).value;
+    if v4 != 0 || g_anet_tls_eid != hs_id {
+        ty_fail(tag, "TLS 握手超时没有按 HcHandshakeFailed 收口", ok);
+    } else if g_anet_tls_last_ms > (2000 as u64) {
+        ty_fail(tag, "TLS 握手超时收口太慢（>2s）", ok);
+    } else {
+        g_anet_tls_to_ok = 1;
+    }
 }

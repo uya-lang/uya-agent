@@ -41,6 +41,7 @@ use libc.fcntl;
 use std.net.dns;
 use std.http.types;
 use std.string.strlen;
+use std.async;
 use tls.common;
 use tls.https;
 use tls.crypto.sha256;
@@ -1680,7 +1681,25 @@ fn tls_pin_matches(c: &TlsConn, pin: &[byte]) bool {
 //   HC_VERIFY_TOFU  首次见到某主机则记录其 leaf 指纹，之后必须逐字节相符（不匹配 `HcPinMismatch`）
 //   HC_VERIFY_NONE  不校验
 // 分配的 4 个上下文一律交给 tls_conn_free 释放；成功时 c.verified 记录是否真的校验过。
+// 三段分工：`tls_conn_prepare`（准备）→ 握手（同步 `https_client_handshake` /
+// 异步 `tlsa_client_handshake`）→ `tls_open_finish`（信任判定）。准备与判定这两段
+// **两条路共用同一份代码** —— 否则同一个 pin 档在同步路和 TUI 里会有两种结论。
 export fn tls_open(c: &TlsConn, host: &const byte, host_len: usize, verify: i32, pin: &[byte]) !void {
+    try tls_conn_prepare(c, host, host_len, verify);
+    // 握手失败**不再**糊成 `HcConnectFailed`：这一步能走到说明 TCP 已经连上了，
+    // 于是「连不上」与「握手谈崩」是两条不同的修法（看网络 vs 看证书/协议），
+    // 报同一个码等于让人去查错的那一半（踩坑 133）。
+    https_client_handshake(c.fd, c.ctx) catch {
+        return error.HcHandshakeFailed;
+    };
+    try tls_open_finish(c, host, host_len, verify, pin);
+}
+
+// 握手前的准备：分配并接上 4 个上下文、定角色、按 verify 档位装信任锚、装主机名。
+// 只做准备，不发一个字节 —— 所以同步路与异步路可以共用它。
+fn tls_conn_prepare(
+    c: &TlsConn, host: &const byte, host_len: usize, verify: i32
+) !void {
     const hs: &HandshakeCtx = malloc(@size_of(HandshakeCtx)) as &HandshakeCtx;
     if (hs as usize) == 0 {
         return error.HcOutOfMemory;
@@ -1731,12 +1750,14 @@ export fn tls_open(c: &TlsConn, host: &const byte, host_len: usize, verify: i32,
     }
     ssl_set_hostname(ctx, host, host_len);
     ssl_set_peer_identity(ctx, host, host_len, host, host_len);
-    // 握手失败**不再**糊成 `HcConnectFailed`：这一步能走到说明 TCP 已经连上了，
-    // 于是「连不上」与「握手谈崩」是两条不同的修法（看网络 vs 看证书/协议），
-    // 报同一个码等于让人去查错的那一半（踩坑 133）。
-    https_client_handshake(c.fd, ctx) catch {
-        return error.HcHandshakeFailed;
-    };
+}
+
+// 握手之后按 verify 档位判定信任（`verify` 各档的含义见 `tls_open` 的注释）。
+// 同步与异步两条路都调这里：判据只有一份，同一个 pin 在两条路上不可能有两种结论。
+fn tls_open_finish(
+    c: &TlsConn, host: &const byte, host_len: usize, verify: i32,
+    pin: &[byte]
+) !void {
     tls_capture_leaf(c);
     tls_compute_observed(c);
     hc_record_last_leaf(c);
@@ -1768,6 +1789,38 @@ export fn tls_open(c: &TlsConn, host: &const byte, host_len: usize, verify: i32,
     };
     c.verified = true;
     return;
+}
+
+// 异步版 `tls_open`（P141）：准备与信任判定复用上面那两段，中间那次握手交给
+// 可续跑的 `tlsa_client_handshake`（见 src/net/tlsa.uya）——握手期间帧回调照常跑，
+// 转圈不再停、esc 当场认。fd 必须**非阻塞**（`rt_read` / `rt_write` 的前提）。
+//
+// 收口口径与同步路逐条一致：
+//   * 协议失败 / 超时 / 对端关连接 ⇒ `HcHandshakeFailed`（同步路同一个码，
+//     上层同一套重试判据）；
+//   * `error.Cancelled` **原样上抛** —— 用户按的 esc，上层记成 interrupted，
+//     不重试、也不算到代理头上。
+export fn tls_open_async(
+    c: &TlsConn, host: &const byte, host_len: usize, verify: i32,
+    pin: &[byte], timeout_ms: u32
+) Future<!usize> {
+    return tls_open_async_run(c, host, host_len, verify, pin, timeout_ms);
+}
+
+@async_fn fn tls_open_async_run(
+    c: &TlsConn, host: &const byte, host_len: usize, verify: i32,
+    pin: &[byte], timeout_ms: u32
+) Future<!usize> {
+    try tls_conn_prepare(c, host, host_len, verify);
+    const hr: !usize = @await tlsa_client_handshake(c, timeout_ms);
+    hr catch |err| {
+        if @error_id(err) == @error_id(error.Cancelled) {
+            return error.Cancelled;
+        }
+        return error.HcHandshakeFailed;
+    };
+    try tls_open_finish(c, host, host_len, verify, pin);
+    return 0 as usize;
 }
 
 // TOFU 的判定与落盘：库里有这台主机 …
