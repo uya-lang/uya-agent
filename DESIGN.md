@@ -2451,7 +2451,8 @@ READY ──wt_finish──▶ FINISHED
 | **step 边界** | `/compact` |
 | **主循环**（回合结束后） | `/continue` `/exit` 与其余；`/new` `/resume` **立刻回执** + 先中断当前回合 |
 
-**插不进泵点的只有两段**：DNS 解析（≤5 s）与 TLS 握手（≤`timeout_ms`），都在工具链调用内部。
+**插不进泵点的只剩一段**：DNS 解析（≤5 s）。`DnsWaitPump` 在它内部按片泵帧（≤50 ms），
+所以界面会动，但 esc 要等这次解析返回；TLS 握手已在 P141 搬进事件循环（§19.47）。
 
 ### 11.3 帧是怎么拼出来的
 
@@ -4533,7 +4534,7 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 | 不做 | 理由 |
 |---|---|
 | 多线程（渲染线程 / 真抢占式中断） | 工具链堆并发分配 8/8 崩（踩坑 47）⇒ 单线程 + 泵点 |
-| DNS 与 TLS 握手期间可中断 | 在 `lib/tls` 调用内部，插不进泵点（DNS ≤5 s、握手 ≤`timeout_ms`） |
+| DNS 解析期间可中断 | 解析器调用内部只有 `DnsWaitPump` 的泵帧（每片 ≤50 ms）：界面会动，但 esc 要等这次解析返回（≤5 s）。**TLS 握手不在此列** —— P141 起整段握手走事件循环（§19.47） |
 | 明文 `http://` 的请求体写入分片泵 | 明文路径没有分片 |
 | 改标准库 `lib/tls` | 见 §18 —— 缺陷在标准库侧，本项目在 agent 侧提供四档策略 |
 | 换到 `uya 0.11` | `tls/https.uya`、`std/json/*`、`x509/verify.uya` 与 0.10 逐字节相同，但 `libc/syscall.uya`、`std/runtime/runtime.uya`、`tls/ssl/context.uya` 有差异，需重新验证 |
@@ -9923,13 +9924,15 @@ SSE/body」搬到事件循环上（`ahc_open` / `ahc_fill` / `ahc_connect` / `ah
 | 名字解析 | 同步（`hc_addr_into` 内部的解析器） | 不能（≤5 s） | 这是 `lib/tls`/解析器调用内部，插不进泵点；DESIGN §15.1 早就记着 |
 | TCP 连接（直连） | **async**（非阻塞 connect + 等可写 + `SO_ERROR`） | **能** | `rt_connect` 的 EINPROGRESS 循环，片间判取消 |
 | CONNECT 隧道（配了代理） | **async**（非阻塞拨号 + `rt_write` 写 CONNECT + `rt_read` 读应答头） | **能** | P140：P99 时这里整段回落同步 `hc_connect`，配了代理就把阻塞请回来；现在与直连同形状，失败判据仍只有 `hc_proxy_fail_class` 一份 |
-| TLS 握手 | 同步（阻塞 fd + `SO_RCVTIMEO`，握完切回非阻塞） | 不能（≤`timeout_ms`） | **`https_client_handshake` 不可续**：它每次调用都从 ClientHello 重来，非阻塞 fd 上遇到 EAGAIN 之后重试会**重发 ClientHello**（std 的 `https_handshake_async` 就是这条路，所以本仓不用它）。要真正异步，得先把那个函数改成可续 —— 单独一轮 |
+| TLS 握手 | **async**（P141：`tls_open_async` → `src/net/tlsa.uya`，四步握手拆成 `rt_read` / `rt_write`） | **能** | 状态机本来就**可续**（进度全在 `HandshakeCtx` 里，`ssl_handshake_step` 每步只做一段），缺的只是「谁去等 I/O」。**别**改用 std 的 `https_handshake_async`：它每次 poll 都从 ClientHello 重来，非阻塞 fd 上会重发 ClientHello。flight 边界 / 会话复用 / 四档信任全部复用同步路，见 §19.47 |
 | 写请求 / 读头 / 读体（SSE） | **async** | **能** | 这才是用户感知的那一段：网关 prefill 与逐 token 流式 |
 
 **为什么不手写一份 async 握手**（有人会想这么干）：握手有 4 步、3 处「读到 ServerHelloDone
 为止」的边界判定，还要叠会话复用与四档信任策略。复制一份 = 复制一套很容易漂移的协议
-判据；而收益只是「DNS 与握手这 ≤5 s / ≤`timeout_ms` 也能被打断」。先记在台账上，
-等 `https_client_handshake` 改可续时两边一起收。
+判据。P141 的做法是**只换「谁去等 I/O」**：状态机仍用 `ssl_handshake_step`（进度本来就在
+`HandshakeCtx` 里），flight 边界仍用 stdlib 的两支判据谓词，会话复用（`https_client_*`
+那两支）与四档信任判定（`tls_conn_prepare` / `tls_open_finish`）仍调同步路那几支 ——
+逐条见 §19.47。
 
 **判据（`async-net` 轮）**：
 
@@ -9970,7 +9973,8 @@ SSE/body」搬到事件循环上（`ahc_open` / `ahc_fill` / `ahc_connect` / `ah
 的读流循环换成 `ahc_fill`，解析仍走 `llm_handle_payload`）→ 回合链 `agent_step_*_async`
 （一次性 / REPL / TUI 都走 `rt_run`）→ 泵点退役（P100）→ 子进程/文件/剪贴板/信号
 （P101，文件按 §19.21 第 3 条做「分块让点」）→ 侧路并发（P102，**前置：`tls_noise_mute`
-引用计数**）。**已知遗留**：① DNS 与 TLS 握手仍未 async（上表已写明原因与前置条件）；
+引用计数**）。**已知遗留**：① TLS 握手已在 P141 搬进事件循环（§19.47）；名字解析仍是
+「一次同步调用 + 内部每片 ≤50 ms 泵一次帧」（帧会动，esc 要等解析返回）；
 ② `@async_fn` 的 `!void` 不受支持（用 `Future<!usize>` 返回 0 代替）；
 ③ `const r: !T = <T 表达式>;` 不装箱（同步函数也红，与本轮无关的既有缺口）。
 
@@ -10044,7 +10048,7 @@ future），mock 先 accept 两条、记下各自开始时刻，再一起歇 120
 |---|---|---|
 | 运行时（`src/rt/`） | ✅ `rt_run` / 帧回调 / 协作取消 / `rt_sleep` / `rt_read`·`write`·`accept`·`connect`·`wait_any2`·`join2`·`select2` | `async-rt`、`async-io` |
 | 键盘（fd 0） | ✅ 唯一读者 `term/tui/inp.uya`；TUI 管道 / 只交字节 / 同步桥；滚动 REPL 的读行已接入 | `async-keys` |
-| 网络数据面 | ✅ `ahc_open` / `ahc_fill`（连接异步、数据面异步；明文与 TLS **两条都覆盖**，见 §19.27）；DNS 与 TLS 握手仍同步（原因见 §19.22） | `async-net` + 真机 TUI |
+| 网络数据面 | ✅ `ahc_open` / `ahc_fill`（连接异步、数据面异步；明文与 TLS **两条都覆盖**，见 §19.27）；TLS 握手 P141 起也 async（§19.47），名字解析仍是「同步调用 + 每片 ≤50 ms 泵帧」（§19.22） | `async-net` + 真机 TUI |
 | LLM 流式 | ✅ `allm_stream_style`；交互模式下经事件循环 | `async-sse` |
 | 回合链（流式这一段） | ✅ `agent_stream_call`；工具执行仍同步（泵点仍活着） | `interrupt` + 全套 e2e |
 | 前台子进程 | ✅ `shx_wait_run`（epoll 等管道）；其余子进程等待仍轮询 | `shellx_selftest_all` |
@@ -11279,10 +11283,81 @@ step 550）请求体大、上传久，撞上的窗口更大 —— 但小会话�
 同步超时腿当场红在「原因不是隧道超时」。
 
 **没动的边界（如实记）**：① 代理主机名的解析仍同步（`hc_addr_into`，≤5 s，同
-§19.22）；② TLS 握手仍同步（不可续，同 §19.22）；③ `hc_wait_readable_sync` 的取消
+§19.22）；② TLS 握手当时仍同步（不可续）—— P141 已把它搬进事件循环（§19.47）；③ `hc_wait_readable_sync` 的取消
 闸门只在**交互**（TUI / 滚动 REPL）下开 —— 管道 / CI / 子代理没有人按键，保持原样
 阻塞。
 
 **验证**：`make lint-size` + `make build` +
 `UYA_SELFTEST_PROXY_ONLY=1 ./build/uya-agent --selftest`（含新 async 段）；
 `async-net` / `interrupt` 等既有轮不回归。
+
+### 19.47 P141：转圈为什么会「卡一会」—— TLS 握手搬进事件循环
+
+**起点（用户问的）**：「为什么现在请求是，tui 的哪个图标还是会卡一会呢？」
+现象：回车之后 spinner 先转两下就定住，等一阵才恢复。定住的那一段不是渲染
+慢，是**一帧都没有** —— `rt_frame` 根本没被调用。
+
+**根因**：`ahc_open_run` 的连接阶段里混着一段同步。P99 把 connect 搬进了
+事件循环，但紧接着又把它切回阻塞：
+
+```
+rt_set_blocking(fd);
+const n: usize = tls_open(tls_out, host, host_len, verify, pin) catch ...;
+rt_set_nonblock(fd);
+```
+
+`tls_open` → `https_client_handshake` 是个**整体**函数，内部四次往返
+（ClientHello / 服务端 flight / ClientKeyExchange+Finished / 服务端收尾）
+全是阻塞 `read` / `write`。这几十到几百毫秒里没人驱动运行时：帧回调不跑、
+键不读、esc 也不认 —— 用户看见的「卡一会」正是这段 RTT。
+
+**关键判断**：原以为要「手写一份异步握手」，其实状态机本来就**可续**：
+进度全在 `HandshakeCtx` 里，`ssl_handshake_step` 每次只推进一步、把待发字节
+写进 `send_buf`。不可续的只是 `https_client_handshake` 那个外壳（四个
+scratch 缓冲在栈上）。所以只换「谁去等 I/O」，不碰任何判据：
+
+- 「整段阻塞握手」→ `tls_open_async`：`tls_conn_prepare` →
+  `tlsa_client_handshake` → `tls_open_finish`。信任四档 / TOFU / pin /
+  链校验 / 会话缓存调的还是原来那几个函数，判据一个字没改。
+- 阻塞 `read_exact` 读 flight → `tlsa_read_flight`：镜像
+  `https_read_handshake_burst`，读到 ServerHelloDone 为止、不越过记录边界。
+- 阻塞读 CCS + Finished → `tlsa_read_second`：镜像
+  `https_read_server_second_flight`（CCS 必须正好 6 字节、体是 1）。
+- `SO_RCVTIMEO` 管超时 → 每段 `rt_read` / `rt_write` 都带 deadline
+  （`tlsa_deadline`），到点 `AsyncDeadlineExceeded`。
+- fd 反复切阻塞/非阻塞 → 连接阶段 fd **全程非阻塞**，一个
+  `rt_set_blocking` 都不剩。
+
+同步 `tls_open` 一行没改：`tcp_connect` 那条路仍要阻塞语义，`--timeout-ms`
+继续靠 `hc_set_rw_timeout`（现在只是兜底，不承担判据）。
+
+**判据（`async-net` 轮新增 F 段；离线，只打 127.0.0.1）**：四条腿共用一份
+**合成 flight**（179 字节：ServerHello + Certificate + ServerKeyExchange
+（公钥用 secp256r1 的生成点 G，客户端只做 ECDH、不验签）+ ServerHelloDone
++ CCS + Finished）。喂错一个字节，`ssl_handshake_step` 当场报错，所以
+「谈完了」本身就是硬判据：
+
+1. **等价**：同一台服务端上先跑同步 `tls_open`、再跑异步
+   `tls_open_async`，两条都谈完，且 leaf 指纹（`observed`，SHA-256 的
+   64 位 hex）**逐字节相同**；
+2. **存活**：服务端把 flight 分两段、中间歇 150 ms —— 握手期间帧回调必须
+   跑到 ≥3 帧。这一条就是「转圈不停」的硬判据；
+3. **取消**：服务端一个字都不回，第二帧置取消意图 ⇒ `error.Cancelled`
+   且 ≤600 ms（与 §19.46 的隧道腿同一套 `rt_abort` 闸门）；
+4. **超时**：同一条不回包的服务端 + `timeout_ms = 300` ⇒
+   `HcHandshakeFailed` 且 ≤2 s（与同步路同码，见 §19.22）。
+
+**防假绿**：把 `tls_open_async` 换回同步 `tls_open`，「等价」照样绿（线上
+字节本来一样），但「存活」当场红在帧数上 —— 这正是本轮要钉的；把 deadline
+去掉，「超时」那条会挂满 30 s。服务端的时序也钉住了「读完 ServerHelloDone
+就停」：它要等客户端把第二段发回来才发 CCS，所以读多一个字节就是等一个
+还不会来的字节（同步路会卡在第二次读上）。
+
+**没动的边界（如实记）**：① 名字解析仍是「同步调用 + 每片 ≤50 ms 泵帧」
+（§19.22），esc 要等这次解析返回；② 会话复用（`https_client_resume_load`）
+与四档信任一个字没改，异步路调的仍是同一批函数；③ 服务端（`httpsrv` /
+`tls_srv`）这条路不在本轮范围。
+
+**验证**：`make lint-size` + `make build` +
+`UYA_SELFTEST_ASYNC_ONLY=1 ./build/uya-agent --selftest`（`async-net` 的
+F 段）；`proxy` / `tls-pin` / `tls-ca` / `interrupt` 等既有轮不回归。

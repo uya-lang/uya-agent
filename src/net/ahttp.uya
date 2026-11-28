@@ -10,19 +10,21 @@
 //      Content-Length / Transfer-Encoding）、chunked 与 Content-Length 的优先级、
 //      EOF 语义 —— 全部调 `httpc`/`httpstream` 里那几支，本文件一条都不复刻。
 //      谁要改语义，改那边，两边一起生效。
-//   ② 连接阶段（名字解析 + TCP + TLS 握手）**仍是同步的**：DNS ≤5 s、握手 ≤
-//      `timeout_ms`，与改造前逐字节相同（DESIGN §15.1 记的那条边界）。数据阶段
-//      （写请求、读头、读体/SSE）全部 async —— 那才是「流式期间能按 esc」的部分。
-//      握手要真正异步，得先把 `https_client_handshake` 改成可续（它现在每次调用
-//      都从 ClientHello 重来，非阻塞 fd 上会重发），那是另一轮。
-//   ③ 连上之后 fd **立刻切非阻塞**（`rt_set_nonblock`）：此后所有读写都走 `rtio`
-//      的 EAGAIN→等就绪→重试循环；漏了这一步，`rt_read` 会在阻塞 fd 上把事件循环
-//      停住（那正是本轮要消灭的东西）。
+//   ② 连接阶段（名字解析 + TCP + TLS 握手）**全部 async**（P141）：TCP 走
+//      `rt_connect`；TLS 握手走 `tls_open_async`（见 src/net/tlsa.uya —— 四步
+//      握手拆成 `rt_read` / `rt_write`，flight 边界判据与会话复用都复用同步路）；
+//      名字解析期间由 stdlib 的 `DnsWaitPump` 每片 ≤50 ms 泵一次帧。于是交互模式
+//      下点一次发送，转圈不再愣住、esc 也不用等握手结束。剩下的同步段只有本机
+//      CPU 计算（ECDH / SHA-256 / 证书解析，毫秒级；chain 档的 ECDSA 链校验
+//      300–600 ms 只落在「新证书」那条路上，见 DESIGN §19.22）。
+//   ③ 连上之后 fd **一直是非阻塞的**（`rt_set_nonblock` 一次，此后不再切回阻塞）：
+//      所有读写（含握手）都走 `rtio` 的 EAGAIN→等就绪→重试循环；漏了这一步，
+//      `rt_read` 会在阻塞 fd 上把事件循环停住（那正是本轮要消灭的东西）。
 //
 // 依赖：src/rt/rtloop.uya（取消 / 定时）、src/rt/rtio.uya（`rt_read` / `rt_write` /
 //   `rt_connect` / `rt_set_nonblock`）、src/net/httpc.uya（`url_parse` /
 //   `hc_route_for` / `hc_connect` / `tcp_connect` / `hc_addr_into` /
-//   `tls_open` / `build_request`）、
+//   `tls_open_async` / `build_request`）、src/net/tlsa.uya（异步握手驱动）、
 //   src/net/httpstream.uya（`hc_head_finish` / `hc_decode_step`）。
 // 命名：`ahc_*`、`AHC_*`。
 
@@ -103,7 +105,8 @@ fn ahc_tun_fail(fd: i32, fail: i32, status: i32,
     const fd: i32 = sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch {
         return ahc_tun_fail(0 - 1, HPX_E_DIAL, 0, fail_out, fail_st_out);
     };
-    // 打通之后上层要拿这条 fd 做**阻塞**握手（不变量②）：超时先打上。
+    // P141 之后握手也是 async 的，这条 fd 不会再切回阻塞；SO_RCVTIMEO 只当兜底
+    // （万一非阻塞没设上，至少不会无限等）。真正的超时判据是 rt_* 的 deadline。
     hc_set_rw_timeout(fd, timeout_ms);
     rt_set_nonblock(fd);
     var dl: u64 = 0;
@@ -242,11 +245,11 @@ fn ahc_tun_fail(fd: i32, fail: i32, status: i32,
     return 1 as usize;
 }
 
-// async 建连：**名字解析之外全在事件循环上等**（非阻塞 connect + 等可写 + SO_ERROR；
+// async 建连：**全在事件循环上等**（非阻塞 connect + 等可写 + SO_ERROR；
 // 代理隧道另走 `ahc_proxy_tunnel_run`，同样是 async）。
 //
-// 名字解析仍同步（`hc_addr_into` 内部走解析器，≤5 s，见文件头不变量②）；TLS 握手
-// 仍同步（标准库的握手不可续，见不变量②与 DESIGN §19.22 的边界表）。
+// 名字解析期间由 stdlib 的 `DnsWaitPump` 每片 ≤50 ms 泵一次帧；TLS 握手不在这里，
+// 在 `ahc_open_run` 里走 `tls_open_async`（P141，见文件头不变量②）。
 @async_fn fn ahc_connect_run(
     u: &const Url,
     timeout_ms: u32,
@@ -302,9 +305,8 @@ fn ahc_tun_fail(fd: i32, fail: i32, status: i32,
     const fd: i32 = sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch {
         return error.HcConnectFailed;
     };
-    // P103：TLS 握手仍是**阻塞**的（不变量②），所以握手前必须让 fd 带上收发超时。
-    // 同步路的 `tcp_connect` 一直这么做；async 路自己 sys_socket 出来的 fd 没有，
-    // 漏掉它一个不回包的服务器就能把整个进程挂住（超时参数等于没写）。
+    // P141：握手也是 async 的（`tls_open_async`），这条 fd 不会再切回阻塞；
+    // SO_RCVTIMEO 只当兜底，真正的超时判据是 rt_* 的 deadline。
     hc_set_rw_timeout(fd, timeout_ms);
     rt_set_nonblock(fd);
     var dl: u64 = 0;
@@ -515,7 +517,7 @@ export fn ahc_write_all(
     return try w2;
 }
 
-// async 版的 `hc_open`：建连（TCP 异步 / 握手同步一次）→ 拼请求 → 异步写 →
+// async 版的 `hc_open`：建连（TCP 与 TLS 握手都异步）→ 拼请求 → 异步写 →
 // 异步读到响应头结束 → 交给 `hc_head_finish` 解析 → 预解一次体。
 //
 // 参数与错误码与 `hc_open` **逐一对应**（调用方换名字即可）。返回值固定 0 ——
@@ -550,19 +552,16 @@ export fn ahc_write_all(
     tls_out.fd = fd;
     var conn: HcConn = HcConn{ fd: fd, is_tls: u.tls, tc: tls_out };
     if u.tls {
-        // 握手这一段要的是「阻塞 fd + SO_RCVTIMEO」（见文件头不变量②）：
-        // 先切回阻塞，握完再切非阻塞。
-        rt_set_blocking(fd);
-        var rc_guard: i32 = 0;
-        const tr: !void = tls_open(
-            tls_out, url_host(&u), u.host_len, verify, pin);
+        // 握手走**事件循环**（P141）：fd 一直是非阻塞的，`tls_open_async` 把四步
+        // 握手拆成 `rt_read` / `rt_write`，等待期间帧回调照常跑 —— 转圈不停、
+        // esc 当场认。收口口径与同步路一致（协议失败 `HcHandshakeFailed`），
+        // 只有 `error.Cancelled` 单独上抛给上层记成 interrupted。
+        const tr: !usize = @await tls_open_async(
+            tls_out, url_host(&u), u.host_len, verify, pin, timeout_ms);
         tr catch |err| {
-            rc_guard = 1;
             _ = sys_close(fd) catch {};
             return err;
         };
-        _ = rc_guard;
-        rt_set_nonblock(fd);
     }
 
     var req: Buf = buf_new(4096);
