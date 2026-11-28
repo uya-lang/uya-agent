@@ -1106,7 +1106,102 @@ export fn sess_file_exists(path: &const byte) bool {
     return true;
 }
 
-// 最近的会话（按索引里的 lastActiveAt）：cwd 为空表示不限
+// P144：会话的「工作区归类键」—— 把本仓自动建的会话 worktree 折回主仓。
+//
+// 为什么需要它：worktree 模式默认就开（见 vcs/worktreex 的 `WT_ROOT`），每个新会话
+// 拿到的 cwd 是 `<主仓>/.git/dsh-worktrees/session-<id>` —— 一条**唯一**路径，
+// finish/discard 之后还会被删掉。`/sessions` 的默认口径（只看当前工作区）与
+// `sess_find_last`（--continue / /resume last）如果按 cwd 逐字节比，就永远只命中
+// 「当前这一条」，历史会话全落在别的 worktree 路径下 —— 真机上等于空列表。
+// P71 已经为网关的工作区维度踩过同一形状（`pm_main_worktree_into`），这是第二处。
+//
+// 口径：纯**字符串**折叠，不碰文件系统 —— worktree 删了也要能折（读时它已经不在，
+// stat 那条路救不回来），索引格式因此一个字节都不用动。
+//   `/repo/.git/dsh-worktrees/session-x`     → `/repo`
+//   `/repo/.git/dsh-worktrees/session-x/src` → `/repo/src`（worktree 内子目录保留）
+//   `/repo/src` / `/tmp`                     → 原样（普通目录、普通仓库子目录不折）
+// 只认 worktreex 自己建的根（`SESS_WT_MARK` 与 `WT_ROOT` 必须逐字一致）；用户自己
+// `git worktree add` 到别处的路径不折 —— 那本来就是另一个工作区，硬折会混成一桶。
+const SESS_WT_MARK: &const byte = "/.git/dsh-worktrees/" as &const byte;
+
+// 折掉**第一段** `/.git/dsh-worktrees/<slug>`。命中返回 true（out 里是折后的
+// 路径），没命中返回 false（out 里是原路径）。拆成单独函数是为了让 sess_ws_key
+// 能反复折 —— worktree 里的会话再开 worktree 时，路径里会有第二段标记。
+fn sess_ws_fold_once(src: &const byte, n: usize, out: &Buf) bool {
+    buf_reset(out);
+    const mn: usize = bufx_cstr_len(SESS_WT_MARK);
+    var at: usize = 0;
+    var hit: bool = false;
+    var i: usize = 0;
+    while i + mn <= n {
+        if bufx_mem_eq(src + i, SESS_WT_MARK, mn) {
+            at = i;
+            hit = true;
+            break;
+        }
+        i = i + 1;
+    }
+    if !hit {
+        _ = buf_append(out, src, n);
+        return false;
+    }
+    // slug 从标记之后起，到下一个 '/' 或串尾
+    var j: usize = at + mn;
+    while j < n && src[j] != 47 as byte {
+        j = j + 1;
+    }
+    if at == 0 {
+        // 仓根就是 "/"（几乎不可能，但不能算出空串：空键 == 「不过滤」）
+        _ = buf_append_byte(out, 47);
+        if j < n {
+            j = j + 1;      // 跳过 slug 后那个 '/'（suffix 自己带分隔符）
+            if j < n {
+                _ = buf_append(out, src + j, n - j);
+            }
+        }
+        return true;
+    }
+    _ = buf_append(out, src, at);
+    if j < n {
+        _ = buf_append(out, src + j, n - j);
+    }
+    return true;
+}
+
+export fn sess_ws_key(cwd: &const byte, n: usize, out: &Buf) void {
+    buf_reset(out);
+    var len: usize = n;
+    // 两边可能一边带尾斜杠一边不带，先去尾，省得同一个目录算出两个键
+    while len > 1 && cwd[len - 1] == 47 as byte {
+        len = len - 1;
+    }
+    if len == 0 {
+        return;
+    }
+    // 一折干净是常态（普通仓库路径根本没有标记）—— 没命中时 out 已是原路径
+    if !sess_ws_fold_once(cwd, len, out) {
+        return;
+    }
+    // 嵌套（worktree 里的会话再开 worktree）必须折到看不见标记为止：两侧的
+    // 段数不同就永远比不中，这正是默认列表「只剩当前这一条」的同一个坑。
+    var cur: Buf = buf_new(len + 1);
+    defer { buf_free(&cur); }
+    var guard: usize = 0;
+    while guard <= len {
+        guard = guard + 1;
+        buf_reset(&cur);
+        if !buf_append(&cur, out.ptr, out.len) {
+            break;
+        }
+        if !sess_ws_fold_once(cur.ptr as &const byte, cur.len, out) {
+            break;
+        }
+    }
+}
+
+// 最近的会话（按索引里的 lastActiveAt）：cwd 为空表示不限。
+// cwd 按 `sess_ws_key` 归类后再比 —— worktree 会话的 cwd 是它自己的唯一路径，
+// 逐字节比会让 --continue / /resume last 永远找不到它们（见上面那段）。
 export fn sess_find_last(home: &const byte, cwd: &const byte, out: &Buf) bool {
     var idx: Buf = buf_new(65536);
     defer { buf_free(&idx); }
@@ -1121,6 +1216,12 @@ export fn sess_find_last(home: &const byte, cwd: &const byte, out: &Buf) bool {
     var pos: usize = 0;
     var line: Buf = buf_new(2048);
     defer { buf_free(&line); }
+    // 归类键只算一次（want 侧）；行侧每行算一次，复用同一份缓冲
+    var wkey: Buf = buf_new(1024);
+    defer { buf_free(&wkey); }
+    var rkey: Buf = buf_new(1024);
+    defer { buf_free(&rkey); }
+    sess_ws_key(cwd, bufx_cstr_len(cwd), &wkey);
     while pos < idx.len {
         // 取一行
         buf_reset(&line);
@@ -1148,8 +1249,13 @@ export fn sess_find_last(home: &const byte, cwd: &const byte, out: &Buf) bool {
             continue;
         }
         _ = sess_json_str(line.ptr[0: line.len], "cwd", &cwdv);
-        if bufx_cstr_len(cwd) > 0 && !bufx_eq_cstr(cwdv.ptr as &const byte, cwdv.len, cwd) {
-            continue;
+        if wkey.len > 0 {
+            sess_ws_key(cwdv.ptr as &const byte, cwdv.len, &rkey);
+            if rkey.len != wkey.len
+                || !bufx_mem_eq(rkey.ptr as &const byte,
+                    wkey.ptr as &const byte, rkey.len) {
+                continue;
+            }
         }
         _ = sess_json_str(line.ptr[0: line.len], "path", &pth);
         // 子代理的会话（delegationDepth>0）不参与「最近会话」的选择：
@@ -1481,14 +1587,16 @@ export fn sess_index_rows_sorted(home: &const byte, out: &Buf) bool {
     return out.len > 0;
 }
 
-// P143：只留下「工作区 = want」的索引记录（want 为空 = 全留），行序原样。
+// P143/P144：只留下「工作区归类键 = want」的索引记录（want 为空 = 全留），行序原样。
 //
 // 调用方传的是 sess_index_rows_sorted 的输出 —— **必须过滤在去重之后**：索引
 // 是追加写的，搬过工作区的会话在旧目录下还留着旧记录；先按 id 取最后一条（那把
 // 「当前工作区」也取成了最后一条）再按 cwd 过滤，会话才只属于它现在待的那个目录。
 //
-// cwd 走 sess_json_str 反转义后再逐字节比：索引里的路径是 JSON 字符串（Windows
-// 上还可能带转义），而 cfg.workspace 是 chdir+getcwd 的规范化绝对路径，两边同源。
+// cwd 走 sess_json_str 反转义、再用 sess_ws_key 归类后比：索引里的路径是 JSON
+// 字符串（Windows 上还可能带转义），而 cfg.workspace 是 chdir+getcwd 的规范化
+// 绝对路径，两边同源；归类把会话 worktree 折回主仓（P144，见 sess_ws_key 那段），
+// 否则默认口径在 worktree 模式下只剩当前这一条。
 // 缺 cwd 字段的记录只在 want 为空时留在 out 里（与 r.cwd 为空的旧记录同口径）。
 export fn sess_rows_filter_cwd(rows: &Buf, want: &const byte, wn: usize,
     out: &Buf) void {
@@ -1497,6 +1605,12 @@ export fn sess_rows_filter_cwd(rows: &Buf, want: &const byte, wn: usize,
     defer { buf_free(&cwd); }
     var line: Buf = buf_new(4096);
     defer { buf_free(&line); }
+    // 归类键只算一次（want 侧）；行侧每行算一次，复用同一份缓冲
+    var wkey: Buf = buf_new(1024);
+    defer { buf_free(&wkey); }
+    var rkey: Buf = buf_new(1024);
+    defer { buf_free(&rkey); }
+    sess_ws_key(want, wn, &wkey);
     var i: usize = 0;
     while i < rows.len {
         const lo: usize = i;
@@ -1523,10 +1637,10 @@ export fn sess_rows_filter_cwd(rows: &Buf, want: &const byte, wn: usize,
         if !sess_json_str(line.ptr[0: line.len], "cwd", &cwd) {
             continue;
         }
-        if cwd.len != wn {
-            continue;
-        }
-        if !bufx_mem_eq(cwd.ptr as &const byte, want, wn) {
+        sess_ws_key(cwd.ptr as &const byte, cwd.len, &rkey);
+        if rkey.len != wkey.len
+            || !bufx_mem_eq(rkey.ptr as &const byte,
+                wkey.ptr as &const byte, rkey.len) {
             continue;
         }
         _ = buf_append(out, line.ptr, line.len);

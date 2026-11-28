@@ -2361,18 +2361,21 @@ e2e-watch-pick: build
 e2e-sessions: build
 	@set -e; \
 	home=build/selftest_sess_e2e; rm -rf $$home; \
-	mkdir -p $$home/ws-a $$home/ws-b $$home/ws-empty; \
+	mkdir -p $$home/ws-a $$home/ws-b $$home/ws-empty $$home/ws-wt; \
 	ws_a=$$(cd $$home/ws-a && pwd -P); \
 	ws_b=$$(cd $$home/ws-b && pwd -P); \
 	ws_e=$$(cd $$home/ws-empty && pwd -P); \
+	ws_w=$$(cd $$home/ws-wt && pwd -P); \
 	ida=session-aaaa1111-1111-4111-8111-111111111111; \
 	idb=session-cccc3333-3333-4333-8333-333333333333; \
 	idc=session-dddd4444-4444-4444-8444-444444444444; \
+	idw=session-eeee5555-5555-4555-8555-555555555555; \
 	{ \
 	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"$$ws_b\",\"lastActiveAt\":1000,\"title\":\"OLDTITLE-旧会话第一次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idb\",\"cwd\":\"$$ws_b\",\"lastActiveAt\":7000,\"title\":\"CTITLE-中间会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":9000,\"title\":\"NEWTITLE-最新会话第二次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idc\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":11000,\"title\":\"\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
+	  printf '%s\n' "{\"id\":\"$$idw\",\"cwd\":\"$$ws_w/.git/dsh-worktrees/session-eeee5555-5555-4555-8555-555555555555\",\"lastActiveAt\":8000,\"title\":\"WTTITLE-工作树里的会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	} > $$home/index.jsonl; \
 	run() { printf '%s\n' "$$1" '/exit' | $(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$2" 2>&1; }; \
 	out=$$(run /sessions "$$ws_a"); \
@@ -2393,8 +2396,8 @@ e2e-sessions: build
 	out=$$(run '/sessions all' "$$ws_a"); \
 	echo "$$out" | grep -qF "CTITLE-中间会话" \
 		|| { echo "FAIL: all 口径里没有别的工作区的会话"; echo "$$out"; exit 1; }; \
-	[ "$$(echo "$$out" | grep -c 'session-')" -eq 2 ] \
-		|| { echo "FAIL: all 口径不是 2 行（一侧漏了？）"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c 'session-')" -eq 3 ] \
+		|| { echo "FAIL: all 口径不是 3 行（一侧漏了？）"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c "$$ida")" -eq 1 ] \
 		|| { echo "FAIL: all 口径里同一个 id 出现次数 != 1（去重没生效）"; echo "$$out"; exit 1; }; \
 	n_new=$$(echo "$$out" | grep -n "NEWTITLE" | head -1 | cut -d: -f1); \
@@ -2412,6 +2415,18 @@ e2e-sessions: build
 		|| { echo "FAIL: 第二个工作区的默认口径里没有它自己的会话"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "$$ida" \
 		&& { echo "FAIL: 搬走的会话还留在旧工作区的列表里（过滤在去重之前？）"; echo "$$out"; exit 1; }; \
+	out=$$(run /sessions "$$ws_w"); \
+	echo "$$out" | grep -qF "WTTITLE" \
+		|| { echo "FAIL: 工作树里的会话没有折回当前项目（P144）"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c 'session-')" -eq 1 ] \
+		|| { echo "FAIL: 从工作树里看默认口径不是 1 行（折回把别的项目混进来了？）"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qE "ws-wt +session-eeee5555" \
+		|| { echo "FAIL: 工作树会话的工作区列没画成主仓名（P144 的归类没接到显示层）"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "NEWTITLE" \
+		&& { echo "FAIL: 工作树折回时把别的项目的会话混进来了"; echo "$$out"; exit 1; }; \
+	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_w" --list-sessions 2>&1); \
+	echo "$$out" | grep -qF "WTTITLE" \
+		|| { echo "FAIL: --list-sessions 从工作树里没折回当前项目（P144）"; echo "$$out"; exit 1; }; \
 	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_a" --list-sessions 2>&1); \
 	echo "$$out" | grep -qF "NEWTITLE" \
 		|| { echo "FAIL: --list-sessions 没列出当前工作区的会话"; echo "$$out"; exit 1; }; \
@@ -2422,7 +2437,7 @@ e2e-sessions: build
 		|| { echo "FAIL: --list-sessions-all 没列出全部工作区"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "CTITLE" \
 		|| { echo "FAIL: --list-sessions-all 里没有别的工作区的会话"; echo "$$out"; exit 1; }; \
-	echo "e2e-sessions: 通过（默认只看当前工作区 / all 看全部 / 搬家会话只属于新目录 / 只列有标题的 / 三列 / 最新在最后一行 / 同 id 取最后一条 / id 完整）"
+	echo "e2e-sessions: 通过（默认只看当前项目 / 工作树里的会话折回主仓 / all 看全部 / 搬家会话只属于新目录 / 只列有标题的 / 三列 / 最新在最后一行 / 同 id 取最后一条 / id 完整）"
 
 # P35：恢复会话段错误回归（离线，真二进制）：造一份 ~3 MiB 的会话日志，末尾再补一条
 # **没有换行**的残行，然后 --resume --dry-run。未修版本在这里稳定 SIGSEGV（退出码 139），

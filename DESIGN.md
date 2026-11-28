@@ -1670,11 +1670,12 @@ plan 审阅的四条裁决：`PLAN_KEEP=0` / `PLAN_APPROVE=1` / `PLAN_NO_CHANNEL
 （`sess_index_rows_sorted`）照旧交出全部记录，所以 `--resume <id>` / `sess_find` /
 `--continue` 仍能回到没起过名字的会话。三个入口（`/sessions` 浮层、`--list-sessions`、
 滚动模式的 `/sessions`）共用这一份；一条有标题的都没有时给一句空态话术
-（P143 起分两种口径，见 §19.49）。
+（P143 起分两种口径、P144 起按项目归类，见 §19.49）。
 
-**P143 起默认只看当前工作区**：`agent_sess_list_items` 在**去重之后**用
-`sess_rows_filter_cwd` 按索引里的 `cwd` 与 `cfg.workspace` 逐字节过滤（两边同源，
-都是 `chdir + getcwd` 的规范化绝对路径）；看全部的入口是浮层里 `ctrl+s`、
+**P143/P144 起默认只看当前项目**：`agent_sess_list_items` 在**去重之后**用
+`sess_rows_filter_cwd` 按索引里的 `cwd` 与 `cfg.workspace` 过滤 —— 两边都先过
+`sess_ws_key` 归类（把 `<主仓>/.git/dsh-worktrees/<slug>` 折回主仓，P144），再逐字节比
+（两边同源，都是 `chdir + getcwd` 的规范化绝对路径）；看全部的入口是浮层里 `ctrl+s`、
 `/sessions all` 与 `--list-sessions-all`。`cfg.workspace` 为空（自测的 `cfg_default`）
 时按「没有可限定的目录」处理 = 不过滤。
 
@@ -11468,7 +11469,7 @@ F 段）；`proxy` / `tls-pin` / `tls-ca` / `interrupt` 等既有轮不回归。
 `tls-ca`）、`make lint-size`；`proxy` / `interrupt` / `async-net` 等既有轮
 不回归。
 
-### 19.49 P143：`/sessions` 默认只看当前工作区，`ctrl+s` 切全部
+### 19.49 P143/P144：`/sessions` 默认只看当前项目，`ctrl+s` 切全部
 
 **起点（用户说的）**：「`/sessions` 默认只显示当前目录下的会话，快捷方式显示
 所有会话」。改之前三处入口（TUI 浮层、滚动模式 `/sessions`、`--list-sessions`）
@@ -11477,10 +11478,22 @@ F 段）；`proxy` / `tls-pin` / `tls-ca` / `interrupt` 等既有轮不回归。
 
 **口径（三个判断，都是踩过的形状）**：
 
-1. **比什么**：索引里的 `cwd` 与 `cfg.workspace` 逐字节比。两边同源 —— 索引
-   `cwd` 由 `agent_workspace_log` 从 `cfg.workspace` 抄来，而 `cfg.workspace`
-   是 `chdir + getcwd` 的规范化绝对路径（`agent_workspace_switch`）。所以不需要
+1. **比什么**：索引里的 `cwd` 与 `cfg.workspace` 都先过 `sess_ws_key` **归类**再逐字节比
+   （P144）。归类是**纯字符串**折叠：把 `<主仓>/.git/dsh-worktrees/<slug>` 这一段删掉
+   （worktree 内的子目录保留成 `<主仓>/子目录`），其余原样；有嵌套就**反复折**到看不见
+   标记为止（worktree 里的会话再开 worktree，路径里会有第二段标记）。P144 还把它接到
+   了工作区列的显示上：列表里画的是归类后的主仓名，不再画出 `session-xxxx` 这种
+   看着像别的项目的目录名。两边同源 —— 索引 `cwd` 由
+   `agent_workspace_log` 从 `cfg.workspace` 抄来，而 `cfg.workspace` 是
+   `chdir + getcwd` 的规范化绝对路径（`agent_workspace_switch`）。所以不需要
    再 realpath 一次，也不会被 `..` / 符号链接骗。
+   **为什么必须折**：worktree 模式默认就开（P111），每个新会话的 cwd 都是
+   `<主仓>/.git/dsh-worktrees/session-<id>` —— 一条唯一路径，finish/discard 之后
+   还会被删掉。只按逐字节口径，真机上就只剩「当前这一条」，历史会话一条都列不出来
+   （等于空列表）。P71 已经为网关的工作区维度踩过同一形状（`pm_main_worktree_into`）。
+   **为什么用字符串而不是 stat**：读索引时那条 worktree 通常已经被删了，stat 救不
+   回来；字符串折叠对已删路径同样有效，索引格式也一个字节都不用动。用户自己
+   `git worktree add` 到别处的路径不折（那本来就是另一个工作区，硬折会混成一桶）。
 2. **在哪一层过滤**：`sess_index_rows_sorted` 的**输出**上，也就是去重之后。
    索引是追加写的，搬过工作区的会话在旧目录下还留着旧记录；先按 id 取最后一条
    （那条记录的 `cwd` 就是「现在在哪」）再过滤，会话才只属于它现在待的目录。
@@ -11491,15 +11504,21 @@ F 段）；`proxy` / `tls-pin` / `tls-ca` / `interrupt` 等既有轮不回归。
    只在自测里生效；写成「空 = 一条都不给」会让所有用 `cfg_default` 的 TUI 轮
    假红，也会把「读不到工作区」变成一个静默的空列表。
 
+**同类判据的两处**（P144）：`sess_find_last`（`--continue` / `/resume last`）的 cwd
+比较也走 `sess_ws_key`；`agent_resolve_resume` 在仓库子目录起跑时先按原样找，落空再
+退到 `pm_repo_root` 归一化出来的仓库根找一次（非 git 目录原样返回，这一次退等价于
+重跑同样的查找，不会串到别的目录）。`--resume <id>` 不受影响：`sess_find` 本来就扫
+`<home>/sessions/--*--/` 全部目录。
+
 **入口与话术**：
 
 | 入口 | 默认 | 看全部 |
 |---|---|---|
-| TUI `/sessions` | 当前工作区 | 浮层里 `ctrl+s` 当场切；`/sessions all` 直接以全部口径打开 |
-| 滚动模式 `/sessions` | 当前工作区 | `/sessions all` |
-| `--list-sessions` | 当前工作区 | `--list-sessions-all`（同一份排版） |
+| TUI `/sessions` | 当前项目 | 浮层里 `ctrl+s` 当场切；`/sessions all` 直接以全部口径打开 |
+| 滚动模式 `/sessions` | 当前项目 | `/sessions all` |
+| `--list-sessions` | 当前项目 | `--list-sessions-all`（同一份排版） |
 
-两种口径的空态话术不同：浮层默认档给 `(当前工作区没有已命名会话；/sessions all
+两种口径的空态话术不同：浮层默认档给 `(当前项目没有已命名会话；/sessions all
 看全部工作区)`，滚动模式与 `--list-sessions` 默认档给同一句 + `用
 --list-sessions-all 或 /sessions all 看全部`，全部档一律是 `(没有找到已命名会话)`。
 切换时如果目标那一侧**空着**（例如全部会话都在别的目录），浮层**保持原样**并落一条
