@@ -66,6 +66,7 @@ Three ways, easiest first:
 ```bash
 git clone https://github.com/uya-lang/uya-agent.git && cd uya-agent
 make build          # produces build/uya-agent, statically linked
+make install        # installs to ~/.local/bin/uya-agent (override with BINDIR=)
 make selftest-fast  # 17 domains, one round each, ~10 s of test time
 make selftest       # the full offline suite
 ```

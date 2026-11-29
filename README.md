@@ -130,6 +130,7 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 ```bash
 git clone https://github.com/uya-lang/uya-agent.git && cd uya-agent
 make build          # 产出 build/uya-agent（静态链接）
+make install        # 装到 ~/.local/bin/uya-agent（装完直接能跑）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 ```
 
@@ -141,6 +142,7 @@ make selftest       # 离线端到端自测（内置 mock LLM，不需要网络�
 ```bash
 make check          # 词法/语法/类型检查
 make build          # 产出 build/uya-agent（**静态链接**，见下）
+make install        # 装到 ~/.local/bin/uya-agent（BINDIR=~/bin 换目录）
 make link-audit     # 核对产物真是静态链接（无 PT_INTERP / 无 NEEDED）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 make selftest-fast  # 快速档（CI 用）：17 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY

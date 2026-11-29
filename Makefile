@@ -3,6 +3,7 @@
 # 用法：
 #   make check      # 只做词法/语法/类型检查
 #   make build      # 产出 build/uya-agent（**静态链接**，见下）
+#   make install    # 装到 ~/.local/bin/uya-agent（BINDIR=… 可改）
 #   make link-audit # 核对产物真是静态链接（无 PT_INTERP / 无 NEEDED）
 #   make selftest   # 离线端到端自测（内置 mock LLM，无需网络与 key）
 #   make probe      # 传输层探针（默认打 api.deepseek.com，期望 HTTP 401）
@@ -185,7 +186,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -2513,6 +2514,58 @@ pm-selftest: build
 # 它现场写一个纯 sh 的 MCP server 到 build/selftest_mcp/，不联网、不需要 python/node。
 mcp-selftest: build
 	UYA_SELFTEST_MCP_ONLY=1 $(OUT) --selftest
+
+# ---- 安装（`make install`）----
+# 默认装到用户级 bin：~/.local/bin/uya-agent —— 与 install.sh 的目的地一致
+# （不需要 sudo；这个目录不在 PATH 里时下面会点一句，不静默）。
+# 换地方：`make install PREFIX=~/.local`（换前缀，装 $(PREFIX)/bin）或
+#         `make install BINDIR=~/bin`（直接钉目录）。
+# 打包 / 暂存：`make install DESTDIR=/tmp/pkg PREFIX=/usr` —— DESTDIR 只在
+# 安装时拼在路径前面，不进二进制内容（GNU 惯例）。
+# 与 install.sh 的分工：那条走**发布下载**，这条只装**本地构建产物**，
+# `make build` 之后一行就到「能直接跑」。`make uninstall` 只删这一个文件。
+PREFIX      ?= $(HOME)/.local
+BINDIR      ?= $(PREFIX)/bin
+DESTDIR     ?=
+INSTALL_BIN := $(DESTDIR)$(BINDIR)/uya-agent
+
+# 为什么要先写临时名再 mv（而不是直接 cp 覆盖）：Linux 上覆盖**正在运行**的
+# 可执行文件会 ETXTBSY（Text file busy），而 uya-agent 恰恰可能正跑着
+# （本机当 agent 用、或者 --web 起在后台）。同目录 rename 是原子的，在跑的
+# 那个进程继续用旧 inode，下一次启动才是新版。
+install: build
+	@if [ -z "$$HOME" ] && [ "$(BINDIR)" = "/.local/bin" ]; then \
+		echo "install: HOME 为空，默认会落进根目录"; \
+		echo "         用 BINDIR=… 指定安装目录再装"; \
+		exit 1; \
+	fi
+	@mkdir -p "$(DESTDIR)$(BINDIR)"
+	@tmp="$(INSTALL_BIN).tmp.$$$$"; \
+	cp $(OUT) "$$tmp" && chmod 755 "$$tmp" \
+		&& mv "$$tmp" "$(INSTALL_BIN)" \
+		|| { rm -f "$$tmp"; echo "install: 写 $(INSTALL_BIN) 失败"; exit 1; }
+	@v=$$("$(INSTALL_BIN)" --version 2>/dev/null || true); \
+	if [ -z "$$v" ]; then \
+		echo "install: 装好的二进制跑不起来"; \
+		echo "         试 $(INSTALL_BIN) --version 看报错"; \
+		exit 1; \
+	fi; \
+	echo "install: 装好了 → $(INSTALL_BIN)（自检 $${v}）"
+	@if [ -z "$(DESTDIR)" ]; then \
+		case ":$$PATH:" in \
+		*":$(BINDIR):"*) ;; \
+		*) echo "install: 注意 $(BINDIR) 不在 PATH 里";; \
+		esac; \
+	fi
+
+# 只删 install 放下的那一个文件。配置 / 会话在 $DSH_HOME 与 ~/.dsh，**不碰**。
+uninstall:
+	@if [ -e "$(INSTALL_BIN)" ]; then \
+		rm -f "$(INSTALL_BIN)"; \
+		echo "uninstall: 已删除 $(INSTALL_BIN)"; \
+	else \
+		echo "uninstall: $(INSTALL_BIN) 不存在，什么都没删"; \
+	fi
 
 clean:
 	rm -rf build
