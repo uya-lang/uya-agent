@@ -6,8 +6,8 @@
 ## 1. 背景与目标
 
 现在的三种模式是 chat / plan / build，区分的是「谁在动手」。
-Monitor 是第四种：**主 agent 不亲自把活干完，而是像人类工程师
-一样监督 worker 把目标做对**。它要同时解决四件事：
+Monitor 是第四种：**主 agent 自己不写代码，像人类工程师一样
+监督 worker 把目标做对**。它要同时解决四件事：
 
 1. **长目标**：目标可能跨几十轮，监工要记得「上一轮改了什么、
    验过没有、下一步是什么」，不能每轮从零猜。
@@ -18,8 +18,10 @@ Monitor 是第四种：**主 agent 不亲自把活干完，而是像人类工程
 4. **人机协作**：人能看到 worker、能给它发话、能叫停；
    主 agent 退出再回来，worker 还能被认领、接着干。
 
-非目标（v1）：不自动切模型；不强制监工不动手（权限同 build，
-只能靠提示词与软提醒）；不实现外部 CLI（只出设计与 v2 计划）。
+非目标（v1）：不自动切模型；不实现外部 CLI（只出设计与 v2
+计划）。「监工不写代码」**是闸门**（`write` / `edit` 拒非文档
+路径，见 §4.1 / §5.3），不是提示词建议 —— 唯一理由是让监工
+的上下文留给目标、台账、证据与协调（§5.3 有展开）。
 
 ## 2. 决策摘要
 
@@ -28,7 +30,7 @@ Monitor 是第四种：**主 agent 不亲自把活干完，而是像人类工程
 | 名称 | 显示 `Monitor`，机器名 / 命令 / 配置一律 `monitor` |
 | 模式值 | `MODE_MONITOR = 3` |
 | tab | chat → plan → build → **monitor** → chat |
-| 权限 | 同 build；只有 plan / chat 挡写，access / sandbox 不变 |
+| 权限 | 同 build，但**代码文件不可写**（文档 / 设计 / todo 放行）；access / sandbox 不变 |
 | 入口 | `--monitor`、`/monitor`；默认仍从 chat 起步 |
 | 提示 | 建 goal 时提示一句「长目标可用 monitor」 |
 | 标题 | 监工拥有标题；monitor 下自动起标题关闭 |
@@ -57,7 +59,12 @@ Monitor 是第四种：**主 agent 不亲自把活干完，而是像人类工程
 
 * `MODE_MONITOR = 3`；`mode_known()` 认 0..3。
 * `mode_label()` 返回 `Monitor`；`mode_name()` 返回 `monitor`。
-* `mode_blocks_write()` 只在 plan / chat 返回 true。
+* `mode_blocks_write()` 只在 plan / chat 返回 true（全拒）。
+* monitor 是**路径级**闸门：`monitor_on()` 为真时 `write` /
+  `edit` 只放行「书签类」路径（`docs/` 下的一切，
+  `.md/.markdown/.txt/.rst/.adoc` 后缀，ASCII 大小写不敏感），
+  其余一律拒并指向派 worker。判定在 fsx 的 `fs_doc_path()`：
+  只看路径、不碰文件系统；`bash` 不拦，靠提示词禁止绕行。
 * `plan_init` 默认仍是 chat；`--plan` / `--chat` / `--monitor` /
   `--build` 的优先级：plan > chat > monitor > build。
 * `plan_init` / `mode_set` 仍是唯一写 `s.mode` 的地方；同步
@@ -122,9 +129,10 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 
 * 一个任务一个 commit：任务 = todo 里的一行，且验收通过。
   不把几个任务捆成一个提交，也不为同一个任务补多个提交。
-* 监工是**唯一提交者**。worker 在报告里给一条
-  `COMMIT: <message>` 建议，不自己 commit —— 避免两个进程
-  同时写 index，也避免提交信息各写一套。
+* 监工是**唯一的整合者与提交者**。worker 在报告里给一条
+  `COMMIT: <message>` 建议，**不碰 git**（不 commit / merge /
+  rebase / cherry-pick / stash）—— 避免两个进程同时写 index
+  或同时挪分支，也避免提交信息各写一套。
 * 提交前先审阅：`git status` 里只暂存本任务的路径；不
   `git add -A` 把别人的改动混进本任务的提交。
 * 有别人的改动：**先自动整合，不先问人**。同一工作区里
@@ -155,10 +163,30 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
   优先 merge，不为了好看强行 rebase 别人的提交。
 * 远端：有 remote 就 fetch；fetch 失败（离线 / 认证）不
   算阻塞，本地继续，但在报告里记一笔。
+* **合并只由监工做，而且串行**：同一时刻只整合一个来源
+  （一条分支 / 一次 stash pop）；并行的 worker 只各自报
+  `COMMIT:` 建议，谁也不 merge —— 冲突面小，验收才可复现。
 * 整合后必须重跑本任务的验收命令：合并改动了树，上一次
   验收不再代表当前树。
 * 冲突只做机械的、能解释的解决（生成文件、互不相交的
   相邻行）；语义冲突不猜，标 blocked 问人。
+
+### 5.3 监工不写代码（文档放行）
+
+监工的手只碰「书签」：设计、todo、笔记、文档；代码一律
+派 worker。这不是提示词建议，是运行期闸门：
+
+* `monitor_on()` 下 `write` / `edit` 只放行 `docs/` 与
+  `.md/.markdown/.txt/.rst/.adoc`；其它路径返回拒绝串，并
+  写明「dispatch a self-contained task to a worker」。
+* 拒绝串要求「不许用 bash 绕」：闸门管不到 `bash`，只能靠
+  提示词；真要自己改，出路是让人切到 build（或按 tab）。
+* 为什么这么硬：监工的上下文要留给目标、拆解、验收判据、
+  台账和 worker 状态。代码细节（文件、diff、报错）一旦灌
+  进来，下一轮的判断就不再清醒 —— 这就是「让监工有一个
+  清醒的头脑来监督协调」从口号变成闸门的地方（§1 第 2 条）。
+* 例外只有「文档」：写设计、改 todo、记笔记是监工自己的
+  工作，不是把活派出去；`todo_write` 本来就不走 fsx。
 
 ## 6. Worker 层
 
@@ -200,7 +228,8 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 * worker 的最后一条消息按固定尾注收口：
   `STATUS: DONE|PARTIAL|BLOCKED`、`CHANGED:`、`VERIFIED:`、
   `REMAINING:`、`COMMIT: <建议的提交信息>`。父进程原样收进
-  报告；提交由监工做，worker 不碰 git。
+  报告；worker **不碰 git**（commit / merge / rebase /
+  cherry-pick / stash 都不许），整合与提交由监工串行做。
 * 报告上限沿用 `bg_notes` 的口径（单条 6 KB、尾部 2 KB、
   批量 16 KB）；全文在 worker 会话日志里，监工需要时再读。
 * 监工不整段读 worker 的转录；只读报告、diff、验收输出。
@@ -453,8 +482,11 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 
 ## 12. 不变量与风险
 
-1. **权限同 build**：运行时不拦监工自己写文件；「不亲自动手」
-   只能靠提示词 + 一条软提醒。不要向用户承诺上下文一定降。
+1. **代码不可写，文档放行**：`monitor_on()` 下 `write` / `edit`
+   拒非文档路径（`fs_doc_path()` 白名单），这是闸门不是提示词；
+   `bash` 不在闸门内，靠拒绝串 + `SEC_MONITOR` 禁止绕行。目的
+   是让监工的上下文留给监督与协调（§5.3）；不要向用户承诺
+   上下文一定降。
 2. **外部 CLI 绕过闸门**：access / sandbox 管不到它；v2 默认
    关闭，read-only 下禁用，启用即信任。
 3. **事件只在交互模式**：`--print` 没有空闲循环，后台 worker
@@ -470,10 +502,12 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
    条数仍是 31；新增工具只加在固定顺序末尾。
 8. **会话日志 schema**：新事件 additive；重放、ctx 统计、
    web 适配都要能忽略未知类型。
-9. **一个任务一个提交**：提交前必须验收；监工是唯一提交者；
-   提交失败算任务未完成，不许进入下一项。
-10. **整合优先**：别人的改动自动 stash / merge / rebase；
-    只有冲突、整合后验收失败、权限或破坏性操作才问人。
+9. **一个任务一个提交**：提交前必须验收；监工是唯一的整合者
+   与提交者；worker 不碰 git；提交失败算任务未完成，不许进入
+   下一项。
+10. **整合优先且串行**：别人的改动自动 stash / merge / rebase，
+    但同一时刻只做一个来源；只有冲突、整合后验收失败、权限
+    或破坏性操作才问人。
 
 ## 13. 分期与验收
 
@@ -487,6 +521,7 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 | P5 | worker 目录 + `/msg` | 交互测试 |
 | P6 | 持久 worker（detach/认领） | detach/resume e2e |
 | P7 | 外部 CLI v2（先设计，后实现） | 设计评审 + fake CLI |
+| P9 | 监工不写代码（代码写闸门 / 文档放行 / 合并串行） | `monitor-gate` 自测 + 上下文断言 |
 
 P0 的代码部分与 P1 可并行；P5 依赖 worker 目录，P6 依赖
 P5 的目录与 P2 的补发。
