@@ -43,8 +43,18 @@ export const DELEG_DONE: u8 = 1;
 export const DELEG_FAILED: u8 = 2;
 export const DELEG_KILLED: u8 = 3;
 
+// 新 kind（外部 CLI 等）也必须由 `deleg_check` / `deleg_settled` 收口：
+// 完成通知只有 `deleg_settled` 这一条真相，别在别的路径再写一份（P2）。
 export const DELEG_KIND_SUB: u8 = 0;
 export const DELEG_KIND_RALPH: u8 = 1;
+
+// P5：**子进程**自己的 worker 目录（父进程恒空）。step 边界从这里的 inbox
+// 领取人工插话；目录由 spawn 时父进程算好并传进来。
+export var g_worker_dir: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// P6：只在**主进程**退出的那条路径上置 true —— 运行中的 worker 不杀，
+// detach 给 `--resume` 认领；`/new`、`/resume` 换会话时仍整棵树收掉。
+export var g_agent_exit_detach: bool = false;
 
 export struct Deleg {
     used: bool,
@@ -58,6 +68,7 @@ export struct Deleg {
     label: Buf,
     prompt: Buf,
     sid: Buf,          // 子会话 id（send_message 用它续跑）
+    dir: Buf,          // P5：<父会话目录>/workers/sub-N（inbox / result）
     watch_base: Buf,   // P42：ralph 的会话 id 基名（第 N 轮的 id = <base>-rN）
     objective: Buf,    // ralph 用
     rounds: i32,
@@ -65,6 +76,9 @@ export struct Deleg {
     buf: Buf,
     read_off: usize,
     started_ms: u64,   // spawn 时刻（面板显示已跑多久）
+    // P6：/proc/<pid>/stat 的 starttime（tick）。resume 探活时用它区分
+    // 「同一个进程」与「pid 被复用」；读不到（非 Linux）为 0，退化成只看 pid。
+    start_ticks: u64,
     ended_noted: bool, // 终态结算通知只打一次
     // P104：这一轮结束时要不要给父代理发一条**异步完成通知**（bg_notes）。
     // 后台起的子代理为真；前台（`run_in_background=false`，工具调用自己阻塞等）
@@ -93,6 +107,7 @@ fn deleg_empty() Deleg {
         label: buf_empty(),
         prompt: buf_empty(),
         sid: buf_empty(),
+        dir: buf_empty(),
         watch_base: buf_empty(),
         objective: buf_empty(),
         rounds: 0,
@@ -100,6 +115,7 @@ fn deleg_empty() Deleg {
         buf: buf_empty(),
         read_off: 0,
         started_ms: 0,
+        start_ticks: 0,
         ended_noted: false,
         notify_bg: false,
     };
@@ -126,6 +142,7 @@ export fn deleg_free(t: &DelegTable) void {
             buf_free(&d.label);
             buf_free(&d.prompt);
             buf_free(&d.sid);
+            buf_free(&d.dir);
             buf_free(&d.watch_base);
             buf_free(&d.objective);
             buf_free(&d.buf);
@@ -141,6 +158,319 @@ export fn deleg_free(t: &DelegTable) void {
         t.items[i] = deleg_empty();
         i = i + 1;
     }
+}
+
+// 父会话日志里的 worker 生命周期事件（start / end / detach）。
+// 只写 resume 重建槽位需要的字段：id / pid / started_ms / start_ticks /
+// sid / dir / status。sid、dir 都是路径/编号，不含需要转义的字符。
+fn deleg_parent_event(d: &const Deleg, typ: &const byte) void {
+    var pl: Buf = buf_new(512);
+    defer { buf_free(&pl); }
+    _ = buf_append_cstr(&pl, "{\"id\":");
+    _ = buf_append_i64(&pl, d.id as i64);
+    _ = buf_append_cstr(&pl, ",\"pid\":");
+    _ = buf_append_i64(&pl, d.pid as i64);
+    _ = buf_append_cstr(&pl, ",\"started_ms\":");
+    _ = buf_append_i64(&pl, d.started_ms as i64);
+    _ = buf_append_cstr(&pl, ",\"start_ticks\":");
+    _ = buf_append_i64(&pl, d.start_ticks as i64);
+    _ = buf_append_cstr(&pl, ",\"sid\":\"");
+    if d.sid.len > 0 {
+        _ = buf_append(&pl, d.sid.ptr, d.sid.len);
+    }
+    _ = buf_append_cstr(&pl, "\",\"dir\":\"");
+    if d.dir.len > 0 {
+        _ = buf_append(&pl, d.dir.ptr, d.dir.len);
+    }
+    _ = buf_append_cstr(&pl, "\",\"status\":");
+    _ = buf_append_i64(&pl, d.status as i64);
+    _ = buf_append_cstr(&pl, "}");
+    _ = buf_append_byte(&pl, 0);
+    agent_log_simple(typ, pl.ptr as &const byte);
+}
+
+// /proc/<pid>/stat 的第 22 列（starttime，开机以来的 tick 数）。读不到
+// （非 Linux / 进程已退）返回 0；调用方把 0 当成「无法比对」。
+fn deleg_pid_start_ticks(pid: i32) u64 {
+    if pid <= 0 {
+        return 0;
+    }
+    var path: Buf = buf_new(64);
+    defer { buf_free(&path); }
+    _ = buf_append_cstr(&path, "/proc/");
+    _ = buf_append_i64(&path, pid as i64);
+    _ = buf_append_cstr(&path, "/stat");
+    _ = buf_append_byte(&path, 0);
+    const fd: i32 = sys_open(&path.ptr[0] as *const byte,
+        O_RDONLY as i32, 0) catch { return 0; };
+    var raw: Buf = buf_new(1024);
+    defer {
+        buf_free(&raw);
+        _ = sys_close(fd) catch {};
+    }
+    var tmp: [byte: 1024] = [0: 1024];
+    const n: isize = sys_read(fd, &tmp[0], 1024) catch { -1 as isize; };
+    if n <= 0 {
+        return 0;
+    }
+    _ = buf_append(&raw, &tmp[0], n as usize);
+    // comm 里可能有空格和 ')'，从**最后一个** ')' 之后开始数字段
+    var i: usize = raw.len;
+    while i > 0 {
+        i = i - 1;
+        if raw.ptr[i] == 41 as byte {
+            i = i + 1;
+            break;
+        }
+    }
+    if i >= raw.len {
+        return 0;
+    }
+    // ')' 之后第一个 token 是 field 3（state）；field 22 = 第 20 个 token
+    var tok: i32 = 0;
+    var j: usize = i;
+    while j < raw.len {
+        while j < raw.len && raw.ptr[j] == 32 as byte {
+            j = j + 1;
+        }
+        if j >= raw.len {
+            break;
+        }
+        tok = tok + 1;
+        var v: u64 = 0;
+        var got: i32 = 0;
+        while j < raw.len && raw.ptr[j] != 32 as byte {
+            const c: byte = raw.ptr[j];
+            if c >= 48 as byte && c <= 57 as byte {
+                v = v *% 10 as u64 +% (c as u64 -% 48 as u64);
+                got = got + 1;
+            }
+            j = j + 1;
+        }
+        if tok == 20 {
+            if got == 0 {
+                return 0;
+            }
+            return v;
+        }
+    }
+    return 0;
+}
+
+// 主进程退出专用：运行中的 worker **不杀**，写一条 `subagent/detach`
+// 事件后放手（`--resume` 据此重建槽位）；终态槽位照常释放。
+// `/new`、`/resume` 换会话仍走 `deleg_free`。
+export fn deleg_detach(t: &DelegTable) void {
+    var i: usize = 0;
+    var n: i32 = 0;
+    while i < DELEG_MAX {
+        const d: &Deleg = &t.items[i];
+        if d.used {
+            if d.status == DELEG_RUNNING && d.pid > 0 && !d.reaped {
+                deleg_parent_event(d, "subagent/detach" as &const byte);
+                n = n +% 1;
+            }
+            buf_free(&d.label);
+            buf_free(&d.prompt);
+            buf_free(&d.sid);
+            buf_free(&d.dir);
+            buf_free(&d.watch_base);
+            buf_free(&d.objective);
+            buf_free(&d.buf);
+            if d.fd >= 0 {
+                _ = sys_close(d.fd) catch {};
+            }
+        }
+        t.items[i] = deleg_empty();
+        i = i + 1;
+    }
+    if n > 0 {
+        var msg: Buf = buf_new(128);
+        defer { buf_free(&msg); }
+        _ = buf_append_cstr(&msg, "[monitor] ");
+        _ = buf_append_i64(&msg, n as i64);
+        _ = buf_append_cstr(&msg,
+            " worker(s) detached; --resume <id> to claim\n");
+        out_err_bytes(msg.ptr as &const byte, msg.len);
+    }
+}
+
+// `--resume` / `/resume` 后重放父会话日志里的 `subagent/detach`：
+// 还活着的（pid 在 + starttime 对得上）重新登记成 RUNNING；已经退出的
+// 登记成终态。同 id / 同 sid 只登记一次，next_id 接着最大编号续。
+// 不拆：扫描 / 解析 / 探活 / 填槽是同一条重放流水线，拆开要把 line / sb /
+// slot 的中间状态跨函数传一遍（顶层函数表也紧张）。
+export fn deleg_resume_scan(t: &DelegTable) void {
+    if g_sess.path.len == 0 || !g_sess.save {
+        return;
+    }
+    var pz: Buf = buf_new(g_sess.path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, g_sess.path.ptr, g_sess.path.len);
+    _ = buf_append_byte(&pz, 0);
+    var r: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&r); }
+    if !sess_reader_load(pz.ptr as &const byte, &r) {
+        return;
+    }
+    var line: Buf = buf_new(65536);
+    defer { buf_free(&line); }
+    var sb: Buf = buf_new(1200);
+    defer { buf_free(&sb); }
+    var maxid: i32 = t.next_id -% 1;
+    while sess_next(&r, &line) {
+        if line.len == 0 {
+            continue;
+        }
+        const lv: &[byte] = line.ptr[0:line.len];
+        if !sess_has_cstr(lv, "\"type\":\"subagent/detach\"") {
+            continue;
+        }
+        const wid: i32 = sess_json_i64(lv, "id") as i32;
+        const pid: i32 = sess_json_i64(lv, "pid") as i32;
+        if wid <= 0 || pid <= 0 {
+            continue;
+        }
+        if wid > maxid {
+            maxid = wid;
+        }
+        if deleg_find(t, wid) >= 0 {
+            continue;       // 同 id 只登记一次
+        }
+        buf_reset(&sb);
+        const have_sid: bool = sess_json_str(lv, "sid", &sb);
+        var dupsid: bool = false;
+        if have_sid && sb.len > 0 {
+            var k: usize = 0;
+            while k < DELEG_MAX {
+                const e: &Deleg = &t.items[k];
+                if e.used && e.sid.len == sb.len {
+                    var same: bool = true;
+                    var q: usize = 0;
+                    while q < sb.len {
+                        if e.sid.ptr[q] != sb.ptr[q] {
+                            same = false;
+                            break;
+                        }
+                        q = q + 1;
+                    }
+                    if same {
+                        dupsid = true;
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        if dupsid {
+            continue;       // 同 sid 单写者：别再造一个
+        }
+        const ticks: u64 = sess_json_i64(lv, "start_ticks") as u64;
+        var alive: bool = false;
+        const kr: i64 = sys_kill(pid as i64, 0) catch { -1; };
+        if kr == 0 {
+            const cur: u64 = deleg_pid_start_ticks(pid);
+            // 任一侧读不到（非 Linux）就只看 pid；都读到了必须一致
+            alive = ticks == 0 || cur == 0 || cur == ticks;
+        }
+        const slot: isize = deleg_slot(t);
+        if slot < 0 {
+            break;
+        }
+        const si: usize = slot as usize;
+        if si >= DELEG_MAX {
+            break;
+        }
+        // 固定数组的下标证明对 isize→usize 不买账，改指针运算（同 msg_at 的做法）
+        const base: &Deleg = &t.items[0];
+        const esz: usize = @size_of(Deleg) as usize;
+        const d: &Deleg = @ptr_from_usize(
+            @usize_from_ptr(base as &const void) + si * esz) as &Deleg;
+        d.used = true;
+        d.id = wid;
+        d.kind = DELEG_KIND_SUB;
+        d.pid = pid;
+        d.fd = -1;
+        d.reaped = !alive;
+        d.status = if alive { DELEG_RUNNING } else { DELEG_DONE };
+        d.code = 0;
+        d.started_ms = sess_json_i64(lv, "started_ms") as u64;
+        d.start_ticks = ticks;
+        d.rounds = 0;
+        d.max_rounds = 0;
+        d.read_off = 0;
+        d.ended_noted = !alive;
+        d.notify_bg = false;
+        d.buf = buf_empty();
+        d.prompt = buf_empty();
+        d.watch_base = buf_empty();
+        d.objective = buf_empty();
+        d.label = buf_new(32);
+        _ = buf_append_cstr(&d.label, "sub-");
+        _ = buf_append_i64(&d.label, wid as i64);
+        d.sid = buf_empty();
+        if have_sid {
+            d.sid = buf_new(sb.len + 1);
+            if buf_valid(&d.sid) {
+                _ = buf_append(&d.sid, sb.ptr, sb.len);
+            }
+        }
+        buf_reset(&sb);
+        d.dir = buf_empty();
+        if sess_json_str(lv, "dir", &sb) {
+            d.dir = buf_new(sb.len + 1);
+            if buf_valid(&d.dir) {
+                _ = buf_append(&d.dir, sb.ptr, sb.len);
+            }
+        }
+        if alive {
+            // §7.2-3：仍在跑的补发一条「已认领」，免得监工回来第一眼看不见
+            var note: Buf = buf_new(256);
+            defer { buf_free(&note); }
+            _ = buf_append_cstr(&note, "[监工] sub-");
+            _ = buf_append_i64(&note, wid as i64);
+            _ = buf_append_cstr(&note, " 已认领，仍在运行（pid ");
+            _ = buf_append_i64(&note, pid as i64);
+            _ = buf_append_cstr(&note,
+                "；/watch 看日志，/msg 可插话）\n");
+            _ = bgn_enqueue(note.ptr as &const byte, note.len);
+        } else {
+            // 已退出：读 result（没有就空），交给 deleg_settled 统一补发
+            var rz: Buf = buf_new(d.dir.len + 8);
+            defer { buf_free(&rz); }
+            if d.dir.len > 0 {
+                _ = buf_append(&rz, d.dir.ptr, d.dir.len);
+                _ = buf_append_cstr(&rz, "/result");
+                _ = buf_append_byte(&rz, 0);
+            }
+            d.buf = buf_new(4096);
+            if d.dir.len > 0 {
+                const rfd: i32 = sys_open(&rz.ptr[0] as *const byte,
+                    O_RDONLY as i32, 0) catch { -1; };
+                if rfd >= 0 {
+                    var tb: [byte: 4096] = [0: 4096];
+                    while d.buf.len < DELEG_BUF_MAX {
+                        const rn: isize = sys_read(rfd, &tb[0], 4096)
+                            catch { 0 as isize; };
+                        if rn <= 0 {
+                            break;
+                        }
+                        var take: usize = rn as usize;
+                        if take > DELEG_BUF_MAX - d.buf.len {
+                            take = DELEG_BUF_MAX - d.buf.len;
+                        }
+                        if !buf_append(&d.buf, &tb[0], take) {
+                            break;
+                        }
+                    }
+                    _ = sys_close(rfd) catch {};
+                }
+            }
+            d.notify_bg = true;
+            d.ended_noted = false;
+            deleg_settled(t, si);
+        }
+    }
+    t.next_id = maxid +% 1;
 }
 
 // 找第一个空槽，返回下标；**满了返回 -1**（调用方要先 `deleg_reclaim`，或报「4 个都占着」）。
@@ -391,6 +721,226 @@ export fn deleg_watch_path(cfg: &const Config, t: &const DelegTable, idx: usize,
 }
 
 // ============================================================
+// P5：worker 目录（inbox / result）与 /msg
+// ============================================================
+// 子进程在 **step 边界**领取 inbox：`agent_turn_loop_inner` 在
+// `agent_claim_steer` 之后调用这里。做法是 rename 成 `inbox.take` 再读
+// （父进程之后新建的 inbox 不会被本条吃掉），每行作为一条 user 消息进
+// 历史与 worker 会话日志。父进程 `g_worker_dir` 恒空，所以这条路径在
+// 监工自己身上是零成本的。
+export fn deleg_inbox_claim(h: &History) void {
+    if g_worker_dir.len == 0 {
+        return;
+    }
+    var iz: Buf = buf_new(g_worker_dir.len + 16);
+    defer { buf_free(&iz); }
+    _ = buf_append(&iz, g_worker_dir.ptr, g_worker_dir.len);
+    _ = buf_append_cstr(&iz, "/inbox");
+    _ = buf_append_byte(&iz, 0);
+    var tz: Buf = buf_new(g_worker_dir.len + 24);
+    defer { buf_free(&tz); }
+    _ = buf_append(&tz, g_worker_dir.ptr, g_worker_dir.len);
+    _ = buf_append_cstr(&tz, "/inbox.take");
+    _ = buf_append_byte(&tz, 0);
+    _ = sys_rename(&iz.ptr[0] as &const byte,
+        &tz.ptr[0] as &const byte) catch { return; };
+    // inbox 是**纯文本**（一行一条），不是会话 JSONL：这里直接读原始字节，
+    // 不能走 sess_reader_load（它要求首行是 session 头）。
+    const fd: i32 = sys_open(&tz.ptr[0] as *const byte,
+        O_RDONLY as i32, 0) catch { return; };
+    var raw: Buf = buf_new(4096);
+    defer {
+        buf_free(&raw);
+        _ = sys_close(fd) catch {};
+    }
+    var tmp: [byte: 4096] = [0: 4096];
+    while true {
+        const n: isize = sys_read(fd, &tmp[0], 4096) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        if !buf_append(&raw, &tmp[0], n as usize) {
+            break;
+        }
+    }
+    var start: usize = 0;
+    while start < raw.len {
+        var end: usize = start;
+        while end < raw.len && raw.ptr[end] != 10 as byte {
+            end = end + 1;
+        }
+        if end > start {
+            const lp: &const byte = @ptr_from_usize(
+                @usize_from_ptr(raw.ptr as &const void) + start
+            ) as &const byte;
+            var pushed: bool = hist_push(h, ROLE_USER, lp, end - start);
+            while !pushed {
+                if !hist_drop_oldest(h) {
+                    break;
+                }
+                pushed = hist_push(h, ROLE_USER, lp, end - start);
+            }
+            agent_log_user(lp, end - start, false);
+        }
+        start = end + 1;
+    }
+}
+
+// `/msg`：裸命令列 worker；`/msg sub-N <text>` 运行中排队到 inbox，
+// 空闲（DONE / FAILED）用同一个 sid 续跑。返回 0 成功 / 1 用法或状态错。
+// 不拆：列清单 / 排队 / 续跑三段共用同一份参数解析与 id 校验，拆开会把
+// mtext / slot / d 的中间状态跨函数传一遍（顶层函数表也紧张）。
+export fn deleg_msg_cmd(cfg: &const Config, arg: &const Buf, out: &Buf) i32 {
+    var i: usize = 0;
+    while i < arg.len && (arg.ptr[i] == 32 as byte
+            || arg.ptr[i] == 9 as byte) {
+        i = i + 1;
+    }
+    if i >= arg.len {
+        var any: bool = false;
+        var k: usize = 0;
+        while k < DELEG_MAX {
+            const d: &const Deleg = &g_deleg.items[k];
+            if d.used {
+                any = true;
+                _ = buf_append_cstr(out, "sub-");
+                _ = buf_append_i64(out, d.id as i64);
+                _ = buf_append_cstr(out, " ");
+                _ = buf_append_cstr(out, deleg_status_name(d.status));
+                _ = buf_append_cstr(out, " ");
+                _ = buf_append(out, d.label.ptr, d.label.len);
+                _ = buf_append_cstr(out, "\n");
+            }
+            k = k + 1;
+        }
+        if !any {
+            _ = buf_append_cstr(out, "No workers.\n");
+        }
+        _ = buf_append_cstr(out,
+            "Usage: /msg sub-N <text>\n");
+        return 0;
+    }
+    var j: usize = i;
+    while j < arg.len && arg.ptr[j] != 32 as byte
+        && arg.ptr[j] != 9 as byte {
+        j = j + 1;
+    }
+    var idb: Buf = buf_empty();
+    defer { buf_free(&idb); }
+    const ip: &const byte = @ptr_from_usize(
+        @usize_from_ptr(arg.ptr as &const void) + i) as &const byte;
+    _ = buf_append(&idb, ip, j - i);
+    var id: i32 = 0;
+    if !deleg_id_parse(&idb, &id) {
+        _ = buf_append_cstr(out, "Error: /msg needs sub-N\n");
+        return 1;
+    }
+    var m: usize = j;
+    while m < arg.len && (arg.ptr[m] == 32 as byte
+            || arg.ptr[m] == 9 as byte) {
+        m = m + 1;
+    }
+    var mtext: Buf = buf_empty();
+    defer { buf_free(&mtext); }
+    const mp: &const byte = @ptr_from_usize(
+        @usize_from_ptr(arg.ptr as &const void) + m) as &const byte;
+    _ = buf_append(&mtext, mp, arg.len - m);
+    while mtext.len > 0 && (mtext.ptr[mtext.len - 1] == 10 as byte
+            || mtext.ptr[mtext.len - 1] == 13 as byte
+            || mtext.ptr[mtext.len - 1] == 32 as byte) {
+        mtext.len = mtext.len - 1;
+    }
+    if mtext.len == 0 {
+        _ = buf_append_cstr(out, "Error: /msg needs text\n");
+        return 1;
+    }
+    const slot: isize = deleg_find(&g_deleg, id);
+    if slot < 0 {
+        _ = buf_append_cstr(out, "Error: unknown worker sub-");
+        _ = buf_append_i64(out, id as i64);
+        _ = buf_append_cstr(out, "\n");
+        return 1;
+    }
+    const si: usize = slot as usize;
+    if si >= DELEG_MAX {
+        _ = buf_append_cstr(out, "Error: unknown worker\n");
+        return 1;
+    }
+    deleg_check(&g_deleg, si);
+    const d: &const Deleg = &g_deleg.items[si];
+    if d.dir.len == 0 {
+        _ = buf_append_cstr(out,
+            "Error: worker has no directory (old slot)\n");
+        return 1;
+    }
+    if d.status == DELEG_RUNNING {
+        var iz: Buf = buf_new(d.dir.len + 16);
+        defer { buf_free(&iz); }
+        _ = buf_append(&iz, d.dir.ptr, d.dir.len);
+        _ = buf_append_cstr(&iz, "/inbox");
+        _ = buf_append_byte(&iz, 0);
+        const fd: i32 = sys_open(&iz.ptr[0] as *const byte,
+            (O_WRONLY | O_CREAT | O_APPEND) as i32, 420) catch { -1; };
+        if fd < 0 {
+            _ = buf_append_cstr(out,
+                "Error: cannot open the worker inbox\n");
+            return 1;
+        }
+        var lb: Buf = buf_new(mtext.len + 2);
+        defer { buf_free(&lb); }
+        _ = buf_append(&lb, mtext.ptr, mtext.len);
+        _ = buf_append_byte(&lb, 10);
+        _ = write_all_fd(fd, lb.ptr as &const byte, lb.len);
+        _ = sys_close(fd) catch {};
+        _ = buf_append_cstr(out, "queued for sub-");
+        _ = buf_append_i64(out, id as i64);
+        _ = buf_append_cstr(out,
+            "; delivered at its next step boundary\n");
+        return 0;
+    }
+    if d.sid.len == 0 {
+        _ = buf_append_cstr(out, "Error: sub-");
+        _ = buf_append_i64(out, id as i64);
+        _ = buf_append_cstr(out,
+            " has no session to continue (ralph rounds are fresh)\n");
+        return 1;
+    }
+    var prompt_copy: Buf = buf_new(mtext.len + 8);
+    defer { buf_free(&prompt_copy); }
+    _ = buf_append(&prompt_copy, mtext.ptr, mtext.len);
+    var label_copy: Buf = buf_new(d.label.len + 16);
+    defer { buf_free(&label_copy); }
+    _ = buf_append(&label_copy, d.label.ptr, d.label.len);
+    _ = buf_append_cstr(&label_copy, " (continued)");
+    var sid_copy: Buf = buf_new(d.sid.len + 8);
+    defer { buf_free(&sid_copy); }
+    _ = buf_append(&sid_copy, d.sid.ptr, d.sid.len);
+    var sub_cfg: Config = cfg_default();
+    defer { cfg_free(&sub_cfg); }
+    deleg_clone_cfg(cfg, &sub_cfg, &prompt_copy, &label_copy);
+    deleg_cfg_set(&sub_cfg.force_session_id, &sid_copy);
+    const new_slot: isize = deleg_spawn(&sub_cfg, &g_deleg,
+        &prompt_copy, &label_copy, DELEG_KIND_SUB, 1, false);
+    if new_slot < 0 {
+        _ = buf_append_cstr(out,
+            "Error: cannot continue the worker (too many running)\n");
+        return 1;
+    }
+    const nsi: usize = new_slot as usize;
+    if nsi >= DELEG_MAX {
+        _ = buf_append_cstr(out, "Error: cannot continue the worker\n");
+        return 1;
+    }
+    _ = buf_append_cstr(out, "delivered message to sub-");
+    _ = buf_append_i64(out, id as i64);
+    _ = buf_append_cstr(out, "; continuing as sub-");
+    _ = buf_append_i64(out, g_deleg.items[nsi].id as i64);
+    _ = buf_append_cstr(out, "\n");
+    g_deleg.items[nsi].notify_bg = true;
+    return 0;
+}
+
+// ============================================================
 // 子进程
 // ============================================================
 fn deleg_cfg_set(dst: &Buf, src: &const Buf) void {
@@ -467,7 +1017,9 @@ fn deleg_clone_cfg(src: &const Config, dst: &Config, prompt: &const Buf, label: 
 }
 
 // 子进程主体：跑一个（或 Ralph 的多个）回合，把结果写进 wfd
-fn deleg_child_main(src: &const Config, prompt: &const Buf, label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool, forced_sid: &const Buf, wfd: i32) void {
+fn deleg_child_main(src: &const Config, prompt: &const Buf,
+        label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool,
+        forced_sid: &const Buf, wdir: &const Buf, wfd: i32) void {
     // 先把 stdout/stderr 静音，避免污染父进程的界面
     // （排查子代理时设 UYA_AGENT_DEBUG_SUBAGENT=1 保留 stderr）
     const dbg: &byte = getenv("UYA_AGENT_DEBUG_SUBAGENT");
@@ -484,6 +1036,19 @@ fn deleg_child_main(src: &const Config, prompt: &const Buf, label: &const Buf, k
     // 还会从 fd 0 抢键 —— 用户按 esc/ctrl+c/ctrl+d 被子进程吃掉，父进程收不到，
     // 就是「退不出」（踩坑 44）。
     tui_child_detach();
+    // 标题通道也是 fork 继承来的：子代理**一个字节都不许写**父进程的标签页。
+    // 不 detach 的话，下面 agent_run → agent_log_user → agent_title_apply 会拿
+    // 子进程的基标题（worktree 名就是 `session-<id>`）把父进程刚起好的标题盖掉。
+    tty_title_detach();
+    // P5：子进程记住自己的 worker 目录（step 边界从 <dir>/inbox 领取插话）。
+    buf_free(&g_worker_dir);
+    g_worker_dir = buf_empty();
+    if wdir.len > 0 {
+        g_worker_dir = buf_new(wdir.len + 8);
+        if buf_valid(&g_worker_dir) {
+            _ = buf_append(&g_worker_dir, wdir.ptr, wdir.len);
+        }
+    }
     // 槽位表也是 fork 继承来的：**子进程先把它清零**。不清的话这份拷贝里躺着父进程
     // 那几个孩子（还有它们的 pid）—— 任何一条「收尾时清场」的路（`deleg_free`）在这个
     // 进程里跑一遍就会把**自己的兄弟**杀掉。子代理自己起的孙代理从这张空表重新开始。
@@ -576,6 +1141,31 @@ fn deleg_child_main(src: &const Config, prompt: &const Buf, label: &const Buf, k
             write_all_fd(wfd, fb.ptr as &const byte, fb.len);
             write_all_fd(wfd, "\n" as &const byte, 1);
         }
+        // P5：终答另存一份到 <dir>/result（原子 rename）。父进程退出后
+        // 管道可能 EPIPE，这份文件是 detach / 认领时读结果的兜底。
+        if wdir.len > 0 {
+            var rz: Buf = buf_new(wdir.len + 16);
+            defer { buf_free(&rz); }
+            _ = buf_append(&rz, wdir.ptr, wdir.len);
+            _ = buf_append_cstr(&rz, "/result.tmp");
+            _ = buf_append_byte(&rz, 0);
+            const rfd: i32 = sys_open(&rz.ptr[0] as *const byte,
+                (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch { -1; };
+            if rfd >= 0 {
+                if ans2.len > 0 {
+                    _ = write_all_fd(rfd, ans2.ptr as &const byte,
+                        ans2.len);
+                }
+                _ = sys_close(rfd) catch {};
+                var fz: Buf = buf_new(wdir.len + 16);
+                defer { buf_free(&fz); }
+                _ = buf_append(&fz, wdir.ptr, wdir.len);
+                _ = buf_append_cstr(&fz, "/result");
+                _ = buf_append_byte(&fz, 0);
+                _ = sys_rename(&rz.ptr[0] as &const byte,
+                    &fz.ptr[0] as &const byte) catch {};
+            }
+        }
         stopped = true;
     }
     buf_free(&rep);
@@ -628,6 +1218,68 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
             forced_sid = buf_empty();
         }
     }
+    // P3：monitor 下给每个 worker 统一报告尾注（worker 不碰 git；监工验收后提交）。
+    var wrapped: Buf = buf_empty();
+    defer { buf_free(&wrapped); }
+    var task: &const Buf = prompt;
+    if g_plan.mode == MODE_MONITOR {
+        wrapped = buf_new(prompt.len + 512);
+        if buf_valid(&wrapped) {
+            _ = buf_append(&wrapped, prompt.ptr as &const byte, prompt.len);
+            _ = buf_append_cstr(&wrapped,
+                "\n\nReport contract (end with these lines):");
+            _ = buf_append_cstr(&wrapped, "\nSTATUS: DONE|PARTIAL|BLOCKED");
+            _ = buf_append_cstr(&wrapped, "\nCHANGED: <paths>");
+            _ = buf_append_cstr(&wrapped, "\nVERIFIED: <command + result>");
+            _ = buf_append_cstr(&wrapped, "\nREMAINING: <none or next>");
+            _ = buf_append_cstr(&wrapped, "\nCOMMIT: <suggested message>");
+            _ = buf_append_cstr(&wrapped, "\nDo not run git commit; ");
+            _ = buf_append_cstr(&wrapped,
+                "the monitor commits after acceptance.");
+            task = &wrapped;
+        }
+    }
+    // P5：worker 目录在 fork **之前**算好（父会话目录 + workers/sub-<id>），
+    // 子进程拿同一份路径；id 也先定下来，父子两侧编号一致。
+    const wid: i32 = t.next_id;
+    var wdir: Buf = buf_empty();
+    defer { buf_free(&wdir); }
+    var wbase: Buf = buf_empty();
+    defer { buf_free(&wbase); }
+    if g_sess.path.len > 0 {
+        var k: usize = g_sess.path.len;
+        while k > 0 && g_sess.path.ptr[k - 1] != 47 as byte {
+            k = k - 1;
+        }
+        wbase = buf_new(k + 8);
+        if buf_valid(&wbase) {
+            _ = buf_append(&wbase, g_sess.path.ptr, k);
+        }
+    } else {
+        var home: Buf = buf_new(1024);
+        if agent_default_home(src, &home) {
+            wbase = buf_new(home.len + 8);
+            if buf_valid(&wbase) {
+                _ = buf_append(&wbase, home.ptr, home.len);
+            }
+        }
+        buf_free(&home);
+    }
+    if wbase.len > 0 {
+        wdir = buf_new(wbase.len + 48);
+        if buf_valid(&wdir) {
+            _ = buf_append(&wdir, wbase.ptr, wbase.len);
+            _ = buf_append_cstr(&wdir, "/workers/sub-");
+            _ = buf_append_i64(&wdir, wid as i64);
+        }
+    }
+    if wdir.len > 0 {
+        var wz: Buf = buf_new(wdir.len + 1);
+        defer { buf_free(&wz); }
+        _ = buf_append(&wz, wdir.ptr, wdir.len);
+        _ = buf_append_byte(&wz, 0);
+        _ = sess_mkdir_p(&wz.ptr[0] as &const byte);
+    }
     const pid64: i64 = sys_fork() catch {
         _ = sys_close(fds[0]) catch {};
         _ = sys_close(fds[1]) catch {};
@@ -644,7 +1296,8 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
         // 以前 stdin 继承父进程的 TTY（见 agent.uya 的 agent_title_enabled 注释）
         sh_child_detach_stdio();
         _ = sys_close(fds[0]) catch {};
-        deleg_child_main(src, prompt, label, kind, max_rounds, fork_parent, &forced_sid, fds[1]);
+        deleg_child_main(src, task, label, kind, max_rounds, fork_parent,
+            &forced_sid, &wdir, fds[1]);
         sys_exit(0);
     }
     _ = sys_close(fds[1]) catch {};
@@ -655,8 +1308,8 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
     }
     const d: &Deleg = &t.items[si];
     d.used = true;
-    d.id = t.next_id;
-    t.next_id = t.next_id +% 1;
+    d.id = wid;
+    t.next_id = wid +% 1;
     d.kind = kind;
     d.pid = i64_to_i32(pid64);
     d.fd = fds[0];
@@ -679,6 +1332,13 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
         _ = buf_append(&d.prompt, prompt.ptr, prompt.len);
     }
     d.sid = buf_empty();
+    d.dir = buf_empty();
+    if wdir.len > 0 {
+        d.dir = buf_new(wdir.len + 8);
+        if buf_valid(&d.dir) {
+            _ = buf_append(&d.dir, wdir.ptr, wdir.len);
+        }
+    }
     d.watch_base = buf_empty();
     // 子会话 id：父进程刚为它预生成的。
     //   * subagent / subagent_fork → 直接就是它的会话 id（send_message 续跑靠它）；
@@ -698,6 +1358,9 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
         }
     }
     d.objective = buf_empty();
+    d.start_ticks = deleg_pid_start_ticks(d.pid);
+    // P6：父会话日志留一条 start，`--resume` 重放时据此重建槽位
+    deleg_parent_event(d, "subagent/start" as &const byte);
     deleg_agents_refresh();     // 新窗口立刻出现在面板上
     return slot;
 }
@@ -806,6 +1469,8 @@ fn deleg_settled(t: &DelegTable, idx: usize) void {
         return;
     }
     d.ended_noted = true;
+    // P6：父会话日志留一条 end（resume 重放时用它判断这单早已收尾）
+    deleg_parent_event(d, "subagent/end" as &const byte);
     // P104：模型侧那条**必须先发** —— 下面那句 `!view_enabled()` 是显示层的闸门，
     // 而通知是模型侧行为（`--quiet` 的子代理进程里照样得让父代理知道它跑完了）。
     if d.notify_bg {
@@ -918,6 +1583,44 @@ fn deleg_abort_slot(t: &DelegTable, si: usize) void {
     deleg_settled(t, si);
 }
 
+// P3：按 `profile` 名准备一份 worker cfg。0 = dst 已就绪（用 dst）；1 = 没给名字；
+// -1 = 没有这个 profile；-2 = 外部 kind（v1 默认关）；-3 = 模型不在目录 / 覆盖失败。
+// 只覆盖模型三件套，权限/工具/会话开关仍走 `deleg_clone_cfg`（同二进制、同权限）。
+fn deleg_profile_cfg(src: &const Config, dst: &Config, prompt: &const Buf,
+        label: &const Buf, name: &const byte, n: usize) i32 {
+    if n == 0 {
+        return 1;
+    }
+    var i: usize = 0;
+    while i < src.nworkers {
+        const w: &const DshWorker = &src.workers[i];
+        if w.name.len == n
+            && bufx_mem_eq(w.name.ptr as &const byte, name, n) {
+            if w.kind != DSH_WORKER_MODEL {
+                return -2;
+            }
+            deleg_clone_cfg(src, dst, prompt, label);
+            _ = agent_model_apply(dst, w.provider.ptr as &const byte,
+                w.provider.len, w.model.ptr as &const byte, w.model.len,
+                "worker-profile" as &const byte, false);
+            // 路线必须来自目录：目录外就无法保证 base_url / key / api_style 同源。
+            if dst.model.len == 0
+                || mx_find(&g_mc, dst.provider.ptr as &const byte,
+                    dst.provider.len, dst.model.ptr as &const byte,
+                    dst.model.len) < 0 {
+                return -3;
+            }
+            if w.effort.len > 0 {
+                _ = agent_effort_apply(dst, w.effort.ptr as &const byte,
+                    w.effort.len, false, "worker-profile" as &const byte);
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
 // subagent / subagent_fork
 export fn deleg_tool_subagent(cfg: &const Config, t: &DelegTable, args: &const JsonValue, out: &Buf, fork: bool) void {
     var prompt: Buf = buf_empty();
@@ -937,7 +1640,35 @@ export fn deleg_tool_subagent(cfg: &const Config, t: &DelegTable, args: &const J
     if js_obj_get(args, "run_in_background", 17, &bv) {
         bg = json_bool_of(&bv);
     }
-    const slot: isize = deleg_spawn(cfg, t, &prompt, &desc, DELEG_KIND_SUB, 1, fork);
+    // P3：可选 profile（只覆盖模型路线；不给就用父进程这套）
+    var prof: Buf = buf_empty();
+    defer { buf_free(&prof); }
+    _ = js_obj_get_str_unescaped(args, "profile", 7, &prof);
+    var scfg: Config = cfg_default();
+    defer { cfg_free(&scfg); }
+    var wcfg: &const Config = cfg;
+    if prof.len > 0 {
+        const prc: i32 = deleg_profile_cfg(cfg, &scfg, &prompt, &desc,
+            prof.ptr as &const byte, prof.len);
+        if prc == -1 {
+            _ = buf_append_cstr(out, "Error: unknown worker profile ");
+            _ = buf_append_cstr(out, "(see the runtime context list)");
+            return;
+        } else if prc == -2 {
+            _ = buf_append_cstr(out,
+                "Error: external worker profiles are off in v1 ");
+            _ = buf_append_cstr(out, "(kind: model only)");
+            return;
+        } else if prc != 0 {
+            _ = buf_append_cstr(out,
+                "Error: worker profile model is not in the catalog ");
+            _ = buf_append_cstr(out, "(cannot resolve its route)");
+            return;
+        }
+        wcfg = &scfg;
+    }
+    const slot: isize = deleg_spawn(wcfg, t, &prompt, &desc,
+        DELEG_KIND_SUB, 1, fork);
     if slot < 0 {
         _ = buf_append_cstr(out, "Error: cannot start a subagent (too many running, or resources exhausted)");
         return;
@@ -1175,6 +1906,7 @@ export fn deleg_tool_send(cfg: &const Config, t: &DelegTable, args: &const JsonV
     }
     const nsi: usize = new_slot as usize;
     if nsi >= DELEG_MAX {
+        _ = buf_append_cstr(out, "Error: cannot continue the worker\n");
         return;
     }
     _ = buf_append_cstr(out, "delivered message to sub-");
@@ -1331,7 +2063,35 @@ export fn deleg_tool_ralph(cfg: &const Config, t: &DelegTable, args: &const Json
     var label: Buf = buf_new(64);
     defer { buf_free(&label); }
     _ = buf_append_cstr(&label, "ralph loop");
-    const slot: isize = deleg_spawn(cfg, t, &objective, &label, DELEG_KIND_RALPH, rounds, false);
+    // P3：可选 profile（与 subagent 同一条收口；ralph 每轮是 fresh agent，模型仍走配置）
+    var prof: Buf = buf_empty();
+    defer { buf_free(&prof); }
+    _ = js_obj_get_str_unescaped(args, "profile", 7, &prof);
+    var scfg: Config = cfg_default();
+    defer { cfg_free(&scfg); }
+    var wcfg: &const Config = cfg;
+    if prof.len > 0 {
+        const prc: i32 = deleg_profile_cfg(cfg, &scfg, &objective, &label,
+            prof.ptr as &const byte, prof.len);
+        if prc == -1 {
+            _ = buf_append_cstr(out, "Error: unknown worker profile ");
+            _ = buf_append_cstr(out, "(see the runtime context list)");
+            return;
+        } else if prc == -2 {
+            _ = buf_append_cstr(out,
+                "Error: external worker profiles are off in v1 ");
+            _ = buf_append_cstr(out, "(kind: model only)");
+            return;
+        } else if prc != 0 {
+            _ = buf_append_cstr(out,
+                "Error: worker profile model is not in the catalog ");
+            _ = buf_append_cstr(out, "(cannot resolve its route)");
+            return;
+        }
+        wcfg = &scfg;
+    }
+    const slot: isize = deleg_spawn(wcfg, t, &objective, &label,
+        DELEG_KIND_RALPH, rounds, false);
     if slot < 0 {
         _ = buf_append_cstr(out, "Error: cannot start the Ralph loop (too many running)");
         return;

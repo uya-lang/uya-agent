@@ -251,6 +251,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--plan` | 以 plan 模式启动（先出计划、批准后再执行）；**这是默认起点**；plan 模式**真的拦写**，非交互会话（管道/CI）里没有审阅渠道 ⇒ 只产出计划、写工具始终被拒 |
 | `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 或 `/chat` 切回 build。与 `--plan` 同给时 plan 优先 |
 | `--build` | 以 **build 模式**启动：**跳过默认的 plan**，直接能写文件（`--plan` / `--chat` 同给时让位） |
+| `--monitor` | 以 **monitor（监工）模式**启动：权限同 build，提示词换成「像人一样监督 worker、少烧自己的上下文」；`tab` 在 build 后多一档。派发、事件通知、`/msg`、goal 完成闸门见 [DESIGN.md §9.1](DESIGN.md)。与 `--plan` / `--chat` 同给时让位（优先序 plan > chat > monitor > build） |
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
 | `--no-sandbox` | 关掉 bash 的内核沙箱（bwrap）：confined 模式不再套壳、也不再 fail closed（启动打一行警告） |
 | `--bwrap PATH` | 指定 bwrap 可执行文件（默认探测 `/usr/bin/bwrap`、`/bin/bwrap`、`/usr/local/bin/bwrap`） |
@@ -310,6 +311,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径]`
 `/watch [sub-N|off]` `/stop [sub-N|all]`（叫停子代理：裸命令开**现役清单**，回车停选中的那个；
 `all` 全停；与模型工具 `interrupt_agent` 共用**同一份状态机**，连它起的 bash 一起收）
+`/monitor`（build 与 monitor 之间切换）`/msg [sub-N <text>]`（给 worker 补一句话：运行中排队到
+下一步边界，已经跑完的用同一个会话续跑；裸命令列现役 worker）
 `/paste` `/fullscreen [on|off]` `/mouse on|off` `/exit`（`/quit` 同义）
 `/mp4 <提示词>`（**录一段真会话成 mp4**，见 §1.3）。
 

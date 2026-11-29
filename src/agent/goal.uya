@@ -76,6 +76,25 @@ export struct Goal {
 // 与 `g_todos` / `g_deleg` 同一族；`export` 是因为 `agent/agent.uya` 要读写它。
 export var g_goal_armed: bool = false;
 
+// P4：跨轮台账 = **会话日志的投影**（不是第二份 JSONL）。只统计与「有没有进展/
+// 改动之后验过没有」直接相关的事件，重启后靠重放同一份日志恢复；刻意不用
+// `g_exec` 的回合内锚点（它每回合清零，见 monitor-design §8.1）。
+export struct GoalLedger {
+    writes: i32,          // write/edit 调用数
+    bashes: i32,          // bash 调用数（只用于「改动之后跑过命令没有」）
+    last_write_seq: i32,  // 最后一次 write/edit 的事件序号
+    last_bash_seq: i32,   // 最后一次 bash 的事件序号
+    worker_events: i32,   // bg/notify 条数
+    todo_events: i32,     // todo/write 条数
+    progress: i32,        // 改动 + worker 结果 + todo 变化（停滞判据）
+}
+
+// 停滞计数与上一轮看到的进展总量（进程本地；重启后从当前日志重新起算）
+var g_goal_stall: i32 = 0;
+var g_goal_progress_seen: i32 = -1;
+// 同一回合完成闸门已提醒次数：第 3 次带 warning 放行（证据/在跑的 worker 仍硬拒）
+var g_goal_gate_warns: i32 = 0;
+
 // 翻这一位的地方就是「谁授权了自动续跑」的完整名单，共五处，都在本文件里（本仓顶层函数
 // 预算为 0，见 CODING.md §6，所以不再包一层 `goal_arm()`）：
 //   * `goal_tool_create` / `goal_cmd_create`：create 就是授权（DSH 的 create 也 armed）；
@@ -476,12 +495,22 @@ export fn goal_tool_create(cfg: &const Config, args: &const JsonValue, out: &Buf
         return;
     }
     g_goal_armed = true;   // P58：create 就是授权（DSH 的 create 也 armed）
+    // P4：新目标从零开始计停滞，不继承上一个目标的台账
+    g_goal_stall = 0;
+    g_goal_progress_seen = -1;
+    g_goal_gate_warns = 0;
     _ = buf_append_cstr(out, "created goal-");
     _ = buf_append_u64(out, g.id as u64);
     _ = buf_append_cstr(out, " (revision 1, phase active, maxGoalRounds ");
     _ = buf_append_u64(out, maxr as u64);
     _ = buf_append_cstr(out, ")\n");
     goal_render(&g, out);
+    // 建完目标提示一句监工入口：只在非 monitor 时打，且**不改模式、不改默认**。
+    if g_plan.mode != MODE_MONITOR {
+        _ = buf_append_cstr(out,
+            "\nTip: /monitor hands this goal to a supervisor");
+        _ = buf_append_cstr(out, " (tab → Monitor).\n");
+    }
 }
 
 // `update_goal` 工具：**CAS** —— `goal_id` 与 `revision` 都必须精确匹配（`goal-3` 与 `3`
@@ -507,6 +536,9 @@ export fn goal_tool_update(cfg: &const Config, args: &const JsonValue, out: &Buf
         _ = buf_append_cstr(out, "Error: action must be one of edit|pause|resume|complete|blocked");
         return;
     }
+    // P4：complete 的可选证据（monitor 下必填；别的动作忽略）
+    var evidence: Buf = buf_empty();
+    defer { buf_free(&evidence); }
     // P138：`max_goal_rounds`（只在 resume 有意义）= 模型按剩余工作评估出来的
     // **新的总轮次上限**。没给就沿用默认补一段；给了必须 > 当前 round 且
     // 不超过 GOAL_MAX_ROUNDS_CAP，否则模型一个手滑就把目标永久卡死。
@@ -565,6 +597,85 @@ export fn goal_tool_update(cfg: &const Config, args: &const JsonValue, out: &Buf
         }
         g.armed = true;
     } else if bufx_eq_cstr(action.ptr as &const byte, action.len, "complete") {
+        _ = js_obj_get_str_unescaped(args, "evidence", 8, &evidence);
+        if g_plan.mode == MODE_MONITOR {
+            // 闸门 4：没证据不许报完成（硬）
+            if evidence.len == 0 {
+                _ = buf_append_cstr(out,
+                    "Error: monitor complete requires evidence ");
+                _ = buf_append_cstr(out,
+                    "(the acceptance command and its result summary)");
+                return;
+            }
+            // 闸门 1：worker 还在跑（硬）→ 等完成事件
+            var wi: usize = 0;
+            while wi < DELEG_MAX {
+                if g_deleg.items[wi].used
+                    && g_deleg.items[wi].status == DELEG_RUNNING {
+                    _ = buf_append_cstr(out,
+                        "Error: a worker is still running; wait for ");
+                    _ = buf_append_cstr(out,
+                        "its completion event before completing");
+                    return;
+                }
+                wi = wi + 1;
+            }
+            // 闸门 3 / 2 / 6 是提醒：同一回合最多提醒 2 次，第 3 次带
+            // warning 放行。证据与在跑的 worker 不在此列（上面硬拒）。
+            var gate: Buf = buf_empty();
+            defer { buf_free(&gate); }
+            var ti: usize = 0;
+            while ti < g_todos.n {
+                if gate.len == 0
+                    && g_todos.items[ti].status == TD_INPROGRESS {
+                    _ = buf_append_cstr(&gate,
+                        "todo has an in_progress item");
+                }
+                ti = ti + 1;
+            }
+            // 闸门 2：最后一次改动之后必须跑过命令（重放日志，不依赖回合锚点）
+            var lg: GoalLedger = GoalLedger{ writes: 0, bashes: 0,
+                last_write_seq: 0, last_bash_seq: 0, worker_events: 0,
+                todo_events: 0, progress: 0 };
+            goal_ledger_scan(&lg);
+            if gate.len == 0 && lg.last_write_seq > lg.last_bash_seq {
+                _ = buf_append_cstr(&gate,
+                    "files changed after the last command");
+            }
+            // 闸门 6：工作区还有未提交改动 → 先提交
+            var gz: Buf = buf_new(cfg.workspace.len + 1);
+            defer { buf_free(&gz); }
+            _ = buf_append(&gz, cfg.workspace.ptr, cfg.workspace.len);
+            _ = buf_append_byte(&gz, 0);
+            var gav: [&const byte: 4] = [null as &const byte: 4];
+            gav[0] = "git" as &const byte;
+            gav[1] = "status" as &const byte;
+            gav[2] = "--porcelain" as &const byte;
+            var gout: Buf = buf_new(4096);
+            defer { buf_free(&gout); }
+            var gerr: Buf = buf_new(256);
+            defer { buf_free(&gerr); }
+            if gate.len == 0
+                && gitx_run(gz.ptr as &const byte, &gav[0], &gout,
+                    &gerr, 4096) == 0 && gout.len > 0 {
+                _ = buf_append_cstr(&gate,
+                    "worktree has uncommitted changes");
+            }
+            if gate.len > 0 {
+                g_goal_gate_warns = g_goal_gate_warns +% 1;
+                if g_goal_gate_warns <= 2 {
+                    _ = buf_append_cstr(out, "Error: ");
+                    _ = buf_append(out, gate.ptr, gate.len);
+                    _ = buf_append_cstr(out,
+                        "; fix it or the 3rd attempt completes with a warning");
+                    return;
+                }
+                _ = buf_append_cstr(out,
+                    "Warning: completion gate bypassed after 2 reminders: ");
+                _ = buf_append(out, gate.ptr, gate.len);
+                _ = buf_append_cstr(out, "\n");
+            }
+        }
         goal_set_lit(&g.phase, "complete" as &const byte, 8);
         g.armed = false;
     } else if bufx_eq_cstr(action.ptr as &const byte, action.len, "blocked") {
@@ -610,6 +721,11 @@ export fn goal_tool_update(cfg: &const Config, args: &const JsonValue, out: &Buf
     _ = buf_append_cstr(out, " (revision ");
     _ = buf_append_u64(out, g.revision as u64);
     _ = buf_append_cstr(out, ")\n");
+    if evidence.len > 0 {
+        _ = buf_append_cstr(out, "Evidence: ");
+        _ = buf_append(out, evidence.ptr as &const byte, evidence.len);
+        _ = buf_append_cstr(out, "\n");
+    }
     goal_render(&g, out);
 }
 
@@ -841,8 +957,16 @@ fn goal_cmd_create(cfg: &const Config, p: &const byte, s: usize, e: usize, out: 
         return 1;
     }
     g_goal_armed = true;   // P58：人刚说了要干这件事 —— 当场授权续跑
+    g_goal_stall = 0;
+    g_goal_progress_seen = -1;
+    g_goal_gate_warns = 0;
     _ = buf_append_cstr(out, "Goal created\n");
     goal_render_user(&g, out);
+    // 人刚建完目标：提示一句监工入口（monitor 里不必再提示）。
+    if g_plan.mode != MODE_MONITOR {
+        _ = buf_append_cstr(out,
+            "Tip: /monitor 把这个目标交给监工（tab 切到 Monitor）。\n");
+    }
     return 0;
 }
 
@@ -1081,6 +1205,68 @@ export fn goal_rearm_on_human(cfg: &const Config) bool {
 // 模型认这个形状）。objective 走 JSON 字符串转义（`jw_str_into`）：目标里带换行或形似标签
 // 的文本只能是**数据**，不许在提示词里变成结构（DSH 的 `JSON.stringify(goal.objective)`
 // 是同一个理由）。
+// P4：扫当前会话日志，折出台账。读不到日志 / 没有会话时返回全零。
+export fn goal_ledger_scan(out: &GoalLedger) void {
+    out.writes = 0;
+    out.bashes = 0;
+    out.last_write_seq = 0;
+    out.last_bash_seq = 0;
+    out.worker_events = 0;
+    out.todo_events = 0;
+    out.progress = 0;
+    if g_sess.path.len == 0 {
+        return;
+    }
+    var r: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&r); }
+    var pz: Buf = buf_new(g_sess.path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, g_sess.path.ptr, g_sess.path.len);
+    _ = buf_append_byte(&pz, 0);
+    if !sess_reader_load(pz.ptr as &const byte, &r) {
+        return;
+    }
+    var line: Buf = buf_new(4096);
+    defer { buf_free(&line); }
+    var typ: Buf = buf_new(64);
+    defer { buf_free(&typ); }
+    var name: Buf = buf_new(64);
+    defer { buf_free(&name); }
+    var seq: i32 = 0;
+    while sess_next(&r, &line) {
+        const view: &[byte] = line.ptr[0: line.len];
+        if !sess_json_str(view, "type" as &const byte, &typ) {
+            continue;
+        }
+        // 头行 `{"type":"session",…}` 不是事件：序号按事件从 1 起算，
+        // 别让一行 header 把 write/bash 的先后顺序抬高一位。
+        if bufx_eq_cstr(typ.ptr as &const byte, typ.len, "session") {
+            continue;
+        }
+        seq = seq +% 1;
+        if bufx_eq_cstr(typ.ptr as &const byte, typ.len, "tool/call") {
+            if sess_json_str(view, "name" as &const byte, &name) {
+                if bufx_eq_cstr(name.ptr as &const byte, name.len, "write")
+                    || bufx_eq_cstr(name.ptr as &const byte, name.len, "edit") {
+                    out.writes = out.writes +% 1;
+                    out.last_write_seq = seq;
+                } else if bufx_eq_cstr(name.ptr as &const byte,
+                        name.len, "bash") {
+                    out.bashes = out.bashes +% 1;
+                    out.last_bash_seq = seq;
+                }
+            }
+        } else if bufx_eq_cstr(typ.ptr as &const byte, typ.len, "bg/notify") {
+            out.worker_events = out.worker_events +% 1;
+        } else if bufx_eq_cstr(typ.ptr as &const byte, typ.len, "todo/write") {
+            out.todo_events = out.todo_events +% 1;
+        }
+    }
+    out.progress = out.writes +% out.worker_events +% out.todo_events;
+}
+
+// Goal Round 驱动器：触发点 / 四档让路 / 记账与投递的原子性见上方 P58
+// 大段注释（P4 在这条函数前面插了 ledger 投影，别把注释一起搬走）。
 export fn goal_round_admit(cfg: &const Config, out: &Buf) bool {
     buf_reset(out);
     if !g_goal_armed {
@@ -1103,6 +1289,21 @@ export fn goal_round_admit(cfg: &const Config, out: &Buf) bool {
         g_goal_armed = false;
         return false;
     }
+    // P4：跨轮台账 + 停滞（日志是唯一真相；不碰 g_exec 的回合内锚点）
+    var lg: GoalLedger = GoalLedger{ writes: 0, bashes: 0,
+        last_write_seq: 0, last_bash_seq: 0, worker_events: 0,
+        todo_events: 0, progress: 0 };
+    goal_ledger_scan(&lg);
+    if g_goal_progress_seen < 0 {
+        g_goal_progress_seen = lg.progress;
+        g_goal_stall = 0;
+    } else if lg.progress == g_goal_progress_seen {
+        g_goal_stall = g_goal_stall +% 1;
+    } else {
+        g_goal_progress_seen = lg.progress;
+        g_goal_stall = 0;
+    }
+    g_goal_gate_warns = 0;
     g.round = g.round +% 1;
     g.revision = g.revision +% 1;
     if !goal_save(cfg, &g) {
@@ -1143,6 +1344,27 @@ export fn goal_round_admit(cfg: &const Config, out: &Buf) bool {
     // 行宽豁免：给模型的单句英文指令，拆开只会让措辞更难维护。
     if g.max_rounds > 0 && g.round >= g.max_rounds {
         _ = buf_append_cstr(out, "\nThe round budget is now exhausted. Assess the remaining work and set the rounds you still need with update_goal action=resume max_goal_rounds=<new total limit, greater than the current round>. Without it this goal stops after this round.\n");
+    }
+    // P4：台账一行 + 连续 3 轮零进展的停滞摘要
+    _ = buf_append_cstr(out, "\nLedger: writes=");
+    _ = buf_append_i64(out, lg.writes as i64);
+    _ = buf_append_cstr(out, ", last-write-seq=");
+    _ = buf_append_i64(out, lg.last_write_seq as i64);
+    _ = buf_append_cstr(out, ", last-bash-seq=");
+    _ = buf_append_i64(out, lg.last_bash_seq as i64);
+    _ = buf_append_cstr(out, ", worker-events=");
+    _ = buf_append_i64(out, lg.worker_events as i64);
+    _ = buf_append_cstr(out, ", todo-events=");
+    _ = buf_append_i64(out, lg.todo_events as i64);
+    _ = buf_append_cstr(out, ".\n");
+    if g_goal_stall >= 3 {
+        _ = buf_append_cstr(out,
+            "Stall: 3 consecutive rounds without writes, ");
+        _ = buf_append_cstr(out,
+            "worker results, or todo changes. Re-decompose, ");
+        _ = buf_append_cstr(out,
+            "switch worker profile, or mark blocked with evidence.\n");
+        g_goal_stall = 0;
     }
     _ = buf_append_cstr(out,
         "\n\nContinue working toward the objective in this same session. Treat the current workspace, tool results, and durable session state as authoritative; inspect them instead of assuming earlier narration is still current. Make concrete progress and verify the result. Before claiming completion, gather evidence that the whole objective is achieved, read the current goal, and mark it complete. If work remains, leave the goal active for the next round. Follow the configured goal-tool policy before reporting a blocker.\n</goal_round>");

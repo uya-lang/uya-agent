@@ -1838,6 +1838,25 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 | `DELEG_KIND_SUB/RALPH` | 0/1 | 种类 |
 | `DELEG_BUF_MAX` | `262144` | 管道读取缓冲上限 |
 
+#### Monitor 模式（P1–P6）
+
+`MODE_MONITOR`（`plan.uya`）= **build 的权限 + 监工提示词**：
+
+* worker 用 `subagent` / `ralph` 的 `profile` 参数选模型（同二进制，
+  配置在 `uya-agent.workers.<name>`；`exec` 外部 CLI 本期只设计）。
+* 完成事件只由 `deleg_settled` → `bg_notes` 产生，step 边界投递；
+  监工**不轮询**。monitor 下报告尾部收到 1024 B（job 仍 2048 B）。
+* 人可以用 `/msg sub-N <text>` 插话：运行中写
+  `<会话目录>/workers/sub-N/inbox`，子进程在 step 边界 rename 领取；
+  终态则用同一个 sid 续跑。worker 的终答同时原子写 `result`。
+* 主进程**优雅退出**时运行中的 worker 不杀，写 `subagent/detach`
+  后放手；`--resume` 重放 `subagent/start|end|detach`，用 pid +
+  `/proc/<pid>/stat` 的 starttime 探活，活着的重新登记（`/watch`、
+  `/msg`、`/stop` 照常），已退出的读 `result` 补一条完成通知。
+  `/new`、`/resume` 换会话仍按旧口径收掉；崩溃孤儿不在承诺内。
+* 上限仍是 `DELEG_MAX = 4`：退出时最多 4 个 worker，认领直接复用
+  这 4 个槽位。
+
 #### 父↔子通信协议
 
 **管道只承载终态答复。** 子进程的 fd 1/2 **重定向到 `/dev/null`**
@@ -2007,6 +2026,13 @@ step 边界检查，所以立即改 `mode`）。
 `/sessions/`（只比前缀的话，`/tmp/ab` 这种兄弟目录会被误判）。退回那条路是**故意留的**：
 `--print-config` 之类没开会话的路径上 `/goal` 仍然可用。落盘前先补一次 mkdir
 （`goal_dir_ensure`）：`--no-save` 的会话不建目录，而目标照样要存得下。
+
+**Monitor 下的完成闸门（P4）**：`update_goal` 的 `complete` 必须带
+`evidence`；`deleg` 里还有 RUNNING worker 时硬拒。软条件（todo 还有
+in_progress / 最后一次写之后没跑过命令 / `git status` 不干净）同一回合
+提醒 2 次后放行，并在回执里写明。`goal_ledger_scan` 重放会话日志得到
+`GoalLedger`（writes / bashes / bg / todo 的序号），停滞判定输出
+`Stall: 3 consecutive rounds without writes, …`；P122 的空转刹车不变。
 
 **不迁移历史文件**：修前留在 home 根上的那份是**孤儿**，不删也不读 —— 猜「哪条会话该继承它」
 比留在那儿更坏（与 `/goal clear` 的「删干净」口径一致）。**目标也不跨会话继承**：旧的那份留在
@@ -2819,6 +2845,9 @@ bash / node / python 峰值可达 GB 级，不算进来是刻意的）。
 | 后台请求**不读键** | §4.7 |
 
 要彻底关掉用 `--no-title-auto`。
+
+**monitor 模式下自动标题一律不发**（`agent_title_auto_on` 返回 false）：
+worker 的会话标题属于它自己的会话，监工窗口的标题不该被侧路请求覆盖。
 
 ---
 
@@ -4568,6 +4597,9 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 | **自动起标题是同步的** | 见 §11.7 |
 | **退出与中断**：任何时刻都退得出去（P28） | 中断在**下一个 step 边界**生效；esc 当场杀工具；`ctrl+d` 5 秒内退出 |
 | **工具目录跨模式恒定可见** | 前缀缓存不会因为模式变了而失效 |
+| **monitor 默认关**（P1） | 只有显式 `--monitor` / `/monitor` 才进；新会话起点不变。`tab` 在 build 后多一档；权限与 build 相同，只有 plan / chat 挡写 |
+| **detach 只承诺优雅退出**（P6） | 只在进程退出路径放手；`/new`、`/resume` 换会话、SIGKILL / 断电留下的孤儿都不在承诺内。退出必须打印「N 个 worker detached」，否则等于静默留孤儿 |
+| **外部 CLI worker 本期不开**（P7） | 只出设计与计划，v2 才实现；默认关 + read-only 禁用，避免绕过 access / sandbox |
 
 ### 15.3 markdown 渲染的边界（P47）
 
