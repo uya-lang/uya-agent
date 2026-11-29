@@ -73,6 +73,9 @@ export struct Deleg {
     objective: Buf,    // ralph 用
     rounds: i32,
     max_rounds: i32,
+    // P6：认领回来的 ralph 没有管道可推轮号，detach 事件里带一个「当前轮」
+    // 兜底（0 = 没有提示，仍从已收输出推）。
+    round_hint: i32,
     buf: Buf,
     read_off: usize,
     started_ms: u64,   // spawn 时刻（面板显示已跑多久）
@@ -112,6 +115,7 @@ fn deleg_empty() Deleg {
         objective: buf_empty(),
         rounds: 0,
         max_rounds: 0,
+        round_hint: 0,
         buf: buf_empty(),
         read_off: 0,
         started_ms: 0,
@@ -150,327 +154,18 @@ export fn deleg_free(t: &DelegTable) void {
                 _ = sys_close(d.fd) catch {};
             }
             if !d.reaped && d.pid > 0 {
-                sh_kill_tree(d.pid);
-                var st: i32 = 0;
-                _ = sys_waitpid(d.pid, &st, 0) catch {};
+                // P6：认领来的不是本进程的子进程，pid 可能早已被复用 ——
+                // 必须先用 starttime 确认还是「同一个进程」才动杀。
+                if d.fd >= 0 || deleg_claimed_alive(d) {
+                    sh_kill_tree(d.pid);
+                    var st: i32 = 0;
+                    _ = sys_waitpid(d.pid, &st, 0) catch {};
+                }
             }
         }
         t.items[i] = deleg_empty();
         i = i + 1;
     }
-}
-
-// 父会话日志里的 worker 生命周期事件（start / end / detach）。
-// 只写 resume 重建槽位需要的字段：id / pid / started_ms / start_ticks /
-// sid / dir / status。sid、dir 都是路径/编号，不含需要转义的字符。
-fn deleg_parent_event(d: &const Deleg, typ: &const byte) void {
-    var pl: Buf = buf_new(512);
-    defer { buf_free(&pl); }
-    _ = buf_append_cstr(&pl, "{\"id\":");
-    _ = buf_append_i64(&pl, d.id as i64);
-    _ = buf_append_cstr(&pl, ",\"pid\":");
-    _ = buf_append_i64(&pl, d.pid as i64);
-    _ = buf_append_cstr(&pl, ",\"started_ms\":");
-    _ = buf_append_i64(&pl, d.started_ms as i64);
-    _ = buf_append_cstr(&pl, ",\"start_ticks\":");
-    _ = buf_append_i64(&pl, d.start_ticks as i64);
-    _ = buf_append_cstr(&pl, ",\"sid\":\"");
-    if d.sid.len > 0 {
-        _ = buf_append(&pl, d.sid.ptr, d.sid.len);
-    }
-    _ = buf_append_cstr(&pl, "\",\"dir\":\"");
-    if d.dir.len > 0 {
-        _ = buf_append(&pl, d.dir.ptr, d.dir.len);
-    }
-    _ = buf_append_cstr(&pl, "\",\"status\":");
-    _ = buf_append_i64(&pl, d.status as i64);
-    _ = buf_append_cstr(&pl, "}");
-    _ = buf_append_byte(&pl, 0);
-    agent_log_simple(typ, pl.ptr as &const byte);
-}
-
-// /proc/<pid>/stat 的第 22 列（starttime，开机以来的 tick 数）。读不到
-// （非 Linux / 进程已退）返回 0；调用方把 0 当成「无法比对」。
-fn deleg_pid_start_ticks(pid: i32) u64 {
-    if pid <= 0 {
-        return 0;
-    }
-    var path: Buf = buf_new(64);
-    defer { buf_free(&path); }
-    _ = buf_append_cstr(&path, "/proc/");
-    _ = buf_append_i64(&path, pid as i64);
-    _ = buf_append_cstr(&path, "/stat");
-    _ = buf_append_byte(&path, 0);
-    const fd: i32 = sys_open(&path.ptr[0] as *const byte,
-        O_RDONLY as i32, 0) catch { return 0; };
-    var raw: Buf = buf_new(1024);
-    defer {
-        buf_free(&raw);
-        _ = sys_close(fd) catch {};
-    }
-    var tmp: [byte: 1024] = [0: 1024];
-    const n: isize = sys_read(fd, &tmp[0], 1024) catch { -1 as isize; };
-    if n <= 0 {
-        return 0;
-    }
-    _ = buf_append(&raw, &tmp[0], n as usize);
-    // comm 里可能有空格和 ')'，从**最后一个** ')' 之后开始数字段
-    var i: usize = raw.len;
-    while i > 0 {
-        i = i - 1;
-        if raw.ptr[i] == 41 as byte {
-            i = i + 1;
-            break;
-        }
-    }
-    if i >= raw.len {
-        return 0;
-    }
-    // ')' 之后第一个 token 是 field 3（state）；field 22 = 第 20 个 token
-    var tok: i32 = 0;
-    var j: usize = i;
-    while j < raw.len {
-        while j < raw.len && raw.ptr[j] == 32 as byte {
-            j = j + 1;
-        }
-        if j >= raw.len {
-            break;
-        }
-        tok = tok + 1;
-        var v: u64 = 0;
-        var got: i32 = 0;
-        while j < raw.len && raw.ptr[j] != 32 as byte {
-            const c: byte = raw.ptr[j];
-            if c >= 48 as byte && c <= 57 as byte {
-                v = v *% 10 as u64 +% (c as u64 -% 48 as u64);
-                got = got + 1;
-            }
-            j = j + 1;
-        }
-        if tok == 20 {
-            if got == 0 {
-                return 0;
-            }
-            return v;
-        }
-    }
-    return 0;
-}
-
-// 主进程退出专用：运行中的 worker **不杀**，写一条 `subagent/detach`
-// 事件后放手（`--resume` 据此重建槽位）；终态槽位照常释放。
-// `/new`、`/resume` 换会话仍走 `deleg_free`。
-export fn deleg_detach(t: &DelegTable) void {
-    var i: usize = 0;
-    var n: i32 = 0;
-    while i < DELEG_MAX {
-        const d: &Deleg = &t.items[i];
-        if d.used {
-            if d.status == DELEG_RUNNING && d.pid > 0 && !d.reaped {
-                deleg_parent_event(d, "subagent/detach" as &const byte);
-                n = n +% 1;
-            }
-            buf_free(&d.label);
-            buf_free(&d.prompt);
-            buf_free(&d.sid);
-            buf_free(&d.dir);
-            buf_free(&d.watch_base);
-            buf_free(&d.objective);
-            buf_free(&d.buf);
-            if d.fd >= 0 {
-                _ = sys_close(d.fd) catch {};
-            }
-        }
-        t.items[i] = deleg_empty();
-        i = i + 1;
-    }
-    if n > 0 {
-        var msg: Buf = buf_new(128);
-        defer { buf_free(&msg); }
-        _ = buf_append_cstr(&msg, "[monitor] ");
-        _ = buf_append_i64(&msg, n as i64);
-        _ = buf_append_cstr(&msg,
-            " worker(s) detached; --resume <id> to claim\n");
-        out_err_bytes(msg.ptr as &const byte, msg.len);
-    }
-}
-
-// `--resume` / `/resume` 后重放父会话日志里的 `subagent/detach`：
-// 还活着的（pid 在 + starttime 对得上）重新登记成 RUNNING；已经退出的
-// 登记成终态。同 id / 同 sid 只登记一次，next_id 接着最大编号续。
-// 不拆：扫描 / 解析 / 探活 / 填槽是同一条重放流水线，拆开要把 line / sb /
-// slot 的中间状态跨函数传一遍（顶层函数表也紧张）。
-export fn deleg_resume_scan(t: &DelegTable) void {
-    if g_sess.path.len == 0 || !g_sess.save {
-        return;
-    }
-    var pz: Buf = buf_new(g_sess.path.len + 1);
-    defer { buf_free(&pz); }
-    _ = buf_append(&pz, g_sess.path.ptr, g_sess.path.len);
-    _ = buf_append_byte(&pz, 0);
-    var r: SessReader = sess_reader_empty();
-    defer { sess_reader_free(&r); }
-    if !sess_reader_load(pz.ptr as &const byte, &r) {
-        return;
-    }
-    var line: Buf = buf_new(65536);
-    defer { buf_free(&line); }
-    var sb: Buf = buf_new(1200);
-    defer { buf_free(&sb); }
-    var maxid: i32 = t.next_id -% 1;
-    while sess_next(&r, &line) {
-        if line.len == 0 {
-            continue;
-        }
-        const lv: &[byte] = line.ptr[0:line.len];
-        if !sess_has_cstr(lv, "\"type\":\"subagent/detach\"") {
-            continue;
-        }
-        const wid: i32 = sess_json_i64(lv, "id") as i32;
-        const pid: i32 = sess_json_i64(lv, "pid") as i32;
-        if wid <= 0 || pid <= 0 {
-            continue;
-        }
-        if wid > maxid {
-            maxid = wid;
-        }
-        if deleg_find(t, wid) >= 0 {
-            continue;       // 同 id 只登记一次
-        }
-        buf_reset(&sb);
-        const have_sid: bool = sess_json_str(lv, "sid", &sb);
-        var dupsid: bool = false;
-        if have_sid && sb.len > 0 {
-            var k: usize = 0;
-            while k < DELEG_MAX {
-                const e: &Deleg = &t.items[k];
-                if e.used && e.sid.len == sb.len {
-                    var same: bool = true;
-                    var q: usize = 0;
-                    while q < sb.len {
-                        if e.sid.ptr[q] != sb.ptr[q] {
-                            same = false;
-                            break;
-                        }
-                        q = q + 1;
-                    }
-                    if same {
-                        dupsid = true;
-                    }
-                }
-                k = k + 1;
-            }
-        }
-        if dupsid {
-            continue;       // 同 sid 单写者：别再造一个
-        }
-        const ticks: u64 = sess_json_i64(lv, "start_ticks") as u64;
-        var alive: bool = false;
-        const kr: i64 = sys_kill(pid as i64, 0) catch { -1; };
-        if kr == 0 {
-            const cur: u64 = deleg_pid_start_ticks(pid);
-            // 任一侧读不到（非 Linux）就只看 pid；都读到了必须一致
-            alive = ticks == 0 || cur == 0 || cur == ticks;
-        }
-        const slot: isize = deleg_slot(t);
-        if slot < 0 {
-            break;
-        }
-        const si: usize = slot as usize;
-        if si >= DELEG_MAX {
-            break;
-        }
-        // 固定数组的下标证明对 isize→usize 不买账，改指针运算（同 msg_at 的做法）
-        const base: &Deleg = &t.items[0];
-        const esz: usize = @size_of(Deleg) as usize;
-        const d: &Deleg = @ptr_from_usize(
-            @usize_from_ptr(base as &const void) + si * esz) as &Deleg;
-        d.used = true;
-        d.id = wid;
-        d.kind = DELEG_KIND_SUB;
-        d.pid = pid;
-        d.fd = -1;
-        d.reaped = !alive;
-        d.status = if alive { DELEG_RUNNING } else { DELEG_DONE };
-        d.code = 0;
-        d.started_ms = sess_json_i64(lv, "started_ms") as u64;
-        d.start_ticks = ticks;
-        d.rounds = 0;
-        d.max_rounds = 0;
-        d.read_off = 0;
-        d.ended_noted = !alive;
-        d.notify_bg = false;
-        d.buf = buf_empty();
-        d.prompt = buf_empty();
-        d.watch_base = buf_empty();
-        d.objective = buf_empty();
-        d.label = buf_new(32);
-        _ = buf_append_cstr(&d.label, "sub-");
-        _ = buf_append_i64(&d.label, wid as i64);
-        d.sid = buf_empty();
-        if have_sid {
-            d.sid = buf_new(sb.len + 1);
-            if buf_valid(&d.sid) {
-                _ = buf_append(&d.sid, sb.ptr, sb.len);
-            }
-        }
-        buf_reset(&sb);
-        d.dir = buf_empty();
-        if sess_json_str(lv, "dir", &sb) {
-            d.dir = buf_new(sb.len + 1);
-            if buf_valid(&d.dir) {
-                _ = buf_append(&d.dir, sb.ptr, sb.len);
-            }
-        }
-        if alive {
-            // §7.2-3：仍在跑的补发一条「已认领」，免得监工回来第一眼看不见
-            var note: Buf = buf_new(256);
-            defer { buf_free(&note); }
-            _ = buf_append_cstr(&note, "[监工] sub-");
-            _ = buf_append_i64(&note, wid as i64);
-            _ = buf_append_cstr(&note, " 已认领，仍在运行（pid ");
-            _ = buf_append_i64(&note, pid as i64);
-            _ = buf_append_cstr(&note,
-                "；/watch 看日志，/msg 可插话）\n");
-            _ = bgn_enqueue(note.ptr as &const byte, note.len);
-        } else {
-            // 已退出：读 result（没有就空），交给 deleg_settled 统一补发
-            var rz: Buf = buf_new(d.dir.len + 8);
-            defer { buf_free(&rz); }
-            if d.dir.len > 0 {
-                _ = buf_append(&rz, d.dir.ptr, d.dir.len);
-                _ = buf_append_cstr(&rz, "/result");
-                _ = buf_append_byte(&rz, 0);
-            }
-            d.buf = buf_new(4096);
-            if d.dir.len > 0 {
-                const rfd: i32 = sys_open(&rz.ptr[0] as *const byte,
-                    O_RDONLY as i32, 0) catch { -1; };
-                if rfd >= 0 {
-                    var tb: [byte: 4096] = [0: 4096];
-                    while d.buf.len < DELEG_BUF_MAX {
-                        const rn: isize = sys_read(rfd, &tb[0], 4096)
-                            catch { 0 as isize; };
-                        if rn <= 0 {
-                            break;
-                        }
-                        var take: usize = rn as usize;
-                        if take > DELEG_BUF_MAX - d.buf.len {
-                            take = DELEG_BUF_MAX - d.buf.len;
-                        }
-                        if !buf_append(&d.buf, &tb[0], take) {
-                            break;
-                        }
-                    }
-                    _ = sys_close(rfd) catch {};
-                }
-            }
-            d.notify_bg = true;
-            d.ended_noted = false;
-            deleg_settled(t, si);
-        }
-    }
-    t.next_id = maxid +% 1;
 }
 
 // 找第一个空槽，返回下标；**满了返回 -1**（调用方要先 `deleg_reclaim`，或报「4 个都占着」）。
@@ -663,6 +358,10 @@ fn deleg_round_seen(d: &const Deleg) i32 {
 
 // ralph 当前该跟随的轮号（1 起）
 fn deleg_round_current(d: &const Deleg) i32 {
+    // 认领回来的 ralph 没有管道可推轮号：detach 事件里带了当前轮，直接用。
+    if d.round_hint > 0 {
+        return d.round_hint;
+    }
     var r: i32 = deleg_round_seen(d);
     if d.status == DELEG_RUNNING {
         r = r +% 1;
@@ -1010,10 +709,25 @@ fn deleg_clone_cfg(src: &const Config, dst: &Config, prompt: &const Buf, label: 
     dst.tls_debug = false;
     dst.is_subagent = true;
     dst.plan = false;
-    dst.chat = false;   // P126：子代理从不从 --chat 起步（模式由 g_mode 继承，见 plan.uya）
-    // 起点模式的**来源开关**一律清掉：子代理不自己去 `plan_init`，模式由 g_mode 继承，
-    // 所以 `--build` 在这里既不生效也不会把父进程的 plan 起点改掉。
+    dst.chat = false;   // P126：子代理从不从 --chat 起步（child_main 强制 build）
+    // 起点模式的**来源开关**一律清掉：子代理不自己去 `plan_init`，模式由
+    // `deleg_child_main` 显式落回 build（不能继承父进程的 plan / monitor）。
     dst.build = false;
+    dst.monitor = false;   // P1：子代理从不以监工模式起步（见 deleg_child_main 的 mode_set）
+    // P3：worker profile 表必须跟着进子进程 —— 否则 worker 自己再派孙代理时
+    // `profile=` 会被判成 unknown（`deleg_profile_cfg` 读的是 dst.nworkers）。
+    var wci: usize = 0;
+    while wci < src.nworkers && wci < DSH_WORKER_MAX {
+        const sw: &const DshWorker = &src.workers[wci];
+        const dw: &DshWorker = &dst.workers[wci];
+        dw.kind = sw.kind;
+        deleg_cfg_set(&dw.name, &sw.name);
+        deleg_cfg_set(&dw.provider, &sw.provider);
+        deleg_cfg_set(&dw.model, &sw.model);
+        deleg_cfg_set(&dw.effort, &sw.effort);
+        dst.nworkers = dst.nworkers + 1;
+        wci = wci + 1;
+    }
 }
 
 // 子进程主体：跑一个（或 Ralph 的多个）回合，把结果写进 wfd
@@ -1040,6 +754,11 @@ fn deleg_child_main(src: &const Config, prompt: &const Buf,
     // 不 detach 的话，下面 agent_run → agent_log_user → agent_title_apply 会拿
     // 子进程的基标题（worktree 名就是 `session-<id>`）把父进程刚起好的标题盖掉。
     tty_title_detach();
+    // fork 会连 g_plan.mode 一起复制（`agent_texts_ensure` 幂等，子进程不会再跑
+    // 起点模式那段）。不显式落回 build，监工派出的 worker 会拿到 SEC_MONITOR
+    // 系统提示词——「别自己改文件、你才是唯一提交者」与 worker 的任务直接冲突，
+    // 既可能拒绝干活，也可能真的去 git commit。子代理一律 build。
+    mode_set(&g_plan, MODE_BUILD);
     // P5：子进程记住自己的 worker 目录（step 边界从 <dir>/inbox 领取插话）。
     buf_free(&g_worker_dir);
     g_worker_dir = buf_empty();
@@ -1431,6 +1150,27 @@ export fn deleg_check(t: &DelegTable, idx: usize) void {
     if !d.used || d.reaped {
         return;
     }
+    // P6：认领来的 worker 不是本进程的子进程 —— `waitpid` 只会返回 ECHILD，
+    // 这条分支按 pid + starttime 探活。原来的实现会让它永远停在 RUNNING：
+    // 完成通知不发、`/msg` 把话排进死人的 inbox、monitor 的 goal 驱动器
+    // 还会因为「有 worker 在跑」一直让路。
+    if d.fd < 0 {
+        if d.status != DELEG_RUNNING {
+            d.reaped = true;
+            return;
+        }
+        if deleg_claimed_alive(d) {
+            return;
+        }
+        d.reaped = true;
+        d.status = DELEG_DONE;
+        d.code = 0;
+        // 不在这里强制 notify_bg：`/stop` / abort 会先把它销掉（人是叫停，
+        // 不是要结果）。认领时活的槽位在 resume 里已经置 true。
+        _ = deleg_result_into(d);
+        deleg_settled(t, idx);
+        return;
+    }
     var st: i32 = 0;
     const r: i32 = sys_waitpid(d.pid, &st, 1) catch { 0; };
     if r <= 0 {
@@ -1575,7 +1315,10 @@ fn deleg_abort_slot(t: &DelegTable, si: usize) void {
     }
     // P104：这是**人**叫停的，不是模型在等的结果 —— 别再补一条完成通知。
     t.items[si].notify_bg = false;
-    sh_kill_tree(t.items[si].pid);
+    // P6：认领来的 worker 先确认 starttime 还是同一个进程，别误杀复用 pid。
+    if t.items[si].fd >= 0 || deleg_claimed_alive(&t.items[si]) {
+        sh_kill_tree(t.items[si].pid);
+    }
     deleg_check(t, si);
     if t.items[si].status == DELEG_RUNNING {
         t.items[si].status = DELEG_KILLED;
@@ -1932,6 +1675,15 @@ export const DELEG_KILL_ALREADY: u8 = 2;   // 早就结束了，不做无效动�
 //     `make` / `sleep 300` 留成野进程 —— 用户看到的是「面板没了，CPU 还在烧」。
 //   * `notify_bg` 当场销掉：这次叫停的结果马上就要交给调用方，别再补一条完成通知。
 export fn deleg_kill(t: &DelegTable, id: i32) u8 {
+    // P104：人叫停的结果当场交给调用方 —— 在收僵尸**之前**先销通知，
+    // 否则 `deleg_poll_all` 会把「刚发现它已经死了」补成一条完成通知。
+    const pre: isize = deleg_find(t, id);
+    if pre >= 0 {
+        const pi: usize = pre as usize;
+        if pi < DELEG_MAX {
+            t.items[pi].notify_bg = false;
+        }
+    }
     deleg_poll_all(t);
     const slot: isize = deleg_find(t, id);
     if slot < 0 {
@@ -1942,6 +1694,16 @@ export fn deleg_kill(t: &DelegTable, id: i32) u8 {
         return DELEG_KILL_GONE;
     }
     if t.items[si].status != DELEG_RUNNING {
+        return DELEG_KILL_ALREADY;
+    }
+    // 认领来的 worker：pid 可能已经被系统复用成别人的进程。starttime 对不上
+    // 就说明原 worker 早没了 —— 不能再发信号（那会杀掉无关进程树）。
+    if !t.items[si].reaped && t.items[si].fd < 0
+        && !deleg_claimed_alive(&t.items[si]) {
+        t.items[si].notify_bg = false;
+        t.items[si].reaped = true;
+        t.items[si].status = DELEG_DONE;
+        deleg_settled(t, si);
         return DELEG_KILL_ALREADY;
     }
     t.items[si].notify_bg = false;
