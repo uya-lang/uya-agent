@@ -1490,6 +1490,10 @@ write/edit **成功后刷新**记录。
 **不进会话恢复语义**：模式是**进程级运行期状态**；`--resume` 时按**当前进程**重新求值运行时
 上下文（不按日志里那次）。切一次只记**一条审计事件** `permission/mode`。
 
+**这只管访问模式**：`build` / `plan` / `chat` / `monitor`（§9.2）是**会话模式**，它跟着
+会话日志走 —— `--resume` / `/resume` 恢复的是它（P146，§19.51）。两条口径故意相反：
+访问模式是安全策略，一个被改过的日志不该能把 read-only 的进程「恢复」成全权。
+
 ### 7.2 三个独立旋钮，别混
 
 | 旋钮 | 管什么 | 默认 |
@@ -1629,7 +1633,7 @@ plan 审阅的四条裁决：`PLAN_KEEP=0` / `PLAN_APPROVE=1` / `PLAN_NO_CHANNEL
 | `session/model` | `{provider, model, reasoningEffort, source}` | 模型/档位变更（`source` 见 §5.5.1） |
 | `session/worktree` | `{action, worktree, branch, base}` | worktree 动作（§10） |
 | `permission/mode` | `{mode}` | 权限模式切换（§7.1） |
-| `plan/mode` | `{active, mode}` | 会话模式切换：`mode` 是三态真值（`build`/`plan`/`chat`，P126），`active` 是 P26 起就有的 plan 布尔口径（保留给既有读者，两者永远同时写） |
+| `plan/mode` | `{active, mode}` | 会话模式切换：`mode` 是四态真值（`build`/`plan`/`chat`/`monitor`，P126/P139），`active` 是 P26 起就有的 plan 布尔口径（保留给既有读者，两者永远同时写）。会话开始时也写一条（P146）：**最后一条**就是恢复时的真相（§19.51） |
 | `compaction/summary` | — | 自动压缩（§5.3.3） |
 | `subagent/start` | — | 子代理派生（§9.1） |
 | `cache/evicted` | — | 缓存淘汰 |
@@ -2037,12 +2041,22 @@ step 边界检查，所以立即改 `mode`）。
 | tab（TUI） | 人 | 键层 `tui_mode_cycle()` 翻 chip + 置 `TUI_REQ_MODE`；空闲主循环 `agent_mode_apply`（整份）；回合运行中泵点 `agent_mode_force(tui_mode())` 只落地状态那一半（P129） |
 | `/plan`、`/chat`（两种界面都有） | 人 | `agent_mode_apply(cfg, h, MODE_*)` |
 | `exit_plan_mode`（审阅浮窗「确认执行」） | 模型 | `mode_set(s, MODE_BUILD)`（只在 plan 模式可用） |
-| `--plan` / `--chat` | 人（启动时） | `agent_texts_ensure` 里一次 `mode_set`（两个都给时 plan 优先） |
+| `--plan` / `--chat` / `--build` / `--monitor` | 人（启动时） | `agent_texts_ensure` 里一次 `mode_set`（都给时 plan > chat > monitor > build） |
+| **恢复会话**（`--resume` / `--continue` / `/resume`） | 日志 | `agent_session_mode_pick` → `mode_set`：读日志**最后一条** `plan/mode`；显式 flag 优先（P146，§19.51） |
 
 `mode_set` 是**唯一**的状态变更点：它同时写 `s.mode`、清 `pending`、同步进程级镜像 `g_mode`
 与输入面板的 chip（`tui_set_mode`）。表外的值一律**不动**（显示层与状态层的镜像不许被一个
 没人认识的数改掉）。`plan_tool_exit` 要求 plan 非空且**首字符 `#`**；非 plan 模式调用报错
 （`chat` 下也报 —— 它没有审阅出口）。
+
+**落盘与恢复（P146）**：日志里 `plan/mode` 的**最后一条**就是「这个会话上次跑在哪个模式」。
+两个写点：① 会话开始写**一条**（`agent_mode_session_begin`；记录与当前一致时不写）；
+② 模式**变了**写一条（既有的 `agent_plan_snapshot_sync`，仍是唯一的那一处）。
+读点在 `agent_session_open`：`sess_read_meta` 顺带折出最后一条（它本来就要扫全文件），
+`agent_session_mode_pick` 在 `agent_hist_from_log` **之前** `mode_set` —— 这个顺序是硬约束：
+system prompt 的模型段/模式段、首份运行时上下文、`g_plan_snap` 都在那里面按当前模式求值。
+显式 `--build` / `--plan` / `--chat` / `--monitor` 压过会话记录（人对这个进程的钉法，
+与 `--workspace` / `--model` 同口径）。访问模式**不**走这条路（§7.1）。
 
 ### 9.3 会话目标（`agent/goal.uya`）
 
@@ -11112,7 +11126,8 @@ round-limit 预算终态（见 §19.44）。② 没改 `--resume` 启动时 disa
 
 **没顺手做的**：① 没给 `chat` 加自己的审阅出口（那样它就只是 plan 的别名）；
 ② 没让 `chat` 拦 `bash`（同上，靠 `--permission read-only` 叠加）；
-③ 没把模式落进会话日志的**恢复**路径（模式仍是进程级状态，恢复会话后回 build —— 与 P26 一致）。
+③ ~~没把模式落进会话日志的恢复路径~~ —— **P146 补上了**（§19.51）：会话开始时写一条
+`plan/mode`，`--resume` / `/resume` 按最后一条恢复；恢复会话后不再「回 build」。
 
 ### 19.42 P129：回合运行中按 tab 不生效 —— chip 写着 Build，写闸门还是 chat
 
@@ -11676,3 +11691,68 @@ system 重算不多花一分钱。反过来「为了缓存不动 system」正是
 
 **没顺手做的**：工作区切换（`workspace` 工具 / `/workspace`）时 system 里的 `{{cwd}}`
 同样是旧的，属同一族问题；本轮只修模式，工作区那条留到有现场时另做。
+
+### 19.51 P146：恢复会话之后模式没跟着回来 —— 会话模式落日志、按会话恢复
+
+**需求**（人报的）：「恢复会话也要恢复模式」。会话在 monitor（或 plan / build）里退出，
+`--resume` / `--continue` / `/resume` 回来却从起点 chat 起步 —— chip、写闸门、system
+prompt 里的模式段一起错，模型按 chat 行事，人还得再按 tab 把它找回来。
+
+**根因**：会话模式只有**进程级**这一份状态，日志里没有它：
+
+| 那一处 | 修复前 |
+|---|---|
+| 会话日志 | `plan/mode` 只在 `agent_plan_snapshot_sync` 里写（模式**变了**才写）—— 起点模式（默认 chat / `--monitor` 等）一条都不写；`agent_hist_from_log` 也根本不折它 |
+| 恢复后 | `agent_texts_ensure` 的 `plan_init` + 起点 flag 再给一遍 ⇒ 永远是起点模式，与上次退出那一刻无关 |
+
+`permission/mode`（访问模式）**不**跟着会话：那是安全策略，按进程求值（§7.1）。
+本轮只改会话模式 —— `build` / `plan` / `chat` / `monitor` 这四态。
+
+**修法**：三件事，都落在既有收口上。
+
+1. **读**：`SessMeta` 加一个 `mode`，`sess_read_meta` 在已有的那**一趟**全文件扫描里
+   折 `plan/mode` 的 `data.mode`（后写覆盖先写，与 `session/workspace` /
+   `session/model` 同一条「最后一条为准」）。不新开第二次读盘。
+2. **恢复**：`agent_session_open` 在 `agent_hist_from_log` **之前**调
+   `agent_session_mode_pick` —— 顺序是硬约束：system prompt 的模型段/模式段、首份运行时
+   上下文、`g_plan_snap` 全在那个函数里求值，晚一步就是「状态恢复了、模型没看见」。
+   `mode_set` 照旧同步 `g_mode` 与 chip。
+3. **写**：会话开始写**一条** `plan/mode`（`agent_mode_session_begin`）；「变了才写」那条
+   原样保留。payload 装配抽成一个函数，两个写点共用一份。
+
+| 决定 | 理由 |
+|---|---|
+| 日志是真相，**显式 flag 优先** | `--build` / `--plan` / `--chat` / `--monitor` 是人对**这个进程**的钉法（与 `--workspace` / `--model` 同口径）；没给才跟随会话记录 |
+| 表外值（认不得的机器名）**不动** | 与 `mode_set` 的既有纪律一致：宁可保持当前，也不把状态写成表外的数 |
+| 旧日志（没有 `plan/mode`）不猜 | 保持起点模式，并在**这一次**会话开始时补写一条 —— 下一次恢复就有真相了 |
+| 记录与当前一致时**一个字节都不写** | 恢复一条本来就在该模式的会话不该多出一串审计事件 |
+| `plan/mode` 是**元数据**，不进「空会话」判据 | 会话一开就写一条；若它算「有事件」，一条刚开出来、一句话没说就退出的会话会被恢复路径判成「日志损坏，改为新建会话」—— 踩坑 154（id 换掉、goal.json 找不到、多造空目录）当场回归。`sess_has_events` 因此跳过 `plan/mode`：真正的会话事件一行都没有 = 空会话，沿用同一 id |
+| `--print-config` 加 `session_mode = …` | 与 `session_workspace` 同款：`--resume` 会落到哪种模式必须可证。顺带修 `mode =` 行 —— 它一直按 flag 推导，没 flag 时印 `build`，而 P132 起默认是 **chat** |
+
+**验收**：
+
+| 判据 | 落点 |
+|---|---|
+| meta 折出**最后一条** `plan/mode`；没有记录时为空 | `selftest[mode-resume]`；大日志侧在 `selftest[sess-meta-big]` 加两条 |
+| 新会话的第一条记录就是本会话的模式（含 `--monitor` 起步） | 同上（数日志里 `plan/mode` 条数并逐字节看 payload） |
+| `--resume` 一条记录 monitor 的会话 ⇒ `g_plan.mode == MODE_MONITOR`、chip 同步、system 里是监工段 | 同上（`agent_session_open` 真入口 + `h[0]`） |
+| 显式 `--build` 压过记录，并把「实际在跑的模式」补记进日志 | 同上 + `make e2e-mode-restore` |
+| 旧日志无记录 / 表外值 ⇒ 保持起点模式且补写一条 | 同上 |
+| 一条消息都没说过的新会话（只有 header + 那条 `plan/mode`）⇒ `--resume` 仍走「空会话」分支、id 不变 | `selftest[mode-resume]`（`sess_has_events` + `g_sess.id` 不变）+ `make e2e-mode-restore`（stderr「空会话」、不新造目录） |
+| 真二进制：`--print-config --resume` 印 `session_mode`；`--resume` 的 stderr 有「模式跟随会话」；`--build` 那条印「按显式指定」 | `make e2e-mode-restore` |
+| 整轮不回归 | `make sess-selftest`、`make selftest-fast`、`make lint-size` |
+
+**实测**（本机，P146 提交前）：`make build` / `make lint-size` / `make doc-cover` /
+`make sess-selftest`（`selftest[mode-resume]` 八段）/ `make e2e-mode-restore`（五段，含
+空会话）/ `make selftest-fast`（18 个域）全绿；手工真二进制复验：一条 header + `plan/mode`
+（monitor）的空会话 `--resume` ⇒「模式跟随会话：monitor」+「空会话，沿用这条会话继续
+（id 不变）」，目录数 1→1、`plan/mode` 仍 1 条。空会话那条做过反向验证：把
+`sess_has_events` 的跳过撤掉，`selftest[mode-resume]` 与 `make e2e-mode-restore` 同时变红。
+
+**没顺手做的**：① `permission/mode`（访问模式）仍按进程求值 —— 若跟着会话记录走，一个
+被改过的日志就能把 read-only 的进程「恢复」成全权，与 §7.1 的安全口径冲突；② 回合运行中
+按 tab 切换的那次记录仍留到 step 边界（日志那条不涉历史，理论上可当场写，但本轮不新增
+第二个写点）；③ `--resume-dsh` 导入的会话只补当前模式，DSH 侧没有对应概念；④ 同族的
+存量问题：恢复时补记的 `session/workspace`（工作区记录已不存在那一路）也会让一条空会话在
+**下一次**恢复时变成「有事件」—— 本轮只跳过 `plan/mode`（我们新加的那个自动写点），
+`session/workspace` 那条等有现场时按同一个判据一起收。

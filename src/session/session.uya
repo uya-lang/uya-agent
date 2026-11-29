@@ -3,7 +3,8 @@
 // 本文件：写侧 `SessionLog`（id / path / cwd / model / fd / seq / events）与
 //   `sess_open*`/`sess_begin_at`/`sess_end`/`sess_write_index`/`sess_close`；读侧
 //   `SessReader`（整文件读入后逐行取事件）、`SessMeta`（header + 最后一条
-//   session/workspace 与 session/model）、`sess_read_header`/`sess_reader_load`/`sess_next`/
+//   session/workspace、session/model 与 plan/mode）、
+//   `sess_read_header`/`sess_reader_load`/`sess_next`/
 //   `sess_line_seq`/`sess_line_type`/`sess_find`；索引侧
 //   `SessIdxRow` 与 `sess_index_rows_sorted`（同 id 取最后一条 + lastActiveAt 倒序）；
 //   以及本文件自带的 JSON 转义 / 反转义 / 数组原文抽取（`jw_str_into`、`sess_extract_array`）。
@@ -806,11 +807,13 @@ export fn sess_read_header(path: &const byte, r: &SessReader) bool {
 // ============================================================
 // P34：会话身份 + 「当前工作区」
 //
-// 一次读盘拿两样：
+// 一次读盘拿齐 header 与三条「最后一条为准」的记录：
 //   * header 行给 id 与**创建时**的工作区（cwd 是创建元数据，之后不再改写）；
 //   * 之后每一行里**最后一条** `session/workspace` 事件给「当前工作区」——
-//     会话在工作区之间搬过（工具切换 / 用户 /workspace / 恢复）时它就是最新那个。
-// 恢复路径按它决定运行期工作区，所以必须一次拿到（日志可能好几 MB，不想扫两遍）。
+//     会话在工作区之间搬过（工具切换 / 用户 /workspace / 恢复）时它就是最新那个；
+//   * 最后一条 `session/model` 给模型/档位（P37），最后一条 `plan/mode` 给会话模式
+//     （P146：恢复会话时按它落回四态之一）。
+// 恢复路径按它们决定运行期状态，所以必须一次拿到（日志可能好几 MB，不想扫两遍）。
 // ============================================================
 export struct SessMeta {
     id: Buf,
@@ -820,10 +823,12 @@ export struct SessMeta {
     provider: Buf,
     model: Buf,
     effort: Buf,
+    // P146：最后一条 plan/mode 的 data.mode（机器名；空 = 没有记录）
+    mode: Buf,
     header_ok: bool,
 }
 
-// 零值 SessMeta：三份 Buf 全空 = 「没有记录」，header_ok = false
+// 零值 SessMeta：七份 Buf 全空 = 「没有记录」，header_ok = false
 export fn sess_meta_empty() SessMeta {
     return SessMeta{
         id: buf_empty(),
@@ -832,11 +837,12 @@ export fn sess_meta_empty() SessMeta {
         provider: buf_empty(),
         model: buf_empty(),
         effort: buf_empty(),
+        mode: buf_empty(),
         header_ok: false,
     };
 }
 
-// 释放 SessMeta 的全部 Buf（六个）
+// 释放 SessMeta 的全部 Buf（七个）
 export fn sess_meta_free(m: &SessMeta) void {
     buf_free(&m.id);
     buf_free(&m.cwd);
@@ -844,12 +850,14 @@ export fn sess_meta_free(m: &SessMeta) void {
     buf_free(&m.provider);
     buf_free(&m.model);
     buf_free(&m.effort);
+    buf_free(&m.mode);
 }
 
-// 一次读盘拿齐 header(id/cwd) + 最后一条 session/workspace + 最后一条 session/model。
-// 返回 false = header 读不到（文件不存在/不是会话）；返回 true 时 workspace 等字段可能为空
-// （那就是「没有记录」，调用方按空处理）。必须在 hist 重建**之前**调，工作区定了才能求值
-// system prompt、AGENTS.md 与技能目录。切片长度一律写 `nl - pos`（踩坑 51/54，见文件内注释）。
+// 一次读盘拿齐 header(id/cwd) + 最后一条 session/workspace + session/model +
+// plan/mode。返回 false = header 读不到（文件不存在/不是会话）；返回 true 时
+// workspace 等字段可能为空（那就是「没有记录」，调用方按空处理）。必须在 hist
+// 重建**之前**调，工作区定了才能求值 system prompt、AGENTS.md 与技能目录。
+// 切片长度一律写 `nl - pos`（踩坑 51/54，见文件内注释）。
 export fn sess_read_meta(path: &const byte, m: &SessMeta) bool {
     var r: SessReader = sess_reader_empty();
     defer { sess_reader_free(&r); }
@@ -866,6 +874,7 @@ export fn sess_read_meta(path: &const byte, m: &SessMeta) bool {
     buf_reset(&m.provider);
     buf_reset(&m.model);
     buf_reset(&m.effort);
+    buf_reset(&m.mode);
     const fd: i32 = sys_open(path as *const byte, O_RDONLY as i32, 0) catch {
         return true;   // header 拿到了：工作区按「没有记录」处理
     };
@@ -909,6 +918,10 @@ export fn sess_read_meta(path: &const byte, m: &SessMeta) bool {
             _ = sess_json_str(view, "provider", &m.provider);
             _ = sess_json_str(view, "model", &m.model);
             _ = sess_json_str(view, "reasoningEffort", &m.effort);
+        }
+        // P146：会话模式（最后一条为准；恢复时按它落回四态之一）
+        if sess_has_cstr(view, "\"type\":\"plan/mode\"") {
+            _ = sess_json_str(view, "mode", &m.mode);
         }
         if nl >= data.len {
             break;
@@ -983,13 +996,17 @@ export fn sess_next(r: &SessReader, out: &Buf) bool {
     return true;
 }
 
-// 这份日志里有没有**至少一条完整事件行**（header 之外）？
+// 这份日志里有没有**至少一条真正的会话事件**（header 之外）？
 //
 // 用途只有一个：把「空会话」与「日志坏了」分开。恢复一条**只有 header** 的会话时，
 // 折日志得到 0 条是**正常**结果（那是一条刚开出来、还没说过话的会话），而原来的调用方
 // 只看「折出几条」，于是一律降级成「改为新建会话」—— 会话 id 与目录当场换掉，落在
 // 会话目录里的 `goal.json` 因此再也找不到（用户看到的就是「恢复会话后目标没了」）。
 // 这个判据给调用方一个区分点：空 ⇒ 沿用原会话；有事件却折不出来 ⇒ 才是真损坏。
+//
+// P146 起每条会话一开就写一条 `plan/mode`（模式元数据，不是「说过话」），所以这里
+// **跳过**它：否则「开出来一句话没说就退出」的会话会重新落进踩坑 154 的对面 —— 被
+// 当成损坏日志，id 与目录当场换掉。除它以外的行仍按原口径算事件（完整行即算）。
 //
 // 判据是「读到过一条以换行结尾的完整行」（`sess_next` 的返回值），不是「文件有多少字节」：
 // 崩在写一半的那半行不算事件（与 `dropped_tail` 同一条纪律）。
@@ -1001,7 +1018,14 @@ export fn sess_has_events(path: &const byte) bool {
     }
     var line: Buf = buf_new(65536);
     defer { buf_free(&line); }
-    return sess_next(&r, &line);
+    while sess_next(&r, &line) {
+        if sess_has_cstr(line.ptr[0: line.len],
+                "\"type\":\"plan/mode\"" as &const byte) {
+            continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 // 事件行里的 seq（用于连续性校验）

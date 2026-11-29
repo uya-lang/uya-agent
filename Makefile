@@ -168,7 +168,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya \
-       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_ctxfit.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
+       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_ctxfit.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya \
        src/selftest/st_web.uya src/selftest/st_web_childcfg.uya src/selftest/st_web_live.uya src/selftest/st_tls_pin.uya src/selftest/st_tls_ca.uya \
        src/selftest/st_dns.uya src/selftest/st_proxy.uya \
@@ -186,7 +186,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -523,7 +523,7 @@ lint-size-all:
 #   本仓实测：90 文件树上净增 50 个函数 + `rm -rf build && make build` → 通过（静态链接审计通过）。
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -1451,6 +1451,113 @@ open(os.path.join(home,'index.jsonl'),'w').write(json.dumps({'id':sid,'cwd':a,'l
 	grep -q '"source":"fallback"' $$home/sessions/--*--/$$sid/session.jsonl || { echo "FAIL: 日志里没有 fallback 那一条记录"; exit 1; }; \
 	echo "e2e-ws: 通过（跟随会话工作区 + 日志不改挂 + 索引 cwd 正确 + 显式优先 + 记录目录被删的退路）"
 
+
+# P146：会话模式跟着会话走（离线，真二进制）：日志是真相、显式 flag 优先。
+#   ① `--print-config --resume` 印的是**恢复后**会落到的模式（session_mode），
+#      没有 flag 时 `mode =` 是默认起点 chat（以前按 flag 推导，印的是 build）；
+#   ② `--resume` 一条记录 monitor 的日志 ⇒ stderr 说「模式跟随会话」，且**不再写**
+#      一条 plan/mode（记录与当前一致时一个字节都不写）；
+#   ③ 显式 `--build` 压过记录 ⇒ 说「按显式指定」，并把实际模式补记进日志；
+#   ④ 旧日志（无记录）⇒ 保持起点 chat，并补写一条（下一次恢复才有真相）；
+#   ⑤ 只有 header + 一条 plan/mode 的「空会话」⇒ 不许被当成损坏日志（踩坑 154）：
+#      stderr 说「空会话，沿用这条会话继续」，会话目录数不增。
+# 夹具的 header cwd 用 `$$ws`（真目录）：恢复时 `agent_session_workspace_pick`
+# 因此不必 chdir，判据里也不会混进工作区那一路的话。
+e2e-mode-restore: build
+	@set -e; \
+	base=$(CURDIR)/build/selftest_p146_e2e; home=$$base/home; ws=$$base/ws; \
+	rm -rf $$base; mkdir -p $$home/agent/sessions/--selftest-p146-- $$ws; \
+	sid=session-f146f146-1111-4111-8111-111111111111; \
+	sid2=session-f146f146-2222-4222-8222-222222222222; \
+	d1=$$home/agent/sessions/--selftest-p146--/$$sid; \
+	d2=$$home/agent/sessions/--selftest-p146--/$$sid2; \
+	log1=$$d1/session.jsonl; log2=$$d2/session.jsonl; \
+	sid3=session-f146f146-3333-4333-8333-333333333333; \
+	d3=$$home/agent/sessions/--selftest-p146--/$$sid3; \
+	log3=$$d3/session.jsonl; \
+	mkdir -p $$d1 $$d2 $$d3; \
+	printf '%s\n' \
+		"{\"type\":\"session\",\"version\":0,\"id\":\"$$sid\",\"createdAt\":1790993000000,\"cwd\":\"$$ws\",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}" \
+		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"monitor\"}}" \
+		"{\"type\":\"user/message\",\"seq\":1,\"time\":1790993000002,\"data\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"source\":{\"kind\":\"user\"}}}" \
+		> $$log1; \
+	printf '%s\n' \
+		"{\"type\":\"session\",\"version\":0,\"id\":\"$$sid2\",\"createdAt\":1790993000000,\"cwd\":\"$$ws\",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}" \
+		"{\"type\":\"user/message\",\"seq\":0,\"time\":1790993000002,\"data\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"source\":{\"kind\":\"user\"}}}" \
+		> $$log2; \
+	printf '%s\n' \
+		"{\"type\":\"session\",\"version\":0,\"id\":\"$$sid3\",\"createdAt\":1790993000000,\"cwd\":\"$$ws\",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}" \
+		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"monitor\"}}" \
+		> $$log3; \
+	pc() { env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) \
+		--no-dsh-config --no-tui --no-dsh-writeback --no-worktree \
+		--workspace $$ws --agent-home $$home/agent --api-key dummy-key \
+		--print-config "$$@"; }; \
+	resume() { printf '/exit\n' | env -i PATH=/usr/bin:/bin HOME=$$HOME \
+		$(CURDIR)/$(OUT) --no-dsh-config --no-tui --quiet \
+		--no-dsh-writeback --no-worktree --workspace $$ws \
+		--agent-home $$home/agent --api-key dummy-key "$$@" 2>&1 || true; }; \
+	: "① --print-config：session_mode + 起点模式"; \
+	out=$$(pc --resume $$sid 2>&1); \
+	echo "$$out" | grep -q '^mode = chat$$' \
+		|| { echo "FAIL: --print-config 的起点模式不是 chat（还按 flag 推导？）"; \
+		echo "$$out" | head -3; exit 1; }; \
+	echo "$$out" | grep -q '^session_mode = monitor' \
+		|| { echo "FAIL: --print-config 没有说出会话记录的模式"; \
+		echo "$$out" | head -3; exit 1; }; \
+	out=$$(pc --build --resume $$sid 2>&1); \
+	echo "$$out" | grep -q '^mode = build$$' \
+		|| { echo "FAIL: --print-config --build 的起点模式不是 build"; \
+		echo "$$out" | head -3; exit 1; }; \
+	: "② --resume 跟随会话记录，且不重复写"; \
+	out=$$(resume --resume $$sid); \
+	echo "$$out" | grep -qF '[session] 会话模式跟随会话：monitor' \
+		|| { echo "FAIL: --resume 没有跟随会话记录的模式（monitor）"; \
+		echo "$$out" | tail -3; exit 1; }; \
+	n=$$(grep -c '"type":"plan/mode"' $$log1 || true); \
+	[ "$$n" = "1" ] \
+		|| { echo "FAIL: 恢复一条本来就在该模式的会话却多写了 plan/mode（n=$$n）"; \
+		exit 1; }; \
+	: "③ 显式 --build 压过记录，并补记实际模式"; \
+	out=$$(resume --build --resume $$sid); \
+	echo "$$out" | grep -qF '[session] 会话模式按显式指定（会话记录的是 monitor）' \
+		|| { echo "FAIL: 显式 --build 没有压过会话记录"; \
+		echo "$$out" | tail -3; exit 1; }; \
+	grep -q '"mode":"build"' $$log1 \
+		|| { echo "FAIL: 显式指定的实际模式没有补记进日志"; exit 1; }; \
+	n=$$(grep -c '"type":"plan/mode"' $$log1 || true); \
+	[ "$$n" = "2" ] \
+		|| { echo "FAIL: 显式 --build 之后 plan/mode 不是 2 条（n=$$n）"; \
+		exit 1; }; \
+	: "④ 旧日志（无记录）保持起点并补写一条"; \
+	out=$$(resume --resume $$sid2); \
+	if echo "$$out" | grep -qF '模式跟随会话'; then \
+		echo "FAIL: 旧日志没有记录却报了「跟随会话」"; \
+		echo "$$out" | tail -3; exit 1; fi; \
+	grep -q '"mode":"chat"' $$log2 \
+		|| { echo "FAIL: 旧日志没有补写生效模式（chat）"; exit 1; }; \
+	n=$$(grep -c '"type":"plan/mode"' $$log2 || true); \
+	[ "$$n" = "1" ] \
+		|| { echo "FAIL: 旧日志补写的 plan/mode 不是正好一条（n=$$n）"; \
+		exit 1; }; \
+	: "⑤ 只有 header + plan/mode 的空会话沿用原 id（不许被当成损坏日志）"; \
+	dirs0=$$(find $$home/agent/sessions/--selftest-p146-- -mindepth 1 -maxdepth 1 -type d | wc -l); \
+	out=$$(resume --resume $$sid3); \
+	echo "$$out" | grep -qF '[session] 日志里还没有事件（空会话），沿用这条会话继续' \
+		|| { echo "FAIL: 只有 plan/mode 的空会话被当成了损坏日志"; \
+		echo "$$out" | tail -3; exit 1; }; \
+	if echo "$$out" | grep -qF '日志无法解析，改为新建会话'; then \
+		echo "FAIL: 空会话走了「改为新建会话」（踩坑 154 回归）"; \
+		echo "$$out" | tail -3; exit 1; fi; \
+	dirs1=$$(find $$home/agent/sessions/--selftest-p146-- -mindepth 1 -maxdepth 1 -type d | wc -l); \
+	[ "$$dirs0" = "$$dirs1" ] \
+		|| { echo "FAIL: 空会话恢复新造了会话目录（$$dirs0 -> $$dirs1）"; \
+		exit 1; }; \
+	n=$$(grep -c '"type":"plan/mode"' $$log3 || true); \
+	[ "$$n" = "1" ] \
+		|| { echo "FAIL: 空会话恢复时多写了 plan/mode（n=$$n）"; \
+		exit 1; }; \
+	echo "e2e-mode-restore: 通过（print-config 报 session_mode；resume 跟随会话且不重复写；显式 --build 优先并补记；旧日志补一条；空会话沿用原 id）"
 
 # 真实网关端到端：默认走 DSH 设置（零参数就能拿到 base-url/model/key），
 # 也可以显式覆盖。TLS：给了 PIN 用 pin，否则用 none（真机链校验过不去，见 §18）
