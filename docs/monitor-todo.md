@@ -1,6 +1,6 @@
 # Monitor 实现 todo
 
-状态：P0-a 文档已提交；P0-b 标题 bug 进行中。
+状态：P0-a 文档已提交；P0-b 已实现，收尾验收中。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -40,21 +40,21 @@
 - [x] `make lint-size` 通过
 - [x] P0-a 文档提交（只暂存 `docs/`）
 
-## P0-b 标题 bug（进行中）
+## P0-b 标题 bug（已实现）
 
 文件：`src/term/tty.uya`、`src/agent/ag_config.uya`、
 `src/agent/deleg.uya`、相关 selftest。
 
 - [x] `g_title_owner_pid` 变量（tty.uya 已加）
-- [ ] `tty_title_begin` 记 owner pid
-- [ ] `tty_title_set` / `tty_title_end` 加 pid 守卫
-- [ ] `tty_title_detach()`（只清状态，不写 ESC[23t）
-- [ ] `deleg_child_main()` 在 `tui_child_detach()` 后调用
-- [ ] 基标题折叠 `session-*` worktree（`pm_main_worktree_into`）
-- [ ] 单测 `tty_title_detach` + owner 守卫
-- [ ] PTY：子进程不准写父标题
-- [ ] `make build`、`make lint-size`
-- [ ] `e2e-title`、`e2e-title-auto`、`tui-selftest`
+- [x] `tty_title_begin` 记 owner pid
+- [x] `tty_title_set` / `tty_title_end` 加 pid 守卫
+- [x] `tty_title_detach()`（只清状态，不写 ESC[23t）
+- [x] `deleg_child_main()` 在 `tui_child_detach()` 后调用
+- [x] 基标题折叠 `session-*` worktree（`pm_main_worktree_into`）
+- [x] 单测 `tty_title_detach` + owner 守卫（fork 子进程）
+- [ ] PTY：子进程不准写父标题（待 `tui-selftest`）
+- [x] `make build`、`make lint-size`
+- [ ] `e2e-title` 已过；`e2e-title-auto`、`tui-selftest` 待跑
 - [ ] P0-b 标题修复提交（代码 + 测试）
 
 验收：起子代理后标题不变；普通目录基标题不变；`--resume`
@@ -201,5 +201,6 @@
 - 设计文档与 todo 文档落地。
 - 新增口径：每完成一项任务提交一次（设计 §5.1 / 提交协议）。
 - 新增口径：别人的改动自动整合，阻塞才问人（设计 §5.2）。
-- `src/term/tty.uya` 已加 `g_title_owner_pid`（P0-b 第 1 步）；
-  其余代码未动，构建应仍通过（变量暂未使用）。
+- P0-b 代码完成：owner pid 守卫 + `tty_title_detach()` + 子代理调用 +
+  `session-*` 基标题折叠；`make build` / `make lint-size` /
+  `title-format` 轮通过。
