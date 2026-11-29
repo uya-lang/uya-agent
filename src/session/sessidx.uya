@@ -1,0 +1,1689 @@
+// src/session/sessidx.uya — 会话索引的压实、去重、过滤与定位
+//
+// 本文件：快照的读与写、装载器（快照 + 尾部重放，或整份索引兜底）、列表出口
+//   `sessidx_list_rows`（去重 + 工作区过滤 + 标题过滤 + 进程内缓存）、按 id 定位
+//   `sessidx_title_by_id`，以及从 session.uya 搬来的 `sess_find_last`。
+// 不变量：① `index.jsonl` 仍是**唯一真相**且只追加 —— 本文件从不改写它；快照只是
+//   派生缓存，丢了/坏了都能重建，所以读侧永远留一条整份索引的兜底路；
+//   ② 同一 id 以**最后一条**（最大字节偏移）为准：快照把偏移记进列里，尾部重放按
+//   偏移比较 —— 两次压实之间、压实崩在中间，都不会让旧记录盖住新记录；
+//   ③ 快照的提交点是 `index.snap` 的一次 rename：读者要么看到旧指针、要么新指针；
+//   ④ 列表的「去重」必须排在「过滤」之前（搬过工作区的会话只属于最后那个目录）；
+//   ⑤ 缓存判据是（index size+mtime、指针里的 gen+off）；本进程自己不写索引/
+//   快照，所以这几个值足以判定「数据没变」。
+// 依赖：libc（open/lseek/read/rename/mkdir/readdir）、foundation/bufx、
+//   tools/fsx（`fs_stat` 的 size/mtime_ns）、session/session（`sess_ws_key`、
+//   `sess_json_str`/`sess_json_i64`、`sess_index_rows_sorted` 等）。
+// 命名：对外 `sessidx_*` 与 `sess_find_last`（调用点不变）；私有 `sidx_*`；
+//   类型 `SidxRow`/`SidxLoad`/`SidxSlot`/`SidxMap`；常量 `SIDX_*`。
+//
+// 磁盘布局（都在 <agent-home> 下）：
+//   index.jsonl                唯一真相，追加-only，同一个 id 以最后一条为准
+//   index.snap                 两行：<gen>\n<off>\n；off = 快照覆盖到的索引字节数
+//   index.g<gen>.jsonl         一代快照：每行 `<ws hex>\t<off>\t<at>\t<记录原文>`
+//
+// 为什么是「一代快照 + 指针」而不是原地重写索引：原地重写要先原子替换整个
+// index.jsonl，而写侧随时可能在追加 —— 两者一撞就是丢记录。快照是纯派生物，
+// 刷新它只需要「读一遍 + 写新文件 + rename 指针」，任何一步失败都只是回到旧快照
+// 或退回整份索引，**永远不动唯一真相**。gen 用 `<毫秒>-<pid>`：并发压实时各写
+// 各的文件，谁最后改指针谁生效，旧代文件由下一次压实清掉。
+
+use libc.syscall;
+use libc.unistd;
+use libc.stdlib;
+
+// 反扫 / 读尾块 / 写快照的块大小（一次 malloc，循环复用）
+const SIDX_CHUNK: usize = 65536;
+// 索引小于 1 MiB 不值得建快照：整份解析也就几毫秒
+const SIDX_MIN_COMPACT: i64 = 1048576;
+// 快照之后追加超过 4 MiB 就重建（约 1 万条记录；再大尾部重放就不划算了）
+const SIDX_TAIL_COMPACT: i64 = 4194304;
+// 单行上限：索引记录远小于它；超长（被写坏）的行整条丢弃
+const SIDX_LINE_MAX: usize = 1048576;
+// 列表缓存上限：再大的输出（全量列表）不缓存，省得一个进程长期压着几 MB
+const SIDX_CACHE_MAX: usize = 4194304;
+
+// ============================================================
+// 行表与装载器
+// ============================================================
+
+// 一条索引记录（同一个 id 只留最后一条之后的形态）
+struct SidxRow {
+    at: i64,            // lastActiveAt（缺字段 = -1，排最后）
+    off: usize,         // 记录在 index.jsonl 里的绝对字节偏移（越大越后写）
+    rec_off: usize,     // 记录原文在 SidxLoad.idx 里的偏移/长度
+    rec_len: usize,
+    id_off: usize,      // id 原始字节在 SidxLoad.idx 里的偏移/长度
+    id_len: usize,
+    ws_off: usize,      // 归一键 hex 在 SidxLoad.idx 里的偏移/长度
+    ws_len: usize,
+    titled: bool,       // 有没有非空 title（保守：认不出 `"title":""` 就算有）
+    drop: bool,         // 去重时被后来的同 id 行顶掉
+}
+
+// 装载结果：idx = 快照原文 + 尾部原文 + 现算出来的 ws hex（偏移都指向这里）；
+// rows 是一整块 malloc 的连续表（前 cap 格数据，后 cap 格给归并排序当目标区）
+struct SidxLoad {
+    idx: Buf,
+    rows: &SidxRow,
+    cap: usize,
+    n: usize,
+    file_len: usize,    // 整个索引文件读进 idx 时的字节数（追加的 ws 键不算）
+}
+
+// 第 i 格只读指针（裸内存表，手算偏移；与 session.uya 的 sess_idx_at 同构）
+fn sidx_row_at(base: &const SidxRow, i: usize) &const SidxRow {
+    const esz: usize = @size_of(SidxRow) as usize;
+    return @ptr_from_usize(@usize_from_ptr(base as &const void)
+        + i * esz) as &const SidxRow;
+}
+
+// 第 i 格可写指针
+fn sidx_row_at_mut(base: &SidxRow, i: usize) &SidxRow {
+    const esz: usize = @size_of(SidxRow) as usize;
+    return @ptr_from_usize(@usize_from_ptr(base as &void)
+        + i * esz) as &SidxRow;
+}
+
+// 记录整体拷贝：逐字段写（从指针解引用里移动结构体值会被类型检查拦下）
+fn sidx_row_copy(dst: &SidxRow, src: &const SidxRow) void {
+    dst.at = src.at;
+    dst.off = src.off;
+    dst.rec_off = src.rec_off;
+    dst.rec_len = src.rec_len;
+    dst.id_off = src.id_off;
+    dst.id_len = src.id_len;
+    dst.ws_off = src.ws_off;
+    dst.ws_len = src.ws_len;
+    dst.titled = src.titled;
+    dst.drop = src.drop;
+}
+
+// 空装载器（idx 是空 Buf、rows 是 null；可安全 sidx_load_free）
+fn sidx_load_empty() SidxLoad {
+    return SidxLoad{
+        idx: buf_empty(),
+        rows: null as &SidxRow,
+        cap: 0,
+        n: 0,
+        file_len: 0,
+    };
+}
+
+// 释放装载器（可重复调用）
+fn sidx_load_free(l: &SidxLoad) void {
+    buf_free(&l.idx);
+    if (l.rows as usize) != 0 {
+        free(l.rows as &void);
+    }
+    l.rows = null as &SidxRow;
+    l.cap = 0;
+    l.n = 0;
+}
+
+// 按行数上界分配行表：2n+2 格 —— 前 n 格装数据、后 n 格给归并排序当目标区
+fn sidx_load_alloc(l: &SidxLoad, n: usize) bool {
+    l.n = 0;
+    l.cap = 0;
+    l.rows = null as &SidxRow;
+    if n == 0 {
+        return false;
+    }
+    const esz: usize = @size_of(SidxRow) as usize;
+    const raw: &void = malloc(((n * 2) + 2) * esz);
+    if ((raw as &byte) as usize) == 0 {
+        return false;
+    }
+    l.rows = raw as &SidxRow;
+    l.cap = n;
+    return true;
+}
+
+// 追加一行（容量已按行数上界分配，这里只判越界），行号写进 out
+fn sidx_load_add(l: &SidxLoad, out: &usize) bool {
+    if l.n >= l.cap {
+        return false;
+    }
+    const r: &SidxRow = sidx_row_at_mut(l.rows, l.n);
+    r.at = -1;
+    r.off = 0;
+    r.rec_off = 0;
+    r.rec_len = 0;
+    r.id_off = 0;
+    r.id_len = 0;
+    r.ws_off = 0;
+    r.ws_len = 0;
+    r.titled = true;
+    r.drop = false;
+    out[0] = l.n;
+    l.n = l.n + 1;
+    return true;
+}
+
+// ============================================================
+// 字节、路径与文件 IO
+// ============================================================
+
+// 空的 FsStat（fs_stat 失败时也要有个可读的 0 值对象）
+fn sidx_fsstat_empty() FsStat {
+    return FsStat{
+        exists: false,
+        is_dir: false,
+        size: 0,
+        mtime: 0,
+        mtime_nsec: 0,
+    };
+}
+
+// <home> + <suffix>，末尾补 NUL（喂 sys_* 时拿 ptr 直接用）
+fn sidx_home_path(home: &const byte, suffix: &const byte, out: &Buf) bool {
+    buf_reset(out);
+    if !buf_append_cstr(out, home) {
+        return false;
+    }
+    if !buf_append_cstr(out, suffix) {
+        return false;
+    }
+    return buf_append_byte(out, 0);
+}
+
+// `<home>/index.jsonl` 的元数据；不存在/读不到返回 false
+fn sidx_stat_index(home: &const byte, st: &FsStat) bool {
+    var p: Buf = buf_new(1600);
+    defer { buf_free(&p); }
+    if !sidx_home_path(home, "/index.jsonl" as &const byte, &p) {
+        return false;
+    }
+    return fs_stat(p.ptr as &const byte, st) && st.exists && !st.is_dir;
+}
+
+// 读整个文件到 out：先 stat 预分配（拿不到大小就退回 8 KiB 递增）
+fn sidx_read_file(zpath: &const byte, out: &Buf) bool {
+    const fd: i32 = sys_open(&zpath[0] as *const byte, O_RDONLY as i32,
+        0) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    var st: FsStat = sidx_fsstat_empty();
+    var want: usize = 8192;
+    if fs_stat(zpath, &st) && st.exists && st.size > 0 {
+        const sz: usize = st.size as usize;
+        want = sz + 1;
+    }
+    if !buf_reserve(out, want) {
+        return false;
+    }
+    while true {
+        if out.cap == out.len {
+            if !buf_reserve(out, 65536) {
+                return false;
+            }
+        }
+        var room: usize = out.cap - out.len;
+        if room > 65536 {
+            room = 65536;
+        }
+        const n: isize = sys_read(fd, (out.ptr + out.len) as *byte,
+            room) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        out.len = out.len + (n as usize);
+    }
+    return true;
+}
+
+// 从绝对偏移 from 起读满 want 字节追加到 out（并发截断的短读直接算失败）
+fn sidx_read_at(fd: i32, from: i64, out: &Buf, want: usize) bool {
+    const rc: i64 = sys_lseek(fd, from, SEEK_SET) catch { -1 as i64; };
+    if rc < 0 {
+        return false;
+    }
+    var got: usize = 0;
+    while got < want {
+        if out.cap == out.len {
+            if !buf_reserve(out, want - got) {
+                return false;
+            }
+        }
+        const n: isize = sys_read(fd, (out.ptr + out.len) as *byte,
+            want - got) catch { 0 as isize; };
+        if n <= 0 {
+            return false;
+        }
+        out.len = out.len + (n as usize);
+        got = got + (n as usize);
+    }
+    return true;
+}
+
+// 从 from 起读到 EOF 追加到 out（压实后的尾部重放用）；from == size 表示没有增量
+fn sidx_read_tail(zpath: &const byte, from: i64, out: &Buf) bool {
+    var st: FsStat = sidx_fsstat_empty();
+    if !fs_stat(zpath, &st) || !st.exists || st.is_dir {
+        return false;
+    }
+    if from == st.size {
+        return true;
+    }
+    // from > size：索引被换成了更短的一份，快照的覆盖点已经不可信
+    if from > st.size || from < 0 {
+        return false;
+    }
+    const fd: i32 = sys_open(&zpath[0] as *const byte, O_RDONLY as i32,
+        0) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const rc: i64 = sys_lseek(fd, from, SEEK_SET) catch { -1 as i64; };
+    if rc < 0 {
+        return false;
+    }
+    const left0: i64 = st.size -% from;
+    var left: i64 = left0;
+    var tmp: [byte: 65536] = [0: 65536];
+    while left > 0 {
+        var chunk: usize = 65536;
+        if left < chunk as i64 {
+            chunk = left as usize;
+        }
+        const n: isize = sys_read(fd, &tmp[0], chunk) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        if !buf_append(out, &tmp[0], n as usize) {
+            return false;
+        }
+        left = left -% (n as i64);
+    }
+    return true;
+}
+
+// 数换行符（末尾没有换行的最后一行也算一条）
+fn sidx_count_lines(b: &const Buf) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < b.len {
+        if b.ptr[i] == 10 as byte {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if b.len > 0 && b.ptr[b.len - 1] != 10 as byte {
+        n = n + 1;
+    }
+    return n;
+}
+
+// 数 [from, len) 里的行数（最后一行没有换行也算）
+fn sidx_count_lines_from(b: &const Buf, from: usize) usize {
+    var n: usize = 0;
+    var i: usize = from;
+    while i < b.len {
+        if b.ptr[i] == 10 as byte {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if b.len > from && b.ptr[b.len - 1] != 10 as byte {
+        n = n + 1;
+    }
+    return n;
+}
+
+// 找 [0, end) 里最后一个 c 的偏移；没有返回 -1
+fn sidx_find_last_byte(b: &const Buf, end: usize, c: byte) isize {
+    if end > b.len {
+        return -1;
+    }
+    var i: usize = end;
+    while i > 0 {
+        i = i - 1;
+        if b.ptr[i] == c {
+            return i as isize;
+        }
+    }
+    return -1;
+}
+
+// 解析 ASCII 十进制（可带负号）；空串/非法返回 -1
+fn sidx_parse_i64(p: &const byte, n: usize) i64 {
+    if n == 0 {
+        return -1;
+    }
+    var i: usize = 0;
+    var neg: bool = false;
+    if p[0] == 45 as byte {
+        neg = true;
+        i = 1;
+    }
+    var v: i64 = 0;
+    var digits: usize = 0;
+    while i < n {
+        const c: byte = p[i];
+        if c < 48 as byte || c > 57 as byte {
+            return -1;
+        }
+        const d: i64 = (c as i32 -% 48) as i64;
+        const sv: i64 = v *% 10;
+        v = sv +% d;
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 {
+        return -1;
+    }
+    if neg {
+        const z: i64 = 0;
+        return z -% v;
+    }
+    return v;
+}
+
+// 字节串 → 小写 hex 追加到 out（hex 的字典序与字节序同向，比较不必解码）
+fn sidx_hex_into(out: &Buf, p: &const byte, n: usize) bool {
+    const hexd: &const byte = "0123456789abcdef" as &const byte;
+    var i: usize = 0;
+    while i < n {
+        const b: i32 = p[i] as i32;
+        const hi: usize = ((b >> 4) & 15) as usize;
+        const lo: usize = (b & 15) as usize;
+        if !buf_append_byte(out, hexd[hi]) {
+            return false;
+        }
+        if !buf_append_byte(out, hexd[lo]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 工作区归一键的 hex（want 侧算一次；行侧要么现算要么读快照的列）
+fn sidx_want_hex(want: &const byte, n: usize, out: &Buf) bool {
+    buf_reset(out);
+    if n == 0 {
+        return true;
+    }
+    var key: Buf = buf_new(n + 8);
+    defer { buf_free(&key); }
+    sess_ws_key(want, n, &key);
+    return sidx_hex_into(out, key.ptr as &const byte, key.len);
+}
+
+// 行里 `"id":"…"` 的原始区间（相对行首，不含两端引号）；没有该字段返回 false
+fn sidx_line_id(line: &[byte], off: &usize, len: &usize) bool {
+    const at: isize = find_sub(line, &"\"id\":\""[0: 6], 0);
+    if at < 0 {
+        return false;
+    }
+    const start: usize = (at as usize) + 6;
+    var i: usize = start;
+    while i < line.len {
+        const c: byte = line.ptr[i];
+        if c == 92 as byte {
+            i = i + 2;
+            continue;
+        }
+        if c == 34 as byte {
+            off[0] = start;
+            len[0] = i - start;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 这一行有非空标题吗？`"title":""` 是写侧的空标题形状；认不出就当作有
+// （渲染层还会再判一次，这里只做「保守地少丢」）
+fn sidx_has_title(rec: &[byte]) bool {
+    return find_sub(rec, &"\"title\":\"\""[0: 10], 0) < 0;
+}
+
+// ============================================================
+// 解析：JSON 行（尾部 / 整份兜底）与快照行
+// ============================================================
+
+// 现算某一行的归一键 hex 并挂到 idx 尾部（JSON 行没有 ws 列）
+fn sidx_row_ws_hex(l: &SidxLoad, ri: usize) bool {
+    const r: &const SidxRow = sidx_row_at(l.rows, ri);
+    // 记录原文先拷出来：下面会往 idx 追加，realloc 之后原切片可能失效
+    var rec: Buf = buf_new(r.rec_len + 1);
+    defer { buf_free(&rec); }
+    if !buf_append(&rec, l.idx.ptr + r.rec_off, r.rec_len) {
+        return false;
+    }
+    var cwd: Buf = buf_new(1024);
+    defer { buf_free(&cwd); }
+    if !sess_json_str(rec.ptr[0: rec.len], "cwd" as &const byte, &cwd) {
+        return true;    // 没有 cwd 字段：ws 留空（只有不限工作区的列表会选它）
+    }
+    var key: Buf = buf_new(cwd.len + 8);
+    defer { buf_free(&key); }
+    sess_ws_key(cwd.ptr as &const byte, cwd.len, &key);
+    const ws_off: usize = l.idx.len;
+    if !sidx_hex_into(&l.idx, key.ptr as &const byte, key.len) {
+        return false;
+    }
+    const w: &SidxRow = sidx_row_at_mut(l.rows, ri);
+    w.ws_off = ws_off;
+    w.ws_len = l.idx.len - ws_off;
+    return true;
+}
+
+// 解析一条 JSON 索引记录。abs = 该行在 index.jsonl 里的绝对偏移。
+// 返回 false = 分配失败；没有 id / 空行返回 true（跳过）。
+fn sidx_parse_json_line(l: &SidxLoad, start: usize, end: usize,
+    abs: usize, need_ws: bool) bool {
+    if end <= start {
+        return true;
+    }
+    const ll: usize = end - start;
+    if ll > SIDX_LINE_MAX {
+        return true;
+    }
+    const rec: &[byte] = l.idx.ptr[start: ll];
+    var ido: usize = 0;
+    var idl: usize = 0;
+    if !sidx_line_id(rec, &ido, &idl) {
+        return true;
+    }
+    var ri: usize = 0;
+    if !sidx_load_add(l, &ri) {
+        return false;
+    }
+    const r: &SidxRow = sidx_row_at_mut(l.rows, ri);
+    r.at = sess_json_i64(rec, "lastActiveAt" as &const byte);
+    r.off = abs;
+    r.rec_off = start;
+    r.rec_len = ll;
+    r.id_off = start + ido;
+    r.id_len = idl;
+    r.titled = sidx_has_title(rec);
+    if !need_ws {
+        return true;
+    }
+    return sidx_row_ws_hex(l, ri);
+}
+
+// 解析一条快照行：`<ws hex>\t<off>\t<at>\t<记录原文>`；列数不对整行丢弃
+fn sidx_parse_snap_line(l: &SidxLoad, start: usize, end: usize) bool {
+    if end <= start {
+        return true;
+    }
+    const ll: usize = end - start;
+    if ll > SIDX_LINE_MAX {
+        return true;
+    }
+    var p: usize = start;
+    // 第 1 列：ws hex（可以为空）
+    var t1: usize = p;
+    while t1 < end && l.idx.ptr[t1] != 9 as byte {
+        t1 = t1 + 1;
+    }
+    if t1 >= end {
+        return true;
+    }
+    const ws_off: usize = p;
+    const ws_len: usize = t1 - p;
+    // 第 2 列：off
+    p = t1 + 1;
+    var t2: usize = p;
+    while t2 < end && l.idx.ptr[t2] != 9 as byte {
+        t2 = t2 + 1;
+    }
+    if t2 >= end {
+        return true;
+    }
+    const off: i64 = sidx_parse_i64(l.idx.ptr + p, t2 - p);
+    if off < 0 {
+        return true;
+    }
+    // 第 3 列：at
+    p = t2 + 1;
+    var t3: usize = p;
+    while t3 < end && l.idx.ptr[t3] != 9 as byte {
+        t3 = t3 + 1;
+    }
+    if t3 >= end {
+        return true;
+    }
+    const at: i64 = sidx_parse_i64(l.idx.ptr + p, t3 - p);
+    p = t3 + 1;
+    if p >= end {
+        return true;
+    }
+    const rec_off: usize = p;
+    const rec_len: usize = end - p;
+    const rec: &[byte] = l.idx.ptr[rec_off: rec_len];
+    var ido: usize = 0;
+    var idl: usize = 0;
+    if !sidx_line_id(rec, &ido, &idl) {
+        return true;
+    }
+    var ri: usize = 0;
+    if !sidx_load_add(l, &ri) {
+        return false;
+    }
+    const r: &SidxRow = sidx_row_at_mut(l.rows, ri);
+    r.at = at;
+    r.off = off as usize;
+    r.rec_off = rec_off;
+    r.rec_len = rec_len;
+    r.id_off = rec_off + ido;
+    r.id_len = idl;
+    r.ws_off = ws_off;
+    r.ws_len = ws_len;
+    r.titled = sidx_has_title(rec);
+    return true;
+}
+
+// 把 idx 里 [from, to) 的每一行交给 parse 回调（行尾 \n 不算进行内容）。
+// 快照段与尾部段必须分开传 to：尾部是 JSON 行，混进快照列解析会被当成坏行丢掉。
+fn sidx_parse_range(l: &SidxLoad, from: usize, to: usize, snap: bool,
+    abs_base: usize) bool {
+    var start: usize = from;
+    while start < to {
+        var e: usize = start;
+        while e < to && l.idx.ptr[e] != 10 as byte {
+            e = e + 1;
+        }
+        if snap {
+            if !sidx_parse_snap_line(l, start, e) {
+                return false;
+            }
+        } else {
+            if !sidx_parse_json_line(l, start, e,
+                abs_base + (start - from), true) {
+                return false;
+            }
+        }
+        start = e + 1;
+    }
+    return true;
+}
+
+// ============================================================
+// 去重（开放寻址表）与排序
+// ============================================================
+
+// 哈希槽：h 是 id 的散列，row 是行号（-1 = 空槽）
+struct SidxSlot {
+    h: u64,
+    row: i64,
+}
+
+// 哈希表：容量是 2 的幂，线性探测
+struct SidxMap {
+    slots: &SidxSlot,
+    cap: usize,
+}
+
+// 第 i 槽（裸内存表，手算偏移）
+fn sidx_slot_at(base: &SidxSlot, i: usize) &SidxSlot {
+    const esz: usize = @size_of(SidxSlot) as usize;
+    return @ptr_from_usize(@usize_from_ptr(base as &void)
+        + i * esz) as &SidxSlot;
+}
+
+// 表容量：>= 2n 的 2 的幂（n 是行数上界）
+fn sidx_map_cap(n: usize) usize {
+    var cap: usize = 16;
+    while cap < n * 2 {
+        cap = cap * 2;
+        if cap >= 2097152 {
+            break;
+        }
+    }
+    return cap;
+}
+
+// 分配并清空哈希表（槽里的 row 全置 -1）
+fn sidx_map_init(m: &SidxMap, cap: usize) bool {
+    m.cap = 0;
+    m.slots = null as &SidxSlot;
+    if cap == 0 {
+        return false;
+    }
+    const esz: usize = @size_of(SidxSlot) as usize;
+    const raw: &void = malloc(cap * esz);
+    if ((raw as &byte) as usize) == 0 {
+        return false;
+    }
+    m.slots = raw as &SidxSlot;
+    m.cap = cap;
+    var i: usize = 0;
+    while i < cap {
+        const s: &SidxSlot = sidx_slot_at(m.slots, i);
+        s.row = -1;
+        i = i + 1;
+    }
+    return true;
+}
+
+// 释放哈希表（可重复调用）
+fn sidx_map_free(m: &SidxMap) void {
+    if (m.slots as usize) != 0 {
+        free(m.slots as &void);
+    }
+    m.slots = null as &SidxSlot;
+    m.cap = 0;
+}
+
+// id 的 64 位散列（乘加；只用包装运算，不依赖左操作数的形状推断）
+fn sidx_id_hash(p: &const byte, n: usize) u64 {
+    var h: u64 = 1469598103934665603 as u64;
+    var i: usize = 0;
+    while i < n {
+        const t: u64 = h *% (131 as u64);
+        const b: u64 = p[i] as u64;
+        h = t +% b;
+        i = i + 1;
+    }
+    return h;
+}
+
+// 找 id 在表里的行号：命中返回 >= 0；未命中返回 -1 并把空槽号写进 slot
+fn sidx_map_lookup(m: &SidxMap, l: &const SidxLoad, h: u64,
+    id_off: usize, id_len: usize, slot: &usize) i64 {
+    const mask: usize = m.cap - 1;
+    const idp: &const byte = l.idx.ptr + id_off;
+    var at: usize = (h as usize) & mask;
+    var probe: usize = 0;
+    while probe < m.cap {
+        const s: &SidxSlot = sidx_slot_at(m.slots, at);
+        if s.row < 0 {
+            slot[0] = at;
+            return -1;
+        }
+        const r: &const SidxRow = sidx_row_at(l.rows, s.row as usize);
+        if s.h == h && r.id_len == id_len
+            && bufx_mem_eq(l.idx.ptr + r.id_off, idp, id_len) {
+            return s.row;
+        }
+        const a1: usize = at +% 1;
+        at = a1 & mask;
+        probe = probe + 1;
+    }
+    slot[0] = 0;
+    return -1;
+}
+
+// 同一个 id 只留「字节偏移最大」的那条：先登记快照行，再让尾部行按偏移覆盖，
+// 最后把作废的空洞压实（任何时刻都不会出现旧记录盖住新记录）
+fn sidx_dedupe(l: &SidxLoad) bool {
+    if l.n < 2 {
+        return true;
+    }
+    var m: SidxMap = SidxMap{ slots: null as &SidxSlot, cap: 0 };
+    defer { sidx_map_free(&m); }
+    if !sidx_map_init(&m, sidx_map_cap(l.n)) {
+        return false;
+    }
+    var i: usize = 0;
+    while i < l.n {
+        const r: &const SidxRow = sidx_row_at(l.rows, i);
+        var slot: usize = 0;
+        const h: u64 = sidx_id_hash(l.idx.ptr + r.id_off, r.id_len);
+        const found: i64 = sidx_map_lookup(&m, l, h, r.id_off, r.id_len,
+            &slot);
+        if found < 0 {
+            const s: &SidxSlot = sidx_slot_at(m.slots, slot);
+            s.h = h;
+            s.row = i as i64;
+        } else {
+            const old: &SidxRow = sidx_row_at_mut(l.rows, found as usize);
+            if r.off > old.off {
+                sidx_row_copy(old, r);
+            }
+            const nr: &SidxRow = sidx_row_at_mut(l.rows, i);
+            nr.drop = true;
+        }
+        i = i + 1;
+    }
+    // 压实：没被丢的行依次搬到前面
+    var keep: usize = 0;
+    i = 0;
+    while i < l.n {
+        const r: &const SidxRow = sidx_row_at(l.rows, i);
+        if !r.drop {
+            if keep != i {
+                sidx_row_copy(sidx_row_at_mut(l.rows, keep), r);
+            }
+            keep = keep + 1;
+        }
+        i = i + 1;
+    }
+    l.n = keep;
+    return true;
+}
+
+// a 是否该排在 b 前面：lastActiveAt 降序，同 at 时「后写的」在前
+//（与 session.uya 的老口径一致，保证列表顺序逐行不变）
+fn sidx_before(a: &const SidxRow, b: &const SidxRow) bool {
+    if a.at > b.at {
+        return true;
+    }
+    if a.at < b.at {
+        return false;
+    }
+    return a.off > b.off;
+}
+
+// 自底向上归并排序：O(n log n)。表有 2n 格，结果收在前 n 格；
+// 比较键是 (at, off) 严格全序，结果确定
+fn sidx_sort(l: &SidxLoad) void {
+    if l.n < 2 {
+        return;
+    }
+    var src_base: usize = 0;
+    var dst_base: usize = l.cap;
+    var width: usize = 1;
+    while width < l.n {
+        var lo: usize = 0;
+        while lo < l.n {
+            var mid: usize = lo + width;
+            if mid > l.n {
+                mid = l.n;
+            }
+            var hi: usize = lo + width * 2;
+            if hi > l.n {
+                hi = l.n;
+            }
+            var i: usize = lo;
+            var j: usize = mid;
+            var k: usize = lo;
+            while i < mid && j < hi {
+                const a: &const SidxRow = sidx_row_at(l.rows, src_base + i);
+                const b: &const SidxRow = sidx_row_at(l.rows, src_base + j);
+                if sidx_before(a, b) {
+                    sidx_row_copy(sidx_row_at_mut(l.rows, dst_base + k), a);
+                    i = i + 1;
+                } else {
+                    sidx_row_copy(sidx_row_at_mut(l.rows, dst_base + k), b);
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            while i < mid {
+                const a: &const SidxRow = sidx_row_at(l.rows, src_base + i);
+                sidx_row_copy(sidx_row_at_mut(l.rows, dst_base + k), a);
+                i = i + 1;
+                k = k + 1;
+            }
+            while j < hi {
+                const b: &const SidxRow = sidx_row_at(l.rows, src_base + j);
+                sidx_row_copy(sidx_row_at_mut(l.rows, dst_base + k), b);
+                j = j + 1;
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        const t: usize = src_base;
+        src_base = dst_base;
+        dst_base = t;
+        width = width * 2;
+    }
+    if src_base != 0 {
+        var i: usize = 0;
+        while i < l.n {
+            const a: &const SidxRow = sidx_row_at(l.rows, src_base + i);
+            sidx_row_copy(sidx_row_at_mut(l.rows, i), a);
+            i = i + 1;
+        }
+    }
+}
+
+// ============================================================
+// 快照：指针、写、清理
+// ============================================================
+
+// 读 `index.snap`（两行：gen、off）；任何一行不合法都算没有快照
+fn sidx_read_pointer(home: &const byte, gen: &Buf, off: &i64) bool {
+    var p: Buf = buf_new(1600);
+    defer { buf_free(&p); }
+    if !sidx_home_path(home, "/index.snap" as &const byte, &p) {
+        return false;
+    }
+    var raw: Buf = buf_new(256);
+    defer { buf_free(&raw); }
+    if !sidx_read_file(p.ptr as &const byte, &raw) {
+        return false;
+    }
+    var e: usize = 0;
+    while e < raw.len && raw.ptr[e] != 10 as byte {
+        e = e + 1;
+    }
+    if e == 0 || e >= raw.len {
+        return false;
+    }
+    buf_reset(gen);
+    if !buf_append(gen, raw.ptr + 0, e) {
+        return false;
+    }
+    const s: usize = e + 1;
+    var t: usize = s;
+    while t < raw.len && raw.ptr[t] != 10 as byte {
+        t = t + 1;
+    }
+    if t == s {
+        return false;
+    }
+    const v: i64 = sidx_parse_i64(raw.ptr + s, t - s);
+    if v < 0 {
+        return false;
+    }
+    off[0] = v;
+    return true;
+}
+
+// `<home>/index.g<gen>.jsonl`（gen 只含数字/减号，文件名安全）
+fn sidx_snap_path(home: &const byte, gen: &const Buf, out: &Buf) bool {
+    buf_reset(out);
+    if !buf_append_cstr(out, home) {
+        return false;
+    }
+    if !buf_append_cstr(out, "/index.g" as &const byte) {
+        return false;
+    }
+    if gen.len > 0 && !buf_append(out, gen.ptr as &const byte, gen.len) {
+        return false;
+    }
+    if !buf_append_cstr(out, ".jsonl" as &const byte) {
+        return false;
+    }
+    return buf_append_byte(out, 0);
+}
+
+// 有没有「指针 + 快照文件」这一对；有就顺带把 gen/off 取出来
+fn sidx_snap_ready(home: &const byte, gen: &Buf, off: &i64) bool {
+    if !sidx_read_pointer(home, gen, off) {
+        return false;
+    }
+    var sp: Buf = buf_new(1600);
+    defer { buf_free(&sp); }
+    if !sidx_snap_path(home, gen, &sp) {
+        return false;
+    }
+    var st: FsStat = sidx_fsstat_empty();
+    return fs_stat(sp.ptr as &const byte, &st) && st.exists && !st.is_dir;
+}
+
+// 写一条快照行（ws hex \t off \t at \t 记录原文 \n）
+fn sidx_write_snap_line(fd: i32, l: &const SidxLoad, r: &const SidxRow,
+    line: &Buf) bool {
+    buf_reset(line);
+    if r.ws_len > 0 && !buf_append(line, l.idx.ptr + r.ws_off, r.ws_len) {
+        return false;
+    }
+    if !buf_append_byte(line, 9) {
+        return false;
+    }
+    if !buf_append_u64(line, r.off as u64) {
+        return false;
+    }
+    if !buf_append_byte(line, 9) {
+        return false;
+    }
+    if !buf_append_i64(line, r.at) {
+        return false;
+    }
+    if !buf_append_byte(line, 9) {
+        return false;
+    }
+    if !buf_append(line, l.idx.ptr + r.rec_off, r.rec_len) {
+        return false;
+    }
+    if !buf_append_byte(line, 10) {
+        return false;
+    }
+    return write_all_fd(fd, line.ptr as &const byte, line.len);
+}
+
+// 删掉除本代以外的 `index.g*.jsonl`（best-effort；读者最多退回整份索引）
+fn sidx_cleanup(home: &const byte, gen: &const Buf) void {
+    var hp: Buf = buf_new(1600);
+    defer { buf_free(&hp); }
+    if !sidx_home_path(home, "" as &const byte, &hp) {
+        return;
+    }
+    const dirp: &DIR = opendir(&hp.ptr[0] as *const byte);
+    if dirp == null {
+        return;
+    }
+    defer { _ = closedir(dirp); }
+    const keep: usize = gen.len;
+    while true {
+        const de: &Dirent = readdir(dirp);
+        if de == null {
+            break;
+        }
+        const nm: &const byte = &de.d_name[0] as &const byte;
+        const nl: usize = bufx_cstr_len(nm);
+        // 只碰 `index.g<gen>.jsonl`，且 gen 不是本代
+        if nl <= 13 {
+            continue;
+        }
+        if !bufx_mem_eq(nm, "index.g" as &const byte, 7) {
+            continue;
+        }
+        if !bufx_mem_eq(nm + (nl - 6), ".jsonl" as &const byte, 6) {
+            continue;
+        }
+        const gl: usize = nl - 7 - 6;
+        if gl == keep && keep > 0
+            && bufx_mem_eq(nm + 7, gen.ptr as &const byte, keep) {
+            continue;
+        }
+        var fp: Buf = buf_new(nl + 8);
+        const ok: bool = buf_append_cstr(&fp, &hp.ptr[0] as &const byte)
+            && buf_append_byte(&fp, 47)
+            && buf_append(&fp, nm, nl)
+            && buf_append_byte(&fp, 0);
+        if ok {
+            _ = sys_unlink(&fp.ptr[0] as *const byte) catch {};
+        }
+        buf_free(&fp);
+    }
+}
+
+// 当前墙钟毫秒（gen 只需要唯一，不参与任何业务判断）
+fn sidx_now_ms() i64 {
+    var tv: TimeVal = TimeVal{ tv_sec: 0, tv_usec: 0 };
+    _ = sys_gettimeofday(&tv, null as &void) catch {
+        return 0;
+    };
+    const sec: u64 = tv.tv_sec as u64;
+    const us: u64 = tv.tv_usec as u64;
+    const ms: u64 = sec *% (1000 as u64);
+    return (ms +% (us / (1000 as u64))) as i64;
+}
+
+// 把这一代快照数据写进 `<home>/index.g<gen>.jsonl.tmp` 再 rename 成正式名
+fn sidx_write_snap_file(home: &const byte, l: &const SidxLoad,
+    gen: &const Buf) bool {
+    var sp: Buf = buf_new(1600);
+    defer { buf_free(&sp); }
+    if !sidx_snap_path(home, gen, &sp) {
+        return false;
+    }
+    var tp: Buf = buf_new(1700);
+    defer { buf_free(&tp); }
+    if !buf_append_cstr(&tp, home) {
+        return false;
+    }
+    if !buf_append_cstr(&tp, "/index.g" as &const byte) {
+        return false;
+    }
+    if gen.len > 0 && !buf_append(&tp, gen.ptr as &const byte, gen.len) {
+        return false;
+    }
+    if !buf_append_cstr(&tp, ".jsonl.tmp" as &const byte) {
+        return false;
+    }
+    if !buf_append_byte(&tp, 0) {
+        return false;
+    }
+    const fd: i32 = sys_open(&tp.ptr[0] as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch {
+        return false;
+    };
+    var ok: bool = true;
+    var line: Buf = buf_new(4096);
+    var i: usize = 0;
+    while i < l.n {
+        const r: &const SidxRow = sidx_row_at(l.rows, i);
+        if !sidx_write_snap_line(fd, l, r, &line) {
+            ok = false;
+            break;
+        }
+        i = i + 1;
+    }
+    buf_free(&line);
+    _ = sys_close(fd) catch {};
+    if !ok {
+        _ = sys_unlink(&tp.ptr[0] as *const byte) catch {};
+        return false;
+    }
+    const rr: i32 = sys_rename(&tp.ptr[0] as *const byte,
+        sp.ptr as &const byte) catch { -1; };
+    if rr != 0 {
+        _ = sys_unlink(&tp.ptr[0] as *const byte) catch {};
+        return false;
+    }
+    return true;
+}
+
+// 提交指针：写完 `index.snap.tmp` 再 rename 成 `index.snap`（读者只看到完整内容）
+fn sidx_commit_pointer(home: &const byte, gen: &const Buf, off: i64) bool {
+    var z: Buf = buf_new(1700);
+    defer { buf_free(&z); }
+    if !sidx_home_path(home, "/index.snap.tmp" as &const byte, &z) {
+        return false;
+    }
+    const fd: i32 = sys_open(&z.ptr[0] as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch {
+        return false;
+    };
+    var body: Buf = buf_new(128);
+    defer { buf_free(&body); }
+    var ok: bool = buf_append(&body, gen.ptr as &const byte, gen.len);
+    ok = ok && buf_append_byte(&body, 10);
+    ok = ok && buf_append_i64(&body, off);
+    ok = ok && buf_append_byte(&body, 10);
+    ok = ok && write_all_fd(fd, body.ptr as &const byte, body.len);
+    _ = sys_close(fd) catch {};
+    if !ok {
+        _ = sys_unlink(&z.ptr[0] as *const byte) catch {};
+        return false;
+    }
+    var sp: Buf = buf_new(1600);
+    defer { buf_free(&sp); }
+    if !sidx_home_path(home, "/index.snap" as &const byte, &sp) {
+        return false;
+    }
+    const rr: i32 = sys_rename(&z.ptr[0] as *const byte,
+        sp.ptr as &const byte) catch { -1; };
+    return rr == 0;
+}
+
+// 写一代新快照并提交指针（失败时旧快照/旧指针原封不动）
+fn sidx_write_snapshot(home: &const byte, l: &const SidxLoad,
+    off: i64) bool {
+    var gen: Buf = buf_new(64);
+    defer { buf_free(&gen); }
+    if !buf_append_i64(&gen, sidx_now_ms()) {
+        return false;
+    }
+    if !buf_append_byte(&gen, 45) {
+        return false;
+    }
+    const pid: i64 = sys_getpid() catch { 0 as i64; };
+    if !buf_append_i64(&gen, pid) {
+        return false;
+    }
+    if !sidx_write_snap_file(home, l, &gen) {
+        return false;
+    }
+    if !sidx_commit_pointer(home, &gen, off) {
+        return false;
+    }
+    sidx_cleanup(home, &gen);
+    return true;
+}
+
+// ============================================================
+// 装载：快照 + 尾部重放 / 整份兜底
+// ============================================================
+
+// 装载「快照 + 尾部重放」；upto = 本次实际覆盖到的 index.jsonl 字节数
+fn sidx_load_snap(home: &const byte, l: &SidxLoad, need_ws: bool,
+    upto: &i64) bool {
+    var gen: Buf = buf_new(64);
+    defer { buf_free(&gen); }
+    var off0: i64 = 0;
+    if !sidx_read_pointer(home, &gen, &off0) {
+        return false;
+    }
+    var sp: Buf = buf_new(1600);
+    defer { buf_free(&sp); }
+    if !sidx_snap_path(home, &gen, &sp) {
+        return false;
+    }
+    if !sidx_read_file(sp.ptr as &const byte, &l.idx) {
+        return false;
+    }
+    const n1: usize = sidx_count_lines(&l.idx);
+    const tail_start: usize = l.idx.len;
+    var p: Buf = buf_new(1600);
+    defer { buf_free(&p); }
+    if !sidx_home_path(home, "/index.jsonl" as &const byte, &p) {
+        return false;
+    }
+    if !sidx_read_tail(p.ptr as &const byte, off0, &l.idx) {
+        return false;
+    }
+    const n2: usize = sidx_count_lines_from(&l.idx, tail_start);
+    if !sidx_load_alloc(l, n1 + n2) {
+        return n1 == 0 && n2 == 0;
+    }
+    if !sidx_parse_range(l, 0, tail_start, true, 0) {
+        return false;
+    }
+    // 快照行的 rec/ws 偏移都在 [0, tail_start) 里；尾部行按绝对偏移定位
+    var start: usize = tail_start;
+    const ts: i64 = tail_start as i64;
+    const abs_base: i64 = off0 -% ts;
+    while start < l.idx.len {
+        var e: usize = start;
+        while e < l.idx.len && l.idx.ptr[e] != 10 as byte {
+            e = e + 1;
+        }
+        const st0: i64 = start as i64;
+        const abs0: i64 = abs_base +% st0;
+        const abs: usize = abs0 as usize;
+        if !sidx_parse_json_line(l, start, e, abs, need_ws) {
+            return false;
+        }
+        start = e + 1;
+    }
+    const tailb: i64 = (l.idx.len - tail_start) as i64;
+    const cov: i64 = off0 +% tailb;
+    upto[0] = cov;
+    return true;
+}
+
+// 装载整份 index.jsonl（没有快照 / 快照失效时的兜底路）
+fn sidx_load_full(home: &const byte, l: &SidxLoad, need_ws: bool) bool {
+    var p: Buf = buf_new(1600);
+    defer { buf_free(&p); }
+    if !sidx_home_path(home, "/index.jsonl" as &const byte, &p) {
+        return false;
+    }
+    if !sidx_read_file(p.ptr as &const byte, &l.idx) {
+        return false;
+    }
+    l.file_len = l.idx.len;
+    if !sidx_load_alloc(l, sidx_count_lines(&l.idx)) {
+        return sidx_count_lines(&l.idx) == 0;
+    }
+    if !sidx_parse_range(l, 0, l.idx.len, false, 0) {
+        return false;
+    }
+    return true;
+}
+
+// ============================================================
+// 压实
+// ============================================================
+
+// 压实：把每个 id 的最后一条重写成一代新快照。失败时旧状态原封不动。
+fn sidx_compact(home: &const byte) bool {
+    var gen: Buf = buf_new(64);
+    defer { buf_free(&gen); }
+    var off: i64 = 0;
+    const ready: bool = sidx_snap_ready(home, &gen, &off);
+    var l: SidxLoad = sidx_load_empty();
+    defer { sidx_load_free(&l); }
+    var upto: i64 = 0;
+    var loaded: bool = false;
+    if ready {
+        if sidx_load_snap(home, &l, true, &upto) {
+            loaded = true;
+        } else {
+            sidx_load_free(&l);
+            l = sidx_load_empty();
+        }
+    }
+    if !loaded {
+        if !sidx_load_full(home, &l, true) {
+            return false;
+        }
+        // 必须取「读进来的文件字节数」：解析时会往 idx 尾部挂 ws 键，
+        // 拿 idx.len 当续读起点会让下一轮从记录中间开始读。
+        upto = l.file_len as i64;
+    }
+    if l.n == 0 {
+        return false;
+    }
+    if !sidx_dedupe(&l) {
+        return false;
+    }
+    sidx_sort(&l);
+    return sidx_write_snapshot(home, &l, upto);
+}
+
+// 需要时压一次索引：没有快照且索引够大，或快照之后的尾部够大。
+// 返回 true = 这次真的写了新快照；返回 false = 不需要 / 失败（读侧自行兜底）。
+export fn sessidx_maybe_compact(home: &const byte) bool {
+    if home == null || bufx_cstr_len(home) == 0 {
+        return false;
+    }
+    var ist: FsStat = sidx_fsstat_empty();
+    if !sidx_stat_index(home, &ist) || ist.size <= 0 {
+        return false;
+    }
+    var gen: Buf = buf_new(64);
+    defer { buf_free(&gen); }
+    var off: i64 = 0;
+    const ready: bool = sidx_snap_ready(home, &gen, &off);
+    var need: bool = false;
+    if ready {
+        if off > ist.size {
+            need = true;
+        } else if ist.size - off >= SIDX_TAIL_COMPACT {
+            need = true;
+        }
+    } else if ist.size >= SIDX_MIN_COMPACT {
+        need = true;
+    }
+    if !need {
+        return false;
+    }
+    return sidx_compact(home);
+}
+
+// 立即压实一次（不看阈值、不看尾部大小）。自测用：正常路径只经
+// `sessidx_maybe_compact` 的阈值判断。
+export fn sessidx_compact_now(home: &const byte) bool {
+    if home == null || bufx_cstr_len(home) == 0 {
+        return false;
+    }
+    return sidx_compact(home);
+}
+
+// ============================================================
+// 列表缓存（按 home + want + titled + 索引元数据 + 指针 gen/off 判定）
+// ============================================================
+
+var g_sidx_cache_valid: bool = false;
+var g_sidx_cache_home: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+var g_sidx_cache_want: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+var g_sidx_cache_gen: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+var g_sidx_cache_out: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+var g_sidx_cache_titled: bool = false;
+var g_sidx_cache_ready: bool = false;
+var g_sidx_cache_isize: i64 = -1;
+var g_sidx_cache_imt: i64 = 0;
+var g_sidx_cache_imtns: i64 = 0;
+var g_sidx_cache_off: i64 = 0;
+
+// 缓存是否命中（判据见文件头不变量 ⑤）
+fn sidx_cache_hit(home: &const byte, want: &const byte, want_len: usize,
+    titled: bool, ist: &const FsStat, gen: &const Buf, off: i64,
+    ready: bool) bool {
+    if !g_sidx_cache_valid {
+        return false;
+    }
+    if g_sidx_cache_titled != titled || g_sidx_cache_ready != ready {
+        return false;
+    }
+    if g_sidx_cache_isize != ist.size || g_sidx_cache_imt != ist.mtime
+        || g_sidx_cache_imtns != ist.mtime_nsec {
+        return false;
+    }
+    if g_sidx_cache_off != off || g_sidx_cache_gen.len != gen.len {
+        return false;
+    }
+    if gen.len > 0 && !bufx_mem_eq(g_sidx_cache_gen.ptr as &const byte,
+        gen.ptr as &const byte, gen.len) {
+        return false;
+    }
+    const hl: usize = bufx_cstr_len(home);
+    if g_sidx_cache_home.len != hl {
+        return false;
+    }
+    if !bufx_mem_eq(g_sidx_cache_home.ptr as &const byte, home, hl) {
+        return false;
+    }
+    if g_sidx_cache_want.len != want_len {
+        return false;
+    }
+    if want_len > 0 && !bufx_mem_eq(g_sidx_cache_want.ptr as &const byte,
+        want, want_len) {
+        return false;
+    }
+    return true;
+}
+
+// 把这一次的列表结果存进缓存（过大就不存，避免进程长期压着几 MB）
+fn sidx_cache_store(home: &const byte, want: &const byte, want_len: usize,
+    titled: bool, ist: &const FsStat, gen: &const Buf, off: i64,
+    ready: bool, out: &const Buf) void {
+    if out.len == 0 || out.len > SIDX_CACHE_MAX {
+        return;
+    }
+    const hl: usize = bufx_cstr_len(home);
+    buf_reset(&g_sidx_cache_home);
+    if !buf_append(&g_sidx_cache_home, home, hl) {
+        g_sidx_cache_valid = false;
+        return;
+    }
+    buf_reset(&g_sidx_cache_want);
+    if want_len > 0 && !buf_append(&g_sidx_cache_want, want, want_len) {
+        g_sidx_cache_valid = false;
+        return;
+    }
+    buf_reset(&g_sidx_cache_gen);
+    if gen.len > 0
+        && !buf_append(&g_sidx_cache_gen, gen.ptr as &const byte, gen.len) {
+        g_sidx_cache_valid = false;
+        return;
+    }
+    buf_reset(&g_sidx_cache_out);
+    if !buf_append(&g_sidx_cache_out, out.ptr as &const byte, out.len) {
+        g_sidx_cache_valid = false;
+        return;
+    }
+    g_sidx_cache_titled = titled;
+    g_sidx_cache_ready = ready;
+    g_sidx_cache_isize = ist.size;
+    g_sidx_cache_imt = ist.mtime;
+    g_sidx_cache_imtns = ist.mtime_nsec;
+    g_sidx_cache_off = off;
+    g_sidx_cache_valid = true;
+}
+
+// 把过滤后的保留行按 at 倒序写进 out（每行一条记录原文 + '\n'）
+fn sidx_emit(l: &const SidxLoad, filter: bool, want_hex: &const Buf,
+    titled_only: bool, out: &Buf) void {
+    var i: usize = 0;
+    while i < l.n {
+        const r: &const SidxRow = sidx_row_at(l.rows, i);
+        var keep: bool = true;
+        if filter {
+            if r.ws_len != want_hex.len {
+                keep = false;
+            } else if !bufx_mem_eq(l.idx.ptr + r.ws_off,
+                want_hex.ptr as &const byte, r.ws_len) {
+                keep = false;
+            }
+        }
+        if keep && titled_only && !r.titled {
+            keep = false;
+        }
+        if keep {
+            if !buf_append(out, l.idx.ptr + r.rec_off, r.rec_len) {
+                return;
+            }
+            if !buf_append_byte(out, 10) {
+                return;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// 快照路：装载 → 工作区过滤 → 标题过滤 → at 倒序 → 原文行
+fn sidx_list_via_snap(home: &const byte, want: &const byte,
+    want_len: usize, titled: bool, out: &Buf) bool {
+    var l: SidxLoad = sidx_load_empty();
+    defer { sidx_load_free(&l); }
+    var upto: i64 = 0;
+    if !sidx_load_snap(home, &l, want_len > 0, &upto) {
+        return false;
+    }
+    if l.n == 0 {
+        return true;
+    }
+    if !sidx_dedupe(&l) {
+        return false;
+    }
+    sidx_sort(&l);
+    var whex: Buf = buf_new(1024);
+    defer { buf_free(&whex); }
+    if !sidx_want_hex(want, want_len, &whex) {
+        return false;
+    }
+    sidx_emit(&l, want_len > 0, &whex, titled, out);
+    return true;
+}
+
+// 兜底路：整份索引按老口径（去重 + at 倒序）取出来再按工作区过滤。
+// 这条路上不做标题过滤 —— 渲染层（sess_rows_render）本来就会丢空标题行，
+// 而且它只在快照建不起来（只读 home / 磁盘满）时才走到。
+fn sidx_list_fallback(home: &const byte, want: &const byte,
+    want_len: usize, out: &Buf) bool {
+    var rows: Buf = buf_new(65536);
+    defer { buf_free(&rows); }
+    if !sess_index_rows_sorted(home, &rows) {
+        return false;
+    }
+    if want_len == 0 {
+        if !buf_append(out, rows.ptr as &const byte, rows.len) {
+            return false;
+        }
+    } else {
+        sess_rows_filter_cwd(&rows, want, want_len, out);
+    }
+    return out.len > 0;
+}
+
+// 列表出口：去重 + 工作区过滤 + 标题过滤 + lastActiveAt 倒序，每行一条记录原文。
+// want_len == 0 = 不限工作区；titled_only = 只要非空标题的行（数据层先筛一遍，
+// 渲染层仍会再筛，口径不变）。带进程内缓存。
+export fn sessidx_list_rows(home: &const byte, want: &const byte,
+    want_len: usize, titled_only: bool, out: &Buf) bool {
+    buf_reset(out);
+    if home == null || bufx_cstr_len(home) == 0 {
+        return false;
+    }
+    var ist: FsStat = sidx_fsstat_empty();
+    if !sidx_stat_index(home, &ist) || ist.size <= 0 {
+        return false;
+    }
+    var gen: Buf = buf_new(64);
+    defer { buf_free(&gen); }
+    var off: i64 = 0;
+    var ready: bool = sidx_snap_ready(home, &gen, &off);
+    if sidx_cache_hit(home, want, want_len, titled_only, &ist, &gen, off,
+        ready) {
+        if !buf_append(out, g_sidx_cache_out.ptr as &const byte,
+            g_sidx_cache_out.len) {
+            return false;
+        }
+        return out.len > 0;
+    }
+    // 没有快照（或尾部太大）就先压一次，再重取判据
+    var want_compact: bool = !ready;
+    if ready && off <= ist.size && ist.size - off >= SIDX_TAIL_COMPACT {
+        want_compact = true;
+    }
+    if want_compact {
+        _ = sessidx_maybe_compact(home);
+        if !sidx_stat_index(home, &ist) || ist.size <= 0 {
+            return false;
+        }
+        buf_reset(&gen);
+        off = 0;
+        ready = sidx_snap_ready(home, &gen, &off);
+    }
+    var ok: bool = false;
+    if ready {
+        ok = sidx_list_via_snap(home, want, want_len, titled_only, out);
+    }
+    if !ready || !ok {
+        buf_reset(out);
+        ok = sidx_list_fallback(home, want, want_len, out);
+    }
+    if ok && out.len > 0 {
+        sidx_cache_store(home, want, want_len, titled_only, &ist, &gen, off,
+            ready, out);
+    }
+    return ok;
+}
+
+// ============================================================
+// 按 id 定位（从文件尾反扫：追加写 ⇒ 首中即最后一条）
+// ============================================================
+
+// 从文件尾往前按行扫，找含 pat 的第一条。命中返回 1 并把整行写进 out_line，
+// 没找到返回 0，出错返回 -1。
+fn sidx_scan_back(fd: i32, size: i64, pat: &const Buf,
+    out_line: &Buf) i32 {
+    var blk: Buf = buf_new(SIDX_CHUNK + 4096);
+    defer { buf_free(&blk); }
+    var tail: Buf = buf_new(4096);
+    defer { buf_free(&tail); }
+    var pos: i64 = size;
+    while pos > 0 {
+        const pc: i64 = pos -% (SIDX_CHUNK as i64);
+        var from: i64 = pc;
+        if from < 0 {
+            from = 0;
+        }
+        const pd: i64 = pos -% from;
+        const want: usize = pd as usize;
+        buf_reset(&blk);
+        if !buf_reserve(&blk, want + tail.len) {
+            return -1;
+        }
+        if !sidx_read_at(fd, from, &blk, want) {
+            return -1;
+        }
+        if tail.len > 0
+            && !buf_append(&blk, tail.ptr as &const byte, tail.len) {
+            return -1;
+        }
+        var end: usize = blk.len;
+        while end > 0 {
+            const nl: isize = sidx_find_last_byte(&blk, end, 10 as byte);
+            if nl < 0 {
+                break;
+            }
+            const ls: usize = (nl as usize) + 1;
+            if ls < end && find_sub(blk.ptr[ls: end - ls],
+                pat.ptr[0: pat.len], 0) >= 0 {
+                buf_reset(out_line);
+                if !buf_append(out_line, blk.ptr + ls, end - ls) {
+                    return -1;
+                }
+                return 1;
+            }
+            end = nl as usize;
+        }
+        buf_reset(&tail);
+        if end > 0 && !buf_append(&tail, blk.ptr as &const byte, end) {
+            return -1;
+        }
+        pos = from;
+    }
+    if tail.len > 0
+        && find_sub(tail.ptr[0: tail.len], pat.ptr[0: pat.len], 0) >= 0 {
+        buf_reset(out_line);
+        if !buf_append(out_line, tail.ptr as &const byte, tail.len) {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// 按 id 取索引里**最后一条**记录的 title。命中但 title 为空 → 返回 false
+//（与「没有记录」同口径，调用方会退回日志派生）。
+export fn sessidx_title_by_id(home: &const byte, id: &const byte,
+    id_len: usize, out: &Buf) bool {
+    buf_reset(out);
+    if home == null || id == null || id_len == 0 {
+        return false;
+    }
+    var pat: Buf = buf_new(id_len + 16);
+    defer { buf_free(&pat); }
+    if !buf_append_cstr(&pat, "\"id\":\"" as &const byte) {
+        return false;
+    }
+    if !buf_append(&pat, id, id_len) {
+        return false;
+    }
+    if !buf_append_byte(&pat, 34) {
+        return false;
+    }
+    var p: Buf = buf_new(1600);
+    defer { buf_free(&p); }
+    if !sidx_home_path(home, "/index.jsonl" as &const byte, &p) {
+        return false;
+    }
+    const fd: i32 = sys_open(&p.ptr[0] as *const byte, O_RDONLY as i32,
+        0) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const sz: i64 = sys_lseek(fd, 0, SEEK_END) catch { -1 as i64; };
+    if sz <= 0 {
+        return false;
+    }
+    var line: Buf = buf_new(1024);
+    defer { buf_free(&line); }
+    if sidx_scan_back(fd, sz, &pat, &line) != 1 || line.len == 0 {
+        return false;
+    }
+    return sess_json_str(line.ptr[0: line.len], "title" as &const byte,
+        out) && out.len > 0;
+}
+
+// ============================================================
+// sess_find_last（从 session.uya 搬来，口径不变）
+// ============================================================
+
+// 最近的会话路径（按索引的 lastActiveAt，缺字段的排最后）。cwd 为空 = 不限；
+// cwd 按 `sess_ws_key` 归类后比较（worktree 会话回到主仓）；delegationDepth > 0
+// 的子代理会话不参与；时间相同取**先写**的那条。
+export fn sess_find_last(home: &const byte, cwd: &const byte, out: &Buf) bool {
+    buf_reset(out);
+    if home == null {
+        return false;
+    }
+    const cn: usize = bufx_cstr_len(cwd);
+    _ = sessidx_maybe_compact(home);
+    var l: SidxLoad = sidx_load_empty();
+    defer { sidx_load_free(&l); }
+    var gen: Buf = buf_new(64);
+    defer { buf_free(&gen); }
+    var off: i64 = 0;
+    var upto: i64 = 0;
+    if sidx_snap_ready(home, &gen, &off) {
+        if !sidx_load_snap(home, &l, cn > 0, &upto) {
+            return false;
+        }
+    } else {
+        if !sidx_load_full(home, &l, cn > 0) {
+            return false;
+        }
+    }
+    if l.n == 0 {
+        return false;
+    }
+    if !sidx_dedupe(&l) {
+        return false;
+    }
+    sidx_sort(&l);
+    var want: Buf = buf_new(1024);
+    defer { buf_free(&want); }
+    if !sidx_want_hex(cwd, cn, &want) {
+        return false;
+    }
+    var pth: Buf = buf_new(1024);
+    defer { buf_free(&pth); }
+    var best_at: i64 = -1;
+    var best_off: usize = 0;
+    var found: bool = false;
+    var i: usize = 0;
+    while i < l.n {
+        const r: &const SidxRow = sidx_row_at(l.rows, i);
+        if found && r.at < best_at {
+            break;
+        }
+        var take: bool = true;
+        if cn > 0 {
+            if r.ws_len != want.len {
+                take = false;
+            } else if !bufx_mem_eq(l.idx.ptr + r.ws_off,
+                want.ptr as &const byte, r.ws_len) {
+                take = false;
+            }
+        }
+        if take {
+            const rec: &[byte] = l.idx.ptr[r.rec_off: r.rec_len];
+            const depth: i64 = sess_json_i64(rec,
+                "delegationDepth" as &const byte);
+            if depth <= 0 {
+                if sess_json_str(rec, "path" as &const byte, &pth)
+                    && pth.len > 0 {
+                    if !found || r.at > best_at
+                        || (r.at == best_at && r.off < best_off) {
+                        best_at = r.at;
+                        best_off = r.off;
+                        found = true;
+                        buf_reset(out);
+                        if !buf_append(out, pth.ptr as &const byte, pth.len) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return found;
+}
