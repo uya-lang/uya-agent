@@ -2,7 +2,7 @@
 """PTY 驱动（P42 验收用，不属于产品）：验收 `/watch` 的实时性。
 
 现场：真终端里的 uya-agent 派出一个子代理 → 子代理先思考、再跑 `sleep N` 的 bash →
-期间敲 `/watch sub-1` → 必须能在**子代理结束之前**看到 `[step …]` / `▸ bash …` 上屏。
+期间敲 `/watch sub-1` → 必须能在**子代理结束之前**看到 `[step …]` / `✓ Bash …` 上屏。
 
 这就是「实时」的判据：不是「最后能看到」，而是「还在跑的时候就已经看到」。
 （对照旧行为：面板上那列「已收输出行数」对普通 subagent 恒为 0 —— 管道只承载终态答复。）
@@ -190,7 +190,7 @@ def drive(port, workspace, sleep_secs, mode="direct", extra=None):
         verdict["frame_after_open"] = scr.text()
 
         # 关键判据：在子代理**还在跑**的时候就出现这些事件
-        need = ("[step", "▸ bash")
+        need = ("[step", "✓ Bash")
         first_seen = {}
         ended_seen = False
         tw = time.time()
@@ -208,7 +208,11 @@ def drive(port, workspace, sleep_secs, mode="direct", extra=None):
                     break
         verdict["first_seen"] = first_seen
         verdict["ended_seen"] = ended_seen
-        verdict["tool_done_seen"] = "CHILD_TOOL_DONE" in scr.text()
+        # 新口径：工具结果不再打裸结果正文（`--tool-lines 0` 的主代理单行视图），
+        # 只留「✓ Bash · 描述 · exit 0」这一行 —— 仍然逐字断言，不放宽。
+        txt = scr.text()
+        verdict["tool_done_seen"] = ("✓ Bash · 跑一条慢命令" in txt
+                                     and "· exit 0" in txt)
         # 结束行出现时，说明这次跟随走完了整个生命周期
         verdict["final_frame"] = scr.text()
     finally:
@@ -266,9 +270,10 @@ def main():
     fs = v.get("first_seen", {})
     # 实时性：这两条都必须在子代理结束之前就出现
     check("[step" in fs, "浮层里没出现 [step …]（事件没被渲染出来？）")
-    check("▸ bash" in fs, "浮层里没出现 ▸ bash（工具调用没被渲染出来？）")
+    check("✓ Bash" in fs, "浮层里没出现 ✓ Bash（工具调用没被渲染出来？）")
     check(v.get("ended_seen"), "子代理结束后没有补上 [已结束 …]")
-    check(v.get("tool_done_seen"), "没看到工具的真实输出（CHILD_TOOL_DONE）")
+    check(v.get("tool_done_seen"),
+          "没看到工具结果的主代理卡片（✓ Bash · 跑一条慢命令 · exit 0）")
 
     print("---- 判据 ----")
     for k in ("mode", "frame_ok", "agent_seen", "list_opened", "list_hint", "header_notice",
