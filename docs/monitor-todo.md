@@ -1,7 +1,8 @@
 # Monitor 实现 todo
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
-P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）。
+P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
+P4 已验收（提交见下）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -125,15 +126,17 @@ P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1�
 文件：`src/agent/goal.uya`、`src/agent/ag_request_stream.uya`、
 `src/agent/ag_bg_notes.uya`、新 ledger 投影。
 
-- [ ] 会话事件投影台账（最近 5 轮）
-- [ ] 完成闸门：worker / 验收 / todo / evidence
-- [ ] 每回合最多 2 次提醒
-- [ ] 停滞 3 轮的摘要（与 P122 分开）
-- [ ] `update_goal` 的 `evidence`（monitor 下必填）
-- [ ] 测试：跨轮锚点、闸门四条、停滞
+- [x] 会话事件投影台账（v1：聚合计数 + 末次改动/命令序号；
+      逐轮 5 轮摘要留 v2）
+- [x] 完成闸门：worker / 验收 / todo / evidence
+- [x] 每回合最多 2 次提醒（证据与在跑 worker 仍硬拒）
+- [x] 停滞 3 轮的摘要（与 P122 分开）
+- [x] `update_goal` 的 `evidence`（monitor 下必填）
+- [x] 测试：跨轮锚点、闸门四条、停滞
 
 验收：重启后仍能判「最后改动之后验过没有」；
 `g_exec` 每回合清零不再影响闸门。
+已过：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`。
 
 ## P5 worker 目录 + /msg
 
@@ -235,3 +238,8 @@ P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1�
 - P3 验收：`make build`、`make lint-size`、`SESS` / `RSN` / `NOTIFY`
   三轮全过（含 workers 解析、runtime context、unknown/exec 拒绝）。
 - P3 提交 `8d870d1`（10 文件）。
+- P4 代码完成：`goal.uya` 台账投影（writes/bash/bg/todo + 末次序号）、
+  停滞 3 轮摘要、monitor 完成闸门（证据必填硬拒；worker 在跑硬拒；
+  验收 / todo / 未提交 2 次提醒后 warning 放行）。
+- P4 验收：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`
+  （K14 / K14e / K15）。
