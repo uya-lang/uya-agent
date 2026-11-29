@@ -1,0 +1,627 @@
+// src/selftest/st_mode_resume.uya — 恢复会话时模式跟着会话（P146）
+//
+// 本文件：`mode-resume` 轮 —— `sess_read_meta` 折最后一条 `plan/mode`、新会话落
+//   一条记录、恢复时按记录落回四态（含显式 flag 优先 / 旧日志 / 表外值 / 逐会话
+//   而不是一次性）。
+// 不变量：① 判据只看**可观察**的东西（日志字节、`g_plan.mode`、`tui_mode()`、
+//   历史里 system 的原文），不看「某个函数返回了 true」；② 每条断言都要能在
+//   「把对应那一段改坏」时变红；③ 夹具 home 每轮重建、连跑两次都 PASS；
+//   ④ 轮末把进程级状态（模式 / 会话句柄）还原，不留状态给后面的轮次。
+// 依赖：见锚点 selftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：本文件私有小工具统一 `mr_` 前缀，轮次入口 `mode_resume_round`。
+//
+// 现场（人报的「恢复会话也要恢复模式」）：会话在 monitor 里退出，`--resume` 回来
+// 却从起点 chat 起步 —— 修前模式只有进程级一份、日志里没有它。修法与口径见
+// DESIGN §19.51：日志是真相、显式 flag 优先、表外值不动、一致时一个字节都不写。
+
+// 夹具 home（每轮只 mkdir；日志一律 O_TRUNC 重写，所以连跑两次看到同一份起点）
+const MR_HOME: &const byte = "build/selftest_mode_resume" as &const byte;
+
+// 六份夹具的 id（与目录名一致；格式与会话 id 同款）
+const MR_ID_META: &const byte =
+    "session-a146a146-0000-4000-8000-000000000001" as &const byte;
+const MR_ID_MON: &const byte =
+    "session-a146a146-0000-4000-8000-000000000002" as &const byte;
+const MR_ID_OLD: &const byte =
+    "session-a146a146-0000-4000-8000-000000000003" as &const byte;
+const MR_ID_BOGUS: &const byte =
+    "session-a146a146-0000-4000-8000-000000000004" as &const byte;
+const MR_ID_BUILD: &const byte =
+    "session-a146a146-0000-4000-8000-000000000005" as &const byte;
+const MR_ID_EMPTY: &const byte =
+    "session-a146a146-0000-4000-8000-000000000006" as &const byte;
+
+// 夹具日志的完整路径（**NUL 结尾**，可直接喂文件 API）：按会话自己的口径算
+// （home + 归一化后的 cwd + id），目录名与 header 里的 id 一致。
+fn mr_path(cwdz: &const byte, id: &const byte, out: &Buf) bool {
+    buf_reset(out);
+    if !sess_session_path(MR_HOME, cwdz, id, bufx_cstr_len(id), out) {
+        return false;
+    }
+    return buf_append_byte(out, 0);
+}
+
+// 日志路径的**目录部分**（砍掉最后一段）建目录。路径是 C 串，所以能用
+// `bufx_cstr_len`；BUF 缓冲没有 NUL 结尾，那样量会扫进堆里的别的数据（踩坑 49）。
+fn mr_mkdir_of(path: &const byte) bool {
+    const n: usize = bufx_cstr_len(path);
+    var cut: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        if path[i] == 47 as byte {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == 0 {
+        return false;
+    }
+    var d: Buf = buf_new(cut + 1);
+    defer { buf_free(&d); }
+    _ = buf_append(&d, path, cut);
+    _ = buf_append_byte(&d, 0);
+    return sess_mkdir_p(d.ptr as &const byte);
+}
+
+// 把整份 Buf 写到 path（O_WRONLY|O_CREAT|O_TRUNC：连跑两次都从同一份夹具开始）
+fn mr_write_file(path: &const byte, body: &const Buf) bool {
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(path as *const byte, flags, 420 as u32) catch {
+        return false;
+    };
+    var ok: bool = true;
+    if body.len > 0 {
+        ok = write_all_fd(fd, body.ptr as &const byte, body.len);
+    }
+    _ = sys_close(fd) catch {};
+    return ok;
+}
+
+// `plan/mode` 事件原文（载荷与产品写出的逐字节同形：active + mode）。
+// seq / mode 由调用方给：夹具要的是**位置**（早 / 晚），值本身不重要。
+fn mr_mode_into(out: &Buf, seq: i64, mode: &const byte) void {
+    _ = buf_append_cstr(out, "{\"type\":\"plan/mode\",\"seq\":");
+    _ = buf_append_i64(out, seq);
+    _ = buf_append_cstr(out, ",\"time\":1790993000002,\"data\":");
+    _ = buf_append_cstr(out, "{\"active\":");
+    if bufx_eq_cstr(mode, bufx_cstr_len(mode), "plan" as &const byte) {
+        _ = buf_append_cstr(out, "true");
+    } else {
+        _ = buf_append_cstr(out, "false");
+    }
+    _ = buf_append_cstr(out, ",\"mode\":\"");
+    _ = buf_append_cstr(out, mode);
+    _ = buf_append_cstr(out, "\"}}\n");
+}
+
+// header 一行（id / cwd / 模型）：两份夹具共用，header 的形状只有这一处。
+fn mr_header_into(out: &Buf, cwdz: &const byte, id: &const byte) void {
+    _ = buf_append_cstr(out,
+        "{\"type\":\"session\",\"version\":0,\"id\":\"");
+    _ = buf_append_cstr(out, id);
+    _ = buf_append_cstr(out, "\",\"createdAt\":1790993000000,\"cwd\":");
+    _ = jw_str_into(out, cwdz, bufx_cstr_len(cwdz));
+    _ = buf_append_cstr(out,
+        ",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":");
+    _ = buf_append_cstr(out,
+        "\"selftest-model\",\"provider\":\"uya-agent\"}\n");
+}
+
+// 写一份**有内容**的夹具日志：header（cwd = 轮次开始的工作区、id = 目录名）+
+// 一条 `user/message` + `extra` 里调用方拼好的事件。
+// 为什么默认带一条 user 消息：本文件多数段落测的是「有内容的会话」；空会话那条
+// 边界由 `mr_write_idle_log` 专门造（只有 header / 只有 plan/mode）。
+fn mr_write_log(cwdz: &const byte, id: &const byte, extra: &const Buf) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !mr_path(cwdz, id, &p) {
+        return false;
+    }
+    if !mr_mkdir_of(p.ptr as &const byte) {
+        return false;
+    }
+    var body: Buf = buf_new(4096);
+    defer { buf_free(&body); }
+    mr_header_into(&body, cwdz, id);
+    _ = buf_append_cstr(&body, "{\"type\":\"user/message\",\"seq\":0,");
+    _ = buf_append_cstr(&body, "\"time\":1790993000001,\"data\":");
+    _ = buf_append_cstr(&body, "{\"role\":\"user\",\"content\":");
+    _ = buf_append_cstr(&body,
+        "[{\"type\":\"text\",\"text\":\"remember 5150\"}],");
+    _ = buf_append_cstr(&body, "\"source\":{\"kind\":\"user\"}}}\n");
+    if extra.len > 0 {
+        _ = buf_append(&body, extra.ptr as &const byte, extra.len);
+    }
+    return mr_write_file(p.ptr as &const byte, &body);
+}
+
+// 写一份「一句话没说」的夹具日志：header + `extra`，**不带** user 消息。
+// P146 之后这是真实存在的形态：会话一开就写一条 plan/mode，然后直接退出。
+fn mr_write_idle_log(cwdz: &const byte, id: &const byte,
+    extra: &const Buf) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !mr_path(cwdz, id, &p) {
+        return false;
+    }
+    if !mr_mkdir_of(p.ptr as &const byte) {
+        return false;
+    }
+    var body: Buf = buf_new(1024);
+    defer { buf_free(&body); }
+    mr_header_into(&body, cwdz, id);
+    if extra.len > 0 {
+        _ = buf_append(&body, extra.ptr as &const byte, extra.len);
+    }
+    return mr_write_file(p.ptr as &const byte, &body);
+}
+
+// 写全部夹具（每份 O_TRUNC 重写）：① 无记录（meta 轮先读它）；② monitor；
+// ③ 旧日志（无记录）；④ 表外机器名；⑤ build。只有 header + plan/mode 的空
+// 会话（⑥）由 H 段自己按现场写（`mr_write_idle_log`），因为它只有一个写点。
+fn mr_write_fixtures(tag: &const byte, cwdz: &const byte, ok: &bool) bool {
+    var none: Buf = buf_empty();
+    var ev: Buf = buf_new(512);
+    defer { buf_free(&ev); }
+    if !mr_write_log(cwdz, MR_ID_META, &none) {
+        ty_fail(tag, "写不出 meta 夹具", ok);
+        return false;
+    }
+    buf_reset(&ev);
+    mr_mode_into(&ev, 1, "monitor" as &const byte);
+    if !mr_write_log(cwdz, MR_ID_MON, &ev) {
+        ty_fail(tag, "写不出 monitor 夹具", ok);
+        return false;
+    }
+    buf_reset(&ev);
+    if !mr_write_log(cwdz, MR_ID_OLD, &ev) {
+        ty_fail(tag, "写不出旧日志夹具", ok);
+        return false;
+    }
+    buf_reset(&ev);
+    mr_mode_into(&ev, 1, "bogus" as &const byte);
+    if !mr_write_log(cwdz, MR_ID_BOGUS, &ev) {
+        ty_fail(tag, "写不出表外值夹具", ok);
+        return false;
+    }
+    buf_reset(&ev);
+    mr_mode_into(&ev, 1, "build" as &const byte);
+    if !mr_write_log(cwdz, MR_ID_BUILD, &ev) {
+        ty_fail(tag, "写不出 build 夹具", ok);
+        return false;
+    }
+    return true;
+}
+
+// 日志里 `plan/mode` 的**条数**（写那一截的判据：多写 / 少写都红）
+fn mr_count_modes(path: &const byte) usize {
+    var r: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&r); }
+    if !sess_reader_load(path, &r) {
+        return 0;
+    }
+    var line: Buf = buf_new(65536);
+    defer { buf_free(&line); }
+    var typ: Buf = buf_new(64);
+    defer { buf_free(&typ); }
+    var n: usize = 0;
+    while sess_next(&r, &line) {
+        if sess_line_type(&line, &typ)
+            && sv_eq_cstr(&typ, "plan/mode" as &const byte) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+// 日志里**最后一条** `plan/mode` 的 `mode`（没有就返回 false）
+fn mr_last_mode(path: &const byte, out: &Buf) bool {
+    var r: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&r); }
+    if !sess_reader_load(path, &r) {
+        return false;
+    }
+    var line: Buf = buf_new(65536);
+    defer { buf_free(&line); }
+    var typ: Buf = buf_new(64);
+    defer { buf_free(&typ); }
+    var found: bool = false;
+    while sess_next(&r, &line) {
+        if sess_line_type(&line, &typ)
+            && sv_eq_cstr(&typ, "plan/mode" as &const byte) {
+            buf_reset(out);
+            _ = sess_json_str(line.ptr[0: line.len], "mode", out);
+            found = out.len > 0;
+        }
+    }
+    return found;
+}
+
+// 夹具路径 → `agent_session_open` 要的恢复路径（**不带** NUL：它自己补 NUL）
+fn mr_resume_path(cwdz: &const byte, id: &const byte, out: &Buf) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !mr_path(cwdz, id, &p) {
+        return false;
+    }
+    buf_reset(out);
+    return buf_append(out, p.ptr as &const byte, p.len - 1);
+}
+
+// 恢复一个夹具，取四个观察点：模式 / chip / 日志里 plan/mode 条数 / 最后一条载荷。
+// 不关会话：调用方还要看历史（h），关由调用方在本段末尾做。
+fn mr_resume(cfg: &Config, cwdz: &const byte, id: &const byte,
+    mode_out: &u8, chip_out: &u8, n_out: &usize, last_out: &Buf,
+    h: &History) bool {
+    var rp: Buf = buf_new(1200);
+    defer { buf_free(&rp); }
+    if !mr_resume_path(cwdz, id, &rp) {
+        return false;
+    }
+    if !agent_session_open(cfg, h, &rp) {
+        return false;
+    }
+    mode_out[0] = g_plan.mode;
+    chip_out[0] = tui_mode();
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !mr_path(cwdz, id, &p) {
+        return false;
+    }
+    n_out[0] = mr_count_modes(p.ptr as &const byte);
+    buf_reset(last_out);
+    if !mr_last_mode(p.ptr as &const byte, last_out) {
+        last_out.len = 0;
+    }
+    return true;
+}
+
+// A 段：`sess_read_meta` 折**最后一条** `plan/mode` —— 没有记录 = 空；
+// 同一份文件里 monitor → chat 两条 ⇒ chat（后写覆盖先写）。
+fn mr_case_meta_read(tag: &const byte, cwdz: &const byte, ok: &bool) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !mr_path(cwdz, MR_ID_META, &p) {
+        ty_fail(tag, "算不出 meta 夹具的路径", ok);
+        return false;
+    }
+    var meta: SessMeta = sess_meta_empty();
+    defer { sess_meta_free(&meta); }
+    if !sess_read_meta(p.ptr as &const byte, &meta) {
+        ty_fail(tag, "sess_read_meta 读不出没有记录的日志", ok);
+        return false;
+    }
+    if meta.mode.len != 0 {
+        ty_fail(tag, "没有 plan/mode 的日志折出了模式（旧日志该为空）", ok);
+    }
+    var ev: Buf = buf_new(512);
+    defer { buf_free(&ev); }
+    mr_mode_into(&ev, 1, "monitor" as &const byte);
+    mr_mode_into(&ev, 2, "chat" as &const byte);
+    if !mr_write_log(cwdz, MR_ID_META, &ev) {
+        ty_fail(tag, "重写 meta 夹具失败", ok);
+        return false;
+    }
+    if !sess_read_meta(p.ptr as &const byte, &meta) {
+        ty_fail(tag, "sess_read_meta 读不出两条记录的日志", ok);
+        return false;
+    }
+    if !bufx_eq_cstr(meta.mode.ptr as &const byte, meta.mode.len,
+            "chat" as &const byte) {
+        ty_fail(tag, "sess_read_meta 没有取**最后一条** plan/mode", ok);
+    }
+    return true;
+}
+
+// B 段：新开会话的**第一条记录就是本会话的模式**（数条数 + 逐字节看载荷）。
+// 两腿：chat（默认起点）与 monitor（`agent_mode_force` 模拟 `--monitor` 起步 ——
+// `agent_texts_ensure` 是进程幂等的，不能在轮内重放 CLI flag）。
+fn mr_case_new_session(tag: &const byte, cfg: &Config, ok: &bool,
+    want: u8) bool {
+    agent_mode_force(want);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var empty: Buf = buf_empty();
+    if !agent_session_open(cfg, &h, &empty) {
+        ty_fail(tag, "开不出新会话（模式记录那一截）", ok);
+        return false;
+    }
+    // 日志路径当场抄一份（`g_sess` 在 close 之后复位）
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    _ = buf_append(&p, g_sess.path.ptr as &const byte, g_sess.path.len);
+    _ = buf_append_byte(&p, 0);
+    const n: usize = mr_count_modes(p.ptr as &const byte);
+    var got: Buf = buf_new(64);
+    defer { buf_free(&got); }
+    if !mr_last_mode(p.ptr as &const byte, &got) {
+        got.len = 0;
+    }
+    agent_session_close();
+    if n != 1 {
+        ty_fail(tag, "新会话的日志里不是正好一条 plan/mode", ok);
+        return false;
+    }
+    if !bufx_eq_cstr(got.ptr as &const byte, got.len, mode_name(want)) {
+        ty_fail(tag, "新会话记录的 mode 不是本会话起步的那个", ok);
+        return false;
+    }
+    return true;
+}
+
+// C 段：恢复一条记录 monitor 的会话 ⇒ 模式 / chip / system 的监工段三处一起对上，
+// 且**不再写**一条 plan/mode（记录与当前一致时一个字节都不写）。
+// 起点先钉回 chat：不先改的话「跟随会话」这一条根本没被测到。
+fn mr_case_resume_monitor(tag: &const byte, cfg: &Config,
+    cwdz: &const byte, ok: &bool) bool {
+    agent_mode_force(MODE_CHAT);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var got_mode: u8 = MODE_CHAT;
+    var got_chip: u8 = MODE_CHAT;
+    var n: usize = 0;
+    var last: Buf = buf_new(64);
+    defer { buf_free(&last); }
+    if !mr_resume(cfg, cwdz, MR_ID_MON, &got_mode, &got_chip, &n, &last, &h) {
+        ty_fail(tag, "恢复不了记录 monitor 的夹具", ok);
+        return false;
+    }
+    // system 的原文：恢复后 h[0] 必须是 system，且写的是监工段（不是 chat 段）
+    var sys: Buf = buf_new(65536);
+    defer { buf_free(&sys); }
+    var is_sys: bool = false;
+    if h.len > 0 {
+        const m: &const Msg = msg_at(&h, 0);
+        is_sys = m.role == ROLE_SYSTEM;
+        _ = buf_append(&sys, m.text as &const byte, m.text_len);
+    }
+    agent_session_close();
+    if got_mode != MODE_MONITOR {
+        ty_fail(tag, "恢复之后 g_plan.mode 不是 MODE_MONITOR", ok);
+    }
+    if got_chip != MODE_MONITOR {
+        ty_fail(tag, "恢复之后 chip（tui_mode）没跟着变", ok);
+    }
+    if !is_sys {
+        ty_fail(tag, "h[0] 不是 system 消息", ok);
+    }
+    if !contains(&sys, "You are in monitor mode" as &const byte) {
+        ty_fail(tag, "system 里没有监工段（模型看不见恢复后的模式）", ok);
+    }
+    if contains(&sys, "You are in chat mode" as &const byte) {
+        ty_fail(tag, "system 里还留着 chat 段（恢复后按旧模式行事）", ok);
+    }
+    if n != 1 {
+        ty_fail(tag, "记录与当前一致却又写了一条 plan/mode", ok);
+    }
+    return true;
+}
+
+// G 段：接着 monitor 那条再恢复一条记录 build 的会话 ⇒ 模式切到 build。
+// 起点**不 force**：上一段刚把进程留在 monitor，这一条测的是「按这一条会话的
+// 记录恢复」，不是一次性（只认第一次）。
+fn mr_case_resume_build(tag: &const byte, cfg: &Config,
+    cwdz: &const byte, ok: &bool) bool {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var got_mode: u8 = MODE_MONITOR;
+    var got_chip: u8 = MODE_MONITOR;
+    var n: usize = 0;
+    var last: Buf = buf_new(64);
+    defer { buf_free(&last); }
+    if !mr_resume(cfg, cwdz, MR_ID_BUILD, &got_mode, &got_chip, &n, &last, &h) {
+        ty_fail(tag, "恢复不了记录 build 的夹具", ok);
+        return false;
+    }
+    agent_session_close();
+    if got_mode != MODE_BUILD {
+        ty_fail(tag, "接着 monitor 之后恢复 build 会话没把模式切过去", ok);
+    }
+    if got_chip != MODE_BUILD {
+        ty_fail(tag, "build 会话恢复之后 chip 没跟着变", ok);
+    }
+    if n != 1 {
+        ty_fail(tag, "build 记录与当前一致却多写了一条 plan/mode", ok);
+    }
+    return true;
+}
+
+// D 段：显式 flag 压过会话记录，并把「**实际在跑**的模式」补记进日志。
+// 起点先钉成 build（`agent_texts_ensure` 在真进程里早把 `--build` 落定了）：
+// 自测里 ensure 已经幂等过，只能直接复现「flag 已落定、记录是 monitor」的现场。
+fn mr_case_explicit(tag: &const byte, cfg: &Config,
+    cwdz: &const byte, ok: &bool) bool {
+    agent_mode_force(MODE_BUILD);
+    cfg.build = true;
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var got_mode: u8 = MODE_CHAT;
+    var got_chip: u8 = MODE_CHAT;
+    var n: usize = 0;
+    var last: Buf = buf_new(64);
+    defer { buf_free(&last); }
+    const opened: bool = mr_resume(cfg, cwdz, MR_ID_MON,
+        &got_mode, &got_chip, &n, &last, &h);
+    cfg.build = false;
+    if !opened {
+        ty_fail(tag, "显式 --build 那一腿恢复不了夹具", ok);
+        return false;
+    }
+    agent_session_close();
+    if got_mode != MODE_BUILD || got_chip != MODE_BUILD {
+        ty_fail(tag, "显式 --build 没有压过会话记录（monitor）", ok);
+    }
+    // C 段已经读过一次：这一腿必须**多出**一条，且载荷是 build
+    if n != 2 {
+        ty_fail(tag, "显式指定之后没有把实际模式补记进日志", ok);
+    }
+    if !bufx_eq_cstr(last.ptr as &const byte, last.len,
+            "build" as &const byte) {
+        ty_fail(tag, "补记的那条 plan/mode 不是 build", ok);
+    }
+    return true;
+}
+
+// E 段：旧日志没有记录 ⇒ 保持起点模式，并在**这一次**会话开始时补一条记录它
+// （下一次恢复才有真相）。
+fn mr_case_no_record(tag: &const byte, cfg: &Config,
+    cwdz: &const byte, ok: &bool) bool {
+    agent_mode_force(MODE_CHAT);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var got_mode: u8 = MODE_MONITOR;
+    var got_chip: u8 = MODE_MONITOR;
+    var n: usize = 0;
+    var last: Buf = buf_new(64);
+    defer { buf_free(&last); }
+    if !mr_resume(cfg, cwdz, MR_ID_OLD, &got_mode, &got_chip, &n, &last, &h) {
+        ty_fail(tag, "恢复不了旧日志夹具", ok);
+        return false;
+    }
+    agent_session_close();
+    if got_mode != MODE_CHAT {
+        ty_fail(tag, "旧日志（无记录）把起点模式改了", ok);
+    }
+    if n != 1 {
+        ty_fail(tag, "旧日志没有补写一条 plan/mode", ok);
+    }
+    if !bufx_eq_cstr(last.ptr as &const byte, last.len, "chat" as &const byte) {
+        ty_fail(tag, "旧日志补写的不是生效模式（chat）", ok);
+    }
+    return true;
+}
+
+// F 段：表外机器名 ⇒ 状态**不动**（绝不写表外的值），日志补一条生效模式。
+fn mr_case_bogus(tag: &const byte, cfg: &Config,
+    cwdz: &const byte, ok: &bool) bool {
+    agent_mode_force(MODE_CHAT);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var got_mode: u8 = MODE_MONITOR;
+    var got_chip: u8 = MODE_MONITOR;
+    var n: usize = 0;
+    var last: Buf = buf_new(64);
+    defer { buf_free(&last); }
+    if !mr_resume(cfg, cwdz, MR_ID_BOGUS, &got_mode, &got_chip, &n, &last, &h) {
+        ty_fail(tag, "恢复表外值夹具时失败（认不得的名字不该让恢复崩）", ok);
+        return false;
+    }
+    agent_session_close();
+    if got_mode != MODE_CHAT || got_chip != MODE_CHAT {
+        ty_fail(tag, "认不得的模式名把状态改成了表外的值", ok);
+    }
+    if n != 2 {
+        ty_fail(tag, "表外值那一次没有补写一条生效模式", ok);
+    }
+    if !bufx_eq_cstr(last.ptr as &const byte, last.len, "chat" as &const byte) {
+        ty_fail(tag, "表外值补写的不是生效模式（chat）", ok);
+    }
+    return true;
+}
+
+// H 段：只有 header + 一条 `plan/mode` 的会话（P146 之后「开出来一句话没说就退出」
+// 的真实形态）不能被当成「有事件却折不出来」的损坏日志：`sess_has_events` 跳过
+// 这条元数据 ⇒ 空会话分支沿用同一个 id，且记录与当前一致，不再写。
+fn mr_case_empty_session(tag: &const byte, cfg: &Config,
+    cwdz: &const byte, ok: &bool) bool {
+    var ev: Buf = buf_new(512);
+    defer { buf_free(&ev); }
+    mr_mode_into(&ev, 0, "monitor" as &const byte);
+    if !mr_write_idle_log(cwdz, MR_ID_EMPTY, &ev) {
+        ty_fail(tag, "写不出空会话夹具", ok);
+        return false;
+    }
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !mr_path(cwdz, MR_ID_EMPTY, &p) {
+        ty_fail(tag, "算不出空会话夹具的路径", ok);
+        return false;
+    }
+    if sess_has_events(p.ptr as &const byte) {
+        ty_fail(tag, "只有 plan/mode 的日志被算成了「有过会话事件」", ok);
+    }
+    agent_mode_force(MODE_CHAT);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var got_mode: u8 = MODE_CHAT;
+    var got_chip: u8 = MODE_CHAT;
+    var n: usize = 0;
+    var last: Buf = buf_new(64);
+    defer { buf_free(&last); }
+    if !mr_resume(cfg, cwdz, MR_ID_EMPTY, &got_mode, &got_chip, &n, &last, &h) {
+        ty_fail(tag, "空会话（只有 plan/mode）恢复失败", ok);
+        return false;
+    }
+    var got_id: Buf = buf_new(64);
+    defer { buf_free(&got_id); }
+    _ = buf_append(&got_id, g_sess.id.ptr as &const byte, g_sess.id.len);
+    agent_session_close();
+    if !bufx_eq_cstr(got_id.ptr as &const byte, got_id.len, MR_ID_EMPTY) {
+        ty_fail(tag, "空会话恢复后 id 被换掉了（踩坑 154 回归）", ok);
+    }
+    if got_mode != MODE_MONITOR || got_chip != MODE_MONITOR {
+        ty_fail(tag, "空会话恢复后没有跟随记录的模式（monitor）", ok);
+    }
+    if n != 1 {
+        ty_fail(tag, "空会话恢复时多写了一条 plan/mode（记录与当前一致）", ok);
+    }
+    return true;
+}
+
+// mode-resume 轮（P146）：恢复会话时模式跟着会话。返回 false = 本轮红。
+//
+// 八段（判据在各自函数的注释里）：① meta 折最后一条；② 新会话记录模式（chat /
+// monitor 两腿）；③ 恢复 monitor 会话 ⇒ 状态 / chip / system 三处对上且不重复写；
+// ④ 接着恢复 build 会话 ⇒ 逐会话切换；⑤ 显式 --build 压过记录并补记；
+// ⑥ 旧日志无记录 ⇒ 保持起点并补记；⑦ 表外值 ⇒ 状态不动并补记生效模式；
+// ⑧ 只有 header + plan/mode 的空会话 ⇒ 沿用原 id 且不再写。
+fn mode_resume_round(tag: &const byte) bool {
+    var ok: bool = true;
+    // 轮末还原进程级模式：后面的轮次（含整轮自测的其它段）不该继承本轮的设置
+    const saved: u8 = g_plan.mode;
+    defer { agent_mode_force(saved); }
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    _ = sess_mkdir_p(MR_HOME);
+    c.agent_home = buf_new(64);
+    _ = buf_append_cstr(&c.agent_home, MR_HOME);
+    c.model = buf_from_cstr("selftest-model");
+    c.workspace = buf_empty();
+    _ = agent_workspace_set_cwd(&c);
+    c.save_session = true;
+    // 先把 `agent_texts_ensure` 的**一次性**副作用（plan_init + 起点 flag）做掉：
+    // 之后轮内用 `agent_mode_force` 设的模式不会再被它冲回起点。
+    agent_texts_ensure(&c);
+    // header 的 cwd 用轮次开始的工作区（NUL 结尾，喂 jw_str_into 与文件 API）
+    var cwdz: Buf = buf_new(c.workspace.len + 1);
+    defer { buf_free(&cwdz); }
+    _ = buf_append(&cwdz, c.workspace.ptr, c.workspace.len);
+    _ = buf_append_byte(&cwdz, 0);
+    if !mr_write_fixtures(tag, cwdz.ptr as &const byte, &ok) {
+        agent_session_close();
+        return ok;
+    }
+    // 顺序要紧：A 先、C（monitor）之后紧跟 G（build），D 要在 C 之后（它数的是
+    // monitor 夹具上「多出来的那一条」）。
+    _ = mr_case_meta_read(tag, cwdz.ptr as &const byte, &ok);
+    _ = mr_case_new_session(tag, &c, &ok, MODE_CHAT);
+    _ = mr_case_new_session(tag, &c, &ok, MODE_MONITOR);
+    // H 自带夹具、自带起点（钉 chat），与前后段互不影响
+    _ = mr_case_empty_session(tag, &c, cwdz.ptr as &const byte, &ok);
+    _ = mr_case_resume_monitor(tag, &c, cwdz.ptr as &const byte, &ok);
+    _ = mr_case_resume_build(tag, &c, cwdz.ptr as &const byte, &ok);
+    _ = mr_case_explicit(tag, &c, cwdz.ptr as &const byte, &ok);
+    _ = mr_case_no_record(tag, &c, cwdz.ptr as &const byte, &ok);
+    _ = mr_case_bogus(tag, &c, cwdz.ptr as &const byte, &ok);
+    agent_session_close();
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（meta 折最后一条 plan/mode；新会话记录起步模式；");
+        out_err("恢复 monitor 会话状态/chip/system 三处对上且不重复写；");
+        out_err("逐会话恢复 build；显式 --build 优先并补记；");
+        out_err("旧日志与表外值保持起点并补记生效模式；");
+        out_err("只有 plan/mode 的空会话沿用原 id 且不重复写）\n");
+    }
+    return ok;
+}

@@ -87,7 +87,8 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 * **能力**：会话落盘可恢复（`--continue` / `--resume` / `/sessions` —— 列表只列**有标题的**会话，
   默认只列**当前项目**的（会话 worktree 折回主仓；浮层里 `ctrl+s` 或 `/sessions all`
   看全部工作区），
-  无标题的仍可 `--resume <id>` 直达；恢复后屏幕按日志重放到退出前那一屏，P119）；上下文管理（剪枝 +
+  无标题的仍可 `--resume <id>` 直达；恢复后屏幕按日志重放到退出前那一屏，P119；
+  **会话模式也一起回来**（build / plan / chat / monitor，P146））；上下文管理（剪枝 +
   自动压缩）；技能发现 + `skill`；`web_search`；子代理一族（含 `ralph`、`/watch` 实时跟随、
   `/stop` 人叫停）；
   会话目标；workflow（`.ush` 脚本编排）；三级访问模式 + bwrap 内核沙箱；Git worktree
@@ -248,9 +249,9 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--api-retry-max N` | **传输层重试上限**：连接失败 / IO / 超时 / SSE 早断 / HTTP 408·425·429·5xx 会退避 **0.5–3 s 随机**后重发同一请求。**不给 = 不限次数**（直到成功或你 esc/ctrl+c）；`0` = 一次都不重试（逐字节回到旧行为，CI/排障用）；`N>0` = 最多发 N 次。`UYA_AGENT_API_RETRY_MAX` 同口径 |
 | `--turn-retry-max N` | **回合级自动继续的预算**：一回合没跑完（协议错 / 传输错 / 有正文的截断 / 空响应）就自动替人打一句「继续」重开。`0` = 一次都不续（逐字节回到 P94 之前）；`N>0` = 最多 N 次；**不给 = 交互式会话里不限次数**（直到成功或你 esc/ctrl+c）。管道 / CI / 子代理默认不续。`UYA_AGENT_TURN_RETRY_MAX` 同口径 |
 | `--bg-notify` / `--no-bg-notify` | **后台任务/子代理跑完就通知模型**（默认交互式前台开）。通知在下一个 step 边界投递成一条 user 消息；回合结束之后才完成的，就在空闲时自动再开一回合。关掉它，模型只能自己 `job_output(wait=true)` / `sleep` 轮询。`UYA_AGENT_BG_NOTIFY=0` 同效 |
-| `--plan` | 以 plan 模式启动（先出计划、批准后再执行）；**这是默认起点**；plan 模式**真的拦写**，非交互会话（管道/CI）里没有审阅渠道 ⇒ 只产出计划、写工具始终被拒 |
+| `--plan` | 以 plan 模式启动（先出计划、批准后再执行）；plan 模式**真的拦写**，非交互会话（管道/CI）里没有审阅渠道 ⇒ 只产出计划、写工具始终被拒。**默认起点是 chat**（P132）—— 不给任何模式 flag 就从 chat 起步；`--plan` 是显式要「先交计划」时才给 |
 | `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 或 `/chat` 切回 build。与 `--plan` 同给时 plan 优先 |
-| `--build` | 以 **build 模式**启动：**跳过默认的 plan**，直接能写文件（`--plan` / `--chat` 同给时让位） |
+| `--build` | 以 **build 模式**启动：**跳过默认的 chat**，直接能写文件（`--plan` / `--chat` / `--monitor` 同给时让位） |
 | `--monitor` | 以 **monitor（监工）模式**启动：权限同 build，但**代码文件不可写**（文档 / 设计 / todo 放行，代码一律派 worker），提示词换成「像人一样监督 worker、少烧自己的上下文」；合并与提交只由监工**串行**做，worker 不碰 git。`tab` 在 build 后多一档。派发、事件通知、`/msg`、goal 完成闸门见 [DESIGN.md §9.1](DESIGN.md)。与 `--plan` / `--chat` 同给时让位（优先序 plan > chat > monitor > build） |
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
 | `--no-sandbox` | 关掉 bash 的内核沙箱（bwrap）：confined 模式不再套壳、也不再 fail closed（启动打一行警告） |
@@ -269,7 +270,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--agent-home DIR` | 会话与索引的根目录（默认 `~/.uya-agent`） |
 | `--no-save` | 不写会话日志（只跑不记） |
 | `--continue` | 接着当前目录（找不到再退到仓库根）最近一条会话继续 |
-| `--resume ID` | 恢复指定会话（`ID` 或 `last`） |
+| `--resume ID` | 恢复指定会话（`ID` 或 `last`）。**会话模式跟着会话记录回来**（P146）：上次退出时是 build / plan / chat / monitor，回来就是那一态；显式 `--build` / `--plan` / `--chat` / `--monitor` 仍然优先 |
 | `--list-sessions` | 列出**当前项目**里**有标题的**会话后退出（无标题的不进列表，`--resume <id>` 仍可直达；P143 起不再默认列全部工作区，P144 起会话 worktree 折回主仓） |
 | `--list-sessions-all` | 同上，但列**全部工作区**的会话（浮层里对应 `ctrl+s` 切换） |
 | `--dsh-home DIR` | DSH 用户目录（默认 `$DSH_HOME` 或 `~/.dsh`） |
@@ -278,7 +279,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--strict-dsh-config` | 读不到 DSH 设置就报错退出 |
 | `--dsh-root DIR` | packaged preset 根（读 persona / plan 段文案） |
 | `-V` / `--version` | 打印**一行**版本后退出（`uya-agent 0.1.7`：程序名 + 语义版本）。**不读设置、不联网、不依赖 `$HOME`** —— 换机/装完之后认版本就用它（`/status` 的 `version` 字段与它逐字节相同，`User-Agent` 与 `--dsh-web` 对前端报的版本也从同一处取）。`--strict-dsh-config` 配一个不存在的 `--dsh-home` 也照样印得出来 |
-| `--print-config` | 打印生效配置、preset 旋钮与**来源**后退出（含 `tls_verify` / `tls_pin`） |
+| `--print-config` | 打印生效配置、preset 旋钮与**来源**后退出（含 `tls_verify` / `tls_pin`）。带 `--resume` 时还会印 `session_workspace` / `session_mode` —— 「这次会落在哪个工作区、哪种模式」必须可证 |
 | `--list-dsh-sessions` | 列出 DSH 自己的会话（`<DSH_HOME>/sessions`，含 zstd） |
 | `--resume-dsh ID` | 导入 DSH 会话并继续（id 前缀 ≥8 字符即可） |
 | `--yaml-dump FILE` | 打印该 YAML 的解析结果（诊断） |

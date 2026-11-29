@@ -95,11 +95,12 @@ milliseconds, zero dependencies.
 * **Browser UI** (`--web`): a tab per session showing **that session's real
   TTY**, with a `+` to create one. The page has zero external dependencies —
   no xterm.js, no CDN; the terminal emulator runs server-side.
-* **Three session modes, cycled with `tab`**: plan → chat → build → plan. The
-  session starts in **plan** (a plan must be approved before anything is
-  written); chat refuses `write`/`edit` too and answers questions only (no
-  review exit); build is the one that can actually write. `--chat` / `--build`
-  start elsewhere and `/plan` / `/chat` switch.
+* **Four session modes, cycled with `tab`**: chat → plan → build → monitor → chat
+  (monitor is the worker-supervision mode: same permissions as build, but code
+  files are not writable — see DESIGN §9.1). The session starts in **chat**;
+  `--plan` / `--chat` / `--build` / `--monitor` start elsewhere and `/plan` /
+  `/chat` switch. **The mode follows the session** across `--resume` /
+  `--continue` / `/resume` (P146); an explicit start flag still wins.
 * **Scrolling mode** (`--no-tui`) falls back to a plain-text transcript, for
   pipes and CI.
 
@@ -112,7 +113,10 @@ milliseconds, zero dependencies.
   gateway), uses DSH's original tool names, honours the read-before-write
   observation policy, and can import DSH's own sessions, including zstd.
 * **Sessions**: on disk and resumable (`--continue` / `--resume` /
-  `/sessions`), with pruning and automatic compaction. `/sessions` lists the
+  `/sessions`), with pruning and automatic compaction. The **session mode**
+  (build / plan / chat / monitor) is restored together with the transcript.
+  Resuming an empty session (opened but never prompted) keeps the same id.
+  `/sessions` lists the
   current project by default (session worktrees are folded back to the main
   repository); `ctrl+s` in the picker (or `/sessions all`) widens it to every
   workspace (`--list-sessions-all` on the CLI).

@@ -1297,9 +1297,40 @@ fn agent_session_create(cfg: &const Config) bool {
     return sess_ok;
 }
 
-// 开会话：算路径、写 header、按 `--no-save` 决定要不要真落盘。
-// 新建走 `sess_open`；**恢复走 `sess_open_resume`**（往已经解析出来的那份日志续写、
-// 不按 cwd 重算路径 —— 重算会在同 id 下造一个无 header 的空文件、把会话劈成两半，踩坑 48）。
+// P146：恢复会话时**跟随会话记录**的模式（必须在 `agent_hist_from_log` 之前调：
+// system 的模式段、首份运行时上下文、`g_plan_snap` 都在那里面求值，晚一步就是
+// 「状态恢复了、模型没看见」）。四条口径与 DESIGN §19.51 一致：
+//   * 没有记录（旧日志）⇒ 不动，保持起点模式（由 `agent_mode_session_begin` 补写）；
+//   * 显式 `--build` / `--plan` / `--chat` / `--monitor` ⇒ 人对**这个进程**的钉法优先，
+//     只说一句「记录里是什么」；
+//   * 表外值 ⇒ 不动（与 `mode_set` 的纪律一致：宁可保持当前，也不写表外的数）；
+//   * 与当前一致 ⇒ 安静（不多一条提示）。
+fn agent_session_mode_pick(cfg: &const Config, meta: &const SessMeta) void {
+    if meta.mode.len == 0 {
+        return;
+    }
+    if cfg.plan || cfg.chat || cfg.monitor || cfg.build {
+        out_err("[session] 会话模式按显式指定（会话记录的是 ");
+        out_err_bytes(meta.mode.ptr as &const byte, meta.mode.len);
+        out_err("）\n");
+        return;
+    }
+    const m: i32 = mode_from_name(meta.mode.ptr as &const byte, meta.mode.len);
+    if m < 0 {
+        out_err("[session] 会话记录的模式不认识（");
+        out_err_bytes(meta.mode.ptr as &const byte, meta.mode.len);
+        out_err("），保持当前模式\n");
+        return;
+    }
+    if (m as u8) == g_plan.mode {
+        return;
+    }
+    mode_set(&g_plan, m as u8);
+    out_err("[session] 会话模式跟随会话：");
+    out_err_bytes(meta.mode.ptr as &const byte, meta.mode.len);
+    out_err("\n");
+}
+
 // 开会话：算路径、写 header、按 `--no-save` 决定要不要真落盘。
 // 新建走 `sess_open`；**恢复走 `sess_open_resume`**（往已经解析出来的那份日志续写、
 // 不按 cwd 重算路径 —— 重算会在同 id 下造一个无 header 的空文件、把会话劈成两半，踩坑 48）。
@@ -1307,6 +1338,10 @@ fn agent_session_create(cfg: &const Config) bool {
 // `agent_session_create`）—— `goal_path` 按 `g_sess` 与这个 home 算落点。
 // 开之前工作区必须已经定下来（§8.6）。
 export fn agent_session_open(cfg: &Config, h: &History, resume_path: &const Buf) bool {
+    // P146：起点模式必须先落定 —— `agent_hist_from_log` -> `agent_system_prompt`
+    // 会在**第一次**调用时跑 `agent_texts_ensure`（plan_init + 起点 flag），
+    // 晚于下面的「按会话记录跟随」就会把刚恢复的模式又冲回起点。
+    agent_texts_ensure(cfg);
     // 同 agent_session_create：header 由 sess_open 写，深度必须在它之前落进 g_sess
     g_sess.deleg_depth = cfg.deleg_depth;
     var home: Buf = buf_new(1024);
@@ -1328,6 +1363,10 @@ export fn agent_session_open(cfg: &Config, h: &History, resume_path: &const Buf)
     // P34：会话记录的工作区（日志里最后一条 session/workspace；没有就用 header 的创建时工作区）
     var sess_ws: Buf = buf_new(1024);
     defer { buf_free(&sess_ws); }
+    // P146：会话记录的模式（日志里最后一条 plan/mode；空 = 没有记录）。
+    // 抄一份是为了 `sess_open_resume` 之后还能比对「记录 vs 实际在跑的那一个」。
+    var recorded: Buf = buf_empty();
+    defer { buf_free(&recorded); }
     var ws_fallback: bool = false;      // 记录的工作区已不存在 → 留在当前工作区
     if resume_path.len > 0 {
         // 已解析出路径（--resume/--continue 或 fork 的父会话）：读身份 + 当前工作区
@@ -1346,6 +1385,14 @@ export fn agent_session_open(cfg: &Config, h: &History, resume_path: &const Buf)
                 agent_session_workspace_pick(cfg, &meta, &sess_ws, &ws_fallback);
                 // P37：模型也跟随会话记录（必须在 system prompt 求值之前定：{{model}} 要它）
                 agent_session_model_pick(cfg, &meta);
+                // P146：模式也跟随会话记录 —— 同样必须在 `agent_hist_from_log` 之前
+                // （system 的模式段、首份运行时上下文、`g_plan_snap` 都在那里面求值）
+                agent_session_mode_pick(cfg, &meta);
+                if meta.mode.len > 0 {
+                    recorded = buf_new(meta.mode.len + 8);
+                    _ = buf_append(&recorded, meta.mode.ptr as &const byte,
+                                   meta.mode.len);
+                }
             }
         }
     } else if cfg.force_session_id.len > 0 {
@@ -1382,14 +1429,16 @@ export fn agent_session_open(cfg: &Config, h: &History, resume_path: &const Buf)
         var next_seq: i64 = 0;
         const n: i32 = agent_hist_from_log(cfg, h, &rpath, &next_seq, true);
         // 「折出 0 条」有两种完全不同的含义，必须分开（否则第二种会把会话身份丢掉）：
-        //   * **日志是空的**（只有 header，一条事件都没有）—— 那是一条刚开出来、还没说过话
-        //     的会话，恢复它是**成功**：沿用同一个 id 与同一份路径继续用（下面 `n == 0`
-        //     那一支）。原来的实现一律降级成「改为新建会话」，于是 id 与目录当场换掉 ——
-        //     落在会话目录里的 `goal.json`（P87：目标属于会话，靠**文件位置**保证）就此
-        //     找不到，用户看到的是「恢复会话之后目标没了」，顺带每次都在 `sessions/` 下
-        //     新造一个空目录（踩坑 154 的现场）。
+        //   * **日志是空的**（只有 header，或只有一条 `plan/mode` 元数据 —— P146 起
+        //     会话一开就写它）—— 那是一条刚开出来、还没说过话的会话，恢复它是**成功**：
+        //     沿用同一个 id 与同一份路径继续用（下面 `n == 0` 那一支）。原来的实现一律
+        //     降级成「改为新建会话」，于是 id 与目录当场换掉 —— 落在会话目录里的
+        //     `goal.json`（P87：目标属于会话，靠**文件位置**保证）就此找不到，用户看到
+        //     的是「恢复会话之后目标没了」，顺带每次都在 `sessions/` 下新造一个空目录
+        //     （踩坑 154 的现场）。
         //   * **有事件却折不出来**（真损坏 / 半截行）—— 那才是「改为新建会话」。
-        // 判据在会话层（`sess_has_events`：读到过一条完整事件行），不在这里自己扫文件。
+        // 判据在会话层（`sess_has_events`：读到过一条完整事件行，**跳过** `plan/mode`
+        // 这条元数据），不在这里自己扫文件。
         //
         // ⚠ `agent_hist_from_log` 折**任何**一份日志都会推进 `expect`（`out_next_seq`
         // 取的是「最后一条事件的 seq + 1」，与折出几条消息无关）。空会话走这一支时
@@ -1464,6 +1513,10 @@ export fn agent_session_open(cfg: &Config, h: &History, resume_path: &const Buf)
                 buf_reset(&g_sess.title);
                 _ = buf_append(&g_sess.title, kept_title.ptr as &const byte, kept_title.len);
             }
+            // P146：旧日志没有记录 / 显式 flag 压过记录 ⇒ 把**实际在跑的模式**补记
+            // 进日志（记录与当前一致时一个字节都不写）。必须在 sess_open_resume 之后：
+            // 日志句柄这会儿才开着（在它之前写会静默丢掉）。
+            agent_mode_session_begin(cfg, &recorded);
             // P34：记录的工作区已经没了（worktree 合并后被删是常态）—— 把「本次实际在哪」
             // 补记一条，日志与索引因此不会停在一条对不上的记录上
             if ws_fallback {
@@ -1511,6 +1564,10 @@ export fn agent_session_open(cfg: &Config, h: &History, resume_path: &const Buf)
     // P68：恢复会话同样补分片名（`agent_hist_from_log` 里已算好身份）
     if sess_ok2 {
         _ = agent_pm_set_sid(g_sess.id.ptr as &const byte, g_sess.id.len);
+        // P146：新会话的**第一条记录就是本会话的模式** —— 下一次恢复才有真相。
+        // 传空记录：没有「会话记录」可跟随，一律写当前生效的那个。
+        var empty_record: Buf = buf_empty();
+        agent_mode_session_begin(cfg, &empty_record);
     }
     return sess_ok2;
 }
@@ -1619,6 +1676,8 @@ var g_texts: PromptTexts = PromptTexts{
 // 初值必须与 `plan_init` 一致（P132 起是 chat）：本文件里它是编译期初值，
 // 会话真正开始时由 `agent_texts_ensure` 的 `plan_init` 再写一遍 —— 两处分叉就会
 // 出现「首帧的运行时上下文按旧模式生成」（见下面 g_plan_snap 那条）。
+// P146：恢复已有会话时它不是起点值 —— `agent_session_mode_pick` 按日志最后一条
+// `plan/mode` 把这里落回上次退出那一刻的模式（显式 flag 仍优先，见 §19.51）。
 var g_plan: PlanState = PlanState{ mode: MODE_CHAT, pending: 0 };
 
 // ============================================================
@@ -1804,6 +1863,29 @@ fn agent_texts_ensure(cfg: &const Config) void {
     g_texts_ready = true;
 }
 
+// P146：会话开始的**唯一写点** —— 一条 `plan/mode`，载荷是「这一会话跑在哪个模式」。
+// 「变了才写」那条（`agent_plan_snapshot_sync`）原样保留；两处共用 `agent_mode_log`，
+// 于是日志里同一件事只有一个形状。
+// 为什么先 ensure：调用方可能还没落定起点模式（`agent_session_open` 的恢复路径就是），
+// 而这里要写的是**生效值**。ensure 是幂等的（`g_texts_ready`），不会把模式冲回起点。
+// 什么时候不写：`--no-save`；以及记录认得且与当前一致（恢复一条本来就在该模式的
+// 会话不该多出一串审计事件）。
+export fn agent_mode_session_begin(cfg: &const Config,
+    recorded: &const Buf) void {
+    agent_texts_ensure(cfg);
+    if !g_sess.save {
+        return;
+    }
+    if recorded.len > 0 {
+        const m: i32 = mode_from_name(
+            recorded.ptr as &const byte, recorded.len);
+        if m >= 0 && (m as u8) == g_plan.mode {
+            return;
+        }
+    }
+    agent_mode_log(g_plan.mode);
+}
+
 // 组装 system prompt（分节 + 空节丢弃 + "\n\n" 连接）
 fn agent_note_answer(text: &const byte, n: usize) void {
     if n == 0 {
@@ -1945,6 +2027,8 @@ fn agent_inject_context(cfg: &const Config, h: &History) void {
 // 初值必须与 `plan_init` 一致（P132 起是 chat）：首帧 `agent_session_begin` 会比对它，
 // 对不上就等于「模型已经在 chat 了」—— 于是首份运行时上下文**根本不推**，
 // 模型看不见 chat 那句「写工具被拒、要改用 exit_chat_mode」，照样试着写文件。
+// P146：恢复会话时它由 `agent_inject_context` 按**恢复后**的模式写 —— 所以
+// `agent_session_mode_pick` 必须跑在 `agent_hist_from_log` 之前（否则快照说旧模式）。
 var g_plan_snap: u8 = MODE_CHAT;
 
 // P130：把历史里**已经发过的**运行时上下文快照删干净，只留即将压入的这一份。
@@ -1955,6 +2039,25 @@ var g_plan_snap: u8 = MODE_CHAT;
 fn agent_snapshot_drop_old(h: &History) void {
     const pre: &const byte = "Current runtime context" as &const byte;
     _ = hist_drop_user_prefix(h, pre, bufx_cstr_len(pre));
+}
+
+// P146：`plan/mode` 的载荷装配（「变了才写」与「会话开始补一条」共用这一份）。
+// `active` 保留给既有读者（plan 布尔口径，P126 之前只有这一个字段），`mode` 是
+// 四态真值 —— 两者永远同时写、不各写一半。`m` 就是**要记的那个模式**，不读别的镜像。
+fn agent_mode_log(m: u8) void {
+    var pl: Buf = buf_new(64);
+    defer { buf_free(&pl); }
+    _ = buf_append_cstr(&pl, "{\"active\":");
+    if m == MODE_PLAN {
+        _ = buf_append_cstr(&pl, "true");
+    } else {
+        _ = buf_append_cstr(&pl, "false");
+    }
+    _ = buf_append_cstr(&pl, ",\"mode\":\"");
+    _ = buf_append_cstr(&pl, mode_name(m));
+    _ = buf_append_cstr(&pl, "\"}");
+    _ = buf_append_byte(&pl, 0);   // agent_log_simple 收的是 C 字符串
+    agent_log_simple("plan/mode", pl.ptr as &const byte);
 }
 
 // 每个 step 边界比对 `g_plan_snap` 与当前会话模式，**变了才**补推一条新的运行时上下文。
@@ -1979,19 +2082,7 @@ fn agent_plan_snapshot_sync(cfg: &const Config, h: &History) void {
         }
     }
     g_plan_snap = g_plan.mode;
-    // 事件载荷：`mode` 是三态真值；`active` 保留给既有读者（plan 布尔口径，P126 之前
-    // 只有这一个字段），两者永远同时写、不各写一半。
-    var pl: Buf = buf_new(64);
-    defer { buf_free(&pl); }
-    _ = buf_append_cstr(&pl, "{\"active\":");
-    if plan_on() {
-        _ = buf_append_cstr(&pl, "true");
-    } else {
-        _ = buf_append_cstr(&pl, "false");
-    }
-    _ = buf_append_cstr(&pl, ",\"mode\":\"");
-    _ = buf_append_cstr(&pl, mode_name(g_plan.mode));
-    _ = buf_append_cstr(&pl, "\"}");
-    _ = buf_append_byte(&pl, 0);   // agent_log_simple 收的是 C 字符串
-    agent_log_simple("plan/mode", pl.ptr as &const byte);
+    // 事件载荷：`mode` 是四态真值；`active` 保留给既有读者（plan 布尔口径，P126
+    // 之前只有这一个字段），两者永远同时写、不各写一半（装配见 `agent_mode_log`）。
+    agent_mode_log(g_plan.mode);
 }
