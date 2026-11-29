@@ -3,7 +3,8 @@
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
 P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
 P4 已提交（4885b23）；P5 已提交（485556e）；P6 已提交（a5468ac）；
-P7 设计完成（v2 实现留后）。
+P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
+726c21c 接线）；全量 selftest PASS。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -193,22 +194,26 @@ P7 设计完成（v2 实现留后）。
 
 ## 横切
 
-- [ ] `DESIGN.md`：§9.1 / §9.3 / §11.7 / §15.2
-- [ ] `README.md`：模式表、`--monitor`、`/msg`
-- [ ] 帮助文本与 `--print-config`
-- [ ] 每个改动跑 `make lint-size`
-- [ ] 合并前 `make selftest`（或按阶段跑对应 e2e）
-- [ ] 不新增工具（`profile` 是参数）；工具序列表不动
-- [ ] 每个阶段结束至少一个提交；跨阶段不混
+- [x] `DESIGN.md`：§9.1 / §9.3 / §11.7 / §15.2
+- [x] `README.md`：模式表、`--monitor`、`/msg`
+- [x] 帮助文本与 `--print-config`
+- [x] 每个改动跑 `make lint-size`
+- [x] 合并前 `make selftest`（或按阶段跑对应 e2e）——
+  全量 `./build/uya-agent --selftest` PASS；宿主里带着
+  `UYA_AGENT_API=openai-completions` 等环境变量时，`api-negotiate` /
+  `web-childcfg` 两个既有轮次会因 env 优先而红，清掉这些变量即 PASS
+  （与本功能无关，不是本次引入的）。
+- [x] 不新增工具（`profile` 是参数）；工具序列表不动
+- [x] 每个阶段结束至少一个提交；跨阶段不混
 
 ## 监工协议（写进 SEC_MONITOR）
 
-- [ ] 非平凡目标先写设计 + todo，再派发
-- [ ] 每轮开始读 todo，结束更新
-- [ ] 验收判据变化先改文档
-- [ ] worker 任务自包含（目标/边界/验收/报告）
-- [ ] 不轮询；等 `bg_notes` 事件
-- [ ] 没有证据不报完成；`complete` 带 evidence
+- [x] 非平凡目标先写设计 + todo，再派发
+- [x] 每轮开始读 todo，结束更新
+- [x] 验收判据变化先改文档
+- [x] worker 任务自包含（目标/边界/验收/报告）
+- [x] 不轮询；等 `bg_notes` 事件
+- [x] 没有证据不报完成；`complete` 带 evidence
 
 ## 风险 / 阻塞
 
