@@ -702,8 +702,16 @@ malloc(LLM_EVENT_ARENA) + arena_init
 | 0 | persona | preset 的 persona 行（见下面三级来源）；读不到用内置默认值（逐字） | 总是 |
 | 50 | plan 策略 | preset 的 `plan-mode.section`，否则内置 | **仅 plan 模式** |
 | 51 | chat 策略（`SEC_CHAT`） | 本仓常量（上游没有这一节，见 P126） | **仅 chat 模式** |
+| 52 | monitor 监督策略（`SEC_MONITOR`） | 本仓常量（上游没有这一节，见 P1） | **仅 monitor 模式** |
 | 100–106 | 工具引导（`SEC_READ`/`SEC_WRITE`/`SEC_EDIT`/`SEC_GLOB`/`SEC_GREP`/`SEC_BASH`/`SEC_JOBS`） | 本仓常量；read/bash 两条与 DSH 原文一致，其余为等价精简表述 | `SEC_BASH`/`SEC_JOBS` **仅 `allow_shell` 时** |
 | 107 | 收工纪律（`SEC_FINISH`） | 本仓常量（DSH 没有） | 总是 |
+
+**模式段跟着切换重算**（P145）：order 50/51/52 是「当前会话模式」的陈述，而模式在会话
+中途会被 tab / `/plan` / `/chat` / `/monitor` / `exit_chat_mode` 改掉。装配只在会话开始、
+`--resume` 与压缩时发生，所以切模式时由 `agent_plan_snapshot_sync` 用当前模式重算整份
+system，并**原地替换**下标 0（`agent_mode_system_sync` → `hist_set_system`，内容没变就
+一个字节都不动）。不做这一步的话，旧段会一直留在最高优先级的 system 里：人刚切到
+monitor，模型还照 `"You are in chat mode"` 说「请切到 build」（现场见 §19.50）。
 
 **preset 的「三级来源」**（P73）—— persona 与 plan 段都从它取：
 
@@ -768,6 +776,7 @@ Current runtime context. This snapshot supersedes earlier runtime-context snapsh
 | `workspace` | `Current workspace: <path> (…)` | 工作区是**当前会话**的状态、运行中会被切（`workspace` 工具 / `/workspace`）—— 模型每轮都要一眼看到自己在哪 |
 | `plan` | plan 模式激活时的「不许改文件，先出计划」 | 与 §7.4 的写闸门配对（提示 + 硬拒） |
 | `chat` | chat 模式激活时的「只回答问题，要改就请人切 build」 | 与 `plan` 那句**互斥**（三态里只有一个模式成立），同样与写闸门配对 |
+| `monitor` | monitor 模式激活时的「监工协议 + worker profiles」 | 与上面两句**互斥**（四态里只有一个成立）；写权限同 build |
 
 **「supersedes earlier snapshots」这句话是有功能的**：工作区 / 权限 / plan 都可能在会话中途变，
 历史里会堆积多份快照。模型需要知道**以最后一份为准**，否则会按已经失效的工作区去解析路径。
@@ -779,6 +788,8 @@ Current runtime context. This snapshot supersedes earlier runtime-context snapsh
 **补推机制**：`agent_ws_snapshot_sync` / `agent_plan_snapshot_sync` 在**每个 step 边界**比较
 「模型已被告知的」快照（`g_ws_snap` / `g_plan_snap`）与当前值，变了才补推一条新的运行时上下文。
 plan 的补推**放在压缩之后**：别刚推就被折进 checkpoint。
+会话模式那一次补推还会**顺带重建 system prompt**（P145）：模式段本来只在会话开始时装配，
+只推快照会让 system 里那句旧模式陈述继续压过快照（§19.50）。
 
 ### 5.3 上下文管理的两件事
 
@@ -11128,6 +11139,11 @@ step 边界检查状态），而消息序列仍然只在一个稳定点被改。
 ② 没给 shift+tab（访问模式选择器）开同一条路 —— 它要往历史里压快照并开浮层，回合
 运行中开浮层还会和输入行抢键，留到有需求时另做。
 
+**P145 续（同一症状的第二半）**：本节修完「状态没落地」之后，用户又报了同一句话 ——
+tab 切到 **monitor**，模型照样说「我在 chat 模式，请切到 build」。根因在**另一个模型
+可见面**：模式段写在 system prompt 里（order 50/51/52），而 system 只在会话开始时装配；
+本节的验收表只看了运行时上下文快照，没看 system。修法与验收见 §19.50。
+
 
 ### 19.43 P131：任务做完了清单不更新 —— 中段没有任何东西回头看
 
@@ -11591,3 +11607,55 @@ notice —— 换成一张空表会让人以为会话被删了。
 那条），`selftest` 的 `sess-list` 轮加 `sess_rows_filter_cwd` 的纯函数断言（含
 「搬过工作区的会话只在最后一处出现」），`tui-sessions` 轮加默认过滤 / `ctrl+s`
 请求 / 切回 / 空态四段；`make lint-size` 守新增行。
+
+
+### 19.50 P145：tab 切到 monitor 还说「我在 chat 模式」—— system prompt 没跟着换
+
+**需求**（人报的）：chat 会话里按 tab 切到 **monitor**，模型下一句还在说「我在 chat
+模式，请切到 build 模式」。
+
+**先排掉的怀疑**：不是状态没落地 —— 那是 §19.42（P129）修过的：`g_plan.mode` /
+写闸门 / chip 在泵点当场同步，运行时上下文快照在 step 边界补推。真机上这三样都是对的，
+**写工具此刻其实已经能写**，是模型自己不肯写。
+
+**根因**：模型可见的「当前模式」有**两处**，P129 只修了其中一处：
+
+| 那一处 | 装配时机 | P129 之后 |
+|---|---|---|
+| 运行时上下文快照（user 消息，`Chat mode is active` / `Monitor mode is active`） | 会话开始 + 每次切模式补推（旧快照真删） | **跟着换** |
+| **system prompt 里的模式段**（order 50 plan / 51 `SEC_CHAT` / 52 `SEC_MONITOR`） | 只在 `agent_hist_init` / `--resume` / 压缩时 | **一直是会话开始时那一态** |
+
+于是请求里同时躺着「system 说 chat」与「快照说 monitor」。system 是最高优先级的
+消息，模型照它行事 —— 这正是 P130 已经证明过的那条：**口头 supersede 不管用**，要
+作废一个状态只能真删/真改。切到 build 也一样中：快照里 build 没有专属句子，于是
+「当前模式」这句话在整份请求里只剩 system 那句旧的 chat。
+
+**修法**：把 system 重算挂进**已有的那个同步点**，不新造第二条路 ——
+`agent_plan_snapshot_sync`（`g_plan_snap` 与当前模式比对，变了才动手）在补推快照之前
+先调 `agent_mode_system_sync`：用当前模式重跑 `agent_system_prompt`，再由
+`hist_set_system` **原地替换**下标 0 的正文。
+
+| 决定 | 理由 |
+|---|---|
+| 挂在 `agent_plan_snapshot_sync` 而不是各个切换入口 | tab / `/plan` / `/chat` / `/monitor` / `exit_chat_mode` / `exit_plan_mode` 批准退出**全都**经过它（空闲主循环当场一次，回合运行中由 step 边界补）。放进入口就要写六份 |
+| 原地替换下标 0，不删了再插 | 不碰 `h.len`，不挪动其它消息；`hist_drop_user_prefix` 那条「下标 0 永不动」的不变量照旧成立 |
+| **内容没变就一个字节不写** | 历史一改前缀缓存就失效；这个函数在 step 边界会被反复叫到 |
+| `h.bytes` 同步增减 | 历史的字节账必须只加有减（压缩的保留量按它算），漏一处就是「压缩越压越大」同族 |
+| 泵点**不**做这一半 | 与 P129 同一条边界：泵点跑在工具/流式中间，那时不许碰历史。回合里一次没到 step 边界也不丢，下一回合第一步会补上 |
+
+**代价**：一次模式切换 = system 前缀作废一次。但这次切换本来就要把运行时上下文快照
+从历史中间删掉再压到末尾（`agent_snapshot_drop_old`），前缀从下标 1 起早就失效了 ——
+system 重算不多花一分钱。反过来「为了缓存不动 system」正是这个 bug 的成因：工具目录
+跨模式恒定是对的（它本来就不需要变），**模式陈述不是工具目录**。
+
+**验收**：
+
+| 判据 | 落点 |
+|---|---|
+| chat → build（`exit_chat_mode`）之后，下一发请求的 system 里不再有 `"You are in chat mode"` | `selftest[chat-gate]`（mock 29 第二发，verdict 281；已验证撤掉修复就红在这里） |
+| chat → monitor：system 里有监工段、**没有** chat 段；快照同理 | `selftest[tui-tasks]`（`tuis_mode_system_case`，与 P129 同一份 cfg/h） |
+| monitor → build：system 里的监工段被撤掉 | 同上（收尾那一半，顺便证明「重算」不是只增不减） |
+| 整轮不回归 | `make selftest-fast`、`make lint-size` |
+
+**没顺手做的**：工作区切换（`workspace` 工具 / `/workspace`）时 system 里的 `{{cwd}}`
+同样是旧的，属同一族问题；本轮只修模式，工作区那条留到有现场时另做。
