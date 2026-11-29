@@ -1193,7 +1193,9 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   同一分界，要更硬就配 `read-only`）；不含内核沙箱（bwrap 档仍是那套）；**一个会话一个
   worktree**（不支持并行/嵌套，`finish`/`discard` 只认本会话建的那个，`finish` 后要再来一轮得
   重新 `worktree start`）；**合并策略只有 `merge`（`--no-ff`）**，preset 的 `squash` 没做，
-  冲突时中止合并并把主干恢复原状、不做自动冲突解决；**`--resume` 不重建 worktree**（按最后一条
+  合并失败按 `MERGE_HEAD` 分流：**只有真冲突才 abort 并恢复主干**，非冲突失败
+  （共享 checkout 有未提交/未跟踪文件、身份缺失等）原样带出 git 报错并给修法、**不 abort**、
+  不做自动冲突解决；**`--resume` 不重建 worktree**（按最后一条
   `session/workspace` 落位，worktree 已被 `finish` 删掉就走 fallback）。
 * **worktree 模式出厂就是开**（P111）：每个新会话一开就在自己的 worktree 里，**不需要**
   `--worktree`、不需要 DSH preset `git-worktree`、也不需要 `/worktree on` —— 打开不再是一个

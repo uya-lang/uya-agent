@@ -7349,6 +7349,31 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
      「RSS → `/proc/<pid>/maps` 的形状 → 分配器的自有计数器」，三步就能把 839 MB
      收到一个 48 字节的桶上。
 
+171. **`git merge` 非零退出被一律说成「冲突」——判据是 `MERGE_HEAD`，abort 只能在真冲突时做**
+    （P114，用户报的：提交图用 `git merge-tree` 和干净克隆验证过能合，工具却每次都说冲突）
+
+    现场（本机，`LC_ALL=C` 真 git）：共享 checkout 留一个未提交的同名文件改动，
+    `git merge --no-ff --no-edit -m msg <branch>` 返回 2，stderr 是
+    `Your local changes to the following files would be overwritten by merge` +
+    `Please commit your changes or stash them before you merge`；**没有 `MERGE_HEAD`**，
+    接着 `git merge --abort` 报 `There is no merge to abort (MERGE_HEAD missing)`。
+    而旧 `wt_merge_into_base` 把任何非零都当冲突、无条件 abort，回执还建议
+    「在 worktree 里合 base 解冲突」—— 没有冲突可解，模型照着做只会空转。
+    P113 的身份缺失其实是同一个坑的特例（当时注释里已经用到 `MERGE_HEAD` 判据）。
+
+    修法：① merge 失败先把 `g_wt_err` 抄进局部 Buf（后面的状态探测会覆盖全局 stderr）；
+    ② 用 `git rev-parse --verify --quiet MERGE_HEAD` 分流 —— 有才 abort 并复核
+    `MERGE_HEAD` 真的消失，abort 失败就如实说；没有就**绝不 abort**，回执原样带 git
+    的 stderr + 按症状给一句修法（脏 checkout → commit/stash，未跟踪撞名 → 移走，
+    残留 merge → 先收掉，无关联历史、分支不存在、身份缺失各有自己的话）；
+    ③ merge **之前**已有 `MERGE_HEAD` 就直接拒绝，绝不替别人 abort 掉一次进行中的合并。
+
+    教训：**「非零退出」只说明「没合成」，不说明「为什么没合成」**。git 的真正的
+    状态机在 ref 里（`MERGE_HEAD`），不在退出码里；而 `merge --abort` 不是「随手清理」，
+    它会毁掉别人正在做的合并。判据要落在状态上，回执要保留上游原文，别把一类失败
+    翻译成另一类的指导。防假绿：新回执里不许出现 `conflicted` / `merge was aborted` /
+    `resolve conflicts`（`selftest[worktree]` 的四条真 git 腿钉住，含真冲突那条防过度纠正）。
+
 ---
 
 ## 17. 工具实现要点
@@ -11756,3 +11781,45 @@ prompt 里的模式段一起错，模型按 chat 行事，人还得再按 tab �
 存量问题：恢复时补记的 `session/workspace`（工作区记录已不存在那一路）也会让一条空会话在
 **下一次**恢复时变成「有事件」—— 本轮只跳过 `plan/mode`（我们新加的那个自动写点），
 `session/workspace` 那条等有现场时按同一个判据一起收。
+
+### 19.52 P114：`worktree finish` 的假冲突回执 —— 非零退出 ≠ 冲突
+
+**需求**（人报的）：`worktree finish` 反复说「conflicted / merge was aborted」，并建议
+「在 worktree 里合 base 解冲突」。人用 `git merge-tree` 与一次性干净克隆验证过提交图
+完全能合 —— 那句指导是假的，照着做只会空转。
+
+**根因**：旧 `wt_merge_into_base` 把 `git merge` 的**任何**非零退出都当成内容冲突，
+并且无条件 `git merge --abort`。真 git 的现场（`LC_ALL=C`，共享 checkout 留一个未提交
+的同名文件改动）：merge 返回 2，stderr 是 `Your local changes … would be overwritten by
+merge` + `Please commit your changes or stash them before you merge`，**没有
+`MERGE_HEAD`**，随后 `merge --abort` 报 `There is no merge to abort`。P113 已经在同一处
+注释里用过 `MERGE_HEAD` 判据，只是当时只拿来识别身份缺失这一个特例。
+
+**修法**（`src/vcs/worktreex.uya`）：
+
+| 处 | 做法 |
+|---|---|
+| 收集证据 | merge 失败后立刻把 `g_wt_err` 抄进局部 Buf —— `gitx_run` 每次调用都会重置全局 stderr，先探测状态就会丢掉 git 原文 |
+| 分流判据 | `git -C <repo> rev-parse --verify --quiet MERGE_HEAD`：有 ⇒ 真内容冲突；无 ⇒ 非冲突。退出码只说「没合成」，不说「为什么」 |
+| 真冲突 | 才调 `git merge --abort`，**复核 `MERGE_HEAD` 真的消失**；abort 失败就如实说「可能仍在 merge 中」，不谎报「已 abort」；保留原「在 worktree 里合 base、解冲突、提交、再 finish」指导 |
+| 非冲突 | **绝不 abort**；回执原样带 git stderr，按症状给一句修法：脏 checkout → commit/stash、未跟踪文件撞名 → 移走或提交、进行中的 merge → 先收掉、无关联历史 → `--allow-unrelated-histories`、分支不存在 → 重新 start、身份缺失 → 沿用 P113 的 `user.name`/`user.email` 那句；兜底也说「no merge conflict」并出示原文 |
+| 开工前 | 若已有 `MERGE_HEAD`（上次残留、或别人正在合），直接拒绝并说明「Nothing was aborted by this call」—— 绝不替别人 abort |
+| 身份路径 | `wt_err_is_identity_missing_in(&[byte])` 从捕获的缓冲判，`wt_err_is_identity_missing()` 仍是 commit 路径的薄包装；提交路径的文案与语义不变 |
+
+**自测**（`src/selftest/st_goal_worktree.uya`，真 git、pid + 腿名后缀独占目录、路径补
+NUL；四条腿挂在既有 `worktree` 轮里，MODEL / 全量两处都跑到，不新增 env knob）：
+
+| 腿 | 断言 |
+|---|---|
+| `wt_merge_dirty_leg` | 共享 checkout 有未提交的同名改动 ⇒ finish 失败；回执含 git 原文 `would be overwritten by merge` 与 `stash` 修法，**不含 `conflicted`**；`MERGE_HEAD` 不存在；共享文件字节不变 |
+| `wt_merge_untracked_leg` | 未跟踪文件撞名 ⇒ 同一条非冲突路径，断言 `untracked working tree files` 与「移走未跟踪文件」提示；未跟踪文件不被覆盖 |
+| `wt_merge_leftover_leg` | 夹具用 `git merge --no-commit` 留下真 `MERGE_HEAD` ⇒ finish 直接拒绝、回执说明未 abort，且那枚 `MERGE_HEAD` **事后还在**（自测自己收拾夹具） |
+| `wt_merge_conflict_leg` | 两边各提交一次对同一文件的不同改动 ⇒ 仍报 `conflicted` + 原指导，abort 后 `MERGE_HEAD` 清空、主干内容不变（防把真冲突误判成「无冲突」） |
+| 既有轮 | `worktree` 的干净合并、`worktree-identity` 的 P113 文案保持绿 |
+
+**验收**：`make build`（含 link-audit）、`make e2e-worktree`、
+`env UYA_SELFTEST_MODEL_ONLY=1 UYA_BIN=./uya/bin/uya ./build/uya-agent --selftest`、
+`make lint-size`、`make doc-cover`、`make doc-audit` 全过；防假绿对照在报告里给出。
+**没顺手做的**：`WT_E_MERGE` 的返回码仍一族（真冲突 / 非冲突都返回 -5）—— 调用方只看
+失败/成功，文案已经分开，本轮不为它新增错误码；`git merge` 的 stdout 仍未进回执
+（只留 stderr，那是用户真正要看的报错）。

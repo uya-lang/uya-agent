@@ -8,8 +8,9 @@
 // 不变量：① `WT_ROOT = ".git/dsh-worktrees"` —— 放 `.git` 下的理由是 glob/grep 会剪掉 `.git`
 //   子树，于是每个文件不会被搜出两遍；② 分支 `dsh/<slug>`，slug 只留 `[A-Za-z0-9]`、截到
 //   **40 字节**（要能安全进 git ref）；③ **git 的 argv 必须是 NUL 结尾的 C 字符串** ——
-//   路径字段建好后一律过 `wt_nul`；④ 合并失败必 `git merge --abort` 把主干恢复原状，
-//   **不做自动冲突解决**；⑤ 回收「确定垃圾」四条判据**缺一不动**（宁可留着也不误删），
+//   路径字段建好后一律过 `wt_nul`；④ 合并失败只在 `MERGE_HEAD` 存在（真冲突）时
+//   `git merge --abort`，**不做自动冲突解决**，非冲突失败绝不 abort；
+//   ⑤ 回收「确定垃圾」四条判据**缺一不动**（宁可留着也不误删），
 //   且删除交给 git（`worktree remove` 不带 `--force`、`branch -d` 不带 `-D`）；
 //   ⑥ **不自动 finish**（没验完的活不该被自动合并），会话退出只回收确定的垃圾。
 // 依赖：libc（syscall / unistd）；本仓 foundation/bufx、vcs/gitx（真正跑 git）、
@@ -50,7 +51,7 @@ export const WT_E_SPAWN: i32 = -1;      // fork/pipe 失败
 export const WT_E_TIMEOUT: i32 = -2;    // git 墙钟超时
 export const WT_E_BASE: i32 = -3;       // 会话分支 == 基分支（branchPrefix 配错）
 export const WT_E_ADD: i32 = -4;        // git worktree add 非零
-export const WT_E_MERGE: i32 = -5;      // 合并冲突（已 abort，主干未动）
+export const WT_E_MERGE: i32 = -5;      // 合并失败（真冲突才 abort，主干未动）
 
 export struct WtState {
     phase: u32,          // WT_PHASE_*
@@ -852,8 +853,7 @@ fn wt_commit_pending(out: &Buf) i32 {
 // 认那几个**跨语言**的短语（git 的输出会随 locale 变 —— 我们的 gitx 已经钉了
 // `LC_ALL=C`，所以英文那几条是主力，另外两条兜住用户自己手跑时的中文输出）。
 // 判据只用来**加一句话**，不改变失败/成功的语义。
-fn wt_err_is_identity_missing() bool {
-    const e: &[byte] = g_wt_err.ptr[0: g_wt_err.len];
+fn wt_err_is_identity_missing_in(e: &[byte]) bool {
     if find_sub(e, &"Please tell me who you are"[0: 27], 0) >= 0 {
         return true;
     }
@@ -869,6 +869,12 @@ fn wt_err_is_identity_missing() bool {
         return true;
     }
     return false;
+}
+
+// 全局 stderr 的薄包装：commit 路径沿用旧入口，语义与上面逐字节相同。
+fn wt_err_is_identity_missing() bool {
+    const e: &[byte] = g_wt_err.ptr[0: g_wt_err.len];
+    return wt_err_is_identity_missing_in(e);
 }
 
 // 往 out 追加「下一步该做什么」。只在身份缺失时调用 —— 这是 finish 失败里唯一
@@ -909,8 +915,149 @@ fn wt_do_commit(msg: &const byte, out: &Buf) i32 {
     return 0;
 }
 
-// 把会话分支合进基分支（共享 checkout 里）。冲突时 abort 并返回 WT_E_MERGE。
+// MERGE_HEAD 还在吗？真冲突会留下它，非冲突失败（脏 checkout、未跟踪文件撞名、
+// 身份缺失等）不会 —— 这是「非零退出 ≠ 冲突」的唯一可靠判据。走 rev-parse 而
+// 不是读 .git 目录：linked worktree 的 gitdir 可能是一个文件。
+fn wt_merge_head_present() bool {
+    var av: [&const byte: 8] = [null as &const byte: 8];
+    av[0] = "git" as &const byte;
+    av[1] = "-C" as &const byte;
+    av[2] = g_wt.repo_root.ptr as &const byte;
+    av[3] = "rev-parse" as &const byte;
+    av[4] = "--verify" as &const byte;
+    av[5] = "--quiet" as &const byte;
+    av[6] = "MERGE_HEAD" as &const byte;
+    av[7] = null as &const byte;
+    var o: Buf = buf_new(256);
+    defer { buf_free(&o); }
+    return wt_git_line(&av[0], &o) == 0 && o.len > 0;
+}
+
+// 给非冲突失败一句可执行的话。判据是 git 原文里的短语（gitx 已钉 LC_ALL=C）。
+// 顺序要紧：untracked 那句里也含 "would be overwritten by merge"。
+fn wt_merge_hint(e: &[byte], out: &Buf) void {
+    if find_sub(e, &"untracked working tree files"[0: 28], 0) >= 0 {
+        _ = buf_append_cstr(out,
+            "hint: move or commit the untracked file in the shared " as &const byte);
+        _ = buf_append_cstr(out,
+            "checkout, then retry finish.\n" as &const byte);
+        return;
+    }
+    if find_sub(e, &"would be overwritten by merge"[0: 29], 0) >= 0 {
+        _ = buf_append_cstr(out,
+            "hint: commit or stash the shared checkout's local " as &const byte);
+        _ = buf_append_cstr(out,
+            "changes, then retry finish.\n" as &const byte);
+        return;
+    }
+    if find_sub(e, &"You have not concluded your merge"[0: 33], 0) >= 0 {
+        _ = buf_append_cstr(out,
+            "hint: finish or abort the merge already in progress in " as &const byte);
+        _ = buf_append_cstr(out,
+            "the shared checkout, then retry finish.\n" as &const byte);
+        return;
+    }
+    if find_sub(e, &"refusing to merge unrelated histories"[0: 37], 0) >= 0 {
+        _ = buf_append_cstr(out,
+            "hint: merge those histories manually with " as &const byte);
+        _ = buf_append_cstr(out,
+            "--allow-unrelated-histories, then retry finish.\n" as &const byte);
+        return;
+    }
+    if find_sub(e, &"not something we can merge"[0: 26], 0) >= 0 ||
+            find_sub(e, &"unknown revision"[0: 16], 0) >= 0 {
+        _ = buf_append_cstr(out,
+            "hint: the session branch is missing; call worktree start " as &const byte);
+        _ = buf_append_cstr(out,
+            "and make the change again, then finish.\n" as &const byte);
+        return;
+    }
+    _ = buf_append_cstr(out,
+        "hint: fix the git error above in the shared checkout, " as &const byte);
+    _ = buf_append_cstr(out, "then retry finish.\n" as &const byte);
+}
+
+// 非冲突回执：git 的原始 stderr 原样带上，再说「没有冲突」和一句修法。
+// 这里绝不能出现 "conflicted" / "merge was aborted" / "resolve conflicts"；
+// 那些话对这类失败是假的指导（P113 的同族问题）。
+fn wt_merge_no_conflict_receipt(e: &Buf, out: &Buf) i32 {
+    _ = buf_append_cstr(out, "error: merging ");
+    _ = buf_append(out, g_wt.branch.ptr as &const byte, g_wt.branch.len);
+    _ = buf_append_cstr(out, " into ");
+    _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
+    _ = buf_append_cstr(out, " failed: no merge conflict; ");
+    _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
+    _ = buf_append_cstr(out, " is unchanged.\n");
+    _ = buf_append_cstr(out, "git said:\n");
+    _ = buf_append(out, e.ptr as &const byte, e.len);
+    if e.len == 0 || e.ptr[e.len - 1] != 10 as byte {
+        _ = buf_append_byte(out, 10);
+    }
+    wt_merge_hint(e.ptr[0: e.len], out);
+    return WT_E_MERGE;
+}
+
+// 只在真冲突时 abort，且 abort 后复核 MERGE_HEAD 是否真的消失；失败就如实
+// 说出来，绝不谎报「merge was aborted」。返回 true 仅当状态真的清干净了。
+fn wt_merge_abort(out: &Buf) bool {
+    var av: [&const byte: 8] = [null as &const byte: 8];
+    av[0] = "git" as &const byte;
+    av[1] = "-C" as &const byte;
+    av[2] = g_wt.repo_root.ptr as &const byte;
+    av[3] = "merge" as &const byte;
+    av[4] = "--abort" as &const byte;
+    av[5] = null as &const byte;
+    var oa: Buf = buf_new(2048);
+    defer { buf_free(&oa); }
+    if wt_git(&av[0], &oa) != 0 {
+        _ = buf_append_cstr(out, "note: git merge --abort failed:\n");
+        _ = buf_append(out, g_wt_err.ptr as &const byte, g_wt_err.len);
+        _ = buf_append_byte(out, 10);
+        return false;
+    }
+    if wt_merge_head_present() {
+        _ = buf_append_cstr(out,
+            "note: MERGE_HEAD is still present after git merge --abort\n" as &const byte);
+        return false;
+    }
+    return true;
+}
+
+// 真冲突的回执：abort 成功才说「已 abort」，并保留原来那条「在 worktree 里
+// 解冲突」的指导；abort 没清干净时如实说明共享 checkout 仍可能在 merge 中。
+fn wt_merge_conflict_receipt(out: &Buf) i32 {
+    if !wt_merge_abort(out) {
+        _ = buf_append_cstr(out,
+            "error: the shared checkout may still be in merge state; " as &const byte);
+        _ = buf_append_cstr(out,
+            "check git status there before retrying finish.\n" as &const byte);
+        return WT_E_MERGE;
+    }
+    _ = buf_append_cstr(out, "error: merging ");
+    _ = buf_append(out, g_wt.branch.ptr as &const byte, g_wt.branch.len);
+    _ = buf_append_cstr(out, " into ");
+    _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
+    _ = buf_append_cstr(out, " conflicted; the merge was aborted and ");
+    _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
+    _ = buf_append_cstr(out, " is unchanged.\nResolve inside the worktree — merge ");
+    _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
+    _ = buf_append_cstr(out, " into your branch there, fix the conflicts, commit, then call finish again.\n");
+    return WT_E_MERGE;
+}
+
+// 把会话分支合进基分支（共享 checkout 里）。失败按 MERGE_HEAD 分流：有 = 真
+// 冲突（abort + 原指导）；无 = 非冲突（git 原文 + 可执行提示），且**不 abort**。
 fn wt_merge_into_base(msg: &const byte, out: &Buf) i32 {
+    // 上一次残留的 merge 状态绝不能由我们收掉：那可能是别人正在做的合并。
+    if wt_merge_head_present() {
+        _ = buf_append_cstr(out,
+            "error: the shared checkout already has a merge in progress " as &const byte);
+        _ = buf_append_cstr(out,
+            "(MERGE_HEAD present); finish or abort it there first. " as &const byte);
+        _ = buf_append_cstr(out,
+            "Nothing was aborted by this call.\n" as &const byte);
+        return WT_E_MERGE;
+    }
     // 先看共享 checkout 在哪个分支，必要时 checkout base
     var av: [&const byte: 8] = [null as &const byte: 8];
     av[0] = "git" as &const byte;
@@ -962,22 +1109,13 @@ fn wt_merge_into_base(msg: &const byte, out: &Buf) i32 {
     defer { buf_free(&om); }
     const rc: i32 = wt_git(&avm[0], &om);
     if rc != 0 {
-        // 冲突：abort，主干保持不动
-        var ava: [&const byte: 8] = [null as &const byte: 8];
-        ava[0] = "git" as &const byte;
-        ava[1] = "-C" as &const byte;
-        ava[2] = g_wt.repo_root.ptr as &const byte;
-        ava[3] = "merge" as &const byte;
-        ava[4] = "--abort" as &const byte;
-        ava[5] = null as &const byte;
-        var oa: Buf = buf_new(2048);
-        defer { buf_free(&oa); }
-        _ = wt_git(&ava[0], &oa);
-        // P113：merge 失败有**两种**完全不同的原因，而旧代码把它们当成一种 ——
-        // 「Resolve inside the worktree」那句话对身份缺失是**假的指导**：那种情况下
-        // 没有冲突可解（实测：退出码 128、`MERGE_HEAD` 不存在、工作区干净），
-        // 模型照着做会在 worktree 里空转。所以先判身份，再决定说哪一句。
-        if wt_err_is_identity_missing() {
+        // 先抄 stderr：MERGE_HEAD 探测会重置 g_wt_err（gitx_run 每次都重置）。
+        var emsg: Buf = buf_new(8192);
+        defer { buf_free(&emsg); }
+        _ = buf_append(&emsg, g_wt_err.ptr as &const byte, g_wt_err.len);
+        const eb: &[byte] = emsg.ptr[0: emsg.len];
+        // P113：身份缺失没有冲突可解，保留那条专门的说法（只是不再无条件 abort）。
+        if wt_err_is_identity_missing_in(eb) {
             _ = buf_append_cstr(out, "error: merging ");
             _ = buf_append(out, g_wt.branch.ptr as &const byte, g_wt.branch.len);
             _ = buf_append_cstr(out, " into ");
@@ -990,16 +1128,10 @@ fn wt_merge_into_base(msg: &const byte, out: &Buf) i32 {
             wt_identity_hint(out);
             return WT_E_MERGE;
         }
-        _ = buf_append_cstr(out, "error: merging ");
-        _ = buf_append(out, g_wt.branch.ptr as &const byte, g_wt.branch.len);
-        _ = buf_append_cstr(out, " into ");
-        _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
-        _ = buf_append_cstr(out, " conflicted; the merge was aborted and ");
-        _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
-        _ = buf_append_cstr(out, " is unchanged.\nResolve inside the worktree — merge ");
-        _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
-        _ = buf_append_cstr(out, " into your branch there, fix the conflicts, commit, then call finish again.\n");
-        return WT_E_MERGE;
+        if wt_merge_head_present() {
+            return wt_merge_conflict_receipt(out);
+        }
+        return wt_merge_no_conflict_receipt(&emsg, out);
     }
     return 0;
 }
