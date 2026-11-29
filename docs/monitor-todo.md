@@ -1,6 +1,6 @@
 # Monitor 实现 todo
 
-状态：P0-a 文档完成（待 lint + 提交）；P0-b 标题 bug 进行中。
+状态：P0-a 文档已提交；P0-b 标题 bug 进行中。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -28,14 +28,17 @@
 - [ ] 失败 / 部分完成不提交
 - [ ] worker 只在报告里给 `COMMIT:` 建议，不碰 git
 - [ ] 提交失败（hook / 冲突 / 索引锁）算任务未完成
+- [ ] 别人的改动自动整合（stash / merge / rebase / fetch）
+- [ ] 整合后重跑验收
+- [ ] 只有冲突 / 验收失败 / 权限 / 破坏性操作才问人
 
 ## P0-a 文档与评审
 
 - [x] `docs/monitor-design.md`
 - [x] `docs/monitor-todo.md`（本文件）
-- [ ] 按用户评审意见修订
-- [ ] `make lint-size` 通过
-- [ ] P0-a 文档提交（只暂存 `docs/`）
+- [x] 按用户评审意见修订
+- [x] `make lint-size` 通过
+- [x] P0-a 文档提交（只暂存 `docs/`）
 
 ## P0-b 标题 bug（进行中）
 
@@ -197,5 +200,6 @@
 
 - 设计文档与 todo 文档落地。
 - 新增口径：每完成一项任务提交一次（设计 §5.1 / 提交协议）。
+- 新增口径：别人的改动自动整合，阻塞才问人（设计 §5.2）。
 - `src/term/tty.uya` 已加 `g_title_owner_pid`（P0-b 第 1 步）；
   其余代码未动，构建应仍通过（变量暂未使用）。
