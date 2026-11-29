@@ -1844,6 +1844,9 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 
 * worker 用 `subagent` / `ralph` 的 `profile` 参数选模型（同二进制，
   配置在 `uya-agent.workers.<name>`；`exec` 外部 CLI 本期只设计）。
+  worker 进程在 `deleg_child_main` 里**显式落回 build 模式**：fork 会连
+  `g_plan.mode` 一起复制，不重置的话监工派出的 worker 会拿到 SEC_MONITOR
+  提示词（「别自己改文件、你才是唯一提交者」），与 worker 的任务直接冲突。
 * 完成事件只由 `deleg_settled` → `bg_notes` 产生，step 边界投递；
   监工**不轮询**。monitor 下报告尾部收到 1024 B（job 仍 2048 B）。
 * 人可以用 `/msg sub-N <text>` 插话：运行中写
@@ -1852,10 +1855,19 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 * 主进程**优雅退出**时运行中的 worker 不杀，写 `subagent/detach`
   后放手；`--resume` 重放 `subagent/start|end|detach`，用 pid +
   `/proc/<pid>/stat` 的 starttime 探活，活着的重新登记（`/watch`、
-  `/msg`、`/stop` 照常），已退出的读 `result` 补一条完成通知。
+  `/msg`、`/stop` 照常）。认领的 worker 不是本进程的子进程，`waitpid`
+  只会 ECHILD：退出后的结算走 `deleg_check` 的「`fd < 0` 按 pid +
+  starttime 探活」分支，读 `result`（缺失时回退到它会话日志的最后一条
+  assistant 正文）并补完成通知。
+  **已经有 `subagent/end` 的 id 不再因旧 detach 重放**（否则每次
+  `--resume` 都补发一条旧完成通知）；`next_id` 取所有事件的最大编号。
+  `/stop` / `deleg_free` 对认领来的 pid 先验 starttime，防 pid 复用误杀；
   `/new`、`/resume` 换会话仍按旧口径收掉；崩溃孤儿不在承诺内。
+  没有会话日志（`--no-save`）时没有地方写 detach，直接收树 —— 不留
+  「说了能认领、其实没有记录」的活孤儿。
 * 上限仍是 `DELEG_MAX = 4`：退出时最多 4 个 worker，认领直接复用
-  这 4 个槽位。
+  这 4 个槽位。持久化那套（事件 / 探活 / detach / 认领）单独放在
+  `src/agent/deleg_persist.uya`，`deleg.uya` 保持在 2000 行以内。
 
 #### 父↔子通信协议
 

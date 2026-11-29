@@ -4,7 +4,7 @@
 P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
 P4 已提交（4885b23）；P5 已提交（485556e）；P6 已提交（a5468ac）；
 P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
-726c21c 接线）；全量 selftest PASS。
+726c21c 接线）；全量 selftest PASS；P8 评审修复已提交（62d7676）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -191,6 +191,39 @@ P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
 - [ ] prompt / out / JSON 解析 / 超时 / 非零退出
 - [ ] fake CLI fixture 测试
 - [ ] 文档：安全边界与默认关闭
+
+## P8 评审修复（监工模式）
+
+- [x] **子代理进程强制 build 模式**：fork 会复制 `g_plan.mode`，原来 worker
+  会拿到 SEC_MONITOR（「别自己改文件、你才是唯一提交者」），与任务冲突；
+  `deleg_child_main` 显式 `mode_set(MODE_BUILD)`，`deleg_clone_cfg` 清
+  `monitor` 并深拷 `workers`（孙代理的 `profile=` 才能用）。
+- [x] **认领 worker 的退出结算**：它不是本进程的子进程，`waitpid` 只回
+  ECHILD，旧实现永远停在 RUNNING（通知不发、`/msg` 排进死人的 inbox、
+  monitor 的 goal 驱动器一直让路）。`deleg_check` 对 `fd < 0` 的 RUNNING
+  槽按 pid + starttime 探活，退出后读 result 并 `deleg_settled`。
+- [x] **重放去重 / next_id**：已有 `subagent/end` 的 id 不再因旧 detach
+  重放（否则每次 `--resume` 补发一条旧完成通知）；`next_id` 按
+  `start|end|detach` 所有事件取最大（只看 detach 会倒退、复用旧
+  `workers/sub-N` 目录）。
+- [x] **杀进程前验 starttime**：`/stop`、`deleg_free`、abort 对认领来的
+  pid 先确认还是同一个进程，防 pid 复用误杀无关进程树。
+- [x] **`--no-save` 的 detach**：没有会话日志就写不了 detach 事件，改为
+  直接收树并打印「session is not saved」，不再假承诺 `--resume` 可认领。
+- [x] **result 缺失回退**：读 worker 自己会话日志的最后一条 assistant
+  正文（设计 §10.4 的兜底），不再一律按「没有输出」。
+- [x] **事件字段**：`sid/dir/label/watch_base` 走 `jw_str_into` 转义
+  （Windows 路径反斜杠）；事件补 `kind/label/watch_base/round_hint`，
+  ralph 认领不再被当成普通 sub、`/watch` 能定位当前轮。
+- [x] **拆文件**：持久化（事件 / 探活 / detach / 认领）搬到
+  `src/agent/deleg_persist.uya`；`deleg.uya` 1862 行回到 2000 以内。
+- [x] **自测**：`worker-claim-settle`（认领后退出）、
+  `worker-resume-dedup`（end 去重 + next_id）、`worker-kill-guard`
+  （starttime 不误杀）、`worker-nosave`（no-save 收树）。
+- [x] 文档 + 全量验收 + 提交：DESIGN §9.1、monitor-design §10.2–10.5
+  已同步；`make build`、`make lint-size`、
+  `UYA_SELFTEST_NOTIFY_ONLY=1`、全量 `--selftest`（清掉宿主
+  `UYA_AGENT_*`）SELFTEST PASS、0 FAIL；代码提交 62d7676。
 
 ## 横切
 
