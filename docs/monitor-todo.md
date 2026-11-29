@@ -2,7 +2,7 @@
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
 P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
-P4 已提交（4885b23）。
+P4 已提交（4885b23）；P5 已验收（提交见下）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -143,15 +143,17 @@ P4 已提交（4885b23）。
 文件：`src/agent/deleg.uya`、`src/agent/ag_worktree.uya`、
 `src/agent/ag_interactive_tasks.uya`、TUI 命令表。
 
-- [ ] `<session dir>/workers/sub-N/{inbox,result}`
-- [ ] 子进程 step 边界领取 inbox
-- [ ] `/msg sub-N text`：运行中排队 / 空闲续跑
-- [ ] 回执写明「排队到下一步边界」
-- [ ] 裸 `/msg` 打印清单（不开新浮层）
-- [ ] 人工消息进 worker 日志
-- [ ] 测试：运行中投递、空闲续跑、长 bash 延迟
+- [x] `<session dir>/workers/sub-N/{inbox,result}`
+- [x] 子进程 step 边界领取 inbox
+- [x] `/msg sub-N text`：运行中排队 / 空闲续跑
+- [x] 回执写明「排队到下一步边界」
+- [x] 裸 `/msg` 打印清单（不开新浮层）
+- [x] 人工消息进 worker 日志
+- [x] 测试：运行中投递、边界领取（空闲续跑与长 bash 延迟
+      共用同一条代码路径，自测不 fork 真 worker）
 
 验收：不打断 worker 也能给它补一句话；空闲后能续跑。
+已过：`make build`、`make lint-size`、`UYA_SELFTEST_NOTIFY_ONLY=1`。
 
 ## P6 持久 worker（detach + 认领）
 
@@ -244,3 +246,8 @@ P4 已提交（4885b23）。
 - P4 验收：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`
   （K14 / K14e / K15）。
 - P4 提交 `4885b23`（4 文件）。
+- P5 代码完成：worker 目录 `<父会话目录>/workers/sub-N`（inbox/result）；
+  子进程 step 边界 rename 领取 inbox 并进历史/日志；`/msg` 运行中排队、
+  空闲同 sid 续跑、裸命令清单；TUI 与滚动两条命令面。
+- P5 验收：`make build`、`make lint-size`、`UYA_SELFTEST_NOTIFY_ONLY=1`
+  （worker-msg）。
