@@ -77,6 +77,17 @@ export struct Deleg {
     // 兜底（0 = 没有提示，仍从已收输出推）。
     round_hint: i32,
     buf: Buf,
+    // 面板实时预览：本槽位会话日志里最后一条可显示事件（渲染后的单行文本）。
+    // live_path / live_part / live_off / live_ms / live_ready 是取数状态，
+    // 随槽位走，槽位回收时一起释放；渲染层只读 live，保持纯函数。
+    // live_ready 把「尚未定位窗口」和「游标就在字节 0」分开：off==0
+    // 不再是哨兵，初始化后每拍都从 off 往下推进，不会重读同一个窗口。
+    live: Buf,
+    live_path: Buf,
+    live_part: Buf,
+    live_off: usize,
+    live_ms: u64,
+    live_ready: bool,
     read_off: usize,
     started_ms: u64,   // spawn 时刻（面板显示已跑多久）
     // P6：/proc/<pid>/stat 的 starttime（tick）。resume 探活时用它区分
@@ -117,6 +128,12 @@ fn deleg_empty() Deleg {
         max_rounds: 0,
         round_hint: 0,
         buf: buf_empty(),
+        live: buf_empty(),
+        live_path: buf_empty(),
+        live_part: buf_empty(),
+        live_off: 0,
+        live_ms: 0,
+        live_ready: false,
         read_off: 0,
         started_ms: 0,
         start_ticks: 0,
@@ -150,6 +167,9 @@ export fn deleg_free(t: &DelegTable) void {
             buf_free(&d.watch_base);
             buf_free(&d.objective);
             buf_free(&d.buf);
+            buf_free(&d.live);
+            buf_free(&d.live_path);
+            buf_free(&d.live_part);
             if d.fd >= 0 {
                 _ = sys_close(d.fd) catch {};
             }
@@ -219,6 +239,9 @@ fn deleg_release(t: &DelegTable, i: usize) void {
     buf_free(&d.watch_base);
     buf_free(&d.objective);
     buf_free(&d.buf);
+    buf_free(&d.live);
+    buf_free(&d.live_path);
+    buf_free(&d.live_part);
     if d.fd >= 0 {
         _ = sys_close(d.fd) catch {};
     }
@@ -417,6 +440,172 @@ export fn deleg_watch_path(cfg: &const Config, t: &const DelegTable, idx: usize,
         sid.len,
         out
     );
+}
+
+// ============================================================
+// 面板实时预览取数：RUNNING 槽位从自己的会话日志取最后一条可显示事件。
+//
+// 读的是 deleg_watch_path 定位的日志（不是管道，管道只承载终态答复），
+// 经 watch_render_event 渲染后只留最后一条；`[turn ...]` / `[step ...]`
+// 这类纯标记不算输出。每次最多读 32 KB，按槽位记绝对读偏移，半行留到
+// 下一拍。三道闸门保证「不该读时一个字节都不读」：显示层关闭、没有
+// RUNNING 槽位、同一槽位 1 Hz 节流窗口内。
+// ============================================================
+const DELEG_LIVE_WIN: usize = 32768;
+const DELEG_LIVE_MS: u64 = 1000;
+
+// cfg 由派生 / 认领路径登记：main 的 cfg 活到进程退出，指针不会悬垂。
+// 空闲 TUI 心跳那一圈没有 cfg 可传，走这份缓存（同 g_watch_cfg 的口径）。
+export var g_live_cfg: &const Config = null as &const Config;
+
+// 登记 cfg 指针（所有会产生运行中槽位的路：派生与 --resume 认领）。
+export fn deleg_live_hold_cfg(cfg: &const Config) void {
+    g_live_cfg = cfg;
+}
+
+// 终态清掉这一份实时文本：面板按提示词回退，窗口本身随即从面板消失。
+export fn deleg_live_clear(t: &DelegTable, i: usize) void {
+    if i >= DELEG_MAX {
+        return;
+    }
+    const d: &Deleg = &t.items[i];
+    buf_reset(&d.live);
+    buf_reset(&d.live_part);
+    d.live_off = 0;
+    d.live_ms = 0;
+    d.live_ready = false;    // 下次取数要重新定位窗口（含换轮）
+}
+
+// 把 live_part 里的完整行逐条渲染，最后一条可显示行写进 d.live。
+// 渲染结果以 '[' 开头的是 turn / step / started 标记，不算代理输出。
+fn deleg_live_consume(d: &Deleg) void {
+    var one: Buf = buf_empty();
+    defer { buf_free(&one); }
+    var rendered: Buf = buf_new(1024);
+    defer { buf_free(&rendered); }
+    var best: Buf = buf_new(1024);
+    defer { buf_free(&best); }
+    var from: usize = 0;
+    while true {
+        const nl: isize = bufx_find_byte(
+            d.live_part.ptr[0: d.live_part.len], 10 as byte, from);
+        if nl < 0 {
+            break;
+        }
+        const end: usize = nl as usize;
+        buf_reset(&one);
+        // ptr[a:b] 在生成的 C 里丢下界（踩过坑）：拷一份再解析
+        _ = buf_append(&one, d.live_part.ptr + from, end - from);
+        buf_reset(&rendered);
+        if watch_render_event(one.ptr[0: one.len], &rendered)
+            && rendered.len > 1 && rendered.ptr[0] != 91 as byte {
+            buf_reset(&best);
+            _ = buf_append(&best, rendered.ptr, rendered.len - 1);
+        }
+        from = end + 1;
+    }
+    if from > 0 {
+        buf_drop_prefix(&d.live_part, from);
+    }
+    if best.len > 0 {
+        buf_reset(&d.live);
+        _ = buf_append(&d.live, best.ptr, best.len);
+    }
+    // 单行超过窗口：丢掉读过的部分，别让半行无限攒下去
+    if d.live_part.len > DELEG_LIVE_WIN {
+        buf_drop_prefix(&d.live_part,
+            d.live_part.len - DELEG_LIVE_WIN);
+    }
+}
+
+// 从 path 读一次增量（≤32 KB）：首次 / 换轮先落到「文件大小 - 窗口」，
+// 之后严格从绝对偏移续读；半行留在 live_part 等下一拍，不解析半条 JSON。
+// ready 而不是 off==0 当哨兵：空日志初始化后 off 仍可能是 0，但不能因此
+// 每拍重新定位窗口（那会跳过新增行的开头、反复读同一段）。
+fn deleg_live_read(d: &Deleg, path: &const Buf) void {
+    if path.len == 0 {
+        return;
+    }
+    var pz: Buf = buf_new(path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, path.ptr, path.len);
+    _ = buf_append_byte(&pz, 0);
+    const fd: i32 = sys_open(pz.ptr as *const byte, O_RDONLY as i32, 0) catch {
+        return;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    if !d.live_ready {
+        const size: i64 = sys_lseek(fd, 0, SEEK_END) catch { 0 as i64; };
+        if size > (DELEG_LIVE_WIN as i64) {
+            d.live_off = (size - (DELEG_LIVE_WIN as i64)) as usize;
+        }
+        d.live_ready = true;   // 起点为 0 也算初始化过：之后只按 off 续读
+    }
+    _ = sys_lseek(fd, d.live_off as i64, SEEK_SET) catch { return; };
+    var tmp: [byte: 8192] = [0: 8192];
+    var got: usize = 0;
+    while got < DELEG_LIVE_WIN {
+        var want: usize = DELEG_LIVE_WIN - got;
+        if want > 8192 {
+            want = 8192;
+        }
+        const n: isize = sys_read(fd, &tmp[0], want) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        const take: usize = n as usize;
+        if !buf_append(&d.live_part, &tmp[0], take) {
+            break;
+        }
+        got = got + take;
+    }
+    d.live_off = d.live_off + got;
+}
+
+// 一拍取数 = 定位增量读 + 消费整行。导出给自测用夹具文件直接驱动
+// （不依赖 cfg / 会话目录；生产路径的定位仍在 deleg_live_refresh）。
+export fn deleg_live_step(d: &Deleg, path: &const Buf) void {
+    deleg_live_read(d, path);
+    deleg_live_consume(d);
+}
+
+// 面板刷新点（step 边界 / 1 Hz 心跳）调一次。只碰 RUNNING 槽位；
+// 路径变化（ralph 换轮）重置偏移并清掉上一轮的文本。
+export fn deleg_live_refresh(t: &DelegTable) void {
+    if !view_enabled() || (g_live_cfg as usize) == 0 {
+        return;
+    }
+    const now: u64 = ua_now_ms();
+    var path: Buf = buf_new(1200);
+    defer { buf_free(&path); }
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        const d: &Deleg = &t.items[i];
+        if d.used && d.status == DELEG_RUNNING
+            && (d.live_ms == 0 || (now >= d.live_ms
+                && (now - d.live_ms) >= DELEG_LIVE_MS)) {
+            d.live_ms = now;    // 路径还没落盘也按 1 Hz 重试，别每次刷新都扫
+            if deleg_watch_path(g_live_cfg, t, i, &path) && path.len > 0 {
+                if d.live_path.len != path.len
+                    || !bufx_mem_eq(d.live_path.ptr as &const byte,
+                        path.ptr as &const byte, path.len) {
+                    buf_reset(&d.live_path);
+                    if d.live_path.cap == 0 {
+                        d.live_path = buf_new(path.len + 8);
+                    }
+                    if buf_valid(&d.live_path) {
+                        _ = buf_append(&d.live_path, path.ptr, path.len);
+                    }
+                    d.live_off = 0;
+                    d.live_ready = false;  // 换轮要重新定位窗口
+                    buf_reset(&d.live_part);
+                    buf_reset(&d.live);   // 换轮：不带上一轮的输出过来
+                }
+                deleg_live_step(d, &path);
+            }
+        }
+        i = i + 1;
+    }
 }
 
 // ============================================================
@@ -895,6 +1084,7 @@ fn deleg_child_main(src: &const Config, prompt: &const Buf,
 
 // 派生：返回记录下标（-1 失败）。fork_parent=true 时子代理会继承父会话历史。
 export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool) isize {
+    deleg_live_hold_cfg(src);     // 面板实时预览的 cfg 指针（1Hz 心跳要用）
     var slot: isize = deleg_slot(t);
     if slot < 0 {
         // 满了：先回收已进终态的旧槽位再试一次（否则 4 个槽位用满后永久卡死）
@@ -1210,6 +1400,7 @@ fn deleg_settled(t: &DelegTable, idx: usize) void {
         return;
     }
     d.ended_noted = true;
+    deleg_live_clear(t, idx);     // 终态：面板不再显示这一份实时预览
     // P6：父会话日志留一条 end（resume 重放时用它判断这单早已收尾）
     deleg_parent_event(d, "subagent/end" as &const byte);
     // P104：模型侧那条**必须先发** —— 下面那句 `!view_enabled()` 是显示层的闸门，
