@@ -1,0 +1,201 @@
+# Monitor 实现 todo
+
+状态：P0-a 文档完成（待 lint + 提交）；P0-b 标题 bug 进行中。
+规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
+收工前更新状态。
+设计口径见 [monitor-design.md](monitor-design.md)。
+
+## 0. 已定决策
+
+- [x] 名字：monitor（显示 Monitor）
+- [x] 权限：同 build；只有 plan / chat 挡写
+- [x] tab：build 后面加一档
+- [x] 入口：显式 --monitor / /monitor；默认仍 chat
+- [x] 建 goal 时提示一句
+- [x] 持久 worker：只做「优雅退出 detach + 回来认领」
+- [x] 外部 CLI：本期只出设计与计划，v2 实现
+- [x] 先做 P0（标题 bug + 文档）
+- [x] 监工协议：设计 / todo 文档先行
+- [x] 每完成一项任务提交一次（验收后、监工唯一提交者）
+
+## 提交协议
+
+- [ ] 任务 = todo 一行，验收通过才提交
+- [ ] 一个任务一个 commit；不捆、不补
+- [ ] 提交前 `git status` 审阅，只暂存本任务路径
+- [ ] 提交信息：任务 + 验收证据 + goal/轮次
+- [ ] hash 记回 todo / 台账
+- [ ] 失败 / 部分完成不提交
+- [ ] worker 只在报告里给 `COMMIT:` 建议，不碰 git
+- [ ] 提交失败（hook / 冲突 / 索引锁）算任务未完成
+
+## P0-a 文档与评审
+
+- [x] `docs/monitor-design.md`
+- [x] `docs/monitor-todo.md`（本文件）
+- [ ] 按用户评审意见修订
+- [ ] `make lint-size` 通过
+- [ ] P0-a 文档提交（只暂存 `docs/`）
+
+## P0-b 标题 bug（进行中）
+
+文件：`src/term/tty.uya`、`src/agent/ag_config.uya`、
+`src/agent/deleg.uya`、相关 selftest。
+
+- [x] `g_title_owner_pid` 变量（tty.uya 已加）
+- [ ] `tty_title_begin` 记 owner pid
+- [ ] `tty_title_set` / `tty_title_end` 加 pid 守卫
+- [ ] `tty_title_detach()`（只清状态，不写 ESC[23t）
+- [ ] `deleg_child_main()` 在 `tui_child_detach()` 后调用
+- [ ] 基标题折叠 `session-*` worktree（`pm_main_worktree_into`）
+- [ ] 单测 `tty_title_detach` + owner 守卫
+- [ ] PTY：子进程不准写父标题
+- [ ] `make build`、`make lint-size`
+- [ ] `e2e-title`、`e2e-title-auto`、`tui-selftest`
+- [ ] P0-b 标题修复提交（代码 + 测试）
+
+验收：起子代理后标题不变；普通目录基标题不变；`--resume`
+后人的标题仍钉住。
+
+## P1 Monitor 模式壳
+
+文件：`src/agent/plan.uya`、`src/term/tui/status.uya`、
+`src/agent/prompt.uya`、`src/agent/ag_title_prompt.uya`、
+`src/agent/ag_interactive_tasks.uya`、goal 提示。
+
+- [ ] `MODE_MONITOR = 3`；known / label / name
+- [ ] `mode_blocks_write` 只挡 plan / chat
+- [ ] `--monitor` / `/monitor`；优先级 plan > chat > monitor > build
+- [ ] `tui_mode_next` 加 monitor（build 后）
+- [ ] `SEC_MONITOR` + runtime context 互斥分支
+- [ ] monitor 下自动起标题关闭；标题归监工
+- [ ] `create_goal` / `/goal` 成功后的提示
+- [ ] 帮助文本 / 模式表格
+- [ ] 测试：`st_responses` 模式状态机、`tuis_core` tab、
+      `tuis_exit_cmd` 帮助串、`st_goal_*` 提示
+
+验收：tab 四档循环；monitor 可写；prompt 只出现一段模式句。
+
+## P2 事件通知加固
+
+文件：`src/agent/ag_worktree.uya`（goal 驱动）、
+`src/agent/deleg.uya`、`src/agent/prompt.uya`。
+
+- [ ] `agent_goal_drive` 在 monitor + worker 在跑时让路
+- [ ] 新 worker kind 一律走 `deleg_settled`
+- [ ] resume 补发：完成 / 仍在跑各一条
+- [ ] 提示词与工具描述写明「不轮询」
+- [ ] monitor 下报告尾部上限（避免 2 KB 刷屏）
+- [ ] 测试：mock worker 完成事件、空闲唤醒、goal 让路
+
+验收：派发后监工结束回合；worker 完成后自动开一轮，
+监工不需要 `subagent_output` 轮询。
+
+## P3 同二进制 model profile
+
+文件：`src/agent/deleg.uya`、`src/agent/ag_tools_schema.uya`、
+`src/session/dshcfg.uya` / `modelx.uya`、`prompt.uya`。
+
+- [ ] `uya-agent.workers.<name>` 配置段
+- [ ] `subagent` / `ralph` 的 `profile` 可选参数
+- [ ] 用现有模型 / 供应商解析覆盖 clone 后的 cfg
+- [ ] base_url / key / api_style 同源（踩坑 96）
+- [ ] runtime context 列出 self profile（外部默认不列）
+- [ ] 报告尾注契约（STATUS/CHANGED/VERIFIED/REMAINING）
+- [ ] 测试：profile 解析、模型路线、报告上限
+- [ ] 工具条数仍是 31
+
+验收：同一个 `subagent` 能指定另一个模型并正常返回；
+未知 profile 报错并列出可用项。
+
+## P4 长目标监督
+
+文件：`src/agent/goal.uya`、`src/agent/ag_request_stream.uya`、
+`src/agent/ag_bg_notes.uya`、新 ledger 投影。
+
+- [ ] 会话事件投影台账（最近 5 轮）
+- [ ] 完成闸门：worker / 验收 / todo / evidence
+- [ ] 每回合最多 2 次提醒
+- [ ] 停滞 3 轮的摘要（与 P122 分开）
+- [ ] `update_goal` 的 `evidence`（monitor 下必填）
+- [ ] 测试：跨轮锚点、闸门四条、停滞
+
+验收：重启后仍能判「最后改动之后验过没有」；
+`g_exec` 每回合清零不再影响闸门。
+
+## P5 worker 目录 + /msg
+
+文件：`src/agent/deleg.uya`、`src/agent/ag_worktree.uya`、
+`src/agent/ag_interactive_tasks.uya`、TUI 命令表。
+
+- [ ] `<session dir>/workers/sub-N/{inbox,result}`
+- [ ] 子进程 step 边界领取 inbox
+- [ ] `/msg sub-N text`：运行中排队 / 空闲续跑
+- [ ] 回执写明「排队到下一步边界」
+- [ ] 裸 `/msg` 打印清单（不开新浮层）
+- [ ] 人工消息进 worker 日志
+- [ ] 测试：运行中投递、空闲续跑、长 bash 延迟
+
+验收：不打断 worker 也能给它补一句话；空闲后能续跑。
+
+## P6 持久 worker（detach + 认领）
+
+文件：`src/agent/deleg.uya`、`src/agent/ag_title_prompt.uya`、
+`src/agent/ag_worktree.uya`、`src/session/*`。
+
+- [ ] 只在进程退出路径 detach（`/new` / `/resume` 仍收）
+- [ ] 父会话日志 `subagent/start|end|detach`
+- [ ] `--resume` 重放注册表，`next_id` 续号
+- [ ] `result` 原子写；EPIPE 不致命
+- [ ] 探活：pid + starttime；同 sid 单写者
+- [ ] 补发通知（完成 / 仍在跑）
+- [ ] 退出提示「N 个 worker 已 detach」
+- [ ] 测试：优雅退出 / resume / 失败路径 / 二次 spawn
+
+验收：主 agent 退出后 worker 不被杀；`--resume` 能看到、
+能 `/msg`、能 `/stop`，且不会写坏同一个 sid 的日志。
+
+## P7 外部 CLI（v2，本期只设计）
+
+- [x] 设计文档 §6.2
+- [ ] 选一个 CLI 做适配器（默认关）
+- [ ] `--allow-external-workers` + read-only 禁用
+- [ ] prompt / out / JSON 解析 / 超时 / 非零退出
+- [ ] fake CLI fixture 测试
+- [ ] 文档：安全边界与默认关闭
+
+## 横切
+
+- [ ] `DESIGN.md`：§9.1 / §9.3 / §11.7 / §15.2
+- [ ] `README.md`：模式表、`--monitor`、`/msg`
+- [ ] 帮助文本与 `--print-config`
+- [ ] 每个改动跑 `make lint-size`
+- [ ] 合并前 `make selftest`（或按阶段跑对应 e2e）
+- [ ] 不新增工具（`profile` 是参数）；工具序列表不动
+- [ ] 每个阶段结束至少一个提交；跨阶段不混
+
+## 监工协议（写进 SEC_MONITOR）
+
+- [ ] 非平凡目标先写设计 + todo，再派发
+- [ ] 每轮开始读 todo，结束更新
+- [ ] 验收判据变化先改文档
+- [ ] worker 任务自包含（目标/边界/验收/报告）
+- [ ] 不轮询；等 `bg_notes` 事件
+- [ ] 没有证据不报完成；`complete` 带 evidence
+
+## 风险 / 阻塞
+
+1. P127 的「退出即收」与 detach 相反：只做优雅退出，
+   崩溃孤儿不承诺；退出必须提示，resume 必须重放。
+2. `g_exec.accept_step` 每回合清零：跨轮闸门不能用它。
+3. 没有 flock：pid + starttime 是保守近似；活着就不 respawn。
+4. 外部 CLI 绕过 access / sandbox：v2 默认关，read-only 禁。
+5. `--print` 没有空闲检查点：Monitor 只在 TUI / REPL 成立。
+6. 同 sid 并发写会坏日志：认领 / 续跑前必须探活。
+
+## 本轮记录
+
+- 设计文档与 todo 文档落地。
+- 新增口径：每完成一项任务提交一次（设计 §5.1 / 提交协议）。
+- `src/term/tty.uya` 已加 `g_title_owner_pid`（P0-b 第 1 步）；
+  其余代码未动，构建应仍通过（变量暂未使用）。
