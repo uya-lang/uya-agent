@@ -1,6 +1,7 @@
 # Monitor 实现 todo
 
-状态：P0-a 文档已提交；P0-b 已实现、已验收、已提交（f54f028）。
+状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
+P1 已实现、已验收（提交见下）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -66,18 +67,20 @@
 `src/agent/prompt.uya`、`src/agent/ag_title_prompt.uya`、
 `src/agent/ag_interactive_tasks.uya`、goal 提示。
 
-- [ ] `MODE_MONITOR = 3`；known / label / name
-- [ ] `mode_blocks_write` 只挡 plan / chat
-- [ ] `--monitor` / `/monitor`；优先级 plan > chat > monitor > build
-- [ ] `tui_mode_next` 加 monitor（build 后）
-- [ ] `SEC_MONITOR` + runtime context 互斥分支
-- [ ] monitor 下自动起标题关闭；标题归监工
-- [ ] `create_goal` / `/goal` 成功后的提示
-- [ ] 帮助文本 / 模式表格
-- [ ] 测试：`st_responses` 模式状态机、`tuis_core` tab、
-      `tuis_exit_cmd` 帮助串、`st_goal_*` 提示
+- [x] `MODE_MONITOR = 3`；known / label / name
+- [x] `mode_blocks_write` 只挡 plan / chat
+- [x] `--monitor` / `/monitor`；优先级 plan > chat > monitor > build
+- [x] `tui_mode_next` 加 monitor（build 后）
+- [x] `SEC_MONITOR` + runtime context 互斥分支
+- [x] monitor 下自动起标题关闭；标题归监工
+- [x] `create_goal` / `/goal` 成功后的提示
+- [x] 帮助文本 / 模式表格
+- [x] 测试：`st_responses` 模式状态机、`tuis_core` tab、
+      `tuis_title_ask` tab 一圈、`tuis_exit_cmd` 帮助串、`st_goal_*` 提示
 
 验收：tab 四档循环；monitor 可写；prompt 只出现一段模式句。
+已过：`make build`、`make lint-size`、`make tui-selftest`、
+`UYA_SELFTEST_RSN_ONLY=1`、`UYA_SELFTEST_GOAL_ONLY=1`。
 
 ## P2 事件通知加固
 
@@ -206,3 +209,9 @@
   `title-format` 轮通过。
 - P0-b 提交 `f54f028`；验收补齐：`title-cmd`、`e2e-title`、
   `e2e-title-auto`、`tui-selftest`（含 `tty-title-pty`）全过。
+- P1 代码完成：`MODE_MONITOR` / 四档 tab / `--monitor` / `/monitor` /
+  `SEC_MONITOR` + runtime context 互斥 / monitor 下关自动标题 /
+  `create_goal` 与 `/goal` 提示；测试补齐。
+- P1 验收：`make build`、`make lint-size`、`make tui-selftest`
+  （`tui-plan` 的 tab 一圈改四下）、`UYA_SELFTEST_RSN_ONLY=1`、
+  `UYA_SELFTEST_GOAL_ONLY=1` 全过。
