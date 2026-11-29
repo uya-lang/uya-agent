@@ -1,7 +1,7 @@
 # Monitor 实现 todo
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
-P1 已提交（889780a）；P2 已提交（662971a）。
+P1 已提交（889780a）；P2 已提交（662971a）；P3 已验收（提交见下）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -104,13 +104,17 @@ P1 已提交（889780a）；P2 已提交（662971a）。
 文件：`src/agent/deleg.uya`、`src/agent/ag_tools_schema.uya`、
 `src/session/dshcfg.uya` / `modelx.uya`、`prompt.uya`。
 
-- [ ] `uya-agent.workers.<name>` 配置段
-- [ ] `subagent` / `ralph` 的 `profile` 可选参数
-- [ ] 用现有模型 / 供应商解析覆盖 clone 后的 cfg
-- [ ] base_url / key / api_style 同源（踩坑 96）
-- [ ] runtime context 列出 self profile（外部默认不列）
-- [ ] 报告尾注契约（STATUS/CHANGED/VERIFIED/REMAINING）
-- [ ] 测试：profile 解析、模型路线、报告上限
+- [x] `uya-agent.workers.<name>` 配置段
+- [x] `subagent` / `ralph` 的 `profile` 可选参数
+- [x] 用现有模型 / 供应商解析覆盖 clone 后的 cfg
+- [x] base_url / key / api_style 同源（踩坑 96；目录外 profile 拒绝）
+- [x] runtime context 列出 self profile（外部默认不列）
+- [x] 报告尾注契约（STATUS/CHANGED/VERIFIED/REMAINING）
+- [x] 测试：profile 解析、模型路线、报告上限
+
+验收：同一二进制按 profile 换模型；外部 CLI 默认关。
+已过：`make build`、`make lint-size`、`UYA_SELFTEST_SESS_ONLY=1`、
+`UYA_SELFTEST_RSN_ONLY=1`、`UYA_SELFTEST_NOTIFY_ONLY=1`。
 - [ ] 工具条数仍是 31
 
 验收：同一个 `subagent` 能指定另一个模型并正常返回；
@@ -224,3 +228,9 @@ P1 已提交（889780a）；P2 已提交（662971a）。
 - P2 验收：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`、
   `UYA_SELFTEST_NOTIFY_ONLY=1` 全过；resume 补发在 P6 做。
 - P2 提交 `662971a`（6 文件）。
+- P3 代码完成：`uya-agent.workers.<name>` 解析（kind=model / exec 默认关）；
+  `subagent`、`subagent_fork`、`ralph` 的 `profile` 参数；用模型目录
+  覆盖 provider/model/effort（目录外拒绝，避免端点/密钥错配）；monitor
+  runtime context 列 profile；monitor 下 worker prompt 自动附报告尾注。
+- P3 验收：`make build`、`make lint-size`、`SESS` / `RSN` / `NOTIFY`
+  三轮全过（含 workers 解析、runtime context、unknown/exec 拒绝）。
