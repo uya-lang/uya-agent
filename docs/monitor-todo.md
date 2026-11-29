@@ -1,7 +1,7 @@
 # Monitor 实现 todo
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
-P1 已提交（889780a）。
+P1 已提交（889780a）；P2 已实现、已验收（提交见下）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -87,15 +87,17 @@ P1 已提交（889780a）。
 文件：`src/agent/ag_worktree.uya`（goal 驱动）、
 `src/agent/deleg.uya`、`src/agent/prompt.uya`。
 
-- [ ] `agent_goal_drive` 在 monitor + worker 在跑时让路
-- [ ] 新 worker kind 一律走 `deleg_settled`
-- [ ] resume 补发：完成 / 仍在跑各一条
-- [ ] 提示词与工具描述写明「不轮询」
-- [ ] monitor 下报告尾部上限（避免 2 KB 刷屏）
-- [ ] 测试：mock worker 完成事件、空闲唤醒、goal 让路
+- [x] `agent_goal_drive` 在 monitor + worker 在跑时让路
+- [x] 新 worker kind 一律走 `deleg_settled`（审计 + 不变量注释）
+- ↪ resume 补发挪到 P6（依赖 detached 注册表；P6「补发通知」一条）
+- [x] 提示词与工具描述写明「不轮询」
+- [x] monitor 下报告尾部上限（1024 B；job 仍 2048 B）
+- [x] 测试：mock worker 完成事件、空闲唤醒、goal 让路（K13）
 
 验收：派发后监工结束回合；worker 完成后自动开一轮，
 监工不需要 `subagent_output` 轮询。
+已过：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`、
+`UYA_SELFTEST_NOTIFY_ONLY=1`。
 
 ## P3 同二进制 model profile
 
@@ -216,3 +218,8 @@ P1 已提交（889780a）。
   （`tui-plan` 的 tab 一圈改四下）、`UYA_SELFTEST_RSN_ONLY=1`、
   `UYA_SELFTEST_GOAL_ONLY=1` 全过。
 - P1 提交 `889780a`（17 文件）。
+- P2 代码完成：monitor + worker 在跑时 goal 驱动器让路；完成通知仍只由
+  `deleg_settled` 产生；`subagent_output` 描述写明不轮询；monitor 下通知
+  尾部收到 1024 B（job 保持 2048 B）；K13 让路测试。
+- P2 验收：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`、
+  `UYA_SELFTEST_NOTIFY_ONLY=1` 全过；resume 补发在 P6 做。
