@@ -2,7 +2,7 @@
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
 P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
-P4 已验收（提交见下）。
+P4 已提交（4885b23）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -243,3 +243,4 @@ P4 已验收（提交见下）。
   验收 / todo / 未提交 2 次提醒后 warning 放行）。
 - P4 验收：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`
   （K14 / K14e / K15）。
+- P4 提交 `4885b23`（4 文件）。
