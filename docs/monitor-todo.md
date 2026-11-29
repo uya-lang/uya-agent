@@ -1,7 +1,7 @@
 # Monitor 实现 todo
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
-P1 已实现、已验收（提交见下）。
+P1 已提交（889780a）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -215,3 +215,4 @@ P1 已实现、已验收（提交见下）。
 - P1 验收：`make build`、`make lint-size`、`make tui-selftest`
   （`tui-plan` 的 tab 一圈改四下）、`UYA_SELFTEST_RSN_ONLY=1`、
   `UYA_SELFTEST_GOAL_ONLY=1` 全过。
+- P1 提交 `889780a`（17 文件）。
