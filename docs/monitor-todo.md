@@ -1,7 +1,7 @@
 # Monitor 实现 todo
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
-P1 已提交（889780a）；P2 已提交（662971a）；P3 已验收（提交见下）。
+P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -234,3 +234,4 @@ P1 已提交（889780a）；P2 已提交（662971a）；P3 已验收（提交见
   runtime context 列 profile；monitor 下 worker prompt 自动附报告尾注。
 - P3 验收：`make build`、`make lint-size`、`SESS` / `RSN` / `NOTIFY`
   三轮全过（含 workers 解析、runtime context、unknown/exec 拒绝）。
+- P3 提交 `8d870d1`（10 文件）。
