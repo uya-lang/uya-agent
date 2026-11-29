@@ -1,8 +1,14 @@
 // src/term/watch.uya — P42：/watch 按需跟随子代理的实时过程消息
 //
-// 本文件：跟随状态 Watch（路径 / 已读偏移 / 半行 / 渲染缓冲）、事件行 → 单行文本的纯函数渲染、增量读盘与节流轮询、渲染缓冲超长丢前缀的绝对长度记账。
-// 不变量：**没有 active 的 watch 时一个字节都不读盘**；只读子代理的会话日志，绝不消费它的管道（增量游标不受影响）；对外偏移一律用 watch_abs_len() 的**绝对长度**（只增不减），相对下标因丢前缀而失效；半行留在 partial 里，凑满 '\n' 才当事件解析。
-// 依赖：foundation/bufx（Buf / bufx_find_byte / ua_now_ms）、session 的日志 JSON 取值、libc.syscall/unistd（open/lseek/read/close）。
+// 本文件：跟随状态 Watch（路径 / 已读偏移 / 半行 / 渲染缓冲 / 工具配对）、
+// 事件行 → 主代理同款展示文本的共享渲染函数、增量读盘与节流轮询、渲染缓冲
+// 超长丢前缀的绝对长度记账。
+// 不变量：**没有 active 的 watch 时一个字节都不读盘**；只读子代理的会话日志，
+// 绝不消费它的管道（增量游标不受影响）；对外偏移一律用 watch_abs_len() 的
+// **绝对长度**（只增不减），相对下标因丢前缀而失效；半行留在 partial 里，
+// 凑满 '\n' 才当事件解析。
+// 依赖：foundation/bufx（Buf / bufx_find_byte / ua_now_ms）、session 的日志
+// JSON 取值、term/view 的主代理渲染原语、libc.syscall/unistd（open/lseek/read）。
 // 命名：本文件对外符号统一 `watch_` / `WATCH_` 前缀。
 //
 // 为什么要有这一层：子代理进程的 fd 1/2 指向 /dev/null，管道只承载**终态答复**
@@ -14,8 +20,9 @@
 //   1) **不看不读**：没有 active 的 watch 时，watch_poll 一个字节都不读盘；
 //   2) **只读**：只读子代理的会话日志，绝不消费它的管道（subagent_output 的增量游标
 //      不受影响）；
-//   3) **纯函数渲染**：事件行 → 单行文本是纯函数（watch_render_event），自测才能拿
-//      fixture 逐字节断言；读盘与状态推进在 watch_poll 里。
+//   3) **一份渲染**：事件行 → 展示文本只有 `watch_render_event_w` 这一份实现。
+//      TUI 浮层与滚动模式都消费同一份 `w.rendered`（见 agent_watch_present），绝不
+//      各写一套字形；宽度只作为该函数的参数，不在调用方二次排版。
 //
 // 实时粒度 = **事件**（步边界 / 工具调用前后 / 思考与正文落盘的那一刻），不是 token 级：
 // 单个长 step 内部没有新事件，那段时间屏幕上不会长出新行（面板上的秒数还在跳）。
@@ -26,8 +33,43 @@ use libc.unistd;
 // 跟随缓冲区上限：超过就丢前缀（与 DELEG_BUF_MAX 同一量级的口径）
 export const WATCH_BUF_MAX: usize = 262144;
 
-// 单行预览的字节上限（只兜内存；可见列数在渲染时按显示列裁）
-const WATCH_PREVIEW_MAX: usize = 320;
+// 主代理 view_width() 同口径：读不到终端宽度时退回 80 列。
+const WATCH_WIDTH_FALLBACK: usize = 80;
+
+// 工具结果首尾各显示几行（与主代理「回话类工具」的 VIEW_OUT_LINES 同口径）。
+const WATCH_TOOL_LINES: usize = 6;
+
+// 与 view_width() 同一口径（tty_body_width 为 0 时用 80）。
+// TUI 与 CLI 都在 watch_render_event 里走它，所以产出的字节必然一致。
+export fn watch_width() usize {
+    const w: usize = tty_body_width();
+    if w == 0 {
+        return WATCH_WIDTH_FALLBACK;
+    }
+    return w;
+}
+
+// 一条工具调用的暂存（结果事件按 callId 配对，才能给出主代理的标题 + 摘要）。
+export struct WatchCall {
+    id: Buf,
+    name: Buf,
+    args: Buf,
+}
+
+export fn watch_call_empty() WatchCall {
+    return WatchCall{
+        id: buf_empty(),
+        name: buf_empty(),
+        args: buf_empty(),
+    };
+}
+
+export fn watch_call_free(c: &WatchCall) void {
+    buf_free(&c.id);
+    buf_free(&c.name);
+    buf_free(&c.args);
+    c[0] = watch_call_empty();
+}
 
 export struct Watch {
     active: bool,
@@ -40,9 +82,10 @@ export struct Watch {
     dropped: usize,    // 从 rendered 头部丢掉的字节数（trim 用；绝对长度 = dropped + rendered.len）
     polled_ms: u64,    // 上次读盘的时刻（节流用）
     ended: bool,       // 被跟随的子代理已进终态（补过结束行、停止轮询）
+    call: WatchCall,   // 最近一条 tool/call，供 tool/result 配对
 }
 
-// 全零初值的空 Watch（inactive、三个 Buf 都是空缓冲）。只造值不分配，无需回收。
+// 全零初值的空 Watch（inactive、各 Buf 都是空缓冲）。只造值不分配，无需回收。
 export fn watch_empty() Watch {
     return Watch{
         active: false,
@@ -55,157 +98,92 @@ export fn watch_empty() Watch {
         dropped: 0,
         polled_ms: 0,
         ended: false,
+        call: watch_call_empty(),
     };
 }
 
-// 释放 Watch 的三个 Buf 并写回空值（幂等：重复调用安全）。
+// 释放 Watch 的缓冲并写回空值（幂等：重复调用安全）。
 export fn watch_free(w: &Watch) void {
     buf_free(&w.path);
     buf_free(&w.partial);
     buf_free(&w.rendered);
+    watch_call_free(&w.call);
     w[0] = watch_empty();
 }
 
 // ============================================================
-// 纯函数：事件行 → 单行文本
+// 共享渲染：事件行 → 主代理同款展示文本
 // ============================================================
-// 取"第一个非空行"（日志里的 content / reasoning 可能是多行）+ 折叠内部空白。
-// n 是字节数；找不到可显示的行返回 false。
-fn watch_first_line(text: &const byte, n: usize, out: &Buf) bool {
-    buf_reset(out);
-    var i: usize = 0;
-    while i < n {
-        // 跳过前导空白与换行
-        while i < n && (text[i] == 32 as byte || text[i] == 9 as byte
-            || text[i] == 10 as byte || text[i] == 13 as byte) {
-            i = i + 1;
-        }
-        if i >= n {
-            break;
-        }
-        var sp: bool = false;
-        const start: usize = i;
-        while i < n && text[i] != 10 as byte && text[i] != 13 as byte {
-            const c: byte = text[i];
-            if c == 32 as byte || c == 9 as byte {
-                sp = out.len > 0;
-            } else {
-                if sp {
-                    _ = buf_append_byte(out, 32);
-                    sp = false;
-                }
-                _ = buf_append_byte(out, c);
-                // 预览上限：贴尾保留最新的一段（与面板预览同口径）
-                if out.len > WATCH_PREVIEW_MAX {
-                    var drop: usize = out.len - WATCH_PREVIEW_MAX;
-                    while drop < out.len && tty_is_cont(out.ptr[drop]) {
-                        drop = drop + 1;
-                    }
-                    buf_drop_prefix(out, drop);
-                }
-            }
-            i = i + 1;
-        }
-        if out.len > 0 {
-            return true;
-        }
-        _ = start;
+// 两个 Buf 是否逐字节相等（callId 配对用）。
+fn watch_buf_eq(a: &const Buf, b: &const Buf) bool {
+    if a.len != b.len {
+        return false;
     }
-    return out.len > 0;
+    if a.len == 0 {
+        return true;
+    }
+    return bufx_mem_eq(a.ptr as &const byte, b.ptr as &const byte, a.len);
 }
 
-// 从事件行里取 "key":"value"（日志格式已知，够用；转义交给 sess_json_str 的唯一实现）
+// 追加一段文本（不重置 out）。末尾缺换行就补一条，保证一条事件一段。
+fn watch_put_line(out: &Buf, p: &const byte, n: usize) void {
+    if n == 0 {
+        return;
+    }
+    _ = buf_append(out, p, n);
+    if p[n - 1] != 10 as byte {
+        _ = buf_append_byte(out, 10);
+    }
+}
+
+// 从事件行里取 "key":"value"（日志格式已知，够用；转义交给 sess_json_str 的唯一实现）。
 fn watch_field(line: &[byte], key: &const byte, out: &Buf) bool {
     return sess_json_str(line, key, out);
 }
 
-// 事件行 → 一行可读文本。返回 false = 这条事件不显示（未知类型 / 空内容）。
-// out 里可能已经有多行（追加语义）：每次只 append 一条（含末尾换行）。
-export fn watch_render_event(line: &[byte], out: &Buf) bool {
-    var typ: Buf = buf_new(64);
-    defer { buf_free(&typ); }
-    if !sess_json_str(line, "type", &typ) {
+// 主代理工具块整块渲染（`view_render_block` 是工具显示的唯一口径）。
+// 它先写一个前导换行（滚动模式用来和提示符隔开），watch 里前导换行没有意义，去掉。
+fn watch_tool_block(out: &Buf, name: &const Buf, args: &const Buf,
+                    result: &const Buf, width: usize) bool {
+    var cap: usize = args.len * 2 + 65536;
+    const raw: &void = malloc(cap);
+    if ((raw as &byte) as usize) == 0 {
         return false;
     }
-    var tmp: Buf = buf_new(1024);
-    defer { buf_free(&tmp); }
-    // step 是 JSON **数字**（`"step":1`），不是字符串 —— 用 sess_json_i64 取，
-    // 用 sess_json_str 会取不到（实测得到空串，屏幕上是 `[step ]`）。
-    const step: i64 = sess_json_i64(line, "step");
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, cap);
+    var blk: Buf = buf_new(4096);
+    defer { buf_free(&blk); }
+    view_render_block(&blk, &arena, name, args, result, 0, width);
+    var from: usize = 0;
+    if blk.len > 0 && blk.ptr[0] == 10 as byte {
+        from = 1;
+    }
+    if blk.len <= from {
+        return false;
+    }
+    _ = buf_append(out, blk.ptr + from, blk.len - from);
+    return true;
+}
 
-    if sv_eq_cstr(&typ, "turn/start") || sv_eq_cstr(&typ, "turn/end") {
-        _ = buf_append_cstr(out, if sv_eq_cstr(&typ, "turn/start") {
+// 标记行（turn / step / started）：保持低对比的方括号提示，不抢正文。
+fn watch_ev_mark(typ: &const Buf, line: &[byte], out: &Buf) bool {
+    if sv_eq_cstr(typ, "turn/start") || sv_eq_cstr(typ, "turn/end") {
+        _ = buf_append_cstr(out, if sv_eq_cstr(typ, "turn/start") {
             "[turn 开始]\n" as &const byte
         } else {
             "[turn 结束]\n" as &const byte
         });
         return true;
     }
-    if sv_eq_cstr(&typ, "step/start") {
+    if sv_eq_cstr(typ, "step/start") {
         _ = buf_append_cstr(out, "[step ");
-        _ = buf_append_i64(out, step);
+        _ = buf_append_i64(out, sess_json_i64(line, "step"));
         _ = buf_append_cstr(out, "]\n");
         return true;
     }
-    if sv_eq_cstr(&typ, "step/end") {
-        return false;   // 步结束不必单列一行（下一步的开始就是信号）
-    }
-    if sv_eq_cstr(&typ, "tool/call") {
-        var name: Buf = buf_new(64);
-        defer { buf_free(&name); }
-        var args: Buf = buf_new(1024);
-        defer { buf_free(&args); }
-        _ = watch_field(line, "name", &name);
-        _ = watch_field(line, "arguments", &args);
-        _ = buf_append_cstr(out, "▸ ");
-        _ = buf_append(out, name.ptr, name.len);
-        if watch_first_line(args.ptr as &const byte, args.len, &tmp) {
-            _ = buf_append_byte(out, 32);
-            _ = buf_append(out, tmp.ptr, tmp.len);
-        }
-        _ = buf_append_byte(out, 10);
-        return true;
-    }
-    if sv_eq_cstr(&typ, "tool/result") {
-        var content: Buf = buf_new(1024);
-        defer { buf_free(&content); }
-        _ = watch_field(line, "content", &content);
-        _ = buf_append_cstr(out, "  ← ");
-        if !watch_first_line(content.ptr as &const byte, content.len, &tmp) {
-            _ = buf_append_cstr(out, "(空)");
-        } else {
-            _ = buf_append(out, tmp.ptr, tmp.len);
-        }
-        _ = buf_append_byte(out, 10);
-        return true;
-    }
-    if sv_eq_cstr(&typ, "assistant/reasoning") {
-        var rc: Buf = buf_new(2048);
-        defer { buf_free(&rc); }
-        if !watch_field(line, "reasoning_content", &rc) {
-            return false;
-        }
-        if !watch_first_line(rc.ptr as &const byte, rc.len, &tmp) {
-            return false;
-        }
-        _ = buf_append_cstr(out, "✻ 思考 · ");
-        _ = buf_append(out, tmp.ptr, tmp.len);
-        _ = buf_append_byte(out, 10);
-        return true;
-    }
-    if sv_eq_cstr(&typ, "assistant/message") {
-        var mbody: Buf = buf_new(2048);
-        defer { buf_free(&mbody); }
-        _ = watch_field(line, "content", &mbody);
-        if !watch_first_line(mbody.ptr as &const byte, mbody.len, &tmp) {
-            return false;   // 只有工具调用的助手消息：正文为空，交给 tool/call 那行呈现
-        }
-        _ = buf_append_cstr(out, "⏺ ");
-        _ = buf_append(out, tmp.ptr, tmp.len);
-        _ = buf_append_byte(out, 10);
-        return true;
-    }
-    if sv_eq_cstr(&typ, "subagent/start") {
+    if sv_eq_cstr(typ, "subagent/start") {
         var lb: Buf = buf_new(256);
         defer { buf_free(&lb); }
         _ = buf_append_cstr(out, "[started");
@@ -216,7 +194,127 @@ export fn watch_render_event(line: &[byte], out: &Buf) bool {
         _ = buf_append_cstr(out, "]\n");
         return true;
     }
+    return false;
+}
+
+// tool/call：主代理的「✓ 标题 · 摘要」行；同时暂存 callId/name/args。
+fn watch_ev_tool_call(line: &[byte], out: &Buf, width: usize,
+                      call: &WatchCall) bool {
+    var name: Buf = buf_new(64);
+    defer { buf_free(&name); }
+    var args: Buf = buf_new(1024);
+    defer { buf_free(&args); }
+    var cid: Buf = buf_new(64);
+    defer { buf_free(&cid); }
+    if !watch_field(line, "name", &name) || name.len == 0 {
+        return false;
+    }
+    _ = watch_field(line, "arguments", &args);
+    _ = watch_field(line, "callId", &cid);
+    if call != null as &WatchCall {
+        buf_reset(&call.id);
+        _ = buf_append(&call.id, cid.ptr, cid.len);
+        buf_reset(&call.name);
+        _ = buf_append(&call.name, name.ptr, name.len);
+        buf_reset(&call.args);
+        _ = buf_append(&call.args, args.ptr, args.len);
+    }
+    var empty: Buf = buf_empty();
+    return watch_tool_block(out, &name, &args, &empty, width);
+}
+
+// tool/result：配上 call 就走主代理工具块；没配上就走主代理的裸结果首尾行。
+fn watch_ev_tool_result(line: &[byte], out: &Buf, width: usize,
+                        call: &WatchCall) bool {
+    var content: Buf = buf_new(1024);
+    defer { buf_free(&content); }
+    var cid: Buf = buf_new(64);
+    defer { buf_free(&cid); }
+    _ = watch_field(line, "content", &content);
+    _ = watch_field(line, "callId", &cid);
+    if call != null as &WatchCall && call.name.len > 0 && cid.len > 0
+        && watch_buf_eq(&call.id, &cid) {
+        if watch_tool_block(out, &call.name, &call.args, &content, width) {
+            return true;
+        }
+    }
+    var body: Buf = buf_new(1024);
+    defer { buf_free(&body); }
+    view_head_tail(&body, content.ptr as &const byte, content.len,
+                   WATCH_TOOL_LINES, width);
+    if body.len == 0 {
+        return false;
+    }
+    _ = buf_append(out, body.ptr, body.len);
+    return true;
+}
+
+// assistant/reasoning：主代理的 ✻ 思考行，running=true 只留最新一段、贴尾截断。
+fn watch_ev_reason(line: &[byte], out: &Buf, width: usize) bool {
+    var text: Buf = buf_new(2048);
+    defer { buf_free(&text); }
+    if !watch_field(line, "reasoning_content", &text) || text.len == 0 {
+        return false;
+    }
+    var one: Buf = buf_new(256);
+    defer { buf_free(&one); }
+    view_think_line(&one, text.ptr as &const byte, text.len, width, true);
+    if one.len == 0 {
+        return false;
+    }
+    _ = buf_append(out, one.ptr, one.len);
+    _ = buf_append_byte(out, 10);
+    return true;
+}
+
+// assistant/message：正文原样落进 rendered，由 mdview 排版（标题/列表/代码块同款）。
+// 只有 tool_calls 的消息正文为空 —— 不单独出一行，交给 tool/call 那条。
+fn watch_ev_message(line: &[byte], out: &Buf) bool {
+    var body: Buf = buf_new(4096);
+    defer { buf_free(&body); }
+    if !watch_field(line, "content", &body) || body.len == 0 {
+        return false;
+    }
+    watch_put_line(out, body.ptr as &const byte, body.len);
+    return true;
+}
+
+// 事件行 → 展示文本。返回 false = 这条事件不显示（未知类型 / 空内容）。
+// out 里可能已经有多行（追加语义）：每次只 append 一段（含末尾换行）。
+// call 可为 null（面板预览那条路不配对工具）；width 只由这一个函数解释。
+export fn watch_render_event_w(line: &[byte], out: &Buf, width: usize,
+                               call: &WatchCall) bool {
+    var typ: Buf = buf_new(64);
+    defer { buf_free(&typ); }
+    if !sess_json_str(line, "type", &typ) {
+        return false;
+    }
+    if watch_ev_mark(&typ, line, out) {
+        return true;
+    }
+    if sv_eq_cstr(&typ, "step/end") {
+        return false;   // 步结束不必单列一行（下一步的开始就是信号）
+    }
+    if sv_eq_cstr(&typ, "tool/call") {
+        return watch_ev_tool_call(line, out, width, call);
+    }
+    if sv_eq_cstr(&typ, "tool/result") {
+        return watch_ev_tool_result(line, out, width, call);
+    }
+    if sv_eq_cstr(&typ, "assistant/reasoning") {
+        return watch_ev_reason(line, out, width);
+    }
+    if sv_eq_cstr(&typ, "assistant/message") {
+        return watch_ev_message(line, out);
+    }
     return false;   // 未知类型：静默跳过（--resume 的 reader 也是这个口径）
+}
+
+// 面板预览（deleg.uya）用的纯函数入口：不配对工具、用 view_width() 同口径宽度。
+// 跟随缓冲那条路走 watch_render_event_w（带配对），但两种模式共用同一份函数。
+export fn watch_render_event(line: &[byte], out: &Buf) bool {
+    var call: WatchCall = watch_call_empty();
+    return watch_render_event_w(line, out, watch_width(), &call);
 }
 
 // ============================================================
@@ -274,7 +372,8 @@ fn watch_render_slice(w: &Watch, from: usize, to: usize, rendered: &Buf) bool {
     if !buf_append(&one, w.partial.ptr + from, to - from) {
         return false;
     }
-    return watch_render_event(one.ptr[0: one.len], rendered);
+    return watch_render_event_w(one.ptr[0: one.len], rendered,
+                                watch_width(), &w.call);
 }
 
 // 把 partial 里所有**完整行**逐条渲染进 rendered，半行留在 partial。
@@ -282,14 +381,12 @@ fn watch_render_slice(w: &Watch, from: usize, to: usize, rendered: &Buf) bool {
 fn watch_consume_lines(w: &Watch) usize {
     var added: usize = 0;
     var from: usize = 0;
-    var scanned: usize = 0;
     while true {
         const nl: isize = bufx_find_byte(w.partial.ptr[0: w.partial.len], 10 as byte, from);
         if nl < 0 {
             break;
         }
         const end: usize = nl as usize;
-        scanned = scanned + 1;
         if watch_render_slice(w, from, end, &w.rendered) {
             added = added + 1;
         }
@@ -336,7 +433,6 @@ fn watch_read_more(w: &Watch) usize {
     return got;
 }
 
-// rendered 超上限就丢前缀（整行丢，不留半行）
 // rendered 超上限就丢前缀（整行丢，不留半行）。
 //
 // 丢前缀会让 rendered 里的**相对**下标失效 —— 调用方（滚动模式要按偏移只写新增的那一段）
@@ -428,6 +524,7 @@ export fn watch_retarget(w: &Watch, path: &const Buf) void {
     _ = buf_append(&w.path, path.ptr, path.len);
     w.off = 0;
     buf_reset(&w.partial);
+    watch_call_free(&w.call);   // 新一轮的 callId 不与上一轮配对
     w.polled_ms = 0;
     _ = buf_append_cstr(&w.rendered, "\n[轮次切换]\n");
 }
