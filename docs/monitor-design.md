@@ -348,15 +348,23 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
   SIGPIPE，另外把终答原子写进 `result` 文件，不依赖管道。
 * 可发现性：退出时打印一行「N 个 worker 已 detach，下次
   --resume 可认领」；不静默留孤儿。
+* **没有会话日志（`--no-save` / `save=false`）时不 detach**：没有
+  地方写 `subagent/detach`，留着 worker 就是「说了能认领、其实
+  没有记录」的活孤儿。这时回到 P127 的口径直接收树，并打印
+  「session is not saved; running worker(s) stopped」。
 
 ### 10.3 注册表
 
 * 父会话日志新增事件（additive，不改旧格式）：
-  `subagent/start`（id、sid、label、profile、kind、pid、
-  starttime）、`subagent/end`（id、status、result）、
-  `subagent/detach`（id、pid）。
+  `subagent/start|end|detach`（id、kind、pid、started_ms、
+  start_ticks、round_hint、sid、dir、label、watch_base、status）。
+  字符串字段一律走 `jw_str_into` 转义：路径里可能有 `"` 或 `\`
+  （Windows 的 `C:\…`），拼原串会把整行 JSON 弄坏。
 * `--resume` / `/resume` 重放这些事件，重建 detached 注册表；
-  `next_id = max(id)+1`，避免编号撞车。
+  `next_id = max(id)+1` **按所有事件**取最大（只看 detach 会倒退，
+  可能复用旧 `workers/sub-N` 目录）。
+* **已经有 `subagent/end` 的 id 不再因旧 detach 重放**：否则每次
+  `--resume` 都会重复登记历史 worker、补发旧完成通知，日志也越写越长。
 * worker 目录：`<session dir>/workers/sub-N/`，只放
   `result`（子进程原子写）与 `inbox`（人/父写）。不另写
   `meta.json`：会话日志是注册表的唯一真相。
@@ -366,21 +374,35 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 ### 10.4 探活与继续
 
 * 探活：`pid` + `/proc/<pid>/stat` 的 starttime（记在
-  `subagent/start` 里），防 pid 复用；读不到就保守当「可能
+  `subagent/detach` 里），防 pid 复用；读不到就保守当「可能
   活着」，不 respawn。仓库没有 flock 原语，v1 用这个口径。
-* 活着：状态 `detached-running`；`/watch` 跟它的日志；
-  `/msg` 写 inbox；`/stop` 按 pid+starttime 收树。
-* 已退出：读 `result`（没有就读日志最后一条 assistant 消息），
-  状态 `detached-done`；`/msg` 用同一 sid 续跑；入队一条
-  补发通知（见 §7.2）。
-* 槽位：detached 注册表独立上限（建议 16），不占 4 个活槽位；
-  done 的最旧条目可被新 spawn 顶掉，结果仍在盘上。
+  `/stop` / `deleg_free` / abort 在发信号**之前**必须再验一次
+  starttime：认领来的 pid 可能已经被系统复用，直接 `kill(-pid)`
+  会杀掉无关进程树。
+* 认领的 worker **不是本进程的子进程**：`waitpid` 只会返回
+  ECHILD。`deleg_check` 对 `fd < 0` 的 RUNNING 槽走「pid +
+  starttime」探活；探到已退出就结算成 DONE、读 `result`、补一条
+  完成通知（否则槽位永远 RUNNING：通知不发、`/msg` 排进死人的
+  inbox、monitor 的 goal 驱动器一直让路）。
+* 活着：状态 `detached-running`；`/watch` 跟它的日志（ralph 用
+  detach 事件里的 `round_hint` 定位当前轮）；`/msg` 写 inbox。
+* 已退出：读 `result`（缺失时回退到它会话日志的最后一条
+  assistant 正文），状态 `detached-done`；`/msg` 用同一 sid 续跑；
+  入队一条补发通知（见 §7.2）。
+* 槽位：v1 复用 `DELEG_MAX = 4` 个活槽位（不另开 16 条注册表，
+  见 todo 的偏差记录）；done 的最旧条目可被新 spawn 顶掉，
+  结果仍在盘上。
 
 ### 10.5 测试
 
 * 离线：mock server + 一个会 sleep 的 worker；主进程优雅退出，
   断言 worker 没被杀、`result` 在；再用 `--resume` 认领，
   断言 `/watch`、`/msg`、补发通知都在。
+* 评审补的四条腿（`st_bg_notify`）：① 认领时还活着、之后才退出
+  → `deleg_check` 探活结算 + 补完成通知；② 已 `end` 的 id 不因
+  旧 detach 重放；③ `next_id` 按所有事件取最大；④ starttime
+  对不上时 `/stop` / `deleg_free` 不误杀复用 pid；⑤ `--no-save`
+  的 detach 直接收树、不留不可认领的孤儿。
 * 真 PTY：标题不被子进程改写（见 §11）；detach 后终端恢复。
 * 失败路径：worker 在 detach 后失败 / 被外部杀掉；result
   缺失时读日志；同一 sid 二次 spawn 必须被拒。
