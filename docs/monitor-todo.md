@@ -1,7 +1,7 @@
 # Monitor 实现 todo
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
-P1 已提交（889780a）；P2 已实现、已验收（提交见下）。
+P1 已提交（889780a）；P2 已提交（662971a）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -223,3 +223,4 @@ P1 已提交（889780a）；P2 已实现、已验收（提交见下）。
   尾部收到 1024 B（job 保持 2048 B）；K13 让路测试。
 - P2 验收：`make build`、`make lint-size`、`UYA_SELFTEST_TASKS_ONLY=1`、
   `UYA_SELFTEST_NOTIFY_ONLY=1` 全过；resume 补发在 P6 做。
+- P2 提交 `662971a`（6 文件）。
