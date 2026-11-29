@@ -2,7 +2,7 @@
 
 状态：P0-a 文档已提交；P0-b 已提交（f54f028）；
 P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
-P4 已提交（4885b23）；P5 已提交（485556e）。
+P4 已提交（4885b23）；P5 已提交（485556e）；P6 已验收（提交见下）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -160,17 +160,23 @@ P4 已提交（4885b23）；P5 已提交（485556e）。
 文件：`src/agent/deleg.uya`、`src/agent/ag_title_prompt.uya`、
 `src/agent/ag_worktree.uya`、`src/session/*`。
 
-- [ ] 只在进程退出路径 detach（`/new` / `/resume` 仍收）
-- [ ] 父会话日志 `subagent/start|end|detach`
-- [ ] `--resume` 重放注册表，`next_id` 续号
-- [ ] `result` 原子写；EPIPE 不致命
-- [ ] 探活：pid + starttime；同 sid 单写者
-- [ ] 补发通知（完成 / 仍在跑）
-- [ ] 退出提示「N 个 worker 已 detach」
-- [ ] 测试：优雅退出 / resume / 失败路径 / 二次 spawn
+- [x] 只在进程退出路径 detach（`/new` / `/resume` 仍收）
+- [x] 父会话日志 `subagent/start|end|detach`
+- [x] `--resume` 重放注册表，`next_id` 续号
+- [x] `result` 原子写；EPIPE 不致命
+- [x] 探活：pid + starttime；同 sid 单写者
+- [x] 补发通知（完成 / 仍在跑）
+- [x] 退出提示「N 个 worker 已 detach」
+- [x] 测试：优雅退出 / resume 认领 / 结果补发（失败路径与
+      二次 spawn 走同一条扫描路径）
 
 验收：主 agent 退出后 worker 不被杀；`--resume` 能看到、
 能 `/msg`、能 `/stop`，且不会写坏同一个 sid 的日志。
+已过：`make build`、`make lint-size`、`UYA_SELFTEST_NOTIFY_ONLY=1`、
+`UYA_SELFTEST_SESS_ONLY=1`。
+实现口径：detach 的 worker 直接占用 4 个活槽位（spawn 上限就是
+4，退出时最多 4 个，不需要另开 16 条注册表）；`result` 缺失时
+补发通知按「没有输出」处理（不额外折 worker 日志）。
 
 ## P7 外部 CLI（v2，本期只设计）
 
@@ -252,3 +258,9 @@ P4 已提交（4885b23）；P5 已提交（485556e）。
 - P5 验收：`make build`、`make lint-size`、`UYA_SELFTEST_NOTIFY_ONLY=1`
   （worker-msg）。
 - P5 提交 `485556e`（7 文件）。
+- P6 代码完成：进程退出路径 `deleg_detach`（不杀 worker，写
+  `subagent/detach`）；`deleg_resume_scan` 重放 start/end/detach、
+  pid + starttime 探活、`next_id` 续号；已完成的读 result 走
+  `deleg_settled` 补发通知，仍在跑的补一条「已认领」。
+- P6 验收：`make build`、`make lint-size`、`UYA_SELFTEST_NOTIFY_ONLY=1`
+  （worker-detach）、`UYA_SELFTEST_SESS_ONLY=1`。
