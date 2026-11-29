@@ -1,6 +1,6 @@
 # Monitor 实现 todo
 
-状态：P0-a 文档已提交；P0-b 已实现，收尾验收中。
+状态：P0-a 文档已提交；P0-b 已实现、已验收、已提交（f54f028）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -52,10 +52,10 @@
 - [x] `deleg_child_main()` 在 `tui_child_detach()` 后调用
 - [x] 基标题折叠 `session-*` worktree（`pm_main_worktree_into`）
 - [x] 单测 `tty_title_detach` + owner 守卫（fork 子进程）
-- [ ] PTY：子进程不准写父标题（待 `tui-selftest`）
+- [x] PTY：子进程不准写父标题（`tui-selftest` 通过）
 - [x] `make build`、`make lint-size`
-- [ ] `e2e-title` 已过；`e2e-title-auto`、`tui-selftest` 待跑
-- [ ] P0-b 标题修复提交（代码 + 测试）
+- [x] `e2e-title`、`e2e-title-auto`、`tui-selftest`
+- [x] P0-b 标题修复提交（`f54f028`）
 
 验收：起子代理后标题不变；普通目录基标题不变；`--resume`
 后人的标题仍钉住。
@@ -204,3 +204,5 @@
 - P0-b 代码完成：owner pid 守卫 + `tty_title_detach()` + 子代理调用 +
   `session-*` 基标题折叠；`make build` / `make lint-size` /
   `title-format` 轮通过。
+- P0-b 提交 `f54f028`；验收补齐：`title-cmd`、`e2e-title`、
+  `e2e-title-auto`、`tui-selftest`（含 `tty-title-pty`）全过。
