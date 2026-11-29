@@ -4,7 +4,8 @@
 P1 已提交（889780a）；P2 已提交（662971a）；P3 已提交（8d870d1）；
 P4 已提交（4885b23）；P5 已提交（485556e）；P6 已提交（a5468ac）；
 P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
-726c21c 接线）；全量 selftest PASS；P8 评审修复已提交（62d7676）。
+726c21c 接线）；全量 selftest PASS；P8 评审修复已提交（62d7676）；
+P9（监工不写代码 / 合并串行）已实现并验收（本轮提交）。
 规则：开工前读本文件；每完成一项就勾掉；**验收后提交**；
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
@@ -12,7 +13,11 @@ P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
 ## 0. 已定决策
 
 - [x] 名字：monitor（显示 Monitor）
-- [x] 权限：同 build；只有 plan / chat 挡写
+- [x] 权限：同 build，但**代码文件不可写**（文档 / 设计 / todo 放行）
+- [x] P139：monitor 写闸门 —— `write` / `edit` 拒非文档路径，代码
+  一律派 worker；`bash` 不拦，提示词禁止绕行
+- [x] 合并只由监工做，而且**串行**（一次一个来源）；worker 不碰
+  git（commit / merge / rebase / cherry-pick / stash 都不许）
 - [x] tab：build 后面加一档
 - [x] 入口：显式 --monitor / /monitor；默认仍 chat
 - [x] 建 goal 时提示一句
@@ -225,6 +230,29 @@ P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
   `UYA_SELFTEST_NOTIFY_ONLY=1`、全量 `--selftest`（清掉宿主
   `UYA_AGENT_*`）SELFTEST PASS、0 FAIL；代码提交 62d7676。
 
+## P9 监工不写代码（P139）
+
+- [x] `plan.uya`：`monitor_on()`；`mode_blocks_write()` 的语义注释
+  改成「plan / chat 全拒；monitor 是路径级闸门」。
+- [x] `fsx.uya`：`fs_doc_path()` 白名单（`docs/` + `.md` /
+  `.markdown` / `.txt` / `.rst` / `.adoc`，ASCII 大小写不敏感）；
+  `write` / `edit` 在 monitor 下拒非文档路径，拒绝串指向派 worker，
+  并写明不许用 bash 绕行。
+- [x] `prompt.uya`：`SEC_MONITOR` 写死「monitor 不写代码」；运行时
+  上下文同一句；硬口径注释补到六条。
+- [x] `deleg.uya`：monitor 下 worker 报告尾注补「不碰 git（commit /
+  merge / rebase / cherry-pick / stash）」。
+- [x] 合并纪律：整合与提交只由监工做，**串行**、一次一个来源；
+  并行 worker 只报 `COMMIT:` 建议。
+- [x] 自测：`monitor-gate`（build 能写 / monitor 拒代码 / 文档放行 /
+  edit 同口径）+ 真值表、运行时上下文与 `SEC_MONITOR` 断言。
+- [x] 文档：monitor-design §1/§2/§4.1/§5.1–5.3/§6.3/§12、DESIGN
+  §7.4/§9.1、README、本文件。
+- [x] 验收：`make build`、`make lint-size` 通过；
+  `UYA_SELFTEST_PERM_ONLY=1 UYA_BIN=./uya/bin/uya ./build/uya-agent
+  --selftest` → `SELFTEST PERM PASS`（含 `selftest[monitor-gate]`），
+  连跑两次都 PASS。
+
 ## 横切
 
 - [x] `DESIGN.md`：§9.1 / §9.3 / §11.7 / §15.2
@@ -247,6 +275,8 @@ P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
 - [x] worker 任务自包含（目标/边界/验收/报告）
 - [x] 不轮询；等 `bg_notes` 事件
 - [x] 没有证据不报完成；`complete` 带 evidence
+- [x] 监工不写代码（write/edit 拒非文档路径），只写文档与清单
+- [x] 合并与提交只由监工做且串行；worker 不碰 git
 
 ## 风险 / 阻塞
 
@@ -307,3 +337,16 @@ P7 设计完成（v2 实现留后）；横切收口（22aaa79 修闸门崩溃 +
 - P6 验收：`make build`、`make lint-size`、`UYA_SELFTEST_NOTIFY_ONLY=1`
   （worker-detach）、`UYA_SELFTEST_SESS_ONLY=1`。
 - P6 提交 `a5468ac`（8 文件）。
+- P9 口径定稿：监工**不写代码** —— `monitor_on()` 下 `write` /
+  `edit` 只放行 `docs/` 与 `.md/.markdown/.txt/.rst/.adoc`
+  （`fsx.fs_doc_path()`），其余拒并指向派 worker；`bash` 不拦，
+  提示词禁止绕行。理由：让监工有一个清醒的头脑来监督协调 ——
+  代码细节留在 worker 的会话里，别灌进监工的上下文。
+- P9 合并纪律：整合与提交只由监工做，**串行**、一次一个来源；
+  worker 只报 `COMMIT:` 建议，不碰 git（含 merge / rebase /
+  cherry-pick / stash），减少冲突与并发合并。
+- P9 验收：`make build`、`make lint-size` 通过；
+  `UYA_SELFTEST_PERM_ONLY=1` 的 `SELFTEST PERM PASS`（含
+  `monitor-gate`）连跑两次 PASS；`make doc-audit` 通过。代码由
+  worker 写，监工复核 diff 后串行提交（一个任务一个 commit，
+  worker 全程没碰 git）。

@@ -1514,7 +1514,7 @@ write/edit **成功后刷新**记录。
 | 闸门 | 拦什么 | 拦法 | 与谁独立 |
 |---|---|---|---|
 | **权限模式** | 写工具（read-only 全拒）+ bash 审批 | 硬拒 / 问人 | 独立于会话模式 |
-| **会话模式闸门** | `write` / `edit`（`plan` 与 `chat` 两种模式都拦） | 硬拒（`mode_blocks_write`） | 独立于权限；**不拦 bash** |
+| **会话模式闸门** | `write` / `edit`：`plan` / `chat` 全拒；`monitor` 只拒**非文档**路径（代码） | 硬拒（`mode_blocks_write` + `monitor_on()` 的 `fs_doc_path` 白名单） | 独立于权限；**不拦 bash** |
 | **worktree 共享 checkout** | 对共享 checkout 的 read/write 与含 git 变更子命令的 bash | 硬拒 | 独立于前两者（P37） |
 
 **plan 模式为什么拦 `write`/`edit` 而不拦 `bash`**：DSH 的 plan mode 是**纯引导**（它自己的
@@ -1528,10 +1528,19 @@ write/edit **成功后刷新**记录。
 chat 下照旧报「只在 plan 模式可用」），想动手只能由人切模式。`bash` 在两种模式下都一样不拦，
 理由同上；真要物理只读请叠加 `--permission read-only`（两者叠加 = 全只读）。
 
-拒串（**测试逐字断言**，`plan` / `chat` 两种模式**分开写**：plan 指路 `exit_plan_mode`，
-chat 指路切 build）：plan 模式 `Error: write is refused in plan mode (no file changes
+**`monitor`（P139）是同一道闸门里的第三档**：它不新增能力（同 build），但 `write` / `edit`
+对**非文档**路径硬拒（`docs/` 与前缀白名单，判定在 `fsx` 的 `fs_doc_path()`），`bash` 同样
+不拦。理由不是安全，而是注意力：监工的上下文要留给目标、拆解、验收与协调，代码细节留在
+worker 的会话里（monitor-design §5.3）。`mode_blocks_write()` 仍只对 plan / chat 为真 ——
+monitor 是**路径级**判断，放在工具层（`monitor_on()` + 白名单）。
+
+拒串（**测试逐字断言**，`plan` / `chat` / `monitor` 三种模式**分开写**：plan 指路
+`exit_plan_mode`，chat 指路切 build，monitor 指路派 worker）：plan 模式
+`Error: write is refused in plan mode (no file changes
 before the user approves the plan). …`；chat 模式 `Error: write is refused in chat mode
-(this mode answers questions and does not change files). …`；read-only 模式
+(this mode answers questions and does not change files). …`；monitor 模式（只对非文档路径）
+`Error: write is refused in monitor mode for non-doc files: a supervisor does not write
+code, so dispatch a self-contained task to a worker (subagent/ralph). …`；read-only 模式
 `Error: write is refused in read-only mode (the user granted no write access). Do not
 retry; …`。
 
@@ -1840,13 +1849,21 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 
 #### Monitor 模式（P1–P6）
 
-`MODE_MONITOR`（`plan.uya`）= **build 的权限 + 监工提示词**：
+`MODE_MONITOR`（`plan.uya`）= **build 的权限 + 监工提示词**，
+外加一道**代码写闸门**（文档放行）：
 
+* **监工不写代码**：`monitor_on()` 下 `write` / `edit` 只放行
+  `docs/` 与 `.md/.markdown/.txt/.rst/.adoc`（`fsx` 的
+  `fs_doc_path()` 只看路径），其余返回
+  `Error: … refused in monitor mode for non-doc files …` 并指向
+  派 worker；`bash` 不在闸门内，靠拒绝串与 `SEC_MONITOR` 禁止
+  绕行。理由：上下文留给目标、台账、验收与协调，别让代码细节
+  把监工自己的头脑灌满（monitor-design §5.3）。
 * worker 用 `subagent` / `ralph` 的 `profile` 参数选模型（同二进制，
   配置在 `uya-agent.workers.<name>`；`exec` 外部 CLI 本期只设计）。
   worker 进程在 `deleg_child_main` 里**显式落回 build 模式**：fork 会连
   `g_plan.mode` 一起复制，不重置的话监工派出的 worker 会拿到 SEC_MONITOR
-  提示词（「别自己改文件、你才是唯一提交者」），与 worker 的任务直接冲突。
+  提示词（「不写代码、整合与提交归监工」），与 worker 的任务直接冲突。
 * 完成事件只由 `deleg_settled` → `bg_notes` 产生，step 边界投递；
   监工**不轮询**。monitor 下报告尾部收到 1024 B（job 仍 2048 B）。
 * 人可以用 `/msg sub-N <text>` 插话：运行中写
@@ -4609,7 +4626,7 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 | **自动起标题是同步的** | 见 §11.7 |
 | **退出与中断**：任何时刻都退得出去（P28） | 中断在**下一个 step 边界**生效；esc 当场杀工具；`ctrl+d` 5 秒内退出 |
 | **工具目录跨模式恒定可见** | 前缀缓存不会因为模式变了而失效 |
-| **monitor 默认关**（P1） | 只有显式 `--monitor` / `/monitor` 才进；新会话起点不变。`tab` 在 build 后多一档；权限与 build 相同，只有 plan / chat 挡写 |
+| **monitor 默认关**（P1） | 只有显式 `--monitor` / `/monitor` 才进；新会话起点不变。`tab` 在 build 后多一档；权限与 build 相同，但**代码文件不可写**（文档 / 设计 / todo 放行，见 §9.1）；plan / chat 才是全拒 |
 | **detach 只承诺优雅退出**（P6） | 只在进程退出路径放手；`/new`、`/resume` 换会话、SIGKILL / 断电留下的孤儿都不在承诺内。退出必须打印「N 个 worker detached」，否则等于静默留孤儿 |
 | **外部 CLI worker 本期不开**（P7） | 只出设计与计划，v2 才实现；默认关 + read-only 禁用，避免绕过 access / sandbox |
 
