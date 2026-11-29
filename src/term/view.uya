@@ -29,6 +29,9 @@
 // 工具返回后再把成品行写进滚动区；思考行复用同一套机制滚动。这样不需要原地改写已输出的
 // 一行，也不会和正在编辑的输入行打架。
 
+use libc.syscall;
+use libc.unistd;
+
 const VIEW_LINE_FALLBACK: usize = 80;
 const VIEW_AG_MAX: usize = 4;          // 只显示最后 4 个子代理窗口
 const VIEW_AG_INNER_MIN: usize = 30;   // 窄终端下内容区的最小列数
@@ -1770,4 +1773,171 @@ export fn view_think_end(text: &const byte, n: usize) void {
     }
     view_out_n(g_view_row.ptr as &const byte, g_view_row.len);
     view_out("\n");
+}
+
+
+// ============================================================
+// 面板实时预览取数：RUNNING 槽位从自己的会话日志取最后一条可显示事件。
+//
+// 读的是 deleg_watch_path 定位的日志（不是管道，管道只承载终态答复），
+// 经 watch_render_event 渲染后只留最后一条；`[turn ...]` / `[step ...]`
+// 这类纯标记不算输出。每次最多读 32 KB，按槽位记绝对读偏移，半行留到
+// 下一拍。三道闸门保证「不该读时一个字节都不读」：显示层关闭、没有
+// RUNNING 槽位、同一槽位 1 Hz 节流窗口内。
+// ============================================================
+const DELEG_LIVE_WIN: usize = 32768;
+const DELEG_LIVE_MS: u64 = 1000;
+
+// cfg 由派生 / 认领路径登记：main 的 cfg 活到进程退出，指针不会悬垂。
+// 空闲 TUI 心跳那一圈没有 cfg 可传，走这份缓存（同 g_watch_cfg 的口径）。
+export var g_live_cfg: &const Config = null as &const Config;
+
+// 登记 cfg 指针（所有会产生运行中槽位的路：派生与 --resume 认领）。
+export fn deleg_live_hold_cfg(cfg: &const Config) void {
+    g_live_cfg = cfg;
+}
+
+// 终态清掉这一份实时文本：面板按提示词回退，窗口本身随即从面板消失。
+export fn deleg_live_clear(t: &DelegTable, i: usize) void {
+    if i >= DELEG_MAX {
+        return;
+    }
+    const d: &Deleg = &t.items[i];
+    buf_reset(&d.live);
+    buf_reset(&d.live_part);
+    d.live_off = 0;
+    d.live_ms = 0;
+    d.live_ready = false;    // 下次取数要重新定位窗口（含换轮）
+}
+
+// 把 live_part 里的完整行逐条渲染，最后一条可显示行写进 d.live。
+// 渲染结果以 '[' 开头的是 turn / step / started 标记，不算代理输出。
+fn deleg_live_consume(d: &Deleg) void {
+    var one: Buf = buf_empty();
+    defer { buf_free(&one); }
+    var rendered: Buf = buf_new(1024);
+    defer { buf_free(&rendered); }
+    var best: Buf = buf_new(1024);
+    defer { buf_free(&best); }
+    var from: usize = 0;
+    while true {
+        const nl: isize = bufx_find_byte(
+            d.live_part.ptr[0: d.live_part.len], 10 as byte, from);
+        if nl < 0 {
+            break;
+        }
+        const end: usize = nl as usize;
+        buf_reset(&one);
+        // ptr[a:b] 在生成的 C 里丢下界（踩过坑）：拷一份再解析
+        _ = buf_append(&one, d.live_part.ptr + from, end - from);
+        buf_reset(&rendered);
+        if watch_render_event(one.ptr[0: one.len], &rendered)
+            && rendered.len > 1 && rendered.ptr[0] != 91 as byte {
+            buf_reset(&best);
+            _ = buf_append(&best, rendered.ptr, rendered.len - 1);
+        }
+        from = end + 1;
+    }
+    if from > 0 {
+        buf_drop_prefix(&d.live_part, from);
+    }
+    if best.len > 0 {
+        buf_reset(&d.live);
+        _ = buf_append(&d.live, best.ptr, best.len);
+    }
+    // 单行超过窗口：丢掉读过的部分，别让半行无限攒下去
+    if d.live_part.len > DELEG_LIVE_WIN {
+        buf_drop_prefix(&d.live_part,
+            d.live_part.len - DELEG_LIVE_WIN);
+    }
+}
+
+// 从 path 读一次增量（≤32 KB）：首次 / 换轮先落到「文件大小 - 窗口」，
+// 之后严格从绝对偏移续读；半行留在 live_part 等下一拍，不解析半条 JSON。
+// ready 而不是 off==0 当哨兵：空日志初始化后 off 仍可能是 0，但不能因此
+// 每拍重新定位窗口（那会跳过新增行的开头、反复读同一段）。
+fn deleg_live_read(d: &Deleg, path: &const Buf) void {
+    if path.len == 0 {
+        return;
+    }
+    var pz: Buf = buf_new(path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, path.ptr, path.len);
+    _ = buf_append_byte(&pz, 0);
+    const fd: i32 = sys_open(pz.ptr as *const byte, O_RDONLY as i32, 0) catch {
+        return;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    if !d.live_ready {
+        const size: i64 = sys_lseek(fd, 0, SEEK_END) catch { 0 as i64; };
+        if size > (DELEG_LIVE_WIN as i64) {
+            d.live_off = (size - (DELEG_LIVE_WIN as i64)) as usize;
+        }
+        d.live_ready = true;   // 起点为 0 也算初始化过：之后只按 off 续读
+    }
+    _ = sys_lseek(fd, d.live_off as i64, SEEK_SET) catch { return; };
+    var tmp: [byte: 8192] = [0: 8192];
+    var got: usize = 0;
+    while got < DELEG_LIVE_WIN {
+        var want: usize = DELEG_LIVE_WIN - got;
+        if want > 8192 {
+            want = 8192;
+        }
+        const n: isize = sys_read(fd, &tmp[0], want) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        const take: usize = n as usize;
+        if !buf_append(&d.live_part, &tmp[0], take) {
+            break;
+        }
+        got = got + take;
+    }
+    d.live_off = d.live_off + got;
+}
+
+// 一拍取数 = 定位增量读 + 消费整行。导出给自测用夹具文件直接驱动
+// （不依赖 cfg / 会话目录；生产路径的定位仍在 deleg_live_refresh）。
+export fn deleg_live_step(d: &Deleg, path: &const Buf) void {
+    deleg_live_read(d, path);
+    deleg_live_consume(d);
+}
+
+// 面板刷新点（step 边界 / 1 Hz 心跳）调一次。只碰 RUNNING 槽位；
+// 路径变化（ralph 换轮）重置偏移并清掉上一轮的文本。
+export fn deleg_live_refresh(t: &DelegTable) void {
+    if !view_enabled() || (g_live_cfg as usize) == 0 {
+        return;
+    }
+    const now: u64 = ua_now_ms();
+    var path: Buf = buf_new(1200);
+    defer { buf_free(&path); }
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        const d: &Deleg = &t.items[i];
+        if d.used && d.status == DELEG_RUNNING
+            && (d.live_ms == 0 || (now >= d.live_ms
+                && (now - d.live_ms) >= DELEG_LIVE_MS)) {
+            d.live_ms = now;    // 路径还没落盘也按 1 Hz 重试，别每次刷新都扫
+            if deleg_watch_path(g_live_cfg, t, i, &path) && path.len > 0 {
+                if d.live_path.len != path.len
+                    || !bufx_mem_eq(d.live_path.ptr as &const byte,
+                        path.ptr as &const byte, path.len) {
+                    buf_reset(&d.live_path);
+                    if d.live_path.cap == 0 {
+                        d.live_path = buf_new(path.len + 8);
+                    }
+                    if buf_valid(&d.live_path) {
+                        _ = buf_append(&d.live_path, path.ptr, path.len);
+                    }
+                    d.live_off = 0;
+                    d.live_ready = false;  // 换轮要重新定位窗口
+                    buf_reset(&d.live_part);
+                    buf_reset(&d.live);   // 换轮：不带上一轮的输出过来
+                }
+                deleg_live_step(d, &path);
+            }
+        }
+        i = i + 1;
+    }
 }
