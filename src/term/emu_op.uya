@@ -1,0 +1,637 @@
+// src/term/emu_op.uya — 终端编辑操作：滚屏、擦除、光标、制表位、字符集、复位
+//
+// 本文件：`term/emu.uya` 的「改网格」那一半（纯搬 + E1 新语义）：滚屏（LF / RI /
+//   IND / NEL / SU / SD）、擦除（ED / EL / ECH，全部按 BCE 用当前 bg/fg/attr 填）、
+//   光标移动与定位（CUU/CUD/CUF/CUB/CNL/CPL/CHA/HPA/VPA/HPR/VPR/CUP）、保存恢复
+//   （ESC 7/8、CSI s/u，小栈最多 8 组）、制表位（HT/HTS/TBC）、滚屏区（DECSTBM）、
+//   DEC 图形字符集（`ESC ( 0` / `ESC ( B`）、整屏复位（RIS）、DECALN、IRM 的
+//   行内插入。
+// 不变量：
+//   ① 所有下标都走 `y*g.cols + x`（`cells` 是动态分配，见 term/emu.uya 不变量 ②）；
+//   ② 任何移动都先夹取到 `0..cols-1` / `0..rows-1`（原点模式下限制在滚屏区
+//      `top..bot`），**绝不**让越界值进入网格；
+//   ③ 滚屏只在 `top..bot` 里动：区域外的行一个像素都不变 —— 这是 `less` / `vim`
+//      在窗口底部留状态行还能正常滚的前提；
+//   ④ 擦除/滚屏产生的新格用**当前** bg/fg/attr（BCE）；光标与 `wrap_pending` 的
+//      处置按 spec §5/§6：擦除清 `wrap_pending`，滚屏不动光标；
+//   ⑤ E1 不做插入/删除行与字符的 CSI（IL/DL/ICH/DCH，E2 补），只有 IRM 打印时
+//      用到的行内插入 `emu_row_insert_cells` 在这里。
+// 依赖：无 `use` 行（合并命名空间）；`EmuGrid` / `emu_erase_cell` / `emu_clear`
+//   来自 term/emu.uya，`emu_param` 来自 term/emu_vt.uya（同命名空间）。
+// 命名：私有 `emu_*`（内部实现）；这些不是对外 API，公开面见 term/emu.uya。
+
+// DEC 图形字符集（`ESC ( 0` 之后 0x60–0x7e 的映射，vt100 制表符）。
+// 下标 = 码点 - 0x60；顺序见 spec §5（` → ◆、a → ▒ … ~ → ·）。
+const EMU_DEC_GRAPH_LEN: usize = 31;
+const EMU_DEC_GRAPH: [u32: EMU_DEC_GRAPH_LEN] = [
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1,
+    0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
+    0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C,
+    0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+];
+
+// 滚屏区合法吗（`top <= bot < rows`）。非法时所有滚屏/换行都按「不滚」退化。
+fn emu_region_ok(g: &const EmuGrid) bool {
+    if g.rows == 0 {
+        return false;
+    }
+    if g.bot >= g.rows {
+        return false;
+    }
+    if g.top > g.bot {
+        return false;
+    }
+    return true;
+}
+
+// ============================================================
+// 滚屏
+// ============================================================
+
+// 区域内上滚 n 行：每行上移，底部 n 行用当前属性填空白（BCE）。
+// 光标不动、`wrap_pending` 清掉（spec §5）。
+fn emu_scroll_up(g: &EmuGrid, n0: usize) void {
+    if !emu_region_ok(g) {
+        return;
+    }
+    const h: usize = (g.bot - g.top) + 1;
+    var n: usize = n0;
+    if n > h {
+        n = h;
+    }
+    g.wrap_pending = false;
+    if n == 0 {
+        return;
+    }
+    var y: usize = g.top;
+    while y + n <= g.bot {
+        var x: usize = 0;
+        while x < g.cols {
+            g.cells[y * g.cols + x] = g.cells[(y + n) * g.cols + x];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    while y <= g.bot {
+        var x: usize = 0;
+        while x < g.cols {
+            emu_erase_cell(g, x, y);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// 区域内下滚 n 行（RI 在 top 处、SD `CSI T` 用）。顶部 n 行填空白，光标不动。
+fn emu_scroll_down(g: &EmuGrid, n0: usize) void {
+    if !emu_region_ok(g) {
+        return;
+    }
+    const h: usize = (g.bot - g.top) + 1;
+    var n: usize = n0;
+    if n > h {
+        n = h;
+    }
+    g.wrap_pending = false;
+    if n == 0 {
+        return;
+    }
+    var y: usize = g.bot + 1;
+    while y > g.top + n {
+        y = y - 1;
+        var x: usize = 0;
+        while x < g.cols {
+            g.cells[y * g.cols + x] = g.cells[(y - n) * g.cols + x];
+            x = x + 1;
+        }
+    }
+    var k: usize = g.top;
+    while k < g.top + n {
+        var x: usize = 0;
+        while x < g.cols {
+            emu_erase_cell(g, x, k);
+            x = x + 1;
+        }
+        k = k + 1;
+    }
+}
+
+// LF：`cy < bot` 下移一行；`cy == bot` 区域内上滚一行；在区域下方则夹到 rows-1。
+// 不 CR（终端语义；`NEL` 才是 CR+LF）。清 `wrap_pending`。
+fn emu_line_feed(g: &EmuGrid) void {
+    g.wrap_pending = false;
+    if !emu_region_ok(g) {
+        if g.cy + 1 < g.rows {
+            g.cy = g.cy + 1;
+        }
+        return;
+    }
+    if g.cy < g.bot {
+        g.cy = g.cy + 1;
+        return;
+    }
+    if g.cy == g.bot {
+        emu_scroll_up(g, 1);
+        return;
+    }
+    if g.cy + 1 < g.rows {
+        g.cy = g.cy + 1;
+    }
+}
+
+// IND（`ESC D`）= 不 CR 的 LF。
+fn emu_index(g: &EmuGrid) void {
+    emu_line_feed(g);
+}
+
+// NEL（`ESC E`）= CR + LF。
+fn emu_next_line(g: &EmuGrid) void {
+    g.cx = 0;
+    emu_line_feed(g);
+}
+
+// RI（`ESC M`）：`cy > top` 上移一行；`cy == top` 区域内下滚一行。
+fn emu_rev_index(g: &EmuGrid) void {
+    g.wrap_pending = false;
+    if !emu_region_ok(g) {
+        if g.cy > 0 {
+            g.cy = g.cy - 1;
+        }
+        return;
+    }
+    if g.cy > g.top {
+        g.cy = g.cy - 1;
+        return;
+    }
+    if g.cy == g.top {
+        emu_scroll_down(g, 1);
+        return;
+    }
+    if g.cy > 0 {
+        g.cy = g.cy - 1;
+    }
+}
+
+// DECSTBM（`CSI r`）：滚屏区 `top = p0-1`、`bot = p1-1`，夹到 `0..rows-1` 且
+// 必须 `top < bot`（非法就退回整屏）。光标回 `(top,0)`（原点模式）或 `(0,0)`。
+fn emu_scroll_region(g: &EmuGrid) void {
+    const tp: i32 = emu_param(g, 0, 1);
+    const bp: i32 = emu_param(g, 1, 0);
+    var t: usize = 0;
+    if tp > 0 {
+        t = (tp -% 1) as usize;
+    }
+    var b: usize = g.rows - 1;
+    if bp > 0 {
+        b = (bp -% 1) as usize;
+    }
+    if t >= g.rows {
+        t = g.rows - 1;
+    }
+    if b >= g.rows {
+        b = g.rows - 1;
+    }
+    if t >= b {
+        t = 0;
+        b = g.rows - 1;
+    }
+    g.top = t;
+    g.bot = b;
+    g.cx = 0;
+    if g.origin_mode {
+        g.cy = t;
+    } else {
+        g.cy = 0;
+    }
+    g.wrap_pending = false;
+}
+
+// ============================================================
+// 制表位
+// ============================================================
+
+// 默认制表位：每 8 列一个（0 也算一个，HT 只会往后退 +1 开始找，不受影响）。
+fn emu_tabs_reset(g: &EmuGrid) void {
+    var x: usize = 0;
+    while x < EMU_MAX_COLS {
+        g.tabs[x] = (x % (8 as usize)) == 0;
+        x = x + 1;
+    }
+}
+
+// HT：跳到下一个制表位（不超过 cols-1）。清 `wrap_pending`。
+fn emu_tab_next(g: &EmuGrid) void {
+    g.wrap_pending = false;
+    var x: usize = g.cx + 1;
+    while x < g.cols && x < EMU_MAX_COLS {
+        if g.tabs[x] {
+            g.cx = x;
+            return;
+        }
+        x = x + 1;
+    }
+    g.cx = g.cols - 1;
+}
+
+// HTS（`ESC H`）：在当前列设一个制表位。
+fn emu_tab_set(g: &EmuGrid) void {
+    if g.cx < EMU_MAX_COLS {
+        g.tabs[g.cx] = true;
+    }
+}
+
+// TBC（`CSI g`）：0 = 清当前列、3 = 全清；其余忽略。
+fn emu_tab_clear(g: &EmuGrid, mode: i32) void {
+    if mode == 0 {
+        if g.cx < EMU_MAX_COLS {
+            g.tabs[g.cx] = false;
+        }
+        return;
+    }
+    if mode != 3 {
+        return;
+    }
+    var x: usize = 0;
+    while x < EMU_MAX_COLS {
+        g.tabs[x] = false;
+        x = x + 1;
+    }
+}
+
+// ============================================================
+// 光标
+// ============================================================
+
+// 单独的列夹取（CHA/HPA/CUF/CUB 用）。
+fn emu_place_col(g: &EmuGrid, cx0: usize) void {
+    var x: usize = cx0;
+    if x >= g.cols {
+        x = g.cols - 1;
+    }
+    g.cx = x;
+}
+
+// 单独的行夹取（VPA / CUP 用）：原点模式下相对 `top` 并限制在滚屏区。
+fn emu_place_row(g: &EmuGrid, ry0: usize) void {
+    var ry: usize = ry0;
+    if g.origin_mode {
+        var span: usize = 0;
+        if g.bot > g.top {
+            span = g.bot - g.top;
+        }
+        if ry > span {
+            ry = span;
+        }
+        ry = g.top + ry;
+    } else if ry >= g.rows {
+        ry = g.rows - 1;
+    }
+    g.cy = ry;
+}
+
+// CUP / HVP：行与列都是 1 基；0 与负数按 1；越界夹取。
+fn emu_move_to(g: &EmuGrid, row: i32, col: i32) void {
+    var r: i32 = row;
+    if r < 1 {
+        r = 1;
+    }
+    var c: i32 = col;
+    if c < 1 {
+        c = 1;
+    }
+    emu_place_row(g, (r -% 1) as usize);
+    emu_place_col(g, (c -% 1) as usize);
+    g.wrap_pending = false;
+}
+
+// 把参数 n 收成「至少 1、至多 rows」的步数（CUU/CUD/CNL/CPL 共用）。
+fn emu_steps(g: &const EmuGrid, n0: i32) usize {
+    var n: usize = 1;
+    if n0 > 1 {
+        n = n0 as usize;
+    }
+    if n > g.rows {
+        n = g.rows;
+    }
+    return n;
+}
+
+// CUU（A）/ CUD（B）共用的纵向移动：`up = true` 向上，限制在滚屏区（原点模式）
+// 或整屏。
+fn emu_move_v(g: &EmuGrid, n0: i32, up: bool) void {
+    const n: usize = emu_steps(g, n0);
+    var lim: usize = 0;
+    var cap: usize = g.rows - 1;
+    if g.origin_mode {
+        lim = g.top;
+        cap = g.bot;
+    }
+    if cap >= g.rows {
+        cap = g.rows - 1;
+    }
+    var y: usize = g.cy;
+    if up {
+        if y > lim {
+            if y - lim > n {
+                y = y - n;
+            } else {
+                y = lim;
+            }
+        }
+    } else if y < cap {
+        if cap - y > n {
+            y = y + n;
+        } else {
+            y = cap;
+        }
+    }
+    g.cy = y;
+    g.wrap_pending = false;
+}
+
+// CUF（C）/ CUB（D）共用的横向移动。
+fn emu_move_h(g: &EmuGrid, n0: i32, right: bool) void {
+    const n: usize = emu_steps(g, n0);
+    var x: usize = g.cx;
+    if right {
+        if g.cols - 1 > x {
+            if g.cols - 1 - x > n {
+                x = x + n;
+            } else {
+                x = g.cols - 1;
+            }
+        }
+    } else if x > 0 {
+        if x > n {
+            x = x - n;
+        } else {
+            x = 0;
+        }
+    }
+    g.cx = x;
+    g.wrap_pending = false;
+}
+
+// CNL（E）：下移 n 行并回列 0。CPL（F）反之。
+fn emu_cnl(g: &EmuGrid, n0: i32, down: bool) void {
+    emu_move_v(g, n0, !down);
+    g.cx = 0;
+}
+
+// CHA（G）/ HPA（`）/ CUP 的列部分：绝对列（1 基）。
+fn emu_cha(g: &EmuGrid, col: i32) void {
+    var c: i32 = col;
+    if c < 1 {
+        c = 1;
+    }
+    emu_place_col(g, (c -% 1) as usize);
+    g.wrap_pending = false;
+}
+
+// VPA（d）：绝对行（1 基，原点模式下相对 top）。
+fn emu_vpa(g: &EmuGrid, row: i32) void {
+    var r: i32 = row;
+    if r < 1 {
+        r = 1;
+    }
+    emu_place_row(g, (r -% 1) as usize);
+    g.wrap_pending = false;
+}
+
+// HPR（a）：列右移 n；VPR（e）：行下移 n。
+fn emu_hv(g: &EmuGrid, n0: i32, horizontal: bool) void {
+    if horizontal {
+        emu_move_h(g, n0, true);
+    } else {
+        emu_move_v(g, n0, false);
+    }
+}
+
+// 保存光标 + 属性 + 字符集 + 原点模式（ESC 7 / CSI s）。栈满时覆盖最后一组。
+fn emu_save_cursor(g: &EmuGrid) void {
+    var i: usize = g.saved_n;
+    if i >= EMU_SAVED_MAX {
+        i = EMU_SAVED_MAX - 1;
+    }
+    g.saved[i] = EmuSaved{ cx: g.cx, cy: g.cy, fg: g.fg, bg: g.bg,
+        fg_v: g.fg_v, bg_v: g.bg_v, attr: g.attr, g0: g.g0, g1: g.g1,
+        gl: g.gl, origin_mode: g.origin_mode };
+    if g.saved_n < EMU_SAVED_MAX {
+        g.saved_n = g.saved_n + 1;
+    }
+}
+
+// 恢复保存的光标（ESC 8 / CSI u）。栈空时什么都不做（不猜一个默认位置）。
+fn emu_restore_cursor(g: &EmuGrid) void {
+    if g.saved_n == 0 || g.saved_n > EMU_SAVED_MAX {
+        return;
+    }
+    g.saved_n = g.saved_n - 1;
+    const idx: usize = g.saved_n;
+    if idx >= EMU_SAVED_MAX {
+        return;
+    }
+    const s: EmuSaved = g.saved[idx];
+    g.fg = s.fg;
+    g.bg = s.bg;
+    g.fg_v = s.fg_v;
+    g.bg_v = s.bg_v;
+    g.attr = s.attr;
+    g.g0 = s.g0;
+    g.g1 = s.g1;
+    g.gl = s.gl;
+    g.origin_mode = s.origin_mode;
+    emu_place_row(g, s.cy);
+    emu_place_col(g, s.cx);
+    g.wrap_pending = false;
+}
+
+// ============================================================
+// 擦除
+// ============================================================
+
+// 把第 y 行的 [x0, x1]（含端点、已夹取）填成当前属性的空白。
+fn emu_erase_span(g: &EmuGrid, y: usize, x0: usize, x1: usize) void {
+    if y >= g.rows {
+        return;
+    }
+    var x: usize = x0;
+    while x <= x1 && x < g.cols {
+        emu_erase_cell(g, x, y);
+        x = x + 1;
+    }
+}
+
+// ED（`CSI J`）：0 = 光标到屏尾（含光标格）、1 = 屏头到光标（含）、2 = 整屏
+// （走 `emu_clear`，光标归零 —— 保持 web/TUI 的现有行为）、3 = 滚回缓冲（E3）。
+fn emu_erase_display(g: &EmuGrid, mode: i32) void {
+    if mode == 0 {
+        emu_erase_span(g, g.cy, g.cx, g.cols - 1);
+        var y: usize = g.cy + 1;
+        while y < g.rows {
+            emu_clear_row(g, y);
+            y = y + 1;
+        }
+    } else if mode == 1 {
+        var y: usize = 0;
+        while y < g.cy {
+            emu_clear_row(g, y);
+            y = y + 1;
+        }
+        emu_erase_span(g, g.cy, 0, g.cx);
+    } else if mode == 2 {
+        emu_clear(g);
+        return;
+    }
+    g.wrap_pending = false;
+}
+
+// EL（`CSI K`）：0 = 光标到行尾（含）、1 = 行头到光标（含）、2 = 整行。
+fn emu_erase_line(g: &EmuGrid, mode: i32) void {
+    if mode == 0 {
+        emu_erase_span(g, g.cy, g.cx, g.cols - 1);
+    } else if mode == 1 {
+        emu_erase_span(g, g.cy, 0, g.cx);
+    } else if mode == 2 {
+        emu_clear_row(g, g.cy);
+    }
+    g.wrap_pending = false;
+}
+
+// ECH（`CSI X`）：从光标起 n 格填空白（不移动光标）。
+fn emu_erase_chars(g: &EmuGrid, n0: i32) void {
+    var left: i32 = n0;
+    if left < 1 {
+        left = 1;
+    }
+    var x: usize = g.cx;
+    while left > 0 && x < g.cols {
+        emu_erase_cell(g, x, g.cy);
+        left = left -% 1;
+        x = x + 1;
+    }
+    g.wrap_pending = false;
+}
+
+// ============================================================
+// 字符集（DEC 图形）
+// ============================================================
+
+// `ESC (` / `ESC )` + 终字节：只认 `0`（DEC 图形）与 `B`（ASCII），其余忽略。
+// `which` 是 '(' 或 ')'；G2/G3（'*' / '+'）在解析层就被吃掉了。
+fn emu_charset_designate(g: &EmuGrid, which: u8, b: byte) void {
+    var v: u8 = 0;
+    if b == 48 {                 // '0'
+        v = 1;
+    } else if b == 66 {          // 'B'
+        v = 0;
+    } else {
+        return;
+    }
+    if which == 40 {             // '('
+        g.g0 = v;
+    } else if which == 41 {      // ')'
+        g.g1 = v;
+    }
+}
+
+// 打印前的字符映射：当前调用的是 DEC 图形且码点在 0x60–0x7e 时换成制表符。
+fn emu_charset_map(g: &const EmuGrid, cp: u32) u32 {
+    var cs: u8 = g.g0;
+    if g.gl == 1 {
+        cs = g.g1;
+    }
+    if cs != 1 {
+        return cp;
+    }
+    if cp < 0x60 || cp > 0x7e {
+        return cp;
+    }
+    const idx: usize = (cp -% (0x60 as u32)) as usize;
+    if idx >= EMU_DEC_GRAPH_LEN {
+        return cp;
+    }
+    return EMU_DEC_GRAPH[idx];
+}
+
+// ============================================================
+// 复位 / 填充 / 插入
+// ============================================================
+
+// RIS（`ESC c`）：整屏复位。清主屏（E1 还没有备用屏缓冲）、光标 0,0、默认属性、
+// 默认滚屏区、制表位复位、G0/G1 与三个模式复位、解析状态回 GROUND。
+fn emu_ris(g: &EmuGrid) void {
+    g.fg = EMU_COLOR_DEFAULT;
+    g.bg = EMU_COLOR_DEFAULT;
+    g.fg_v = 0;
+    g.bg_v = 0;
+    g.attr = 0;
+    g.top = 0;
+    g.bot = g.rows - 1;
+    g.origin_mode = false;
+    g.autowrap = true;
+    g.insert_mode = false;
+    g.g0 = 0;
+    g.g1 = 0;
+    g.gl = 0;
+    g.cursor_on = true;
+    g.alt = false;
+    g.saved_n = 0;
+    g.st = EMU_ST_TEXT;
+    g.nparam = 0;
+    g.cur = -1;
+    g.priv = 0;
+    g.inter = 0;
+    g.pend_n = 0;
+    emu_tabs_reset(g);
+    emu_clear(g);
+}
+
+// DECALN（`ESC # 8`）：全屏 'E'，光标回 (0,0)（终端对齐自检用）。
+fn emu_decaln(g: &EmuGrid) void {
+    g.wrap_pending = false;
+    var y: usize = 0;
+    while y < g.rows {
+        var x: usize = 0;
+        while x < g.cols {
+            const idx: usize = y * g.cols + x;
+            g.cells[idx].ch = 69;            // 'E'
+            g.cells[idx].fg = g.fg;
+            g.cells[idx].bg = g.bg;
+            g.cells[idx].fg_v = g.fg_v;
+            g.cells[idx].bg_v = g.bg_v;
+            g.cells[idx].attr = g.attr;
+            g.cells[idx].obj_id = 0;
+            g.cells[idx].wide = 1;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    g.cx = 0;
+    g.cy = 0;
+}
+
+// IRM（`CSI 4 h`）打印前用：在第 y 行的 x 处插入 n 个空白格，右边移出界的丢掉。
+// 光标不动。E2 的 ICH（`CSI @`）会复用这同一个原语。
+fn emu_row_insert_cells(g: &EmuGrid, y: usize, x: usize, n: usize) void {
+    if y >= g.rows || x >= g.cols {
+        return;
+    }
+    var cnt: usize = n;
+    if cnt == 0 {
+        return;
+    }
+    if cnt > g.cols - x {
+        cnt = g.cols - x;
+    }
+    var i: usize = g.cols;
+    while i > x + cnt {
+        i = i - 1;
+        g.cells[y * g.cols + i] = g.cells[y * g.cols + (i - cnt)];
+    }
+    var k: usize = x;
+    while k < x + cnt {
+        emu_erase_cell(g, k, y);
+        k = k + 1;
+    }
+}

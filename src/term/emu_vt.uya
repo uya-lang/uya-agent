@@ -1,0 +1,796 @@
+// src/term/emu_vt.uya — 终端解析器：C0 / ESC / CSI / OSC / DCS 与 SGR
+//
+// 本文件：字节流入口 `emu_feed`（UTF-8 半个码点跨 feed 拼回）与状态机
+//   （GROUND / ESC / CSI / OSC / OSC_ESC / STR / STR_ESC / ESC_INTER）、正文打印
+//   `emu_put`（自动折行 / 宽字 / IRM / 字符集映射）、CSI 参数解析与终字节分派
+//   （`emu_csi_exec` 只做「哪一组」，具体动作在 term/emu_op.uya）、SGR、模式
+//   （SM/RM 与私有 `?`）、OSC 标题。
+// 不变量：
+//   ① **只解白名单里的序列**：终字节分派里没接的（E1 的 @/L/M/P/Z/I、n/c/q/t）
+//      一律整条吃掉并丢弃 —— 绝不把序列字节当正文写进网格，也不因为遇到新序列
+//      就挂掉（见 term/emu.uya 不变量 ①）；
+//   ② 解析状态**跨 `emu_feed` 保留**：PTY/TCP 的读边界是任意的，`ESC [`、
+//      `ESC ]`、一个汉字都可能被切成两半。自测的「逐字节喂 == 整段喂」就是钉它；
+//   ③ 正文里的 C0 只做 spec §4 那几件（BEL 忽略、BS、HT、LF/VT/FF、CR、SO/SI），
+//      其余控制字节丢弃（绝不写进网格）；
+//   ④ 打印（`emu_put`）是唯一改 `cx/cy/wrap_pending` 的「写字」路径：折行语义
+//      严格按 spec §6 —— 最后一列写单宽字符置 `wrap_pending`，下一个可打印先
+//      CR+LF；宽字放不下先折行；`?7l` 关自动换行时覆盖最后一列；
+//   ⑤ E1 不做 DSR/DA 应答（E2 加 `resp` 通道）、不做备用屏双缓冲（`?1049` 仍按
+//      老行为只翻标志 + 清屏），也不做鼠标/括号粘贴标志（E3）。
+// 依赖：无 `use` 行（合并命名空间）；term/emu.uya 的网格与 `EMU_*` 常量、
+//   term/emu_op.uya 的操作、term/tty 的 `tty_utf8_*` / `tty_char_cols`。
+// 命名：私有 `emu_*`；公开面（`emu_feed`）见 term/emu.uya 的文件头。
+
+// ============================================================
+// 字节流入口
+// ============================================================
+
+// 喂一段字节。**可跨调用切开**（CSI / OSC 的状态跨 feed 保留），所以调用方可以
+// 按 PTY 读到的任意分片调用它（最多几百字节，也可能正好切在 `ESC[` 中间）。
+export fn emu_feed(g: &EmuGrid, p: &const byte, n: usize) void {
+    if n == 0 {
+        return;
+    }
+    // 先看有没有上一次留下的半个码点：有就把它与本段**前面**的字节拼成一个
+    // 临时缓冲再解释（不递归、不特判，路径只有一条）。
+    if g.pend_n > 0 && g.st == EMU_ST_TEXT {
+        var jo: [byte: 8] = [0: 8];
+        var jn: usize = 0;
+        var k: usize = 0;
+        while k < g.pend_n && k < 4 {
+            jo[jn] = g.pend[k];
+            jn = jn + 1;
+            k = k + 1;
+        }
+        g.pend_n = 0;
+        // 最多再补 4 个字节就够拼出任意一个码点（不完整的码点最多 3 字节 + 1）
+        var take: usize = 0;
+        while take < n && jn < 8 {
+            jo[jn] = p[take];
+            jn = jn + 1;
+            take = take + 1;
+        }
+        // 拼出来的这段按常规解释；剩下的原始字节接着走常规路径。
+        emu_feed_plain(g, &jo[0] as &const byte, jn);
+        if take < n {
+            emu_feed_plain(g, p + take, n - take);
+        }
+        return;
+    }
+    emu_feed_plain(g, p, n);
+}
+
+// 常规路径：按状态分派（`emu_feed_text` 自己消费到下一个 ESC）。
+fn emu_feed_plain(g: &EmuGrid, p: &const byte, n: usize) void {
+    var i: usize = 0;
+    while i < n {
+        const b: byte = p[i];
+        if g.st == EMU_ST_TEXT {
+            i = emu_feed_text(g, p, i, n);
+            continue;
+        }
+        if g.st == EMU_ST_ESC {
+            emu_feed_esc(g, b);
+        } else if g.st == EMU_ST_CSI {
+            emu_feed_csi(g, b);
+        } else if g.st == EMU_ST_OSC {
+            emu_feed_osc(g, b);
+        } else if g.st == EMU_ST_OSC_ESC {
+            emu_feed_osc_esc(g, b);
+        } else if g.st == EMU_ST_STR {
+            if b == 7 {
+                g.st = EMU_ST_TEXT;
+            } else if b == 27 {
+                g.st = EMU_ST_STR_ESC;
+            }
+        } else if g.st == EMU_ST_STR_ESC {
+            if b == 92 {
+                g.st = EMU_ST_TEXT;
+            } else {
+                g.st = EMU_ST_STR;
+            }
+        } else {
+            emu_feed_esc_inter(g, b);        // EMU_ST_ESC_INTER
+        }
+        i = i + 1;
+    }
+}
+
+// 正文段：一直消费到下一个 ESC（可打印字节写进网格，C0 按 spec §4 处理）。
+// 返回**新的下标**（指向那个 ESC 之后，或 n）。
+fn emu_feed_text(g: &EmuGrid, p: &const byte, from: usize, n: usize) usize {
+    var i: usize = from;
+    while i < n {
+        const b: byte = p[i];
+        if b == 27 {
+            g.st = EMU_ST_ESC;
+            return i + 1;
+        }
+        if b == 13 {                 // CR：回车（列归零）
+            g.cx = 0;
+            g.wrap_pending = false;
+            i = i + 1;
+            continue;
+        }
+        if b == 10 || b == 11 || b == 12 {   // LF / VT / FF：换行（到底行滚屏）
+            emu_line_feed(g);
+            i = i + 1;
+            continue;
+        }
+        if b == 8 {                  // BS：退一格
+            if g.cx > 0 {
+                g.cx = g.cx - 1;
+            }
+            g.wrap_pending = false;
+            i = i + 1;
+            continue;
+        }
+        if b == 9 {                  // HT：下一个制表位
+            emu_tab_next(g);
+            i = i + 1;
+            continue;
+        }
+        if b == 7 {                  // BEL：忽略（将来可回调）
+            i = i + 1;
+            continue;
+        }
+        if b == 14 {                 // SO：选 G1
+            g.gl = 1;
+            i = i + 1;
+            continue;
+        }
+        if b == 15 {                 // SI：选 G0
+            g.gl = 0;
+            i = i + 1;
+            continue;
+        }
+        if b < 32 || b == 127 {      // 其余控制字节：丢弃（绝不写进网格）
+            i = i + 1;
+            continue;
+        }
+        // 一个码点：够就解，不够就把这半个**留下来**等下一次 feed
+        // （PTY 的读边界是任意的，汉字很容易被切成两半）。
+        const need: usize = tty_utf8_len(b);
+        if need == 1 {
+            emu_put(g, b as u32);
+            i = i + 1;
+            continue;
+        }
+        if i + need > n {
+            // 后面这截不够一个完整码点：暂存（最多 3 字节）后结束这一段
+            emu_pend(g, p, i, n);
+            return n;
+        }
+        const cp: u32 = tty_utf8_decode(p, i, n);
+        const adv: usize = tty_utf8_next(p, i, n);
+        emu_put(g, cp);
+        i = adv;
+    }
+    return n;
+}
+
+// 把 `[i, n)` 这截**不完整的码点**存进 pend（供下一次 feed 拼上）。
+// 上限 3 字节 —— 最长的不完整前缀就是 4 字节码点的前 3 个（4 个字节必然完整）。
+fn emu_pend(g: &EmuGrid, p: &const byte, i: usize, n: usize) void {
+    g.pend_n = 0;
+    var k: usize = i;
+    while k < n && g.pend_n < 4 {
+        g.pend[g.pend_n] = p[k];
+        g.pend_n = g.pend_n + 1;
+        k = k + 1;
+    }
+}
+
+// ============================================================
+// 打印（唯一写「字」的路径）
+// ============================================================
+
+// 写一个码点到当前光标，并按**显示宽度**、自动折行、IRM、字符集推光标。
+fn emu_put(g: &EmuGrid, cp0: u32) void {
+    const cp: u32 = emu_charset_map(g, cp0);
+    const w: usize = tty_char_cols(cp);
+    if w == 0 {
+        // 组合字符 / 零宽：丢弃。单元格只有一个 u32，附着不了组合序列；
+        // 而 TUI 的正文层不会有这类字符（screen.uya:674 的单字节网格），
+        // 所以「少一个装饰」比「多一个占位格把后面全部推歪」正确。
+        return;
+    }
+    if g.cols < w || g.rows == 0 {
+        return;              // cols=1 放不下宽字：整字丢弃（没有两格可放）
+    }
+    g.last_cp = cp0;
+    // 上一格写满最后一列了：先 CR+LF 再写（`?7l` 关掉时不折，覆盖最后一列）
+    if g.wrap_pending && g.autowrap {
+        g.wrap_pending = false;
+        g.cx = 0;
+        emu_line_feed(g);
+    }
+    // 宽字在当前行只剩一格：整字放到下一行（autowrap 关也一样 —— 没有半格字）
+    if w == 2 && g.cx + 1 >= g.cols {
+        g.cx = 0;
+        emu_line_feed(g);
+    }
+    if g.cx >= g.cols {
+        g.cx = g.cols - 1;
+    }
+    if g.insert_mode {
+        emu_row_insert_cells(g, g.cy, g.cx, 1);
+    }
+    const idx: usize = g.cy * g.cols + g.cx;
+    g.cells[idx].ch = cp;
+    g.cells[idx].fg = g.fg;
+    g.cells[idx].bg = g.bg;
+    g.cells[idx].fg_v = g.fg_v;
+    g.cells[idx].bg_v = g.bg_v;
+    g.cells[idx].attr = g.attr;
+    g.cells[idx].obj_id = 0;
+    g.cells[idx].wide = 1;
+    // 宽字符（CJK）占**两列**：下一格标成「续格」（wide = 2）。
+    // 为什么必须标记：`emu_row_text` 按「ch == 0 ⇒ 补一个空格」导出文本，而续格
+    // 的 ch 天生是 0 ⇒ 每遇到一个汉字就凭空多一个空格（实测：与 `tui_screen_text`
+    // 差 7 字节，全是汉字之间多出来的空格）。续格要**跳过**，不是补空格。
+    if w == 2 && g.cx + 1 < g.cols {
+        const idx2: usize = g.cy * g.cols + (g.cx + 1);
+        g.cells[idx2].ch = 0;
+        g.cells[idx2].fg = g.fg;
+        g.cells[idx2].bg = g.bg;
+        g.cells[idx2].fg_v = g.fg_v;
+        g.cells[idx2].bg_v = g.bg_v;
+        g.cells[idx2].wide = 2;
+        g.cells[idx2].obj_id = 0;
+        g.cells[idx2].attr = g.attr;
+    }
+    const nc: usize = g.cx + w;
+    if nc >= g.cols {
+        g.cx = g.cols - 1;
+        g.wrap_pending = true;
+    } else {
+        g.cx = nc;
+        g.wrap_pending = false;
+    }
+}
+
+// REP（`CSI b`）：把上一次打印的字符重复 n 次（缺省 1）。
+fn emu_repeat(g: &EmuGrid) void {
+    const p0: i32 = emu_param(g, 0, 1);
+    var n: i32 = p0;
+    if n < 1 {
+        n = 1;
+    }
+    if n > 4096 {
+        n = 4096;
+    }
+    const cp: u32 = g.last_cp;
+    if cp == 0 {
+        return;
+    }
+    var k: i32 = 0;
+    while k < n {
+        emu_put(g, cp);
+        k = k + 1;
+    }
+}
+
+// ============================================================
+// ESC / OSC / 字符串
+// ============================================================
+
+// ESC 之后的那个字节。默认是「两字节转义」，认的都在这里显式列出。
+fn emu_feed_esc(g: &EmuGrid, b: byte) void {
+    g.st = EMU_ST_TEXT;
+    if b == 91 {                 // '['
+        g.st = EMU_ST_CSI;
+        g.nparam = 0;
+        g.cur = -1;
+        g.priv = 0;
+        g.inter = 0;
+        return;
+    }
+    if b == 93 {                 // ']'
+        g.st = EMU_ST_OSC;
+        buf_reset(&g.osc);
+        return;
+    }
+    if b == 55 {                 // '7' 保存光标
+        emu_save_cursor(g);
+        return;
+    }
+    if b == 56 {                 // '8' 恢复光标
+        emu_restore_cursor(g);
+        return;
+    }
+    if b == 68 {                 // 'D' IND
+        emu_index(g);
+        return;
+    }
+    if b == 69 {                 // 'E' NEL
+        emu_next_line(g);
+        return;
+    }
+    if b == 77 {                 // 'M' RI
+        emu_rev_index(g);
+        return;
+    }
+    if b == 72 {                 // 'H' HTS
+        emu_tab_set(g);
+        return;
+    }
+    if b == 99 {                 // 'c' RIS
+        emu_ris(g);
+        return;
+    }
+    if b == 40 || b == 41 || b == 42 || b == 43 {   // '(' ')' '*' '+' 字符集
+        g.st = EMU_ST_ESC_INTER;
+        g.inter = b;
+        return;
+    }
+    if b == 35 {                 // '#' DECALN 前缀
+        g.st = EMU_ST_ESC_INTER;
+        g.inter = b;
+        return;
+    }
+    if b == 80 || b == 88 || b == 94 || b == 95 {
+        g.st = EMU_ST_STR;       // DCS / SOS / PM / APC：吞到 ST
+        return;
+    }
+    if b == 27 {                 // ESC ESC：留在 ESC 态
+        g.st = EMU_ST_ESC;
+    }
+    // 其余（'=' / '>' 键盘模式、'N' / 'O' 等）：忽略
+}
+
+// ESC 中间态之后的那个字节（`ESC (` / `ESC #` 等）。
+fn emu_feed_esc_inter(g: &EmuGrid, b: byte) void {
+    const which: u8 = g.inter;
+    g.st = EMU_ST_TEXT;
+    g.inter = 0;
+    if which == 35 {             // '#'
+        if b == 56 {             // '8' → DECALN
+            emu_decaln(g);
+        }
+        return;
+    }
+    if which == 40 || which == 41 {          // '(' / ')' → 指定 G0 / G1
+        emu_charset_designate(g, which, b);
+    }
+    // '*' / '+'（G2/G3）：E1 不跟踪，整条吃掉
+}
+
+// OSC 载荷：BEL 或 ST（`ESC \`）结束，最长 512 字节。
+fn emu_feed_osc(g: &EmuGrid, b: byte) void {
+    if b == 7 {                  // BEL 结束
+        emu_osc_end(g);
+    } else if b == 27 {
+        g.st = EMU_ST_OSC_ESC;
+    } else if g.osc.len < 512 {
+        _ = buf_append_byte(&g.osc, b);
+    }
+}
+
+// OSC 里遇到 ESC：下一个是 '\\' 就是 ST，否则当载荷继续。
+fn emu_feed_osc_esc(g: &EmuGrid, b: byte) void {
+    if b == 92 {
+        emu_osc_end(g);
+        return;
+    }
+    g.st = EMU_ST_OSC;
+    if g.osc.len < 512 {
+        _ = buf_append_byte(&g.osc, 27);
+        _ = buf_append_byte(&g.osc, b);
+    }
+}
+
+// OSC 结束：kind 0/2 存标题（spec §4；1 图标名与 8/52 等一律忽略）。
+fn emu_osc_end(g: &EmuGrid) void {
+    g.st = EMU_ST_TEXT;
+    const n: usize = g.osc.len;
+    var k: usize = 0;
+    var v: i32 = 0;
+    var has: bool = false;
+    while k < n {
+        const b: byte = g.osc.ptr[k];
+        if b == 59 {             // ';'
+            break;
+        }
+        if b < 48 || b > 57 {
+            break;
+        }
+        v = (v *% 10) +% ((b - 48) as i32);
+        has = true;
+        k = k + 1;
+    }
+    const is_title: bool = has && (v == 0 || v == 2)
+        && k < n && g.osc.ptr[k] == 59;
+    if is_title && k + 1 <= n {
+        buf_reset(&g.title);
+        _ = buf_append(&g.title, g.osc.ptr + (k + 1), n - (k + 1));
+    }
+    buf_reset(&g.osc);
+}
+
+// ============================================================
+// CSI：参数解析
+// ============================================================
+
+// CSI 里的一个字节：数字/';'/':' 收参数，私有标记记下来，中间字节累加，
+// 终字节（0x40–0x7E）执行。
+fn emu_feed_csi(g: &EmuGrid, b: byte) void {
+    if b >= 48 && b <= 57 {                 // '0'–'9'
+        var v: i32 = g.cur;
+        if v < 0 {
+            v = 0;
+        }
+        const v10: i32 = v *% 10;
+        const dgt: i32 = (b - 48) as i32;
+        v = v10 +% dgt;
+        if v > 100000 {
+            v = 100000;                      // 防溢出；真值不会这么大
+        }
+        g.cur = v;
+        return;
+    }
+    if b == 59 || b == 58 {                 // ';' / ':'（SGR 子参数先当 ';'）
+        emu_push_param(g);
+        return;
+    }
+    if b == 63 || b == 62 || b == 61 || b == 60 {   // '?' '>' '=' '<'
+        g.priv = b;
+        return;
+    }
+    if b >= 32 && b <= 47 {                 // 中间字节：记下（通常忽略）
+        g.inter = b;
+        return;
+    }
+    if b >= 64 && b <= 126 {                // 终字节：执行
+        emu_push_param(g);
+        emu_csi_exec(g, b);
+        g.st = EMU_ST_TEXT;
+        return;
+    }
+    g.st = EMU_ST_TEXT;                     // 非法 CSI：丢掉整条
+}
+
+// 把正在拼的参数收进数组（`cur` 为 -1 = 「这一段没有数字」，原样存 -1，
+// 由 `emu_param` 按缺省值解释）。
+fn emu_push_param(g: &EmuGrid) void {
+    if g.nparam < EMU_MAX_PARAMS {
+        g.params[g.nparam] = g.cur;
+        g.nparam = g.nparam + 1;
+    }
+    g.cur = -1;
+}
+
+// 取第 i 个参数（缺失或「没有数字」时返回 def）。
+fn emu_param(g: &const EmuGrid, i: usize, def: i32) i32 {
+    if i >= g.nparam || i >= EMU_MAX_PARAMS {
+        return def;
+    }
+    const v: i32 = g.params[i];
+    if v < 0 {
+        return def;
+    }
+    return v;
+}
+
+// ============================================================
+// CSI：终字节分派
+// ============================================================
+//
+// **白名单**：没接的终字节一律吃掉。E1 的分组（spec §4）：
+//   光标 A/B/C/D/E/F/G/H/f/d/`/a/e、s/u；擦除 J/K/X；滚屏 S/T/r；
+//   模式 h/l（含私有）；SGR m；REP b；制表位 g。
+//   E2 才做：@/L/M/P/Z/I（编辑与制表扩展）、n/c（DSR/DA 应答）。
+fn emu_csi_exec(g: &EmuGrid, c: byte) void {
+    if emu_csi_cursor(g, c) {
+        return;
+    }
+    if emu_csi_erase(g, c) {
+        return;
+    }
+    if emu_csi_scroll(g, c) {
+        return;
+    }
+    if emu_csi_mode(g, c) {
+        return;
+    }
+    if c == 98 {                             // 'b' REP
+        emu_repeat(g);
+        return;
+    }
+    if c == 103 {                            // 'g' TBC
+        emu_tab_clear(g, emu_param(g, 0, 0));
+        return;
+    }
+    // 其余（'@' 'L' 'M' 'P' 'Z' 'I' 'n' 'c' 'q' 't' …）：E1 忽略
+}
+
+// 光标组。返回 true = 已处理。
+fn emu_csi_cursor(g: &EmuGrid, c: byte) bool {
+    if c == 65 {                             // 'A' CUU
+        emu_move_v(g, emu_param(g, 0, 1), true);
+        return true;
+    }
+    if c == 66 {                             // 'B' CUD
+        emu_move_v(g, emu_param(g, 0, 1), false);
+        return true;
+    }
+    if c == 67 {                             // 'C' CUF
+        emu_move_h(g, emu_param(g, 0, 1), true);
+        return true;
+    }
+    if c == 68 {                             // 'D' CUB
+        emu_move_h(g, emu_param(g, 0, 1), false);
+        return true;
+    }
+    if c == 69 {                             // 'E' CNL
+        emu_cnl(g, emu_param(g, 0, 1), true);
+        return true;
+    }
+    if c == 70 {                             // 'F' CPL
+        emu_cnl(g, emu_param(g, 0, 1), false);
+        return true;
+    }
+    if c == 71 {                             // 'G' CHA
+        emu_cha(g, emu_param(g, 0, 1));
+        return true;
+    }
+    if c == 72 || c == 102 {                 // 'H' / 'f' CUP / HVP
+        emu_move_to(g, emu_param(g, 0, 1), emu_param(g, 1, 1));
+        return true;
+    }
+    if c == 100 {                            // 'd' VPA
+        emu_vpa(g, emu_param(g, 0, 1));
+        return true;
+    }
+    if c == 96 {                             // '`' HPA
+        emu_cha(g, emu_param(g, 0, 1));
+        return true;
+    }
+    if c == 97 {                             // 'a' HPR
+        emu_hv(g, emu_param(g, 0, 1), true);
+        return true;
+    }
+    if c == 101 {                            // 'e' VPR
+        emu_hv(g, emu_param(g, 0, 1), false);
+        return true;
+    }
+    if c == 115 {                            // 's' 保存光标
+        emu_save_cursor(g);
+        return true;
+    }
+    if c == 117 {                            // 'u' 恢复光标
+        emu_restore_cursor(g);
+        return true;
+    }
+    return false;
+}
+
+// 擦除组。
+fn emu_csi_erase(g: &EmuGrid, c: byte) bool {
+    if c == 74 {                             // 'J' ED
+        emu_erase_display(g, emu_param(g, 0, 0));
+        return true;
+    }
+    if c == 75 {                             // 'K' EL
+        emu_erase_line(g, emu_param(g, 0, 0));
+        return true;
+    }
+    if c == 88 {                             // 'X' ECH
+        emu_erase_chars(g, emu_param(g, 0, 1));
+        return true;
+    }
+    return false;
+}
+
+// 滚屏组。
+fn emu_csi_scroll(g: &EmuGrid, c: byte) bool {
+    if c == 83 {                             // 'S' SU
+        emu_scroll_up(g, emu_csi_count(g, 1));
+        return true;
+    }
+    if c == 84 {                             // 'T' SD
+        emu_scroll_down(g, emu_csi_count(g, 1));
+        return true;
+    }
+    if c == 114 {                            // 'r' DECSTBM
+        emu_scroll_region(g);
+        return true;
+    }
+    return false;
+}
+
+// 模式组（h/l/m）。
+fn emu_csi_mode(g: &EmuGrid, c: byte) bool {
+    if c == 104 {                            // 'h' SM
+        emu_set_mode(g, true);
+        return true;
+    }
+    if c == 108 {                            // 'l' RM
+        emu_set_mode(g, false);
+        return true;
+    }
+    if c == 109 {                            // 'm' SGR
+        emu_sgr(g);
+        return true;
+    }
+    return false;
+}
+
+// 参数 n（缺省 def）收成「至少 1、至多 EMU_MAX_ROWS」的步数（S/T 用）。
+fn emu_csi_count(g: &const EmuGrid, def: i32) usize {
+    const n: i32 = emu_param(g, 0, def);
+    if n < 1 {
+        return 1;
+    }
+    const u: usize = n as usize;
+    if u > EMU_MAX_ROWS {
+        return EMU_MAX_ROWS;
+    }
+    return u;
+}
+
+// ============================================================
+// 模式（SM/RM）
+// ============================================================
+
+// `CSI h/l`：私有（`?`）与标准两套。未知模式**静默忽略**（绝不猜语义）。
+fn emu_set_mode(g: &EmuGrid, on: bool) void {
+    var i: usize = 0;
+    while i < g.nparam {
+        const m: i32 = g.params[i];
+        if g.priv == 63 {
+            emu_priv_mode(g, m, on);
+        } else if g.priv == 0 && m == 4 {
+            g.insert_mode = on;              // IRM
+        }
+        i = i + 1;
+    }
+}
+
+// 私有模式。E1 跟踪：6 原点 / 7 自动换行 / 25 光标可见 / 47·1047·1049 备用屏
+// 标志（E2 才做双缓冲，这里保持老行为：进备用屏就清屏）。
+fn emu_priv_mode(g: &EmuGrid, m: i32, on: bool) void {
+    if m == 6 {
+        g.origin_mode = on;
+        emu_move_to(g, 1, 1);
+    } else if m == 7 {
+        g.autowrap = on;
+        if !on {
+            g.wrap_pending = false;
+        }
+    } else if m == 25 {
+        g.cursor_on = on;
+    } else if m == 47 || m == 1047 || m == 1049 {
+        g.alt = on;
+        if on {
+            emu_clear(g);
+        }
+    }
+    // 1（DECCKM）/ 12 / 1000 / 1002 / 1006 / 2004 / 2026：E2/E3 再跟踪
+}
+
+// ============================================================
+// SGR
+// ============================================================
+//
+// 认的形态**就是 `tui_sgr_into` 会产出的那些**，外加终端通用的几条：
+//   `0` 复位、`1 2 3 4 7 9` 属性、`22 23 24 27 29` 关属性、`30–37` / `90–97`
+//   前景、`40–47` / `100–107` 背景、`39`/`49` 回默认、`38;5;N` / `48;5;N`
+//   索引色、`38;2;R;G;B` / `48;2;R;G;B` 真彩（本仓不发，收下不吃亏）。
+// 空参数按 0 解释（`ESC[m` 与 `ESC[;m` 都是复位，spec §4）。
+fn emu_sgr(g: &EmuGrid) void {
+    if g.nparam == 0 {
+        emu_sgr_reset(g);
+        return;
+    }
+    var i: usize = 0;
+    while i < g.nparam {
+        var v: i32 = g.params[i];
+        if v < 0 {
+            v = 0;
+        }
+        if v == 0 {
+            emu_sgr_reset(g);
+        } else if v == 1 {
+            g.attr = g.attr | EMU_ATTR_BOLD;
+        } else if v == 2 {
+            g.attr = g.attr | EMU_ATTR_DIM;
+        } else if v == 3 {
+            g.attr = g.attr | EMU_ATTR_ITALIC;
+        } else if v == 4 {
+            g.attr = g.attr | EMU_ATTR_UNDERLINE;
+        } else if v == 7 {
+            g.attr = g.attr | EMU_ATTR_REVERSE;
+        } else if v == 9 {
+            g.attr = g.attr | EMU_ATTR_STRIKE;
+        } else if v >= 22 && v <= 29 {
+            emu_sgr_off(g, v);
+        } else if v >= 30 && v <= 37 {
+            g.fg = EMU_COLOR_IDX;
+            g.fg_v = v - 30;
+        } else if v == 39 {
+            g.fg = EMU_COLOR_DEFAULT;
+        } else if v >= 40 && v <= 47 {
+            g.bg = EMU_COLOR_IDX;
+            g.bg_v = v - 40;
+        } else if v == 49 {
+            g.bg = EMU_COLOR_DEFAULT;
+        } else if v >= 90 && v <= 97 {
+            g.fg = EMU_COLOR_IDX;
+            g.fg_v = (v - 90) + 8;
+        } else if v >= 100 && v <= 107 {
+            g.bg = EMU_COLOR_IDX;
+            g.bg_v = (v - 100) + 8;
+        } else if v == 38 || v == 48 {
+            // 扩展色：吃掉 `5;N` 或 `2;R;G;B` 的尾巴，循环从尾巴后面继续
+            i = emu_sgr_ext(g, i, v == 38);
+        }
+        i = i + 1;
+    }
+}
+
+// 置位才清（位运算的两个操作数**类型必须一致**，`~bit` 会推断成 i32 对不上 u8；
+// 写 `g.attr & (0xFF as u8) ^ bit` 又会被 C 的优先级坑到 —— `&` 比 `^` 松）。
+fn emu_attr_clear(g: &EmuGrid, bit: u8) void {
+    if (g.attr & bit) != 0 {
+        g.attr = g.attr ^ bit;
+    }
+}
+
+// SGR 的「关属性」那几条（22/23/24/27/29；25/28 没有对应位，忽略）。
+fn emu_sgr_off(g: &EmuGrid, v: i32) void {
+    if v == 22 {
+        emu_attr_clear(g, EMU_ATTR_BOLD);
+        emu_attr_clear(g, EMU_ATTR_DIM);
+    } else if v == 23 {
+        emu_attr_clear(g, EMU_ATTR_ITALIC);
+    } else if v == 24 {
+        emu_attr_clear(g, EMU_ATTR_UNDERLINE);
+    } else if v == 27 {
+        emu_attr_clear(g, EMU_ATTR_REVERSE);
+    } else if v == 29 {
+        emu_attr_clear(g, EMU_ATTR_STRIKE);
+    }
+}
+
+// `38` / `48` 的扩展色。i 指向 `38`/`48` 自己；返回**最后吃掉的参数下标**
+// （调用方接着 i+1 继续扫）。
+fn emu_sgr_ext(g: &EmuGrid, i: usize, is_fg: bool) usize {
+    const mode: i32 = emu_param(g, i + 1, -1);
+    if mode == 5 {
+        const n: i32 = emu_param(g, i + 2, 0);
+        if is_fg {
+            g.fg = EMU_COLOR_IDX;
+            g.fg_v = n;
+        } else {
+            g.bg = EMU_COLOR_IDX;
+            g.bg_v = n;
+        }
+        return i + 2;
+    }
+    if mode == 2 {
+        const r: i32 = emu_param(g, i + 2, 0);
+        const gg: i32 = emu_param(g, i + 3, 0);
+        const b: i32 = emu_param(g, i + 4, 0);
+        const rgb: i32 = ((r & 255) << 16) | ((gg & 255) << 8) | (b & 255);
+        if is_fg {
+            g.fg = EMU_COLOR_RGB;
+            g.fg_v = rgb;
+        } else {
+            g.bg = EMU_COLOR_RGB;
+            g.bg_v = rgb;
+        }
+        return i + 4;
+    }
+    return i + 1;
+}
+
+// SGR 复位：属性与前后景全回默认（`ESC[0m` 与裸 `ESC[m` 都走它）。
+fn emu_sgr_reset(g: &EmuGrid) void {
+    g.fg = EMU_COLOR_DEFAULT;
+    g.bg = EMU_COLOR_DEFAULT;
+    g.fg_v = 0;
+    g.bg_v = 0;
+    g.attr = 0;
+}
