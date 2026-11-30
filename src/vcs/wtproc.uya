@@ -1,0 +1,180 @@
+// src/vcs/wtproc.uya — 会话残留后台进程清理（孤儿进程收口）
+//
+// 本文件：按 cwd 前缀（含 "(deleted)" 后缀）枚举 /proc 里的活进程，
+//   按进程组收口（SIGCONT + SIGTERM → 短宽限 → SIGKILL + 单 pid 兜底）。
+// 不变量：① 只在「删自己 worktree」与「已判定为垃圾的残留」两条路径调用，
+//   本文件自己不跑 git；② 永远额外跳过调用者自己的 pid（即便 skip_pid = 0），
+//   绝不自杀；③ 匹配口径与 wt_any_cwd_under 一致：前缀精确 + '/' 子树边界，
+//   或精确 " (deleted)" 后缀；④ 宽限 200 ms，不长时间阻塞退出路径。
+// 依赖：libc.syscall/unistd/signal（kill / readlink / nanosleep / getpid）、
+//   foundation/bufx（Buf / bufx_mem_eq）、vcs/worktreex（wt_pid_ok / wt_parse_i64）。
+// 命名：对外 `wt_cwd_pid_count` / `wt_kill_cwd_under`，私有 `wtp_*`，常量 `WTP_*`。
+
+use libc.syscall;
+use libc.unistd;
+use libc.signal;
+
+const WTP_CWD_MAX: usize = 4096;
+const WTP_GRACE_NS: i64 = 200000000;   // 200 ms
+const WTP_DELETED_LEN: usize = 10;     // strlen(" (deleted)")
+const WTP_DELETED_SUFFIX: &const byte = " (deleted)" as &const byte;
+
+// 扫到的 pid（枚举与收口之间只隔一次信号发送，进程级全局足够）。
+var g_wtp_pids: [i64: 512] = [0: 512];
+
+// 与 worktreex 的 wt_any_cwd_under 同一口径：cwd 是不是 path 本身、
+// path 的子树、或者目录被删后的 "<path> (deleted)"。
+fn wtp_cwd_match(path: &const byte, pn: usize, cw: &const byte,
+        cn: usize) bool {
+    if pn == 0 || cn < pn || cn > WTP_CWD_MAX {
+        return false;
+    }
+    if !bufx_mem_eq(cw, path, pn) {
+        return false;
+    }
+    if cn == pn {
+        return true;
+    }
+    // checker 只认正向边界证明：`pn < WTP_CWD_MAX && cw[pn]` 可以，
+    // 反写 `if pn >= WTP_CWD_MAX { return false; }` 之后它证不出上界。
+    if pn < WTP_CWD_MAX {
+        if cw[pn] == 47 as byte {       // '/'
+            return true;
+        }
+        // pn + 10 <= cn <= 4096 ⇒ 下面这段切片不会越过 cw 的右边界；
+        // pn < WTP_CWD_MAX 同时保证 pn + 10 不溢出。
+        if pn + WTP_DELETED_LEN <= cn
+                && pn + WTP_DELETED_LEN <= WTP_CWD_MAX {
+            if bufx_mem_eq(&cw[pn], WTP_DELETED_SUFFIX,
+                    WTP_DELETED_LEN) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// 扫 /proc，把 cwd 在 path 下的活 pid 收进 g_wtp_pids。
+// 返回匹配数（0..512）；-1 = /proc 打不开或一个 pid 都没枚举到。
+fn wtp_collect(path: &const byte, skip_pid: i64) i32 {
+    const pn: usize = bufx_cstr_len(path);
+    if pn == 0 || pn >= WTP_CWD_MAX {
+        return -1;
+    }
+    const dp: &DIR = opendir("/proc" as &const byte);
+    if dp == null {
+        return -1;
+    }
+    defer { _ = closedir(dp); }
+    const self_pid: i64 = sys_getpid() catch { 0 as i64; };
+    var pz: Buf = buf_new(64);
+    defer { buf_free(&pz); }
+    var cw: [byte: 4096] = [0: 4096];
+    var saw_pid: bool = false;
+    var count: usize = 0;
+    while true {
+        const de: &Dirent = readdir(dp);
+        if de == null {
+            break;
+        }
+        const nm: &const byte = &de.d_name[0] as &const byte;
+        const ln: usize = bufx_cstr_len(nm);
+        if !wt_pid_ok(nm, ln) {
+            continue;
+        }
+        saw_pid = true;
+        const this_pid: i64 = wt_parse_i64(nm, ln);
+        if this_pid <= 0 {
+            continue;
+        }
+        // 绝不杀调用者：显式 skip_pid 之外，self 永远排除。
+        if this_pid == self_pid || (skip_pid > 0 && this_pid == skip_pid) {
+            continue;
+        }
+        buf_reset(&pz);
+        if !buf_append_cstr(&pz, "/proc/") {
+            break;
+        }
+        if !buf_append(&pz, nm, ln) {
+            break;
+        }
+        if !buf_append_cstr(&pz, "/cwd") {
+            break;
+        }
+        if !buf_append_byte(&pz, 0) {
+            break;
+        }
+        const n: isize = sys_readlink(pz.ptr as *const byte, &cw[0],
+                WTP_CWD_MAX) catch { -1 as isize; };
+        if n <= 0 {
+            continue;   // 进程刚消失 / 读不到：跳过
+        }
+        const cn: usize = n as usize;
+        if !wtp_cwd_match(path, pn, &cw[0] as &const byte, cn) {
+            continue;
+        }
+        if count >= 512 {           // g_wtp_pids 的物理上界
+            break;
+        }
+        g_wtp_pids[count] = this_pid;
+        const next: usize = count + 1;
+        count = next;
+    }
+    if !saw_pid {
+        return -1;
+    }
+    return count as i32;
+}
+
+// setsid 后 pgid == pid，kill(-pid) 收整组；没 setsid 成功就靠单 pid 兜底。
+fn wtp_signal(pid: i64, sig: i32) void {
+    const zero: i64 = 0;
+    const neg: i64 = zero -% pid;
+    _ = sys_kill(neg, sig) catch {};
+    _ = sys_kill(pid, sig) catch {};
+}
+
+// 进程组里还有活人吗（组首已死但子孙还在时也能查到）。
+fn wtp_group_alive(pid: i64) bool {
+    const zero: i64 = 0;
+    const neg: i64 = zero -% pid;
+    return (sys_kill(neg, 0) catch { -1; }) == 0;
+}
+
+// cwd 在 path 下（含 "(deleted)" 后缀）的活进程数；扫不了 /proc 返回 -1。
+export fn wt_cwd_pid_count(path: &const byte, skip_pid: i64) i32 {
+    return wtp_collect(path, skip_pid);
+}
+
+// 按 cwd 前缀收掉残留的后台进程（先 TERM，宽限后再 KILL 仍活着的组）。
+// killed[0] = 尝试杀掉的 pid 数；skip_pid（以及调用者自己）绝不会被杀。
+export fn wt_kill_cwd_under(path: &const byte, skip_pid: i64,
+        killed: &i32) void {
+    killed[0] = 0;
+    const n: i32 = wtp_collect(path, skip_pid);
+    if n <= 0 {
+        return;
+    }
+    var i: usize = 0;
+    while i < (n as usize) && i < 512 {
+        wtp_signal(g_wtp_pids[i], SIGCONT);
+        wtp_signal(g_wtp_pids[i], SIGTERM);
+        const next: usize = i + 1;
+        i = next;
+    }
+    var req: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: WTP_GRACE_NS };
+    var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+    _ = sys_nanosleep(&req, &rem) catch {};
+    i = 0;
+    while i < (n as usize) && i < 512 {
+        const pid: i64 = g_wtp_pids[i];
+        if wtp_group_alive(pid) {
+            wtp_signal(pid, SIGKILL);
+        } else if (sys_kill(pid, 0) catch { -1; }) == 0 {
+            _ = sys_kill(pid, SIGKILL) catch {};
+        }
+        const next: usize = i + 1;
+        i = next;
+    }
+    killed[0] = n;
+}

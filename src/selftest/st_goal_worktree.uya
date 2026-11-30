@@ -1500,3 +1500,179 @@ fn wt_merge_conflict_leg(tag: &const byte, errout: &Buf) bool {
     wt_set_on(false);
     return ok;
 }
+
+
+// ============================================================
+// 会话残留后台进程清理（docs/ORPHAN_PROCESS_CLEANUP.md）回归：
+// 子进程 cwd 在目录被删后变成 "<path> (deleted)"，识别与按进程组清理都要成立。
+// 夹具是 /tmp 下的独占空目录（按 pid 命名）：不碰全局 wt 状态、不留 git 分支，
+// 连跑两次也用同一个可重建的目录（开头和收尾都 pm_rm_rf）。
+// 本机没有 /proc（macOS / Windows）时 skip：被测的两个入口都返回 -1。
+// ============================================================
+// glibc 的 setsid()（与 shellx / websrv 同一个写法：工具链没有 sys_setsid 包装）。
+// 子进程必须自成进程组：被测的 wt_kill_cwd_under 按进程组杀，共用 selftest 的
+// 进程组会把跑测试的自己一起杀掉。
+extern "libc" fn setsid() i32;
+
+fn wt_orphan_napper(zdir: &Buf) void {
+    _ = setsid();
+    _ = sys_chdir(zdir.ptr as *const byte) catch {};
+    var av: [&const byte: 4] = [null as &const byte: 4];
+    av[0] = "sleep" as &const byte;
+    av[1] = "300" as &const byte;
+    av[2] = null as &const byte;
+    _ = sys_execve("/bin/sleep" as &const byte, &av[0], saved_envp) catch {};
+    _ = sys_execve("/usr/bin/sleep" as &const byte,
+        &av[0], saved_envp) catch {};
+    sys_exit(127);
+}
+
+// 轮询 cwd 计数：want_zero=true 等到 0，否则等到 >=1。
+// -1 = 扫不了 /proc；-2 = 超时（各 150 * 20ms = 3s）。
+fn wt_orphan_poll_count(path: &const byte, pn: usize,
+        want_zero: bool) i32 {
+    var tries: i32 = 0;
+    while tries < 150 {
+        const n: i32 = wt_cwd_pid_count(path, 0);
+        if n < 0 {
+            return -1;
+        }
+        if want_zero {
+            if n == 0 {
+                return n;
+            }
+        } else {
+            if n >= 1 {
+                return n;
+            }
+        }
+        var ts: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 20000000 as i64 };
+        var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+        _ = sys_nanosleep(&ts, &rem) catch {};
+        tries = tries + 1;
+    }
+    return -2;
+}
+
+// 轮询 wt_any_cwd_under：deleted cwd 要等到 1（旧实现在这里返回 0）。
+fn wt_orphan_poll_any(path: &const byte, pn: usize) i32 {
+    var tries: i32 = 0;
+    while tries < 150 {
+        const n: i32 = wt_any_cwd_under(path, pn, 0);
+        if n == 1 || n < 0 {
+            return n;
+        }
+        var ts: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 20000000 as i64 };
+        var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+        _ = sys_nanosleep(&ts, &rem) catch {};
+        tries = tries + 1;
+    }
+    return -2;
+}
+
+// 非阻塞收尸（WNOHANG=1）：拿到退出态才算「进程确实退了」。
+fn wt_orphan_reap(pid: i32, st: &i32) bool {
+    var tries: i32 = 0;
+    while tries < 200 {
+        const r: i32 = sys_waitpid(pid, st, 1) catch { -1; };
+        if r == pid {
+            return true;
+        }
+        if r < 0 {
+            return false;
+        }
+        var ts: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 20000000 as i64 };
+        var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+        _ = sys_nanosleep(&ts, &rem) catch {};
+        tries = tries + 1;
+    }
+    return false;
+}
+
+fn worktree_orphan_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var dir: Buf = buf_new(256);
+    defer { buf_free(&dir); }
+    wt_ws_pid_named(&dir, "_orphan_cwd");
+    var dirz: Buf = buf_new(dir.len + 1);
+    defer { buf_free(&dirz); }
+    _ = buf_append(&dirz, dir.ptr as &const byte, dir.len);
+    _ = buf_append_byte(&dirz, 0);
+    const path: &const byte = dir.ptr as &const byte;
+    // 先探 /proc：没有它（macOS / Windows）这条判据无意义，直接 skip，
+    // 也就不必在那几种平台上造 /tmp 夹具。
+    const pre: i32 = wt_cwd_pid_count(path, 0);
+    if pre < 0 {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] skip（扫不了 /proc，这条判据无意义）\n");
+        return ok;
+    }
+    _ = pm_rm_rf(path, dir.len);   // 上轮残留
+    if !sess_mkdir_p(dirz.ptr as &const byte) {
+        ty_fail(tag, "造临时 cwd 目录失败", &ok);
+        return ok;
+    }
+    const pid64: i64 = sys_fork() catch { -1 as i64; };
+    if pid64 == 0 {
+        wt_orphan_napper(&dirz);
+        return ok;
+    }
+    if pid64 < 0 {
+        ty_fail(tag, "fork 占用者子进程失败", &ok);
+        _ = pm_rm_rf(path, dir.len);
+        return ok;
+    }
+    const pid: i32 = i64_to_i32(pid64);
+    var reaped: bool = false;
+    var status: i32 = 0;
+    defer {
+        if !reaped {
+            _ = sys_kill(pid as i64, 9) catch {};
+            _ = sys_waitpid(pid, &status, 0) catch {};
+        }
+        _ = pm_rm_rf(path, dir.len);
+    }
+    // ① 普通 cwd：先确认子进程真的 chdir 进去了（不是随机绿）
+    if wt_orphan_poll_count(path, dir.len, false) < 1 {
+        ty_fail(tag, "子进程的普通 cwd 没被 cwd 计数抓到", &ok);
+        return ok;
+    }
+    // ② 删目录 ⇒ /proc/<pid>/cwd 读出 "<path> (deleted)"
+    if !pm_rm_rf(path, dir.len) {
+        ty_fail(tag, "删不掉临时 cwd 目录（造不出 deleted 场景）", &ok);
+        return ok;
+    }
+    // ③ 旧实现的漏判场景：deleted cwd 必须仍算「有人在里面」
+    if wt_orphan_poll_any(path, dir.len) != 1 {
+        ty_fail(tag, "deleted cwd 被 wt_any_cwd_under 漏判（旧 bug）", &ok);
+        return ok;
+    }
+    if wt_cwd_pid_count(path, 0) < 1 {
+        ty_fail(tag, "deleted cwd 没被 cwd 计数抓到", &ok);
+        return ok;
+    }
+    // ④ 清理：杀进程组 → killed 计数 → cwd 没人 → 子进程有退出态
+    var killed: i32 = 0;
+    wt_kill_cwd_under(path, 0, &killed);
+    if killed < 1 {
+        ty_fail(tag, "清理 helper 没杀到 deleted cwd 的进程", &ok);
+        return ok;
+    }
+    if wt_orphan_poll_count(path, dir.len, true) != 0 {
+        ty_fail(tag, "清理之后仍有进程的 cwd 指在这个目录", &ok);
+        return ok;
+    }
+    reaped = wt_orphan_reap(pid, &status);
+    if !reaped {
+        ty_fail(tag, "收不到子进程退出态（它可能成了真孤儿）", &ok);
+    } else if status == 0 {
+        ty_fail(tag, "子进程应当被信号杀掉，不是正常退出 0", &ok);
+    }
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（deleted cwd 识别 + 按进程组清理 + 子进程收尸）\n");
+    }
+    return ok;
+}
