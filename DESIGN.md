@@ -2908,8 +2908,12 @@ bash / node / python 峰值可达 GB 级，不算进来是刻意的）。
 
 要彻底关掉用 `--no-title-auto`。
 
-**monitor 模式下自动标题一律不发**（`agent_title_auto_on` 返回 false）：
-worker 的会话标题属于它自己的会话，监工窗口的标题不该被侧路请求覆盖。
+**monitor 模式下自动标题只在「还没有标题」时发一次**（`agent_title_auto_on` 里
+`g_plan.mode == MODE_MONITOR && g_sess.title.len > 0` 才拦）：监工窗口的标题归
+监工，`set_title` / `/title` 钉住之后侧路请求再也改不动它；但新会话默认就是
+monitor —— 一条标题都没有就永远不进 `/sessions`（列表只画有标题的行），所以
+无标题时必须靠这一次兜底把会话变成可恢复的。`/title clear` 清空标题后同样重新
+生效。
 
 ---
 

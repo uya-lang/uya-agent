@@ -35,7 +35,7 @@ Monitor 是第四种：**主 agent 自己不写代码，像人类工程师一样
 | 入口 | 现默认从 monitor 起步；`--monitor` 保留；
   v1 原口径默认 chat，`--monitor` / `/monitor` 是入口 |
 | 提示 | 建 goal 时提示一句「长目标可用 monitor」 |
-| 标题 | 监工拥有标题；monitor 下自动起标题关闭 |
+| 标题 | 监工拥有标题；**还没有标题**时自动起一次兜底（否则新会话不进 `/sessions`） |
 | worker | v1 同二进制 model profile；外部 CLI v2 |
 | 通知 | 复用 `bg_notes` 事件；监工不轮询 |
 | 长目标 | 会话事件投影台账 + 完成闸门 |
@@ -446,8 +446,12 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 
 ### 11.1 归属
 
-* monitor 下自动起标题关闭；标题由监工用 `set_title` 维护
-  （短、当前、可读）。人敲 `/title` 仍然钉住，优先级最高。
+* monitor 下标题归监工：`set_title` 维护（短、当前、可读），人敲 `/title`
+  仍然钉住、优先级最高。**已有标题时**自动起标题不跑，侧路请求改不动它。
+* 但新会话默认就是 monitor，而 `/sessions` 只列**有标题**的会话 —— 所以
+  **还没有标题**时自动起标题仍跑一次兜底（`agent_title_auto_on` 只在
+  `g_sess.title.len > 0` 时拦），否则默认路径上的会话永远不可见、不可恢复。
+  `/title clear` 清空后重新生效（与 `set_title ""` 同语义）。
 * 其它模式保持现状。
 
 ### 11.2 子代理泄漏（P0 bug）
