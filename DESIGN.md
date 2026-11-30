@@ -2384,10 +2384,15 @@ chip，零历史改动），快照仍由 step 边界补推 —— 见 §19.42。
 ### 10.2 状态机
 
 ```
+NONE ──wt_adopt──▶ READY
+      （P147：恢复 / 重启之后工作区已经在自己的 worktree 里，按磁盘事实认回来）
+
 NONE ──wt_provision──▶
      ├─ 子代理 / deleg_depth > 0            → SKIPPED(SUBAGENT)
+     ├─ wt_adopt 认领成功                    → READY（P147，先认再建）
      ├─ rev-parse --show-toplevel 失败      → SKIPPED(NO_REPO)
      ├─ git 不可用 / 超时                    → FAILED
+     ├─ 工作区本身已在 dsh worktree 里        → FAILED(WT_E_ADD)（P147：认不回来就说人话）
      ├─ slug 冲突（会话分支 == 基分支）       → FAILED(WT_E_BASE)
      ├─ 已注册（worktree list --porcelain）  → READY
      └─ worktree add [-b <branch>] <path> [<base>]
@@ -2414,6 +2419,11 @@ READY ──wt_finish──▶ FINISHED
 
 **接入点**：`agent_worktree_begin` 在建 system prompt **之前**调用（§3.2），成功后
 `agent_workspace_apply` 把工作区切到 worktree；**切不过去则回滚状态、关模式、退回原工作区**。
+
+**P147（恢复）**：恢复路径不走 `agent_worktree_begin`（它对 `resume_id` 早退），
+所以 `agent_session_open` 在 workspace_pick 之后、`agent_hist_from_log` 之前调
+`wt_adopt`，把已有 worktree 认回来；`wt_tool_worktree` 入口再兜一次（老会话任何
+动作第一次调用即自愈）。详见 §10.6。
 
 ### 10.3 命名
 
@@ -2478,6 +2488,60 @@ READY ──wt_finish──▶ FINISHED
 **会话退出回收 `wt_reclaim_own`**：**必须排在 `sess_close` 之前** —— 回收结果要落一条
 `session/worktree` 日志事件。注释明确「**不在这里自动 finish**：没验完的活不该被自动合并」。
 `reclaim` 动作对**子代理直接拒**（子代理共享父的 worktree，不许它来清）。
+
+### 10.6 恢复 / 重启：认领已有 worktree（P147）
+
+**为什么需要**：`WtState` 是**进程级全局**（`g_wt` / `g_wt_on`），从不落盘；而
+`agent_worktree_begin` 对 `resume_id` / `fork_from` / `force_session_id` 一律早退
+（原意：恢复时不要再**建**一个）。两件事叠在一起 ⇒ `--resume` / 重启之后：
+工作区按会话日志回到了 worktree（P34，这部分是对的），但 `phase / repo_root /
+worktree_path / branch / base` 全是空的。用户看到的是「明明在里面，却说什么都没有」：
+
+| 动作 | 现象 |
+|---|---|
+| `worktree finish` | `error: no worktree is provisioned for this session` |
+| `worktree start` | `error: no worktree could be provisioned: git worktree add failed`（路径已被占） |
+| 写闸门 | `wt_guard_path_crosses` / `wt_guard_bash_crosses` 因 `repo_root` 空而**静默失效** |
+
+真机日志（`~/.uya-agent/sessions`）：这条 `no worktree is provisioned` 回执出现
+**32 次、横跨 29 个会话**（扫描窗口内最早 11-13）。复现：`/tmp/wt_repro.sh` 两段式
+（建会话 → 退出 → `--resume` → finish）在修复前稳定复现上述三条。
+
+**修法：认领，不重建、不落盘**（`wt_adopt`，`src/vcs/worktreex.uya`）：
+
+1. `git -C <ws> worktree list --porcelain`；第一块 `worktree <p>` = **主工作树**；
+2. 找到 `p == cfg.workspace` 的那一块，取 `branch refs/heads/<b>`；
+3. **四条校验缺一不认**（false 时零副作用）：ws 在主工作树
+   `<main>/.git/dsh-worktrees/` 之下且 main ≠ ws；分支带 `dsh/` 前缀且**去前缀后
+   逐字节等于目录名**；给了 sid 时目录名还要 `== wt_slug(sid)`（**别的会话的
+   worktree 绝不认领**）；分支 ≠ 基分支（基分支按主工作树**现探**，不猜历史值）。
+4. 成功：`wt_reset` 后四个字段都补尾 NUL、`phase = READY`、清 note。
+
+**三个接入点**（缺一都会留死角）：
+
+| # | 位置 | 覆盖的场景 |
+|---|---|---|
+| 1 | `wt_provision` 开头（子代理判定之后） | 新进程第一次 provision（含 `start`、自动 provision）先认再建 |
+| 2 | `wt_tool_worktree` 入口（动作分发前） | **老会话自愈**：修复前建的 worktree、任何动作第一次调用就认回来 |
+| 3 | `agent_session_open` 恢复分支（workspace_pick 之后、`agent_hist_from_log` 之前） | system prompt 的 worktree 段 / 写闸门 / finish 在**第一句 prompt 之前**就对（顺序同 P146） |
+
+**附带硬化**：`wt_provision` 若发现「工作区本身已经是一个 dsh worktree，却认不回来」
+（sid 对不上 / 分支名不符），不再白撞 `worktree add`，直接 `FAILED` 并给一句
+人能照着做的 note；`wt_status_into` 在 NONE 且 note 空时给可操作文案
+（`worktree start`），不再输出空尾巴的 `no worktree: `。判据用
+`wt_foreign_worktree`（与认领共用 `worktree list --porcelain` 的解析，只跳过
+「目录名 == slug」那条），**不是**路径子串 —— 第一版用 `/.git/dsh-worktrees/`
+子串判定，把「在 worktree 的 `build/` 下跑的普通仓库」全误判了（`make e2e-worktree`
+在 worktree 里跑时 leg ① 当场红），已修（见 §16 踩坑 172 的补记）。
+
+**测试**：`selftest[worktree-adopt]`（真 git fixture：错误 sid / 子代理不认 ⇒ 正确
+sid 认回后 finish 成功；认不回来时 note 是人话）+ `make e2e-worktree` 的 ⑤
+（真进程两段式：建会话 → 留改动 → 退出 → `--resume` → finish 必须合并并删除）。
+
+**没做的**（有意）：不把状态写进日志（会引出「日志说 A、磁盘说 B」的新问题，
+而且**旧会话**永远修不好；认领法对修复前创建的 worktree 同样生效）；不自动解冲突
+（P114 的结论不变，回执可执行化见 §19.54 的后续）；不做「同一 worktree 被两个进程
+同时 finish」的锁。
 
 ---
 
@@ -7389,6 +7453,43 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     翻译成另一类的指导。防假绿：新回执里不许出现 `conflicted` / `merge was aborted` /
     `resolve conflicts`（`selftest[worktree]` 的四条真 git 腿钉住，含真冲突那条防过度纠正）。
 
+172. **「恢复会话之后 worktree finish 说没有 worktree」——进程级状态不落盘，而恢复只搬了工作区**
+    （P147，用户报的「worktree finish 经常无效」）
+
+    现场：`--resume` / 重启过的会话里，启动行明明写着
+    `[session] 工作区跟随会话：<repo>/.git/dsh-worktrees/session-…`，敲
+    `worktree finish` 却回 `error: no worktree is provisioned for this session`；
+    接着 `worktree start` 回 `git worktree add failed`（路径已被那个「还活着但没人
+    认得」的 worktree 占着）。真机日志里这条回执 **32 次 / 29 个会话**。
+    更隐蔽的是写闸门同时失效：`repo_root` 空 ⇒ 共享 checkout 的「只读」纪律静默消失。
+
+    根因：`WtState` 是**进程级全局**、从不落盘，而 `agent_worktree_begin` 对
+    `resume_id` / `fork_from` / `force_session_id` 一律早退（原意是「恢复时不要再建
+    一个」）。于是恢复路径**只恢复了一半**：工作区跟着会话回来了（P34 是对的），
+    状态机没回来。`wt_finish` 第一步就是 `phase != READY`，必然报错。
+
+    修法：**认领（adopt），不重建、不落盘** —— `wt_adopt` 用
+    `git worktree list --porcelain` 从磁盘反查「当前工作区是不是本会话的 worktree」，
+    四条校验（在 `<main>/.git/dsh-worktrees/` 下 / 分支 = `dsh/` + 目录名 /
+    目录名 = `wt_slug(sid)` / 分支 ≠ 现探的基分支）缺一不认；接入
+    `wt_provision` 开头、`wt_tool_worktree` 入口、`agent_session_open` 恢复分支
+    三处（§10.6）。**对修复前建的 worktree 同样生效**，这是「不落盘」换来的。
+
+    教训：**「进程内存里的状态」与「磁盘上的事实」是两份真相**。凡是「会话现在在
+    哪儿」这类事实，恢复路径必须能从磁盘**重建**；只恢复一半比完全没恢复更糟 ——
+    工作区搬过去了、状态机没搬，写闸门与 finish 会**静默**失效（不报错的那一半才
+    最贵）。判据别落在退出码/内存上，落在磁盘事实（`worktree list --porcelain`）上。
+    防假绿：`selftest[worktree-adopt]` 用真 git fixture 模拟「新进程」（`wt_reset`
+    后只凭磁盘认领），错误 sid / 子代理必须不认；`make e2e-worktree` 的 ⑤ 用
+    **两个真进程**（建会话 → 留改动 → 退出 → `--resume` → finish）钉原始场景。
+
+    补记（同一轮的返工）：硬化判定第一版用「绝对路径里含 `/.git/dsh-worktrees/`」
+    的**子串**测试，于是任何在 dsh worktree 的 `build/` 下跑的普通仓库都被误判成
+    「已站在会话 worktree 里」—— `make e2e-worktree` 在 worktree 里跑时 leg ① 当场红
+    （共享 checkout 里跑却全绿，所以只跑「平时那条路」看不见）。改成与认领共用
+    `worktree list --porcelain` 解析的精确探针（`wt_foreign_worktree`）才对：
+    **判据要落在 git 的磁盘事实上，不是路径字符串的形状上。**
+
 ---
 
 ## 17. 工具实现要点
@@ -11852,3 +11953,41 @@ NUL；四条腿挂在既有 `worktree` 轮里，MODEL / 全量两处都跑到，
 |---|---|
 | 模式段/入口/起点 | 已同步：默认 monitor、tab 新序、20 槽（本文件 §3.3 / §7.4 / §9.1） |
 | P10 | 默认 monitor + tab 新序 + 20 槽 | 见 monitor-default-tab20-todo.md 的验收记录 |
+
+### 19.54 P147：恢复会话之后 worktree 状态没回来 —— `finish` / `start` 经常「无效」
+
+设计 + 验收清单见 [WORKTREE_RESUME_FIX.md](docs/WORKTREE_RESUME_FIX.md)，口径写进
+§10.2 / §10.6，踩坑写进 §16 第 172 条。这里只记现场与取舍。
+
+**现场**（用户报的「修复 worktree finish 经常无效的问题」）：`--resume` / 重启过的
+会话里 `worktree finish` 回 `error: no worktree is provisioned for this session`，
+`worktree start` 回 `git worktree add failed`；写闸门同时静默失效。真机日志里
+`no worktree is provisioned` 出现 **32 次、横跨 29 个会话**（扫描窗口内最早 11-13）。
+真二进制两段式复现（建会话 → 写文件 → 退出 → `--resume` → finish）在修复前稳定
+复现：文件没合并、worktree 与 `dsh/*` 分支原样留着。
+
+**根因**：`WtState` 是进程级全局、不落盘，而 `agent_worktree_begin` 对恢复类
+`cfg` 早退 ⇒ 恢复只把**工作区**搬回了 worktree，状态机仍是 `NONE`。
+
+| 处 | 做法 |
+|---|---|
+| 核心 | `wt_adopt`：`git worktree list --porcelain` 反查主工作树 + 当前工作区那一块的 branch；四条校验（前缀 / 分支=前缀+目录名 / 目录名=`wt_slug(sid)` / 分支≠现探基分支）缺一不认，false 时零副作用；成功填四个字段（补尾 NUL）+ `READY` |
+| 接入点 | ① `wt_provision` 开头（子代理判定后）② `wt_tool_worktree` 入口（老会话任何动作自愈）③ `agent_session_open` 恢复分支（workspace_pick 之后、`agent_hist_from_log` 之前 —— system prompt / 写闸门 / finish 在第一句 prompt 前就对） |
+| 硬化 | 工作区本身已在 dsh worktree 里却认不回来 ⇒ `FAILED` + 一句能照着做的 note，不再白撞 `worktree add`；`wt_status_into` 的 NONE 空 note 给可操作文案，不再输出空尾巴 |
+| 自测 | `selftest[worktree-adopt]`：真 git fixture 上 `wt_reset` 模拟新进程；错误 sid / 子代理不认；正确 sid 认回后逐项断言 repo_root/branch/base 并 `finish` 成功；认不回来时 note 是人话。挂进 MODEL 快档与全量两处 |
+| e2e | `make e2e-worktree` ⑤：两个真进程（建会话 → 往 worktree 写未提交文件 → `/exit` → `--resume <sid>` → status/finish），断言合并进主检出、worktree 目录与分支都没了 |
+
+**没顺手做的**（有意）：不把 `WtState` 写进会话日志（会引出「日志说 A、磁盘说 B」
+的新问题，且**旧会话**永远修不好；认领对修复前建的 worktree 也生效）；不自动解冲突
+（P114 的结论不变 —— 冲突仍要人/模型解，回执可执行化是下一步）；不做多进程同时
+finish 同一 worktree 的锁；`--fork` 的子代理仍不认领（共享父的 worktree，本来就不许
+finish）。
+
+**同轮返工**：① 硬化第一版是**路径子串**判定，会把「在 worktree 的 `build/` 下跑的
+普通仓库」误判成「已站在会话 worktree 里」（`make e2e-worktree` 在 worktree 里跑
+当场红）⇒ 改成与认领共用 `worktree list --porcelain` 解析的精确探针
+（`wt_foreign_worktree`）；② `worktreex.uya` 因此涨到 2175 行（>2000）⇒ 把 P49
+残留回收整段**纯搬移**到 `src/vcs/wtreclaim.uya`（552 行），`worktreex.uya` 回到
+1669 行（AGENTS.md 三条指标全过）。
+
+

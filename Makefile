@@ -163,7 +163,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/session/dshcfg.uya src/session/dshcred.uya src/session/dshdoc.uya src/session/dshfile.uya src/session/dshsave.uya src/session/dshsess.uya src/session/inbox.uya src/session/modelx.uya src/session/procx.uya src/session/session.uya src/session/sessidx.uya src/session/sigx.uya src/session/stats.uya \
        src/agent/agent.uya src/agent/ag_config.uya src/agent/ag_title_prompt.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_workspace_model.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya \
        src/pm/pm_repo.uya src/pm/pm_store.uya src/pm/pm_ingest.uya src/pm/pm_seed.uya src/pm/pm_digest.uya \
-       src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtproc.uya \
+       src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya \
        src/web/ttyemu.uya src/web/dshauth.uya src/web/dshget.uya src/web/webui.uya src/web/wsess.uya src/web/dwhchild.uya src/web/dwhmodel.uya src/web/dwhschema.uya src/web/dwhset.uya src/web/whost.uya src/web/websrv.uya src/web/webhttp.uya src/web/webpump.uya \
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
@@ -1303,7 +1303,71 @@ e2e-worktree: build
 	out=$$(cd $$ws2 && printf '/worktree status\n/exit\n' | $(CURDIR)/$(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --no-worktree --no-save 2>&1); \
 	echo "$$out" | grep -q "worktree mode is off" || { echo "FAIL: --no-worktree 没有关掉"; echo "$$out"; exit 1; }; \
 	[ "$$(cd $$ws2 && git worktree list | tail -n +2 | wc -l)" = "0" ] || { echo "FAIL: --no-worktree 还是建了 worktree"; exit 1; }; \
-	echo "e2e-worktree: 通过（默认开：会话里真建 worktree / 退出回收残留 / reclaim 只清确定的垃圾 / 非仓库 fail soft / --no-worktree 关闭）"
+	: "⑤ P147：--resume / 进程重启之后 finish 必须有效（用户报的原始场景）"; \
+	: "   真进程两段式：建会话 → 留未提交改动 → 退出 → 另一个进程 --resume → 合并 → 删除"; \
+	: "   夹具与 home 都用**绝对**路径：恢复是另一个进程，相对路径会被带进 worktree"; \
+	: "   与上面几节相反，这里**不许**带 --no-save：必须真落盘才 --resume 得到"; \
+	wsr=$(CURDIR)/build/selftest_p37_e2e_wt_resume; \
+	rh=$(CURDIR)/build/selftest_p37_e2e_home_resume; \
+	fifo=$(CURDIR)/build/selftest_p37_e2e_wt_resume.fifo; \
+	log=$(CURDIR)/build/selftest_p37_e2e_wt_resume.log; \
+	rm -rf $$wsr $$rh; rm -f $$fifo $$log; mkdir -p $$wsr; \
+	( cd $$wsr && git init -q . && git config user.email t@t && \
+	  git config user.name t && printf 'base\n' > base.txt && \
+	  git add -A && git commit -qm init ); \
+	: "⑤-1 建会话：真建 worktree → 往里写一个未提交改动 → 正常退出"; \
+	: "   fifo 用读写方式打开（exec 9<>）：Linux 上不会因为没有读者而阻塞，"; \
+	: "   同时保证 agent 的 stdin 不会 EOF（死等固定秒数不算等待，见下面有界轮询）"; \
+	mkfifo $$fifo; \
+	( cd $$wsr && "$(CURDIR)/$(OUT)" --no-dsh-config --no-tui --quiet \
+	    --api-key dummy-key --agent-home "$$rh" < $$fifo > $$log 2>&1 ) & \
+	pid=$$!; \
+	trap 'kill $$pid 2>/dev/null || true' EXIT; \
+	exec 9<> $$fifo; \
+	wt=""; \
+	for i in $$(seq 1 100); do \
+		wt=$$(ls -d $$wsr/.git/dsh-worktrees/* 2>/dev/null | head -1); \
+		[ -n "$$wt" ] && break; \
+		sleep 0.1; \
+	done; \
+	if [ -z "$$wt" ]; then \
+		echo "FAIL: 会话没建出 worktree（10s 内没等到）"; cat $$log; \
+		kill $$pid 2>/dev/null || true; exec 9>&-; rm -f $$fifo; exit 1; \
+	fi; \
+	sleep 0.2; \
+	printf 'added\n' > "$$wt/added.txt"; \
+	printf '/exit\n' >&9; \
+	wait $$pid || { echo "FAIL: 第一段 agent 退出码非零"; \
+		cat $$log; exec 9>&-; exit 1; }; \
+	exec 9>&-; rm -f $$fifo; \
+	[ -d "$$wt" ] || { echo "FAIL: 有未提交改动却把 worktree 回收了"; exit 1; }; \
+	: "⑤-2 另一个进程 --resume：status 认回来（P147 的认领）→ finish 合并 + 删除"; \
+	wt=$$(ls -d $$wsr/.git/dsh-worktrees/* 2>/dev/null | head -1); \
+	[ -n "$$wt" ] || { echo "FAIL: 第二段找不到 worktree 目录"; exit 1; }; \
+	sid=$$(basename $$(ls -d $$rh/sessions/*/session-*/ 2>/dev/null | head -1)); \
+	[ -n "$$sid" ] || { echo "FAIL: 第一段没留下会话（sessions 下没有 session-*）"; exit 1; }; \
+	out=$$(cd $$wsr && printf '/worktree status\n/worktree finish\n/exit\n' | \
+		"$(CURDIR)/$(OUT)" --no-dsh-config --no-tui --quiet --api-key dummy-key \
+		--agent-home "$$rh" --resume "$$sid" 2>&1); \
+	echo "$$out" | grep -q "工作区跟随会话" \
+		|| { echo "FAIL: --resume 之后工作区没跟随会话"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qE "worktree: .*\.git/dsh-worktrees/session-" \
+		|| { echo "FAIL: --resume 之后 status 认不回 worktree"; \
+		     echo "$$out"; exit 1; }; \
+	if echo "$$out" | grep -q "no worktree is provisioned"; then \
+		echo "FAIL: --resume 之后 finish 仍报 no worktree is provisioned"; \
+		echo "$$out"; exit 1; \
+	fi; \
+	echo "$$out" | grep -qE "merged dsh/session-.* into " \
+		|| { echo "FAIL: --resume 之后 finish 没合并"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -q "removed worktree" \
+		|| { echo "FAIL: --resume 之后 finish 没删 worktree"; \
+		     echo "$$out"; exit 1; }; \
+	[ -f $$wsr/added.txt ] || { echo "FAIL: worktree 里的改动没进主检出"; exit 1; }; \
+	[ ! -d "$$wt" ] || { echo "FAIL: finish 之后 worktree 目录还在"; exit 1; }; \
+	[ -z "$$(cd $$wsr && git branch --list 'dsh/*')" ] \
+		|| { echo "FAIL: finish 之后 dsh/* 分支还在"; exit 1; }; \
+	echo "e2e-worktree: 通过（默认开：会话里真建 worktree / 退出回收残留 / reclaim 只清确定的垃圾 / 非仓库 fail soft / --no-worktree 关闭 / resume 后 finish）"
 
 #   ④ 记录的工作区被删（worktree 合并后就删是常态）→ 留在当前工作区 + 留话 + 记一条 fallback。
 # 会话日志用 python3 手写（格式与 sess_open 逐字节一致）：这一轮**不联网、不用模型**。
