@@ -1,0 +1,469 @@
+// src/agent/deleg_tui.uya — 子代理**子进程侧**的跑法：headless 主体 + 单次 TUI
+//
+// 本文件：`deleg_headless_child`（原 `deleg_child_main` 的主体：fd 静音 → 丢掉
+//   继承态 → 一条（ralph 多条）任务 → 写结果）、`deleg_write_result`（终答写
+//   读管道 + `<dir>/result`，两条跑法共用一份）、`deleg_worker_dir_set`、
+//   `deleg_tui_child`（在 PTY slave 上起一套干净 TUI，跑完即退）。
+// 不变量：① **headless 的输出逐字节不变**（deleg 的老口径：管道只承载终答 + 空
+//   答复的占位文案，`<dir>/result` 原子 rename）；② TUI 跑法只差「显示走哪」——
+//   终答来源仍是 `agent_last_answer()`、退出码仍是 0（父进程 `deleg_check` 只看
+//   退出码与管道）；③ 子进程**一个字节都不许写父终端**：进来先
+//   `tui_child_detach` + `tui_reset_all` + `atabs_clear_all`，且 `cfg.quiet`
+//   必须是 false —— `fsctx_init` 里 `view_init(!cfg.quiet, …)`，quiet 会把显示层
+//   整个关掉，工具行/思考行一个都不进 TUI（子代理默认 quiet=true）；
+//   ④ TUI 只跑**真 TUI 父进程**派生的一层子代理（判据在 `deleg_want_tui`）：
+//   自测 headless / 孙代理 / 滚动模式一律走 headless。
+// 依赖：agent（`Config` / `agent_run` / `agent_history_begin` / `agent_turn_loop` /
+//   `agent_last_answer` / `agent_session_close` / `agent_tui_start` /
+//   `agent_tui_stop` / `agent_tui_turn_done`）、term/tui（`tui_*` / `tty_*`）、
+//   agent/deleg（`Deleg` 槽位表 / `deleg_clone_cfg` / `deleg_cfg_set`）、
+//   foundation/bufx。
+// 命名：`deleg_*`（与 deleg.uya 同一族）。
+
+// ============================================================
+// 共用：worker 目录 / 终答回写 / ralph 轮次
+// ============================================================
+
+// 子进程记住自己的 worker 目录（step 边界从 `<dir>/inbox` 领取插话）。幂等。
+fn deleg_worker_dir_set(wdir: &const Buf) void {
+    buf_free(&g_worker_dir);
+    g_worker_dir = buf_empty();
+    if wdir.len == 0 {
+        return;
+    }
+    g_worker_dir = buf_new(wdir.len + 8);
+    if buf_valid(&g_worker_dir) {
+        _ = buf_append(&g_worker_dir, wdir.ptr, wdir.len);
+    }
+}
+
+// 只读借一份 `&[byte]` 当 Buf 用：`agent_last_answer()` 给的是切片，而
+// `deleg_write_result` 收 `&const Buf`。**不许往它上面追加**（cap == len）。
+fn deleg_ans_view(ans: &[byte]) Buf {
+    return Buf{ ptr: ans.ptr, len: ans.len, cap: ans.len };
+}
+
+// 写终答：读管道一行 + `<dir>/result`（原子 rename）。空答复对管道
+// **一个字节都不写** —— 占位文案由调用方给（那是「为什么没有答复」的解释，
+// 只有调用方知道当时的 exit 码）；`<dir>/result` 照样落一个空文件。
+// 为什么要有 result 文件：父进程退出后管道可能 EPIPE，detach / 认领时靠它兜底。
+export fn deleg_write_result(wfd: i32, wdir: &const Buf, ans: &const Buf) void {
+    if ans.len > 0 {
+        _ = write_all_fd(wfd, ans.ptr as &const byte, ans.len);
+        _ = write_all_fd(wfd, "\n" as &const byte, 1);
+    }
+    if wdir.len == 0 {
+        return;
+    }
+    var rz: Buf = buf_new(wdir.len + 16);
+    defer { buf_free(&rz); }
+    _ = buf_append(&rz, wdir.ptr, wdir.len);
+    _ = buf_append_cstr(&rz, "/result.tmp");
+    _ = buf_append_byte(&rz, 0);
+    const rfd: i32 = sys_open(&rz.ptr[0] as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch { -1; };
+    if rfd < 0 {
+        return;
+    }
+    if ans.len > 0 {
+        _ = write_all_fd(rfd, ans.ptr as &const byte, ans.len);
+    }
+    _ = sys_close(rfd) catch {};
+    var fz: Buf = buf_new(wdir.len + 16);
+    defer { buf_free(&fz); }
+    _ = buf_append(&fz, wdir.ptr, wdir.len);
+    _ = buf_append_cstr(&fz, "/result");
+    _ = buf_append_byte(&fz, 0);
+    _ = sys_rename(&rz.ptr[0] as &const byte, &fz.ptr[0] as &const byte)
+        catch {};
+}
+
+// ralph 的轮数夹到 1..20（两条跑法共用一份口径）。
+fn deleg_rounds_clamp(max_rounds: i32) i32 {
+    var rounds: i32 = max_rounds;
+    if rounds < 1 {
+        rounds = 1;
+    }
+    if rounds > 20 {
+        rounds = 20;
+    }
+    return rounds;
+}
+
+// ralph 第 N 轮的提示词正文（两条跑法共用一份，避免文案漂移）。
+// 行宽豁免：RALPH 提示词是一整段不可断的英文句子（拆开就不是那段契约了）。
+const DELEG_RALPH_TAIL: &const byte = "\nYou are a fresh agent with no memory of earlier rounds; the shared workspace is the only durable memory. Inspect it first. Do the next unit of work, verify it, and end your final message with exactly one line: `RALPH: COMPLETE`, `RALPH: BLOCKED`, or `RALPH: CONTINUE`.";
+
+fn deleg_ralph_prompt(out: &Buf, objective: &const Buf, round: i32,
+        rounds: i32) void {
+    _ = buf_append_cstr(out, "Round ");
+    _ = buf_append_u64(out, round as u64);
+    _ = buf_append_cstr(out, " of ");
+    _ = buf_append_u64(out, rounds as u64);
+    _ = buf_append_cstr(out, ". Objective (immutable): ");
+    _ = buf_append(out, objective.ptr, objective.len);
+    _ = buf_append_cstr(out, DELEG_RALPH_TAIL);
+}
+
+// 写 ralph 的一轮结果（`[round N] <终答>`）并判定收工：答复里出现
+// `RALPH: COMPLETE` / `RALPH: BLOCKED` 就停（与 headless 逐字节同格式）。
+fn deleg_write_round(wfd: i32, round: i32, ans: &[byte]) bool {
+    var line: Buf = buf_new(ans.len + 64);
+    defer { buf_free(&line); }
+    _ = buf_append_cstr(&line, "[round ");
+    _ = buf_append_u64(&line, round as u64);
+    _ = buf_append_cstr(&line, "] ");
+    _ = buf_append(&line, ans.ptr, ans.len);
+    _ = buf_append_byte(&line, 10);
+    _ = write_all_fd(wfd, line.ptr as &const byte, line.len);
+    return sess_has_cstr(ans, "RALPH: COMPLETE")
+        || sess_has_cstr(ans, "RALPH: BLOCKED");
+}
+
+// ============================================================
+// headless 跑法（子进程默认那条；自测 / 孙代理 / 滚动模式全走这里）
+// ============================================================
+
+// headless 的一轮（SUB）：`agent_run` 跑完取终答 → 管道 + `<dir>/result`。
+fn deleg_headless_sub(c: &const Config, wdir: &const Buf, wfd: i32) void {
+    const rc: i32 = agent_run(c);
+    const ans: &[byte] = agent_last_answer();
+    var view: Buf = deleg_ans_view(ans);
+    if ans.len > 0 {
+        deleg_write_result(wfd, wdir, &view);
+        return;
+    }
+    var fb: Buf = buf_new(64);
+    defer { buf_free(&fb); }
+    _ = buf_append_cstr(&fb, "(subagent finished with no final text, exit ");
+    _ = buf_append_i64(&fb, rc as i64);
+    _ = buf_append_cstr(&fb, ")");
+    _ = write_all_fd(wfd, fb.ptr as &const byte, fb.len);
+    _ = write_all_fd(wfd, "\n" as &const byte, 1);
+    deleg_write_result(wfd, wdir, &view);
+}
+
+// headless 的一轮（RALPH）：**全新**子代理（没有对话种子，workspace 就是长期
+// 记忆），本轮会话 id 由父进程预生成的基名推出（`<base>-rN`）。返回 true = 收工。
+fn deleg_headless_ralph(src: &const Config, c: &const Config,
+        label: &const Buf, round: i32, rounds: i32,
+        forced_sid: &const Buf, wfd: i32) bool {
+    var rep: Buf = buf_new(c.task.len + 1024);
+    defer { buf_free(&rep); }
+    deleg_ralph_prompt(&rep, &c.task, round, rounds);
+    var rcfg: Config = cfg_default();
+    defer { cfg_free(&rcfg); }
+    deleg_clone_cfg(src, &rcfg, &rep, label);
+    rcfg.deleg_depth = src.deleg_depth +% 1;
+    rcfg.fork_from = buf_empty();
+    rcfg.resume_id = buf_empty();
+    rcfg.save_session = true;
+    deleg_cfg_set(&rcfg.parent_session, &c.parent_session);
+    if forced_sid.len > 0 {
+        var rid: Buf = buf_new(forced_sid.len + 24);
+        defer { buf_free(&rid); }
+        _ = buf_append(&rid, forced_sid.ptr, forced_sid.len);
+        _ = buf_append_cstr(&rid, "-r");
+        _ = buf_append_u64(&rid, round as u64);
+        deleg_cfg_set(&rcfg.force_session_id, &rid);
+    }
+    _ = agent_run(&rcfg);
+    return deleg_write_round(wfd, round, agent_last_answer());
+}
+
+// 子进程主体（headless）：静音 fd → 丢掉继承态 → 一条（ralph 多条）任务 →
+// 写结果 → exit。**不返回**。
+fn deleg_headless_child(src: &const Config, prompt: &const Buf,
+        label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool,
+        forced_sid: &const Buf, wdir: &const Buf, wfd: i32) void {
+    // 先把 stdout/stderr 静音，避免污染父进程的界面
+    // （排查子代理时设 UYA_AGENT_DEBUG_SUBAGENT=1 保留 stderr）
+    const dbg: &byte = getenv("UYA_AGENT_DEBUG_SUBAGENT");
+    const keep_err: bool = (dbg as usize) != 0 && bufx_cstr_len(dbg) > 0;
+    const nullfd: i32 = sys_open("/dev/null" as *const byte,
+        O_WRONLY as i32, 0) catch { -1; };
+    if nullfd >= 0 {
+        _ = sys_dup2(nullfd, 1) catch {};
+        if !keep_err {
+            _ = sys_dup2(nullfd, 2) catch {};
+        }
+    }
+    // 终端与 TUI 状态都是 fork 继承来的：子代理**一个字节都不许碰**。
+    // 不 detach 的话它的流式循环/工具循环会 tick 父进程的界面（把帧画到用户屏幕上），
+    // 还会从 fd 0 抢键 —— 用户按 esc/ctrl+c/ctrl+d 被子进程吃掉，父进程收不到，
+    // 就是「退不出」（踩坑 44）。
+    tui_child_detach();
+    // 标题通道也是 fork 继承来的：子代理**一个字节都不许写**父进程的标签页。
+    tty_title_detach();
+    // fork 会连 g_plan.mode 一起复制。不显式落回 build，监工派出的 worker 会拿到
+    // SEC_MONITOR 系统提示词——「别自己改文件、你才是唯一提交者」与 worker 的任务
+    // 直接冲突。子代理一律 build。
+    mode_set(&g_plan, MODE_BUILD);
+    deleg_worker_dir_set(wdir);
+    // 槽位表也是 fork 继承来的：**子进程先把它清零**。不清的话这份拷贝里躺着父进程
+    // 那几个孩子（还有它们的 pid）—— 任何一条「收尾时清场」的路（`deleg_free`）在这个
+    // 进程里跑一遍就会把**自己的兄弟**杀掉。
+    deleg_init(&g_deleg);
+    var c: Config = cfg_default();
+    deleg_clone_cfg(src, &c, prompt, label);
+    c.deleg_depth = src.deleg_depth +% 1;
+    // 用父进程预生成的会话 id 开自己的会话（父子因此对得上，send_message 才能续跑）
+    if forced_sid.len > 0 {
+        deleg_cfg_set(&c.force_session_id, forced_sid);
+    }
+    // 父会话 = **父进程当前开的那个会话**（g_sess 在 fork 出来的副本里就是父的记录）
+    c.parent_session = buf_empty();
+    if g_sess.id.len > 0 {
+        deleg_cfg_set(&c.parent_session, &g_sess.id);
+    }
+    if fork_parent && g_sess.id.len > 0 {
+        deleg_cfg_set(&c.fork_from, &g_sess.id);
+    }
+    var rounds: i32 = 1;
+    if kind == DELEG_KIND_RALPH {
+        rounds = deleg_rounds_clamp(max_rounds);
+    }
+    var round: i32 = 0;
+    var stopped: bool = false;
+    while round < rounds && !stopped {
+        round = round + 1;
+        if kind == DELEG_KIND_RALPH {
+            stopped = deleg_headless_ralph(src, &c, label, round, rounds,
+                forced_sid, wfd);
+        } else {
+            deleg_headless_sub(&c, wdir, wfd);
+            stopped = true;
+        }
+    }
+    // 子进程自己的会话在 agent_run 里已经收尾；这里直接退出，不跑父进程的 defer
+    _ = sys_close(wfd) catch {};
+    sys_exit(0);
+}
+
+// ============================================================
+// TUI 跑法（V1）：在 PTY slave 上起一套干净 TUI，跑完即退
+// ============================================================
+
+// 子进程里把 1/2 掐到 /dev/null（TUI 起步失败退回 headless 时用）。
+fn deleg_child_mute_fds() void {
+    const nullfd: i32 = sys_open("/dev/null" as *const byte,
+        O_WRONLY as i32, 0) catch { -1; };
+    if nullfd >= 0 {
+        _ = sys_dup2(nullfd, 1) catch {};
+        _ = sys_dup2(nullfd, 2) catch {};
+    }
+}
+
+// 丢掉从父进程 fork 继承来的 TUI / 标签 / 标题通道 / 模式 / 槽位表。
+// 顺序不能换：先掐掉「往父界面写」的渠道（detach），再清它留下的内容。
+fn deleg_tui_inherit_reset(wdir: &const Buf) void {
+    tui_child_detach();
+    tui_reset_all();
+    atabs_clear_all();
+    tty_title_detach();
+    mode_set(&g_plan, MODE_BUILD);
+    deleg_worker_dir_set(wdir);
+    deleg_init(&g_deleg);
+    // 子代理退出时**不许**把孙代理 detach 成野进程：headless 那条路走的也是 false
+    // （见 agent_run 的 defer）。父进程那份 fork 副本可能已经是 true。
+    g_agent_exit_detach = false;
+}
+
+// 会话身份：强制 id / 父会话 / fork 来源，口径与 headless 逐条相同。
+fn deleg_tui_cfg_session(c: &Config, forced_sid: &const Buf,
+        fork_parent: bool) void {
+    if forced_sid.len > 0 {
+        deleg_cfg_set(&c.force_session_id, forced_sid);
+    }
+    c.parent_session = buf_empty();
+    if g_sess.id.len > 0 {
+        deleg_cfg_set(&c.parent_session, &g_sess.id);
+    }
+    if fork_parent && g_sess.id.len > 0 {
+        deleg_cfg_set(&c.fork_from, &g_sess.id);
+    }
+}
+
+// 把派发任务当作用户输入种进去：历史 + 会话日志 + 转录 + 附件占位行。顺序与
+// TUI 主循环的「跑一轮」那一段逐条相同（两边看到的界面必须是同一套）。
+// 返回 false = 历史压不进去（OOM），调用方按 AGENT_PROTO 收场。
+fn deleg_tui_push_task(cfg: &const Config, h: &History) bool {
+    const task: &const Buf = &cfg.task;
+    var att: Buf = buf_new(1024);
+    defer { buf_free(&att); }
+    var have_att: bool = false;
+    if !agent_push_user_with_imgs(h, task, &att, &have_att) {
+        return false;
+    }
+    agent_log_user_att(task.ptr as &const byte, task.len, false, &att,
+        &have_att);
+    tui_add_user(task.ptr as &const byte, task.len);
+    agent_echo_imgs(&att, &have_att);
+    tui_set_run(TUI_RUN_THINK, "" as &const byte, 0);
+    // 新任务 = 新回合：把继承来的中断意图清掉（不清的话流式一开头就会看到它）
+    tui_interrupt_clear();
+    _ = tui_tick(tui_now_ms());
+    return true;
+}
+
+// TUI 的一轮：开历史 → 用户消息 → `agent_turn_loop` → 终答回写。
+// 返回 true = RALPH 收工（SUB 恒返回 true：它只有一轮）。
+fn deleg_tui_round(rcfg: &const Config, kind: u8, round: i32,
+        wdir: &const Buf, wfd: i32) bool {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var no_first: Buf = buf_empty();
+    var rc: i32 = AGENT_OK;
+    var ok: bool = agent_history_begin(rcfg, &h, &no_first);
+    if ok {
+        ok = deleg_tui_push_task(rcfg, &h);
+    }
+    if !ok {
+        rc = AGENT_PROTO;
+    } else {
+        rc = agent_turn_loop(rcfg, &h);
+        agent_tui_turn_done();
+        tui_render();
+    }
+    // 会话逐轮收尾：RALPH 下一轮要开**新**会话（呆在旧日志里会把两轮写进同一份）
+    agent_session_close();
+    const ans: &[byte] = agent_last_answer();
+    if kind == DELEG_KIND_RALPH {
+        return deleg_write_round(wfd, round, ans);
+    }
+    var view: Buf = deleg_ans_view(ans);
+    if ans.len > 0 {
+        deleg_write_result(wfd, wdir, &view);
+        return true;
+    }
+    var fb: Buf = buf_new(64);
+    defer { buf_free(&fb); }
+    _ = buf_append_cstr(&fb, "(subagent finished with no final text, exit ");
+    _ = buf_append_i64(&fb, rc as i64);
+    _ = buf_append_cstr(&fb, ")");
+    _ = write_all_fd(wfd, fb.ptr as &const byte, fb.len);
+    _ = write_all_fd(wfd, "\n" as &const byte, 1);
+    deleg_write_result(wfd, wdir, &view);
+    return true;
+}
+
+// RALPH 第 N 轮的 cfg：**全新**子代理，会话 id = `<base>-rN`。
+fn deleg_tui_ralph_cfg(src: &const Config, c: &const Config, rcfg: &Config,
+        label: &const Buf, round: i32, rounds: i32,
+        forced_sid: &const Buf) void {
+    var rep: Buf = buf_new(c.task.len + 1024);
+    defer { buf_free(&rep); }
+    deleg_ralph_prompt(&rep, &c.task, round, rounds);
+    deleg_clone_cfg(src, rcfg, &rep, label);
+    rcfg.deleg_depth = src.deleg_depth +% 1;
+    rcfg.fork_from = buf_empty();
+    rcfg.resume_id = buf_empty();
+    rcfg.save_session = true;
+    rcfg.quiet = false;      // ★ 同 deleg_tui_child：TUI 里显示层必须是开的
+    deleg_cfg_set(&rcfg.parent_session, &c.parent_session);
+    if forced_sid.len > 0 {
+        var rid: Buf = buf_new(forced_sid.len + 24);
+        defer { buf_free(&rid); }
+        _ = buf_append(&rid, forced_sid.ptr, forced_sid.len);
+        _ = buf_append_cstr(&rid, "-r");
+        _ = buf_append_u64(&rid, round as u64);
+        deleg_cfg_set(&rcfg.force_session_id, &rid);
+    }
+}
+
+// 跑完全部轮次（SUB 一轮；RALPH `max_rounds` 夹 1..20）。转录跨轮累积。
+fn deleg_tui_rounds(src: &const Config, c: &const Config, kind: u8,
+        max_rounds: i32, label: &const Buf, forced_sid: &const Buf,
+        wdir: &const Buf, wfd: i32) void {
+    var rounds: i32 = 1;
+    if kind == DELEG_KIND_RALPH {
+        rounds = deleg_rounds_clamp(max_rounds);
+    }
+    var round: i32 = 0;
+    var stopped: bool = false;
+    while round < rounds && !stopped {
+        round = round + 1;
+        if kind != DELEG_KIND_RALPH {
+            stopped = deleg_tui_round(c, kind, round, wdir, wfd);
+            continue;
+        }
+        var rcfg: Config = cfg_default();
+        deleg_tui_ralph_cfg(src, c, &rcfg, label, round, rounds, forced_sid);
+        stopped = deleg_tui_round(&rcfg, kind, round, wdir, wfd);
+        cfg_free(&rcfg);
+    }
+}
+
+// 收尾：退备用屏幕 → 关会话 → 释放任务块与终端 → 关结果管道 → exit(0)。
+// 顺序照 `agent_run_tui_body`：**先**停 TUI（屏幕还在），再关会话/任务/终端。
+fn deleg_tui_stop(wfd: i32) void {
+    agent_tui_stop(tui_out_fd());
+    g_agent_exit_detach = false;
+    agent_session_close();
+    tasks_free();
+    tty_free(&tty_ui);
+    _ = sys_close(wfd) catch {};
+    sys_exit(0);
+}
+
+// TUI 起不来（不是 tty / 太小 / raw 失败）⇒ 退回 headless：把 1/2 掐到
+// /dev/null 之后交回 `deleg_headless_child`（它自带收尾与 sys_exit）。
+// 不拆：这里只是「放掉 TUI 那份 cfg + 把参数原样转交」的接线，多一层参数表
+// 只会把两条跑法的入口签名搅成两套。
+fn deleg_tui_fallback(src: &const Config, prompt: &const Buf,
+        label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool,
+        forced_sid: &const Buf, wdir: &const Buf, wfd: i32,
+        c: &Config) void {
+    cfg_free(c);
+    deleg_child_mute_fds();
+    deleg_headless_child(src, prompt, label, kind, max_rounds, fork_parent,
+        forced_sid, wdir, wfd);
+}
+
+// 子进程主体（TUI）：父进程已经在 fork 前把 0/1/2 接到 PTY slave 上、尺寸也设好。
+// 这里重新初始化一套干净 TUI，把派发任务跑完就退。**不返回**。
+//
+// 不进来 / 起不来的每一种情形都**退回 headless**（宁可没有界面，也不能让子代理
+// 跑不起来）：判据在父进程（`deleg_want_tui`），这里是最后一层兜底。
+export fn deleg_tui_child(src: &const Config, prompt: &const Buf,
+        label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool,
+        forced_sid: &const Buf, wdir: &const Buf, wfd: i32) void {
+    deleg_tui_inherit_reset(wdir);
+    var c: Config = cfg_default();
+    deleg_clone_cfg(src, &c, prompt, label);
+    // ★ quiet 必须是 false：`fsctx_init` → `view_init(!cfg.quiet, …)`；quiet 关掉
+    // 显示层，工具行/思考行一个都不进 TUI（deleg_clone_cfg 里给的是 true）。
+    c.quiet = false;
+    c.deleg_depth = src.deleg_depth +% 1;
+    deleg_tui_cfg_session(&c, forced_sid, fork_parent);
+    // 尺寸：父进程 fork 前已 TIOCSWINSZ 过（cols × rows-1，顶部 1 行留给标签条）。
+    // 这里只是从 slave 读回来 —— `tui_size_refresh` / `tty_refresh_size` 都写死 fd 0，
+    // 所以 0/1/2 必须已经在 slave 上（父进程在 fork 之后 dup2 过了）。
+    tty_init(&tty_ui, 0);
+    if !tty_ui.is_tty {
+        deleg_tui_fallback(src, prompt, label, kind, max_rounds, fork_parent,
+            forced_sid, wdir, wfd, &c);
+        return;
+    }
+    tty_refresh_size(&tty_ui);
+    if tty_ui.cols < 32 || tty_ui.rows < 8 {
+        deleg_tui_fallback(src, prompt, label, kind, max_rounds, fork_parent,
+            forced_sid, wdir, wfd, &c);
+        return;
+    }
+    // agent_tui_start 内部：sigx（终止/winch/arm）→ raw（fd 0 = slave）→ 备用屏幕
+    // → tui_set_size。标题通道会被 `cfg.is_subagent` 挡住（子进程不写父标题）。
+    if !agent_tui_start(&c) {
+        deleg_tui_fallback(src, prompt, label, kind, max_rounds, fork_parent,
+            forced_sid, wdir, wfd, &c);
+        return;
+    }
+    // 主循环那几件「一次性」的事：只做**跑回合必需**的，不做 goal / bg_notes /
+    // 标题自动机 / 会话重放（那是主代理的活，子代理这里一条都不该有）。
+    g_interactive = true;
+    inbox_globals_init();
+    tui_key_reset();
+    tasks_init();
+    deleg_tui_rounds(src, &c, kind, max_rounds, label, forced_sid, wdir, wfd);
+    deleg_tui_stop(wfd);
+}
