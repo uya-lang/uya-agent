@@ -17,7 +17,7 @@
 - [x] B：tab 新序 + TUI 自测/帮助串 + TUI 侧默认 → `930bf26`
 - [x] C：`DELEG_MAX=20` + `SEC_MONITOR` 并行要求 + worker 自测 → `fe13cbb`
 - [x] 串行整合 A/B/C（一次一个来源）后重跑全量验收
-- [x] D：文档同步（README / README.en / DESIGN / monitor docs / promo）
+- [x] D：文档同步（README / README.en / DESIGN / monitor docs / promo）→ `28a0204`
 - [x] E：残留旧模式文案清理（并入相关任务提交）
 - [x] F：`e2e-mode-restore` 夹具改记录 chat（并入 A 的提交）
 - [x] 逐任务提交（监工唯一提交者，hash 记回本文件）
@@ -38,7 +38,7 @@
   会红在既有的 `--no-dsh-config` 断言（宿主 env 优先），与本改动无关。
 - `make doc-audit`：通过（无冲突标记）。
 - 提交按任务串行：A `7dad3c0`、B `930bf26`、C `fe13cbb`、文档见下一条提交；
-  每个提交只暂存该任务路径，提交前逐条审阅 `git status`。
+  每个提交只暂存该任务路径，提交前逐条审阅 `git status`。文档提交 `28a0204`。
 
 ## 3. 风险 / 阻塞
 
