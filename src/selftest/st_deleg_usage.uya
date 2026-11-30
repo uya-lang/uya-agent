@@ -1,0 +1,367 @@
+// src/selftest/st_deleg_usage.uya — 子代理 token 统计（agent/deleg_tokens）自测
+//
+// 本文件：subagent-usage 轮 —— 四桶解析 / 增量与半行 / 文件增量读 / 显示 /
+//   复位，以及「worker 累计不改变父上下文压力」这条回归（ae85e88 被 d9b2f3b
+//   回退的现场：worker token 并进父样本会把底部 `ctx N%` 夹到 100 并卡死）。
+// 不变量：只喂字节与 build/ 下的夹具文件 —— 不起 worker、不联网、不碰真实 home；
+//   本轮收尾 `st_reset()`，后面的轮次仍能独立取数。
+// 依赖：agent/deleg_tokens（dtok_*）、session/stats、selftest/st_stats_ctx 的
+//   `stx_*` 断言、selftest/st_tty_sse 的 `ty_fail`（合并命名空间，无本地 use）。
+// 命名：夹具辅助 `dtok_test_*`；轮名 `subagent_usage_round`。
+
+// 夹具日志（相对 build/：跟着自测的工作目录走）
+const DTOK_TEST_PATH: &const byte = "build/selftest_dtok/session.jsonl";
+
+// 零值状态：定长数组字段在 Uya 里只能这样给常量初始化式。
+fn dtok_test_state() DtokState {
+    return DtokState{
+        home: buf_empty(),
+        ws: buf_empty(),
+        seeded: false,
+        slot_ms: [],
+        entries: [],
+        archived_n: 0,
+        archived_in: 0,
+        archived_cr: 0,
+        archived_cw: 0,
+        archived_out: 0,
+    };
+}
+
+// 一条 assistant/message 事件（不带换行）；四桶显式给全。
+fn dtok_test_event(out: &Buf, a: i64, b: i64, c: i64, d: i64) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out,
+        "{\"type\":\"assistant/message\",\"data\":{\"usage\":{");
+    _ = buf_append_cstr(out, "\"inputTokens\":");
+    _ = buf_append_i64(out, a);
+    _ = buf_append_cstr(out, ",\"cacheReadTokens\":");
+    _ = buf_append_i64(out, b);
+    _ = buf_append_cstr(out, ",\"cacheWriteTokens\":");
+    _ = buf_append_i64(out, c);
+    _ = buf_append_cstr(out, ",\"outputTokens\":");
+    _ = buf_append_i64(out, d);
+    _ = buf_append_cstr(out, "}}}");
+}
+
+// 一条事件 + 换行（完整行）**追加**到 out（不 reset，方便一次写多行）
+fn dtok_test_line(out: &Buf, a: i64, b: i64, c: i64, d: i64) void {
+    var ev: Buf = buf_new(256);
+    defer { buf_free(&ev); }
+    dtok_test_event(&ev, a, b, c, d);
+    _ = buf_append(out, ev.ptr, ev.len);
+    _ = buf_append_byte(out, 10);
+}
+
+// 把字节写进夹具日志：trunc=true 先截断，否则追加。
+fn dtok_test_write(body: &const Buf, trunc: bool) bool {
+    var pz: Buf = buf_new(bufx_cstr_len(DTOK_TEST_PATH) + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append_cstr(&pz, DTOK_TEST_PATH);
+    _ = buf_append_byte(&pz, 0);
+    var flags: i32 = (O_WRONLY | O_CREAT | O_APPEND) as i32;
+    if trunc {
+        flags = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    }
+    const fd: i32 = sys_open(pz.ptr as *const byte, flags, 420) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    if body.len == 0 {
+        return true;
+    }
+    return write_all_fd(fd, body.ptr as &const byte, body.len);
+}
+
+// 删掉夹具日志（目录留在 build/ 下，方便失败时复现场）
+fn dtok_test_unlink() void {
+    var pz: Buf = buf_new(bufx_cstr_len(DTOK_TEST_PATH) + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append_cstr(&pz, DTOK_TEST_PATH);
+    _ = buf_append_byte(&pz, 0);
+    _ = sys_unlink(pz.ptr as *const byte) catch {};
+}
+
+// a) 纯解析：只有 assistant/message 计入；缺字段 / 负值按 0。
+fn dtok_test_parse(tag: &const byte, ok: &bool) void {
+    var line: Buf = buf_new(512);
+    defer { buf_free(&line); }
+    var u: DtokUsage = DtokUsage{
+        in_uncached: 0, cache_read: 0, cache_write: 0, out: 0 };
+    dtok_test_line(&line, 11, 22, 33, 44);
+    if !dtok_line_usage(line.ptr[0: line.len], &u) {
+        ty_fail(tag, "assistant/message 没被认出来", ok);
+    }
+    stx_num_eq(tag, "inputTokens 桶", u.in_uncached, 11, ok);
+    stx_num_eq(tag, "cacheReadTokens 桶", u.cache_read, 22, ok);
+    stx_num_eq(tag, "cacheWriteTokens 桶", u.cache_write, 33, ok);
+    stx_num_eq(tag, "outputTokens 桶", u.out, 44, ok);
+
+    buf_reset(&line);
+    _ = buf_append_cstr(&line, "{\"type\":\"user/message\",");
+    _ = buf_append_cstr(&line, "\"data\":{\"usage\":{\"inputTokens\":9}}}");
+    if dtok_line_usage(line.ptr[0: line.len], &u) {
+        ty_fail(tag, "user/message 被当成助手事件", ok);
+    }
+    buf_reset(&line);
+    _ = buf_append_cstr(&line, "{\"type\":\"subagent/start\",");
+    _ = buf_append_cstr(&line, "\"data\":{\"sid\":\"s\"}}");
+    if dtok_line_usage(line.ptr[0: line.len], &u) {
+        ty_fail(tag, "subagent/start 被当成助手事件", ok);
+    }
+
+    // 缺字段 -> 0（sess_json_i64 缺字段返回 -1）
+    buf_reset(&line);
+    _ = buf_append_cstr(&line, "{\"type\":\"assistant/message\",");
+    _ = buf_append_cstr(&line, "\"data\":{\"usage\":{\"outputTokens\":7}}}");
+    if !dtok_line_usage(line.ptr[0: line.len], &u) {
+        ty_fail(tag, "缺字段的助手事件没被认出来", ok);
+    }
+    stx_num_eq(tag, "缺字段按 0", u.in_uncached, 0, ok);
+    stx_num_eq(tag, "缺字段仍计 outputTokens", u.out, 7, ok);
+
+    // 负值 -> 0（解析器只认数字，负号当场停止 -> -1）
+    buf_reset(&line);
+    _ = buf_append_cstr(&line, "{\"type\":\"assistant/message\",");
+    _ = buf_append_cstr(&line, "\"data\":{\"usage\":{\"inputTokens\":-5,");
+    _ = buf_append_cstr(&line, "\"outputTokens\":3}}}");
+    if !dtok_line_usage(line.ptr[0: line.len], &u) {
+        ty_fail(tag, "负值事件没被认出来", ok);
+    }
+    stx_num_eq(tag, "负值按 0", u.in_uncached, 0, ok);
+    stx_num_eq(tag, "负值行其余桶照计", u.out, 3, ok);
+}
+
+// b) 增量摄取：一行分三段只计一次；半行不计；两条路径键合计。
+fn dtok_test_ingest(tag: &const byte, ok: &bool) void {
+    var st: DtokState = dtok_test_state();
+    defer { dtok_reset(&st); }
+    var key: Buf = buf_new(64);
+    defer { buf_free(&key); }
+    _ = buf_append_cstr(&key, "/tmp/dtok-live-a");
+    var sid: Buf = buf_new(32);
+    defer { buf_free(&sid); }
+    _ = buf_append_cstr(&sid, "session-a");
+
+    // 切点刻意落在 JSON 内部：段一在数字之前，段二在 output 字段之前
+    const d1: &const byte =
+        "{\"type\":\"assistant/message\",\"data\":{\"usage\":{\"inputTokens\":";
+    const d2: &const byte = "10,\"cacheReadTokens\":20,";
+    const d3: &const byte =
+        "\"cacheWriteTokens\":30,\"outputTokens\":40}}}\n";
+    dtok_ingest(&st, &key, &sid, d1[0: bufx_cstr_len(d1)]);
+    dtok_ingest(&st, &key, &sid, d2[0: bufx_cstr_len(d2)]);
+    stx_num_eq(tag, "半行不计入", dtok_in(&st), 0, ok);
+    dtok_ingest(&st, &key, &sid, d3[0: bufx_cstr_len(d3)]);
+    stx_num_eq(tag, "分段只计一次输入", dtok_in(&st), 10, ok);
+    stx_num_eq(tag, "分段只计一次输出", dtok_out(&st), 40, ok);
+    stx_num_eq(tag, "分段缓存读", dtok_cache_read(&st), 20, ok);
+    stx_num_eq(tag, "分段缓存写", dtok_cache_write(&st), 30, ok);
+
+    // 未换行的尾行：喂进去但不算；补一个换行才算
+    var line: Buf = buf_new(512);
+    defer { buf_free(&line); }
+    dtok_test_event(&line, 1, 2, 3, 4);
+    const n: usize = line.len;
+    dtok_ingest(&st, &key, &sid, line.ptr[0: n]);
+    stx_num_eq(tag, "未换行的尾行不计", dtok_in(&st), 10, ok);
+    const nl: &const byte = "\n";
+    dtok_ingest(&st, &key, &sid, nl[0: 1]);
+    stx_num_eq(tag, "补齐换行才计入", dtok_in(&st), 11, ok);
+    stx_num_eq(tag, "第二条输出累计", dtok_out(&st), 44, ok);
+
+    // 另一条路径键：两路各自累计、总数相加
+    var key2: Buf = buf_new(64);
+    defer { buf_free(&key2); }
+    _ = buf_append_cstr(&key2, "/tmp/dtok-live-b");
+    var line2: Buf = buf_new(512);
+    defer { buf_free(&line2); }
+    dtok_test_line(&line2, 100, 0, 0, 200);
+    dtok_ingest(&st, &key2, &sid, line2.ptr[0: line2.len]);
+    stx_num_eq(tag, "两条路径合计输入", dtok_in(&st), 111, ok);
+    stx_num_eq(tag, "两条路径合计输出", dtok_out(&st), 244, ok);
+    stx_num_eq(tag, "两条路径会话数", dtok_sessions(&st), 2, ok);
+}
+
+// c) 文件增量读：新行才计；半行等补齐；不是助手事件的行不计。
+fn dtok_test_file(tag: &const byte, ok: &bool) void {
+    _ = sess_mkdir_p("build/selftest_dtok" as &const byte);
+    var st: DtokState = dtok_test_state();
+    defer { dtok_reset(&st); }
+    var key: Buf = buf_new(128);
+    defer { buf_free(&key); }
+    _ = buf_append_cstr(&key, DTOK_TEST_PATH);
+    var sid: Buf = buf_new(32);
+    defer { buf_free(&sid); }
+    _ = buf_append_cstr(&sid, "session-file");
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+
+    _ = buf_append_cstr(&body, "{\"type\":\"user/message\"}\n");
+    dtok_test_line(&body, 10, 20, 30, 40);
+    dtok_test_line(&body, 1, 2, 3, 4);
+    if !dtok_test_write(&body, true) {
+        ty_fail(tag, "夹具日志建不出来", ok);
+        return;
+    }
+    // 空 chunk 只登记路径（不计数），随后交给文件读取这条路
+    const nl: &const byte = "\n";
+    dtok_ingest(&st, &key, &sid, nl[0: 1]);
+    dtok_read(&st.entries[0]);
+    stx_num_eq(tag, "文件读输入", dtok_in(&st), 11, ok);
+    stx_num_eq(tag, "文件读缓存读", dtok_cache_read(&st), 22, ok);
+    stx_num_eq(tag, "文件读缓存写", dtok_cache_write(&st), 33, ok);
+    stx_num_eq(tag, "文件读输出", dtok_out(&st), 44, ok);
+
+    // 追加第三条：只计新增
+    buf_reset(&body);
+    dtok_test_line(&body, 5, 6, 7, 8);
+    if !dtok_test_write(&body, false) {
+        ty_fail(tag, "夹具日志追加不进去", ok);
+    }
+    dtok_read(&st.entries[0]);
+    stx_num_eq(tag, "追加只计新增", dtok_in(&st), 16, ok);
+    stx_num_eq(tag, "追加输出累计", dtok_out(&st), 52, ok);
+
+    // 追加半行：不计；补换行：计入
+    buf_reset(&body);
+    dtok_test_event(&body, 50, 0, 0, 500);
+    if !dtok_test_write(&body, false) {
+        ty_fail(tag, "夹具半行写不进去", ok);
+    }
+    dtok_read(&st.entries[0]);
+    stx_num_eq(tag, "文件半行不计", dtok_in(&st), 16, ok);
+    buf_reset(&body);
+    _ = buf_append_byte(&body, 10);
+    if !dtok_test_write(&body, false) {
+        ty_fail(tag, "夹具换行写不进去", ok);
+    }
+    dtok_read(&st.entries[0]);
+    stx_num_eq(tag, "补齐半行后计入", dtok_in(&st), 66, ok);
+    stx_num_eq(tag, "补齐半行后输出", dtok_out(&st), 552, ok);
+}
+
+// d) 显示：无子代理不输出；已知计数逐字节比对（脚注段 + /status 两行）。
+fn dtok_test_format(tag: &const byte, ok: &bool) void {
+    var st: DtokState = dtok_test_state();
+    defer { dtok_reset(&st); }
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    if dtok_fmt_group(&st, &out) {
+        ty_fail(tag, "空状态却输出了子代理段", ok);
+    }
+    dtok_fmt_detail(&st, &out);
+    if out.len != 0 {
+        ty_fail(tag, "空状态却输出了子代理明细", ok);
+    }
+
+    var key: Buf = buf_new(64);
+    defer { buf_free(&key); }
+    _ = buf_append_cstr(&key, "/tmp/dtok-fmt-a");
+    var key2: Buf = buf_new(64);
+    defer { buf_free(&key2); }
+    _ = buf_append_cstr(&key2, "/tmp/dtok-fmt-b");
+    var sid: Buf = buf_new(32);
+    defer { buf_free(&sid); }
+    _ = buf_append_cstr(&sid, "session-fmt");
+    var line: Buf = buf_new(512);
+    defer { buf_free(&line); }
+    dtok_test_line(&line, 100, 20, 5, 30);
+    dtok_ingest(&st, &key, &sid, line.ptr[0: line.len]);
+    buf_reset(&line);
+    dtok_test_line(&line, 25, 0, 0, 4);
+    dtok_ingest(&st, &key2, &sid, line.ptr[0: line.len]);
+
+    // 输入 = 非缓存 + 缓存读 + 缓存写（与父会话 st_billed_input 同口径）：
+    // 100+20+5 + 25 = 150；缓存两桶在明细第二行另列，不是重复收费。
+    if !dtok_fmt_group(&st, &out) {
+        ty_fail(tag, "有子代理却没输出脚注段", ok);
+    }
+    stx_eq(tag, "脚注子代理段", &out,
+        "子代理 2 个 · 输入 150 tok · 输出 34 tok" as &const byte, ok);
+    buf_reset(&out);
+    dtok_fmt_detail(&st, &out);
+    var want: Buf = buf_new(256);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, "子代理        2 个 · 输入 150 tok");
+    _ = buf_append_cstr(&want, " · 输出 34 tok\n子代理缓存    ");
+    _ = buf_append_cstr(&want, "读 20 tok · 写 5 tok\n");
+    stx_buf_eq(tag, "统计明细子代理块", &out, &want, ok);
+}
+
+// e) 复位：条目、归档、显示全回零。
+fn dtok_test_reset(tag: &const byte, ok: &bool) void {
+    var st: DtokState = dtok_test_state();
+    var key: Buf = buf_new(64);
+    defer { buf_free(&key); }
+    _ = buf_append_cstr(&key, "/tmp/dtok-reset");
+    var sid: Buf = buf_new(32);
+    defer { buf_free(&sid); }
+    _ = buf_append_cstr(&sid, "session-reset");
+    var line: Buf = buf_new(512);
+    defer { buf_free(&line); }
+    dtok_test_line(&line, 9, 9, 9, 9);
+    dtok_ingest(&st, &key, &sid, line.ptr[0: line.len]);
+    st.archived_n = 3;
+    dtok_reset(&st);
+    stx_num_eq(tag, "复位后输入", dtok_in(&st), 0, ok);
+    stx_num_eq(tag, "复位后缓存读", dtok_cache_read(&st), 0, ok);
+    stx_num_eq(tag, "复位后缓存写", dtok_cache_write(&st), 0, ok);
+    stx_num_eq(tag, "复位后输出", dtok_out(&st), 0, ok);
+    stx_num_eq(tag, "复位后会话数", dtok_sessions(&st), 0, ok);
+    var out: Buf = buf_new(64);
+    defer { buf_free(&out); }
+    if dtok_fmt_group(&st, &out) {
+        ty_fail(tag, "复位后仍在输出子代理段", ok);
+    }
+}
+
+// f) 回归：喂 worker token 不改变父会话的上下文压力（ae85e88 的死法）。
+fn dtok_test_pressure(tag: &const byte, ok: &bool) void {
+    st_reset();
+    st_assistant_message(1, 1, 10, 70, 0, 0, 5, true);
+    const before: i64 = st_pressure();
+    stx_num_eq(tag, "父压力样本先立住", before, 70, ok);
+
+    var st: DtokState = dtok_test_state();
+    defer { dtok_reset(&st); }
+    var key: Buf = buf_new(64);
+    defer { buf_free(&key); }
+    _ = buf_append_cstr(&key, "/tmp/dtok-pressure");
+    var sid: Buf = buf_new(32);
+    defer { buf_free(&sid); }
+    _ = buf_append_cstr(&sid, "session-big");
+    var line: Buf = buf_new(512);
+    defer { buf_free(&line); }
+    dtok_test_line(&line, 500000, 400000, 300000, 200000);
+    dtok_ingest(&st, &key, &sid, line.ptr[0: line.len]);
+
+    // 旧口径正是在这里把 dtok 总量并进父压力；新口径只碰自己的账
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    dtok_refresh(&c, &g_deleg, &st);
+    stx_num_eq(tag, "喂 worker 后父压力不变", st_pressure(), before, ok);
+    stx_num_eq(tag, "worker 账目独立累计", dtok_in(&st), 500000, ok);
+    stx_num_eq(tag, "worker 输出独立累计", dtok_out(&st), 200000, ok);
+    stx_num_eq(tag, "worker 会话数", dtok_sessions(&st), 1, ok);
+    st_reset();
+}
+
+// subagent-usage 轮：整个会话树的 token 统计（父口径一动不动）。
+fn subagent_usage_round(tag: &const byte) bool {
+    var ok: bool = true;
+    dtok_test_parse(tag, &ok);
+    dtok_test_ingest(tag, &ok);
+    dtok_test_file(tag, &ok);
+    dtok_test_unlink();
+    dtok_test_format(tag, &ok);
+    dtok_test_reset(tag, &ok);
+    dtok_test_pressure(tag, &ok);
+    st_reset();
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok\n");
+    }
+    return ok;
+}
