@@ -1,0 +1,564 @@
+// src/agent/deleg_tokens.uya — 整个会话树的 token 用量（父 + 子代理）
+//
+// 本文件：按**日志路径**去重地增量读每个 worker 自己的会话日志，把
+// assistant/message 的四桶 token 累计成「整个会话树的用量」，供脚注与 /status
+// 展示。**不碰父会话的上下文压力**：worker 是独立上下文，并进父窗口会把底部
+// `ctx N%` 夹到 100 并卡死（ae85e88 的做法，已被 d9b2f3b 回退）。
+// 不变量：① 只读日志，`d.buf` / `d.read_off` 一个字节都不动；
+//   ② 每条日志绝对读偏移 + 半行缓冲，重复调用只计新增；未换行的尾行不计；
+//   ③ 去重键是**日志路径**：槽位复用 / ralph 换轮（`<watch_base>-rN`）/
+//      `send_message` 续写同一日志都能正确续算；条目在 worker 结束后保留，
+//      总量不因槽位回收而下降；表满时把最老条目折进 `archived_*`，总量仍不降；
+//   ④ 槽位发现与单条日志读取各 1 Hz；没有 worker、`--no-save` 时零 IO；
+//      日志不可达静默跳过，已计量值保留；
+//   ⑤ resume：本进程内首次同步扫一遍父日志的 `subagent/start`，按 sid 定位
+//      已结束 worker 的日志（幂等，`seeded` 只成功扫过之后才置位）。
+// 依赖：agent/ag_config（g_sess / Config）、agent/deleg（DELEG_MAX /
+//   deleg_watch_path）、session/session（SessReader / sess_find /
+//   sess_json_i64 / sess_json_str）、session/stats（st_fmt_tokens）、
+//   foundation/bufx、ua_now_ms。
+// 命名：`dtok_*`、`Dtok*`、全局 `g_dtok`。
+
+const DTOK_WIN: usize = 65536;      // 单次每份日志最多读 64 KB
+const DTOK_CHUNK: usize = 8192;     // 每次 sys_read 的块
+const DTOK_MS: u64 = 1000;          // 1 Hz
+const DTOK_MAX: usize = 64;         // 条目表大小（表满折最老）
+
+// 一条 assistant/message 的四桶用量（缺字段 / 负值按 0）
+export struct DtokUsage {
+    in_uncached: i64,
+    cache_read: i64,
+    cache_write: i64,
+    out: i64,
+}
+
+// 一份 worker 日志的读状态 + 累计。
+export struct DtokEntry {
+    used: bool,
+    path: Buf,        // 去重键（会话日志绝对路径）
+    sid: Buf,         // 最近一次见到的 worker 会话 id
+    off: usize,       // 绝对读偏移（文件字节数）
+    ms: u64,          // 上次读盘时刻（1 Hz 节流）
+    part: Buf,        // 半行缓冲
+    in_uncached: i64,
+    cache_read: i64,
+    cache_write: i64,
+    out: i64,
+}
+
+// 整棵树的状态：home/ws 是 resume 定位用的副本；slot_ms 是槽位发现节流；
+// archived_* 是表满时折进来的历史（只增不减）。
+export struct DtokState {
+    home: Buf,
+    ws: Buf,
+    seeded: bool,
+    slot_ms: [u64: DELEG_MAX],
+    entries: [DtokEntry: DTOK_MAX],
+    archived_n: i64,
+    archived_in: i64,
+    archived_cr: i64,
+    archived_cw: i64,
+    archived_out: i64,
+}
+
+// 全局初值：定长数组的全局初始化式必须是常量，所以只给空数组字面量。
+export var g_dtok: DtokState = DtokState{
+    home: Buf{ ptr: null, len: 0, cap: 0 },
+    ws: Buf{ ptr: null, len: 0, cap: 0 },
+    seeded: false,
+    slot_ms: [],
+    entries: [],
+    archived_n: 0,
+    archived_in: 0,
+    archived_cr: 0,
+    archived_cw: 0,
+    archived_out: 0,
+};
+
+// 半行缓冲惰性分配（空 Buf 也安全，buf_append 会自己 reserve）
+fn dtok_part_ensure(e: &DtokEntry) void {
+    if !buf_valid(&e.part) {
+        e.part = buf_new(DTOK_CHUNK);
+    }
+}
+
+// 整项清零（表满复用 / 整表复位）；Buf 可重复释放，空 Buf 安全。
+fn dtok_entry_clear(e: &DtokEntry) void {
+    buf_free(&e.part);
+    buf_free(&e.path);
+    buf_free(&e.sid);
+    e.used = false;
+    e.off = 0;
+    e.ms = 0;
+    e.in_uncached = 0;
+    e.cache_read = 0;
+    e.cache_write = 0;
+    e.out = 0;
+}
+
+// 全部释放并复位（换会话 / 新会话 / resume 时调）
+export fn dtok_reset(st: &DtokState) void {
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        dtok_entry_clear(&st.entries[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < DELEG_MAX {
+        st.slot_ms[i] = 0;
+        i = i + 1;
+    }
+    st.archived_n = 0;
+    st.archived_in = 0;
+    st.archived_cr = 0;
+    st.archived_cw = 0;
+    st.archived_out = 0;
+    st.seeded = false;
+    buf_free(&st.home);
+    buf_free(&st.ws);
+}
+
+// 把 src 拷进 dst（dst 无效或容量不够就重新分配）
+fn dtok_hold(dst: &Buf, src: &const Buf) void {
+    if !buf_valid(dst) || dst.cap < src.len + 1 {
+        buf_free(dst);
+        *dst = buf_new(src.len + 8);
+    }
+    buf_reset(dst);
+    _ = buf_append(dst, src.ptr, src.len);
+}
+
+// 两个 Buf 内容是否逐字节相同（长度先比）
+fn dtok_same(dst: &const Buf, src: &const Buf) bool {
+    if dst.len != src.len || !buf_valid(dst) {
+        return false;
+    }
+    if src.len == 0 {
+        return true;
+    }
+    return bufx_mem_eq(dst.ptr as &const byte,
+        src.ptr as &const byte, src.len);
+}
+
+// 四桶各自取数：缺字段 / 负值按 0（sess_json_i64 缺字段返回 -1）
+fn dtok_bucket(line: &[byte], key: &const byte) i64 {
+    const v: i64 = sess_json_i64(line, key);
+    if v > 0 {
+        return v;
+    }
+    return 0;
+}
+
+// 纯函数：一条完整日志行 → 四桶用量；不是 assistant/message 就是 false。
+// 返回 false 时 u 也全清零（调用方不用先擦）。
+export fn dtok_line_usage(line: &[byte], u: &DtokUsage) bool {
+    u.in_uncached = 0;
+    u.cache_read = 0;
+    u.cache_write = 0;
+    u.out = 0;
+    const typ: &const byte = "\"type\":\"assistant/message\"";
+    const n: usize = bufx_cstr_len(typ);
+    if find_sub(line, typ[0: n], 0) < 0 {
+        return false;
+    }
+    u.in_uncached = dtok_bucket(line, "inputTokens");
+    u.cache_read = dtok_bucket(line, "cacheReadTokens");
+    u.cache_write = dtok_bucket(line, "cacheWriteTokens");
+    u.out = dtok_bucket(line, "outputTokens");
+    return true;
+}
+
+// 四桶并进条目（包装加法：日志再大也不许把统计打崩）
+fn dtok_usage_add(e: &DtokEntry, u: &const DtokUsage) void {
+    e.in_uncached = e.in_uncached +% u.in_uncached;
+    e.cache_read = e.cache_read +% u.cache_read;
+    e.cache_write = e.cache_write +% u.cache_write;
+    e.out = e.out +% u.out;
+}
+
+// 解析 part 里的完整行；半行留在 part 等下一拍，绝不当事件计入。
+fn dtok_consume(e: &DtokEntry) void {
+    var one: Buf = buf_empty();
+    defer { buf_free(&one); }
+    var u: DtokUsage = DtokUsage{
+        in_uncached: 0, cache_read: 0, cache_write: 0, out: 0 };
+    var from: usize = 0;
+    while from < e.part.len {
+        const nl: isize = bufx_find_byte(
+            e.part.ptr[0: e.part.len], 10 as byte, from);
+        if nl < 0 {
+            break;
+        }
+        const end: usize = nl as usize;
+        buf_reset(&one);
+        // ptr[a:b] 在生成的 C 里丢下界：拷一份再解析（同 deleg_live_consume）
+        _ = buf_append(&one, e.part.ptr + from, end - from);
+        if dtok_line_usage(one.ptr[0: one.len], &u) {
+            dtok_usage_add(e, &u);
+        }
+        from = end + 1;
+    }
+    if from > 0 {
+        buf_drop_prefix(&e.part, from);
+    }
+    // 单行超窗口：丢掉读过的部分，别让半行无限攒下去
+    if e.part.len > DTOK_WIN {
+        buf_drop_prefix(&e.part, e.part.len - DTOK_WIN);
+    }
+}
+
+// 找一个条目（按路径键），没有就建；表满时把最老条目折进 archived_*。
+// 槽位是否已释放**不参与**：总量不因 worker 结束而下降。
+fn dtok_ensure(st: &DtokState, key: &const Buf, sid: &const Buf) &DtokEntry {
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used && dtok_same(&st.entries[i].path, key) {
+            if !dtok_same(&st.entries[i].sid, sid) {
+                dtok_hold(&st.entries[i].sid, sid);
+            }
+            return &st.entries[i];
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < DTOK_MAX {
+        if !st.entries[i].used {
+            dtok_entry_clear(&st.entries[i]);
+            st.entries[i].used = true;
+            dtok_hold(&st.entries[i].path, key);
+            dtok_hold(&st.entries[i].sid, sid);
+            return &st.entries[i];
+        }
+        i = i + 1;
+    }
+    // 表满：找 ms 最小的那条（最久没读 = 最老），折进 archived_* 后复用
+    var at: usize = 0;
+    var best: u64 = 0;
+    var have: bool = false;
+    i = 0;
+    while i < DTOK_MAX {
+        if !have || st.entries[i].ms < best {
+            at = i;
+            best = st.entries[i].ms;
+            have = true;
+        }
+        i = i + 1;
+    }
+    dtok_fold(st, at);
+    if at >= DTOK_MAX {
+        return &st.entries[0];
+    }
+    dtok_entry_clear(&st.entries[at]);
+    st.entries[at].used = true;
+    dtok_hold(&st.entries[at].path, key);
+    dtok_hold(&st.entries[at].sid, sid);
+    return &st.entries[at];
+}
+
+// 把第 i 条的累计折进 archived_*（表满复用前调；总量只增不减）
+fn dtok_fold(st: &DtokState, i: usize) void {
+    if i >= DTOK_MAX {
+        return;
+    }
+    const a: i64 = st.entries[i].in_uncached;
+    const b: i64 = st.entries[i].cache_read;
+    const c: i64 = st.entries[i].cache_write;
+    const d: i64 = st.entries[i].out;
+    st.archived_n = st.archived_n +% 1;
+    st.archived_in = st.archived_in +% a;
+    st.archived_cr = st.archived_cr +% b;
+    st.archived_cw = st.archived_cw +% c;
+    st.archived_out = st.archived_out +% d;
+}
+
+// 是否到了下一次读盘时刻（ms == 0 表示还没读过，立刻读）
+fn dtok_due(ms: u64, now: u64) bool {
+    if ms == 0 {
+        return true;
+    }
+    return now >= ms && (now - ms) >= DTOK_MS;
+}
+
+// 把调用方给的新字节喂进条目（无 IO）；测试夹具与文件读取共用这条解析路。
+// 空 chunk 也会建条目（夹具先用它登记路径，再走 dtok_read 读文件）。
+export fn dtok_ingest(st: &DtokState, key: &const Buf, sid: &const Buf,
+        chunk: &[byte]) void {
+    if key.len == 0 {
+        return;
+    }
+    const e: &DtokEntry = dtok_ensure(st, key, sid);
+    if chunk.len == 0 {
+        return;
+    }
+    dtok_part_ensure(e);
+    if !buf_append(&e.part, chunk.ptr, chunk.len) {
+        return;
+    }
+    dtok_consume(e);
+}
+
+// 从条目自己的日志读一次增量（≤64 KB）：严格从绝对偏移续读，半行留到下一拍。
+// 日志不存在 / 不可读 / 被截断时静默跳过（截断按新文件从头读）。
+export fn dtok_read(e: &DtokEntry) void {
+    if e.path.len == 0 {
+        return;
+    }
+    var pz: Buf = buf_new(e.path.len + 1);
+    defer { buf_free(&pz); }
+    if !buf_append(&pz, e.path.ptr, e.path.len) {
+        return;
+    }
+    _ = buf_append_byte(&pz, 0);
+    const fd: i32 = sys_open(pz.ptr as *const byte, O_RDONLY as i32, 0) catch {
+        return;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const size: i64 = sys_lseek(fd, 0, SEEK_END) catch { 0 as i64; };
+    if size < 0 {
+        return;
+    }
+    if (e.off as i64) > size {
+        e.off = 0;
+        buf_reset(&e.part);
+    }
+    _ = sys_lseek(fd, e.off as i64, SEEK_SET) catch { return; };
+    dtok_part_ensure(e);
+    var tmp: [byte: DTOK_CHUNK] = [0: DTOK_CHUNK];
+    var got: usize = 0;
+    while got < DTOK_WIN {
+        var want: usize = DTOK_WIN - got;
+        if want > DTOK_CHUNK {
+            want = DTOK_CHUNK;
+        }
+        const n: isize = sys_read(fd, &tmp[0], want) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        const take: usize = n as usize;
+        if !buf_append(&e.part, &tmp[0], take) {
+            break;
+        }
+        got = got + take;
+    }
+    e.off = e.off + got;
+    dtok_consume(e);
+}
+
+// 读所有到点的条目（1 Hz）：未变化的日志只有 open+lseek 的成本。
+fn dtok_read_due(st: &DtokState, now: u64) void {
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used && dtok_due(st.entries[i].ms, now) {
+            st.entries[i].ms = now;
+            dtok_read(&st.entries[i]);
+        }
+        i = i + 1;
+    }
+}
+
+// home/workspace 的进程内副本：resume 定位与跨会话复位都要用
+fn dtok_sync_home(cfg: &const Config, st: &DtokState) void {
+    if st.home.len == 0 {
+        var h: Buf = buf_new(1024);
+        defer { buf_free(&h); }
+        if agent_default_home(cfg, &h) && h.len > 0 {
+            dtok_hold(&st.home, &h);
+        }
+    }
+    if !dtok_same(&st.ws, &cfg.workspace) {
+        dtok_hold(&st.ws, &cfg.workspace);
+    }
+}
+
+// 刷新：槽位发现 1 Hz + 条目读取 1 Hz。闸门：--no-save 直接不读盘。
+export fn dtok_refresh(cfg: &const Config, t: &const DelegTable,
+        st: &DtokState) void {
+    if !g_sess.save {
+        return;
+    }
+    dtok_sync_home(cfg, st);
+    const now: u64 = ua_now_ms();
+    var path: Buf = buf_new(1200);
+    defer { buf_free(&path); }
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        const d: &const Deleg = &t.items[i];
+        if d.used && dtok_due(st.slot_ms[i], now) {
+            st.slot_ms[i] = now;    // 路径还没落盘也按 1 Hz 重试
+            if deleg_watch_path(cfg, t, i, &path) && path.len > 0 {
+                _ = dtok_ensure(st, &path, &d.sid);
+            }
+        }
+        i = i + 1;
+    }
+    dtok_read_due(st, now);
+}
+
+// 取父会话日志里一条字符串字段（不存在返回 false）
+fn dtok_line_has(line: &[byte], lit: &const byte) bool {
+    const n: usize = bufx_cstr_len(lit);
+    return find_sub(line, lit[0: n], 0) >= 0;
+}
+
+// resume 补齐：扫父日志的 `subagent/start`，按 sid 定位已结束 worker 的日志。
+// 幂等（st.seeded）；读不到父日志时不置位，下一拍再试。
+export fn dtok_seed_resume(cfg: &const Config, st: &DtokState) void {
+    if st.seeded {
+        return;
+    }
+    if !g_sess.save || g_sess.path.len == 0 {
+        return;
+    }
+    dtok_sync_home(cfg, st);
+    if st.home.len == 0 || st.ws.len == 0 {
+        return;
+    }
+    var homez: Buf = buf_new(st.home.len + 1);
+    defer { buf_free(&homez); }
+    _ = buf_append(&homez, st.home.ptr, st.home.len);
+    _ = buf_append_byte(&homez, 0);
+    var wsz: Buf = buf_new(st.ws.len + 1);
+    defer { buf_free(&wsz); }
+    _ = buf_append(&wsz, st.ws.ptr, st.ws.len);
+    _ = buf_append_byte(&wsz, 0);
+    var pz: Buf = buf_new(g_sess.path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, g_sess.path.ptr, g_sess.path.len);
+    _ = buf_append_byte(&pz, 0);
+    var r: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&r); }
+    if !sess_reader_load(pz.ptr as &const byte, &r) {
+        return;
+    }
+    var line: Buf = buf_new(65536);
+    defer { buf_free(&line); }
+    var sid: Buf = buf_new(128);
+    defer { buf_free(&sid); }
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    const mark: &const byte = "\"type\":\"subagent/start\"";
+    while sess_next(&r, &line) {
+        const view: &[byte] = line.ptr[0: line.len];
+        if !dtok_line_has(view, mark) {
+            continue;
+        }
+        if !sess_json_str(view, "sid" as &const byte, &sid) {
+            continue;
+        }
+        if sid.len == 0 {
+            continue;
+        }
+        if sess_find(homez.ptr as &const byte, wsz.ptr as &const byte,
+                sid.ptr as &const byte, sid.len, &wp) && wp.len > 0 {
+            _ = dtok_ensure(st, &wp, &sid);
+        }
+    }
+    st.seeded = true;
+}
+
+// 会话数 = 已归档条数 + 活跃条目数
+export fn dtok_sessions(st: &const DtokState) i64 {
+    var n: i64 = st.archived_n;
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used {
+            n = n +% 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 四桶合计（archived + 活跃条目）
+export fn dtok_in(st: &const DtokState) i64 {
+    var n: i64 = st.archived_in;
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used {
+            n = n +% st.entries[i].in_uncached;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+export fn dtok_cache_read(st: &const DtokState) i64 {
+    var n: i64 = st.archived_cr;
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used {
+            n = n +% st.entries[i].cache_read;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+export fn dtok_cache_write(st: &const DtokState) i64 {
+    var n: i64 = st.archived_cw;
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used {
+            n = n +% st.entries[i].cache_write;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+export fn dtok_out(st: &const DtokState) i64 {
+    var n: i64 = st.archived_out;
+    var i: usize = 0;
+    while i < DTOK_MAX {
+        if st.entries[i].used {
+            n = n +% st.entries[i].out;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 展示口径的「输入」= 非缓存 + 缓存读 + 缓存写（与父会话 `st_billed_input` 同口径）。
+// 缓存两桶在 /status 的「子代理缓存」行另列明细（命中诊断用），不是重复收费。
+fn dtok_billed_in(st: &const DtokState) i64 {
+    const a: i64 = dtok_in(st);
+    const b: i64 = a +% dtok_cache_read(st);
+    return b +% dtok_cache_write(st);
+}
+
+// 脚注用的一段：`子代理 N 个 · 输入 X tok · 输出 Y tok`。
+// 没有子代理时返回 false（调用方一个字节都不加 —— 无 worker 时输出逐字节不变）。
+// 不带前导分隔符：调用方自己按需加 " | "。
+export fn dtok_fmt_group(st: &const DtokState, out: &Buf) bool {
+    const n: i64 = dtok_sessions(st);
+    if n == 0 {
+        return false;
+    }
+    _ = buf_append_cstr(out, "子代理 ");
+    _ = buf_append_i64(out, n);
+    _ = buf_append_cstr(out, " 个 · 输入 ");
+    st_fmt_tokens(out, dtok_billed_in(st));
+    _ = buf_append_cstr(out, " tok · 输出 ");
+    st_fmt_tokens(out, dtok_out(st));
+    _ = buf_append_cstr(out, " tok");
+    return true;
+}
+
+// /status 用的两行明细（对齐 st_stats_detail 的 14 列版式）；没有子代理时不输出。
+export fn dtok_fmt_detail(st: &const DtokState, out: &Buf) void {
+    if dtok_sessions(st) == 0 {
+        return;
+    }
+    _ = buf_append_cstr(out, "子代理        ");
+    _ = buf_append_i64(out, dtok_sessions(st));
+    _ = buf_append_cstr(out, " 个 · 输入 ");
+    st_fmt_tokens(out, dtok_billed_in(st));
+    _ = buf_append_cstr(out, " tok · 输出 ");
+    st_fmt_tokens(out, dtok_out(st));
+    _ = buf_append_cstr(out, " tok\n子代理缓存    ");
+    _ = buf_append_cstr(out, "读 ");
+    st_fmt_tokens(out, dtok_cache_read(st));
+    _ = buf_append_cstr(out, " tok · 写 ");
+    st_fmt_tokens(out, dtok_cache_write(st));
+    _ = buf_append_cstr(out, " tok\n");
+}
