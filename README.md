@@ -249,10 +249,10 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--api-retry-max N` | **传输层重试上限**：连接失败 / IO / 超时 / SSE 早断 / HTTP 408·425·429·5xx 会退避 **0.5–3 s 随机**后重发同一请求。**不给 = 不限次数**（直到成功或你 esc/ctrl+c）；`0` = 一次都不重试（逐字节回到旧行为，CI/排障用）；`N>0` = 最多发 N 次。`UYA_AGENT_API_RETRY_MAX` 同口径 |
 | `--turn-retry-max N` | **回合级自动继续的预算**：一回合没跑完（协议错 / 传输错 / 有正文的截断 / 空响应）就自动替人打一句「继续」重开。`0` = 一次都不续（逐字节回到 P94 之前）；`N>0` = 最多 N 次；**不给 = 交互式会话里不限次数**（直到成功或你 esc/ctrl+c）。管道 / CI / 子代理默认不续。`UYA_AGENT_TURN_RETRY_MAX` 同口径 |
 | `--bg-notify` / `--no-bg-notify` | **后台任务/子代理跑完就通知模型**（默认交互式前台开）。通知在下一个 step 边界投递成一条 user 消息；回合结束之后才完成的，就在空闲时自动再开一回合。关掉它，模型只能自己 `job_output(wait=true)` / `sleep` 轮询。`UYA_AGENT_BG_NOTIFY=0` 同效 |
-| `--plan` | 以 plan 模式启动（先出计划、批准后再执行）；plan 模式**真的拦写**，非交互会话（管道/CI）里没有审阅渠道 ⇒ 只产出计划、写工具始终被拒。**默认起点是 chat**（P132）—— 不给任何模式 flag 就从 chat 起步；`--plan` 是显式要「先交计划」时才给 |
-| `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 或 `/chat` 切回 build。与 `--plan` 同给时 plan 优先 |
-| `--build` | 以 **build 模式**启动：**跳过默认的 chat**，直接能写文件（`--plan` / `--chat` / `--monitor` 同给时让位） |
-| `--monitor` | 以 **monitor（监工）模式**启动：权限同 build，但**代码文件不可写**（文档 / 设计 / todo 放行，代码一律派 worker），提示词换成「像人一样监督 worker、少烧自己的上下文」；合并与提交只由监工**串行**做，worker 不碰 git。`tab` 在 build 后多一档。派发、事件通知、`/msg`、goal 完成闸门见 [DESIGN.md §9.1](DESIGN.md)。与 `--plan` / `--chat` 同给时让位（优先序 plan > chat > monitor > build） |
+| `--plan` | plan 模式启动：先出计划、批准后再执行（写工具真拦）。默认起点是 monitor，本 flag 显式覆盖 |
+| `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 切到 build 或 `/chat` 切模式。与 `--plan` 同给时 plan 优先 |
+| `--build` | build 模式启动：跳过默认的 monitor，直接能写文件（其它模式 flag 优先） |
+| `--monitor` | monitor（监工）模式启动；**也是默认起点**。权限说明见下方「会话模式」小节 |
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
 | `--no-sandbox` | 关掉 bash 的内核沙箱（bwrap）：confined 模式不再套壳、也不再 fail closed（启动打一行警告） |
 | `--bwrap PATH` | 指定 bwrap 可执行文件（默认探测 `/usr/bin/bwrap`、`/bin/bwrap`、`/usr/local/bin/bwrap`） |
@@ -299,6 +299,25 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--tls-verify=tofu\|chain\|pin\|none` | TLS 信任策略，**默认 `tofu`**（首次记录 leaf 指纹、之后强制相符），见 §4 |
 | `--tls-pin HEX` | `pin` 模式要求的 leaf 证书 SHA-256（小写 hex） |
 | `--tls-debug` / `--http-debug` | 保留 `lib/tls` 的握手调试输出 / 打印每轮响应的头与体首字节 |
+
+#### 会话模式表与 `tab` 顺序
+
+新会话**默认 monitor**（此前默认 chat）；显式 `--plan` / `--chat` /
+`--build` / `--monitor` 覆盖默认值；`--resume` 仍跟随会话记录（显式 flag 优先）。
+
+| 模式 | 启动方式 | 写权限 |
+|---|---|---|
+| monitor（默认） | 无 flag / `--monitor` / `/monitor` | 代码不可写，文档放行 |
+| chat | `--chat` / `/chat` | 写工具全拒（问答） |
+| build | `--build` | 可写（受访问模式约束） |
+| plan | `--plan` / `/plan` | 全拒，先出计划再执行 |
+
+* **monitor 权限**：同 build，但**代码文件不可写**（文档 / 设计 / todo 放行，
+  代码一律派 worker）；提示词要求独立任务尽量并行、最多 20 个 worker。
+  合并与提交只由监工**串行**做，worker 不碰 git。见 [DESIGN.md §9.1](DESIGN.md)。
+* `tab`（输入为空时）轮转：**monitor → chat → build → plan → monitor**
+  （从默认 monitor 起：第 1 下 chat、第 2 下 build、第 3 下 plan、
+  第 4 下回到 monitor）。轮转顺序只在 `tui_mode_next` 定义一次。
 
 ### 1.2 斜杠命令
 

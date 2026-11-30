@@ -66,6 +66,9 @@ uya-agent "把 hello.uya 的问候语改成 Hello, uya!"
   页面零 JavaScript、零 CDN、零外部字体——官网本身就是这个约定的活样本。
 * **三级权限 + 内核沙箱**：read-only / workspace-write / danger-full-access，
   另有 bwrap 沙箱；plan / chat / build 三种会话模式按 `tab` 循环。
+  *注（按新版本更新）*：会话模式现为四种（build / plan / chat / monitor），
+  默认从 monitor 起步，tab 轮转 monitor → chat → build → plan → monitor；
+  并行 worker 可达 20 个。上文三种模式是当时的历史事实。
 * **30 个工具**：文件、执行、会话、技能与搜索、子代理、目标、编排、MCP 插件……
   工具名沿用 DSH 的叫法，`~/.dsh` 可以直接读，连 DSH 的会话（含 zstd）都能导入。
 * **Git worktree**：每个会话一个分支，执行 → 合并 → 删除，默认就开着。

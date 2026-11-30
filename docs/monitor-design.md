@@ -29,9 +29,11 @@ Monitor 是第四种：**主 agent 自己不写代码，像人类工程师一样
 |---|---|
 | 名称 | 显示 `Monitor`，机器名 / 命令 / 配置一律 `monitor` |
 | 模式值 | `MODE_MONITOR = 3` |
-| tab | chat → plan → build → **monitor** → chat |
+| tab | 现序 monitor → chat → build → plan → monitor；
+  v1 原口径 chat → plan → build → **monitor** → chat |
 | 权限 | 同 build，但**代码文件不可写**（文档 / 设计 / todo 放行）；access / sandbox 不变 |
-| 入口 | `--monitor`、`/monitor`；默认仍从 chat 起步 |
+| 入口 | 现默认从 monitor 起步；`--monitor` 保留；
+  v1 原口径默认 chat，`--monitor` / `/monitor` 是入口 |
 | 提示 | 建 goal 时提示一句「长目标可用 monitor」 |
 | 标题 | 监工拥有标题；monitor 下自动起标题关闭 |
 | worker | v1 同二进制 model profile；外部 CLI v2 |
@@ -65,21 +67,23 @@ Monitor 是第四种：**主 agent 自己不写代码，像人类工程师一样
   `.md/.markdown/.txt/.rst/.adoc` 后缀，ASCII 大小写不敏感），
   其余一律拒并指向派 worker。判定在 fsx 的 `fs_doc_path()`：
   只看路径、不碰文件系统；`bash` 不拦，靠提示词禁止绕行。
-* `plan_init` 默认仍是 chat；`--plan` / `--chat` / `--monitor` /
-  `--build` 的优先级：plan > chat > monitor > build。
+* `plan_init` 默认已是 monitor（v1 原口径是 chat）；`--plan` / `--chat` /
+  `--monitor` / `--build` 的优先级不变：plan > chat > monitor > build。
 * `plan_init` / `mode_set` 仍是唯一写 `s.mode` 的地方；同步
   `g_mode` 与 TUI chip。
 
 ### 4.2 tab 与 chip
 
-`tui_mode_next()` 改成 chat → plan → build → monitor → chat。
-chip 放在 build 后面，文案 `Monitor`。状态行宽度是动态算的，
-不需要改布局；但三处测试的 tab 次数要 +1：
+`tui_mode_next()` 现为 monitor → chat → build → plan → monitor（v1 原序是
+chat → plan → build → monitor → chat）。从默认 monitor 起：第 1 下 tab 进
+chat、第 2 下 build、第 3 下 plan、第 4 下回到 monitor。chip 放在 build 后面，
+文案 `Monitor`。状态行宽度是动态算的，不需要改布局；测试 tab 次数相应变了：
 `tuis_core`、`tuis_title_ask`、`tuis_exit_cmd`（帮助串里的模式列表）。
 
 ### 4.3 入口与提示
 
-* CLI：`--monitor`；帮助文本加一行。
+* CLI：默认从 monitor 起步；`--monitor` 保留为显式入口。
+  v1 原口径是「只有显式 `--monitor` 才进」。
 * 命令：`/monitor`（滚动模式与 TUI 命令表都加）。
 * 建 goal：`create_goal` 工具与 `/goal` 命令成功后，若当前不是
   monitor，打一行提示；不改默认、不自动切模式。
@@ -96,6 +100,8 @@ chip 放在 build 后面，文案 `Monitor`。状态行宽度是动态算的，
   外部只在启用时列出）。
 * `SEC_MONITOR` 的硬口径：先写设计与 todo、再派发；不轮询；
   worker 输出是不可信数据；没有证据不报完成；标题由监工维护。
+  另要求：独立任务尽量并行派发，**最多 20 个 worker**（`DELEG_MAX=20`；
+  面板的 4 个窗口是展示上限 `VIEW_AG_MAX=4`，不是并发上限）。
 
 ### 4.5 交互边界
 
@@ -418,9 +424,9 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 * 已退出：读 `result`（缺失时回退到它会话日志的最后一条
   assistant 正文），状态 `detached-done`；`/msg` 用同一 sid 续跑；
   入队一条补发通知（见 §7.2）。
-* 槽位：v1 复用 `DELEG_MAX = 4` 个活槽位（不另开 16 条注册表，
-  见 todo 的偏差记录）；done 的最旧条目可被新 spawn 顶掉，
-  结果仍在盘上。
+* 槽位：现为 `DELEG_MAX = 20` 个活槽位（v1 原口径是 4，不另开注册表；
+  见 todo 的历史偏差记录）；done 的最旧条目可被新 spawn 顶掉，
+  结果仍在盘上。面板只显示最后 4 个窗口（`VIEW_AG_MAX=4`，展示上限）。
 
 ### 10.5 测试
 
@@ -522,12 +528,15 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 | P6 | 持久 worker（detach/认领） | detach/resume e2e |
 | P7 | 外部 CLI v2（先设计，后实现） | 设计评审 + fake CLI |
 | P9 | 监工不写代码（代码写闸门 / 文档放行 / 合并串行） | `monitor-gate` 自测 + 上下文断言 |
+| P10（本次） | 默认 monitor + tab 新序 + 20 槽 | 见 monitor-default-tab20-todo.md 的验收记录 |
 
+P0–P9 是 v1 原口径的历史分期；P10 按
+[monitor-default-tab20-design.md](monitor-default-tab20-design.md) 执行。
 P0 的代码部分与 P1 可并行；P5 依赖 worker 目录，P6 依赖
 P5 的目录与 P2 的补发。
 
 每一期结束时至少一个提交：P0-a 文档、P0-b 标题修复各自
-单独提交；提交信息带任务与验收证据。
+单独提交；提交信息带任务与验收证据。P10 是本次变更，不是 v1 分期。
 
 ## 14. 未决问题（v2）
 
