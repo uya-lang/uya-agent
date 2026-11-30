@@ -127,6 +127,12 @@ round2: --resume <sid> → 工作区跟随到同一个 worktree
 | 6 | `make e2e-worktree` | 通过（含新增 ⑤ resume leg：两段式真进程） |
 | 7 | 误报回归（普通仓库的绝对路径含 `/.git/dsh-worktrees/`：`build/rt_probe`） | 修复前 `no worktree: … already inside a session worktree`；修复后正常 provision 出 worktree |
 | 8 | `make doc-cover` | **既有欠账 4 处**（`src/term/watch.uya` 2、`src/selftest/st_goal_worktree.uya` 2）；base commit `5c3a0a8` 上同样 4 处，与本轮无关；新文件 `wtreclaim.uya` 无缺口 |
+| 9 | 全量 `./build/uya-agent --selftest`（干净重编后，259 轮） | 只有 **`workflow`（u0）** 一轮红：`真 uya run` 的 `hooks.uya` 末尾多一个 NUL（`uya run` 报 `无法识别的字符 '\0'`）。**既有失败** —— 同一台机器上用改动前的已安装二进制（main 5c3a0a8 构建）跑同一轮，三行 FAIL 与 `false: u0` 逐字相同；与本轮改动无关 |
+| 10 | `make e2e-worktree` 之外的环境敏感 e2e（`e2e-api` / `e2e-model` / `e2e-model-route` / `e2e-proxy` / `e2e-dns` / `p30-check`） | 用 `env -u UYA_AGENT_API -u UYA_AGENT_BASE_URL -u UYA_AGENT_MODEL -u UYA_AGENT_PROVIDER -u UYA_AGENT_PROXY -u UYA_AGENT_CONTEXT_WINDOW` 清掉**调用方 agent 自己的**环境变量后逐个通过；不清的话假网关会被 `UYA_AGENT_PROXY` 带跑偏（这是 e2e 对调用环境的既有敏感性，不是本轮改动） |
+
+**跑 e2e 的姿势**：这些目标默认继承当前 shell 的 `UYA_AGENT_*`；在被 agent 自己启动的
+shell 里跑 `make selftest` 时务必先 `env -u` 掉那一组（否则 `e2e-model` / `e2e-model-route`
+等会红，且与代码无关）。`make -k selftest` 还会依次跑全部 e2e 目标 + 全量 `--selftest`。
 
 **返工记录**：① 硬化第一版是路径子串判定，把「在 worktree 的 `build/` 下跑的普通仓库」
 误判（`make e2e-worktree` 在 worktree 里跑当场红；共享 checkout 里跑看不见）⇒ 改成精确
