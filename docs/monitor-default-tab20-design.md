@@ -23,7 +23,7 @@
 |---|---|---|
 | A 默认模式 | `agent/plan.uya`、`agent/ag_title_prompt.uya`、`agent/agent.uya`、`agent/ag_config.uya`、`agent/ag_worktree.uya`、`ui/be_tui.uya`、`ui/ui_port.uya`、`selftest/st_responses.uya`、`selftest/st_mode_resume.uya`、`selftest/st_round_driver.uya`、`selftest/st_tasks_ws.uya` 及其余非 TUI 的「默认 chat」断言 | 默认 monitor；启动旗标与帮助文本；UI_ST_PLAN 载荷 "3" → monitor |
 | B tab 与 TUI | `term/tui/status.uya`（含 `g_tui_mode` 初值）、`term/tui/hook.uya`、`selftest/tuis_core.uya`、`selftest/tuis_title_ask.uya`、`selftest/tuis_ui_port.uya`、`selftest/tuis_title_pty.uya`、`selftest/tuis_exit_cmd.uya` | `tui_mode_next` 新序 + 全部 TUI 自测/帮助串；TUI 侧默认 monitor |
-| C 20 槽与提示词 | `agent/deleg.uya`、`agent/prompt.uya`、所有 `DELEG_MAX` 循环所在文件（`term/tasks.uya`、`term/view.uya`、`agent/workflow.uya`、`agent/ag_bg_notes.uya`、`agent/ag_tui_sessions.uya`、`agent/goal.uya`、`agent/deleg_persist.uya`、`agent/deleg_tokens.uya`）及 worker 相关 selftest | `DELEG_MAX=20`；`SEC_MONITOR` 并行要求；槽位文案/断言同步 |
+| C 20 槽与提示词 | `agent/deleg.uya`、`agent/prompt.uya`、所有 `DELEG_MAX` 循环所在文件（`term/tasks.uya`、`term/view.uya`、`agent/workflow.uya`、`agent/ag_bg_notes.uya`、`agent/ag_tui_sessions.uya`、`agent/goal.uya`、`agent/deleg_persist.uya`）及 worker 相关 selftest | `DELEG_MAX=20`；`SEC_MONITOR` 并行要求；槽位文案/断言同步 |
 | D 文档 | `README.md`、`README.en.md`、`DESIGN.md`、`docs/monitor-design.md`、`docs/monitor-todo.md`、`docs/oschina-promo.md` | 模式表、默认起点、tab 顺序、20 并发与验收记录 |
 
 ## 3. 验收判据
