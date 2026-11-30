@@ -2,7 +2,7 @@
 //
 // 本文件：`TabView` 标签表（main + 每个子代理一格）、按 id 对账（sync_begin/row/end）、
 //   循环切换与滚动存取、标签条一行绘制（含滑窗与右侧提示）、鼠标命中与点选、
-//   子标签正文占位（B2 才接真实过程消息）。
+//   子标签正文的 mdview 排版缓存与逐行绘制（正文由 agent 层每拍推过来）。
 // 不变量：① 标签 0 恒为 main（kind=TABS_K_MAIN, id=0），且没有 sub 标签时
 //   `tabsbar_height()==0`（几何与快照逐字节不变）；② `body` 是可空引用，判断「有没有」
 //   只能看 `has_body`，**不许和 null 比较**（本仓惯例见 ag_worktree 的 g_watch_cfg_on）；
@@ -544,31 +544,125 @@ export fn tabsbar_draw_bar(r_in: usize) usize {
     return r_in + 1;
 }
 
-// B1 的子标签正文：只画一行 dim 占位（真实过程消息在 B2 接），其余行填到 bottom。
-// 调用前提是 `tabsbar_sub_active()`（main 标签走老转录路径，一个字节都不经过这里）。
+// ============================================================
+// B2：子标签正文的排版与绘制
+// ============================================================
+
+// 正文左侧前缀列数：与 main 的 ASSIST 分支 `TUI_BODY_COL - 2` 同口径（都是 2 列）。
+fn tabsbar_body_indent() usize {
+    return TUI_BODY_COL - 2;
+}
+
+// 正文可用显示列 = 终端列数扣掉前缀；下限 4（与 mdview 自己的下限对齐）。
+fn tabsbar_body_width() usize {
+    const ind: usize = tabsbar_body_indent();
+    if g_tui_cols > ind {
+        const w: usize = g_tui_cols - ind;
+        if w >= 4 {
+            return w;
+        }
+    }
+    return 4;
+}
+
+// 排版缓存：正文经 mdview 折成 rows + 逐字节样式 md，再重建行偏移表。
+// 只有「内容代号变了 / 宽度变了 / 还没排过」才真的重排 —— 绘制每帧都调它，
+// 早退是常态（设计 §9.3 Q4：gen 只在正文真的变了时才自增）。
+// 空正文不特判：mdview 自己会给一行空行（与浮层/转录同一份口径）。
+fn tabsbar_layout(v: &TabView, width: usize) void {
+    var ww: usize = width;
+    if ww < 4 {
+        ww = 4;
+    }
+    if v.gen == v.seen_gen && v.w == ww && v.n > 0 {
+        return;
+    }
+    // `body` 是可空引用：判断「有没有」只能看 has_body（不许和 null 比较）
+    var bp: &const byte = "" as &const byte;
+    var bn: usize = 0;
+    if v.has_body {
+        bp = v.body.ptr as &const byte;
+        bn = v.body.len;
+    }
+    if !buf_valid(&v.rows) {
+        v.rows = buf_new(bn + 256);
+    }
+    if !buf_valid(&v.md) {
+        v.md = buf_new(bn + 256);
+    }
+    v.n = mdv_layout_into(&v.rows, &v.md, bp, bn, ww);
+    tui_lineidx_build(&v.ix, &v.rows);   // 踩坑 68：折行结果重写 ⇒ 重建行偏移表
+    v.w = ww;
+    v.seen_gen = v.gen;
+    if v.scroll > v.n {
+        v.scroll = v.n;                  // 行数变小了就夹（切回去不会停在半空）
+    }
+}
+
+// 显示层为这个标签持有的排版缓存字节数（rows + md + 行偏移表；自测恒等式用）。
+export fn tabsbar_layout_bytes(id: i32) usize {
+    const idx: usize = tabsbar_find(id);
+    if idx >= TABS_MAX {
+        return 0;
+    }
+    const t: &const TabView = &g_tabsbar_tab[idx];
+    const ixb: usize = t.ix.cap * (@size_of(usize) as usize);
+    return t.rows.cap + t.md.cap + ixb;
+}
+
+// 子标签正文：排版 → 夹取（screen.uya 的唯一一份数学）→ 逐行画 md 样式。
+// 返回下一行号。**只读** TabView：读盘与重排都发生在 atabs_tick 推 sync 之前
+// 的一瞬间（设计 §9.3 Q8：绘制期不许调 agent 侧）。
+// 调用前提是 `tabsbar_sub_active()`（main 走老的条目流水，不经过这里）。
 export fn tabsbar_draw_body(top: usize, bottom: usize) usize {
     var r: usize = top;
-    if r < bottom {
-        var txt: Buf = buf_new(128);
-        defer { buf_free(&txt); }
-        _ = buf_append_cstr(&txt, "（sub-");
-        const id: usize = if g_tabsbar_active > 0 {
-            g_tabsbar_active as usize
-        } else {
-            0 as usize
-        };
-        _ = buf_append_u64(&txt, id as u64);
-        _ = buf_append_cstr(&txt, " 过程消息：下一步接入）");
-        const avail: usize = if g_tui_cols > TUI_PREFIX_COL + 1 {
-            g_tui_cols - TUI_PREFIX_COL - 1
-        } else {
-            1 as usize
-        };
+    const idx: usize = tabsbar_find(g_tabsbar_active);
+    if idx >= TABS_MAX || r >= bottom {
+        return r;
+    }
+    const v: &TabView = &g_tabsbar_tab[idx];
+    tabsbar_layout(v, tabsbar_body_width());
+    // 内容区 = 标签条之下的**整块**（含可能占一行的 `^`）：与 main 的
+    // `tui_auto_end_scroll(t_bottom - tabs_h)` 同口径。不能拿 top 来算 —— top 在
+    // 上滚时已经含了 `^` 那一行，再减一次就是重复扣。
+    const tabs_h: usize = tabsbar_height();
+    var area: usize = 0;
+    if bottom > tabs_h {
+        area = bottom - tabs_h;
+    }
+    var start: usize = 0;
+    var pad: usize = 0;
+    tui_body_prepare(v.n, area, &start, &pad);
+    // 每帧把当前滚动写回活动标签（切走时 tabsbar_switch 还会再存一次，两边一致）。
+    // 这里写的是**显示层自己的**记账，不是 agent 侧的量。
+    var sc: usize = 0;
+    var fol: bool = true;
+    tui_scroll_state(&sc, &fol);
+    v.scroll = sc;
+    v.follow = fol;
+    while pad > 0 && r < bottom {
         tui_row_new();
-        tui_pad_to(TUI_PREFIX_COL);
-        tui_put_clipped(txt.ptr as &const byte, txt.len, avail, TUI_ST_DIM);
+        tui_fill_row(g_tui_cols);
+        pad = pad - 1;
+        r = r + 1;
+    }
+    var k: usize = start;
+    while r < bottom && k < v.n {
+        tui_row_new();
+        tui_pad_to(TUI_BODY_COL - 2);
+        var o: usize = 0;
+        var l: usize = 0;
+        if tui_lineidx_at(&v.ix, &v.rows, k, &o, &l) {
+            // 样式已经落在字节上（md 与 rows 逐字节等长）：与浮层/转录同一份画法
+            var mdp: &const byte = v.rows.ptr + o;
+            if buf_valid(&v.md) && o < v.md.len {
+                mdp = v.md.ptr + o;
+            }
+            tui_draw_md_line(v.rows.ptr + o, mdp, l);
+        }
         tui_fill_row(g_tui_cols);
         r = r + 1;
+        k = k + 1;
     }
     while r < bottom {
         tui_row_new();
