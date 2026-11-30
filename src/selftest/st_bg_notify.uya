@@ -1414,6 +1414,242 @@ fn bgn_claim_ralph_round(tag: &const byte) bool {
     return ok;
 }
 
+// ============================================================
+// P104 回归：后台任务「瞄一眼」不许销掉完成通知
+// ============================================================
+
+// 夹具：真 fork 一个「睡一会儿就退」的子进程（`job_check` 要靠 waitpid 结算）。
+// 返回 pid；失败 -1。**绝不注册 pid=-1 之类的假 pid** —— 那样 `job_check` 会
+// waitpid(-1)，把自测进程别的孩子（mock server 之类）收走。
+fn bgn_job_fork_sleep(ms: i32) i32 {
+    const pid64: i64 = sys_fork() catch { -1 as i64; };
+    if pid64 == 0 {
+        deleg_wait_slice(ms);
+        sys_exit(0);
+    }
+    if pid64 < 0 {
+        return -1;
+    }
+    return i64_to_i32(pid64);
+}
+
+// 有界等任务结算（最多约 3 s，每 10 ms 试一次）。返回是否真的进了终态。
+fn bgn_job_wait_done(jt: &JobTable, si: usize) bool {
+    if si >= JOB_MAX {
+        return false;
+    }
+    var waited: i32 = 0;
+    while waited < 3000 {
+        job_check(jt, si);
+        if jt.items[si].status != JOB_RUNNING {
+            return true;
+        }
+        deleg_wait_slice(10);
+        waited = waited + 10;
+    }
+    return false;
+}
+
+// 往 out 里写一份 job_output 的参数 JSON：`{"job_id":"job-N"}`；
+// wait_ms >= 0 时再补 `,"wait":true,"timeout_ms":N`。
+fn bgn_job_args_into(out: &Buf, jid: i32, wait_ms: i32) void {
+    _ = buf_append_cstr(out, "{\"job_id\":\"job-");
+    _ = buf_append_i64(out, jid as i64);
+    _ = buf_append_byte(out, 34);            // '"'
+    if wait_ms >= 0 {
+        _ = buf_append_cstr(out, ",\"wait\":true,\"timeout_ms\":");
+        _ = buf_append_i64(out, wait_ms as i64);
+    }
+    _ = buf_append_byte(out, 125);           // '}'
+}
+
+// 把 args 解析进 av（底料是调用方的 raw）。**args 必须活过整条腿** ——
+// std.json 的字符串视图是零拷贝的，指向这段文本本身；文本一 free，视图就悬空。
+fn bgn_job_parse(args: &const Buf, raw: &void, av: &JsonValue) bool {
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 4096);
+    return js_parse(&arena, args.ptr as &const byte, args.len, av);
+}
+
+// 夹具收尾：`jobs_free` 收掉还没回收的子树，再兜一次 waitpid（表里没有它时 ——
+// 例如 register 失败 —— 这里会阻塞到子进程自己退出，最多几百毫秒，比留僵尸强；
+// 已经回收过的 waitpid 只会 ECHILD）。
+fn bgn_job_cleanup(jt: &JobTable, pid: i32) void {
+    jobs_free(jt);
+    if pid > 0 {
+        var st: i32 = 0;
+        _ = sys_waitpid(pid, &st, 0) catch {};
+    }
+}
+
+// 腿 E-1（回归本体）：`wait=false` 瞄一眼 RUNNING 的任务，工具结果里只有
+// `running`。旧代码在这里无条件把 `noted` 钉成真 —— 任务真跑完时
+// `job_note_terminal` 见 `noted` 为真直接返回，队列空 ⇒ 空闲的监工永远不醒。
+// 这里钉两件事：① 瞄一眼之后 `noted` 还是假；② 真结算时完成通知照常入队。
+fn bgn_job_peek_leg1(tag: &const byte) bool {
+    var ok: bool = true;
+    bg_notes_init();
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    jobs_init(&jt);
+    var lbl: Buf = buf_new(32);
+    defer { buf_free(&lbl); }
+    _ = buf_append_cstr(&lbl, "瞄一眼的任务");
+    const pid: i32 = bgn_job_fork_sleep(400);
+    if pid < 0 {
+        ty_fail(tag, "fork 失败", &ok);
+        jobs_free(&jt);
+        return false;
+    }
+    const jid: i32 = job_register(&jt, pid, -1,
+        lbl.ptr as &const byte, lbl.len);
+    if jid < 0 {
+        ty_fail(tag, "job_register 失败", &ok);
+        bgn_job_cleanup(&jt, pid);
+        return false;
+    }
+    var raw: &void = malloc(4096);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "分配不了 JSON arena", &ok);
+        bgn_job_cleanup(&jt, pid);
+        return false;
+    }
+    defer { free(raw); }
+    var args: Buf = buf_new(96);
+    defer { buf_free(&args); }
+    bgn_job_args_into(&args, jid, -1);
+    var av: JsonValue = JsonValue.json_null();
+    if !bgn_job_parse(&args, raw, &av) {
+        ty_fail(tag, "peek fixture 的 JSON 没解析成功", &ok);
+        bgn_job_cleanup(&jt, pid);
+        return false;
+    }
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    jobs_tool_output(&jt, &av, &out);
+    if !contains(&out, "[status: running" as &const byte) {
+        ty_fail(tag, "瞄一眼的回执里没写 running", &ok);
+    }
+    if jt.items[0].noted {
+        ty_fail(tag, "瞄一眼 RUNNING 任务把完成通知销掉了（监工会睡死）", &ok);
+        out_err("[job-peek] ");
+        out_err_bytes(out.ptr as &const byte, out.len);
+        out_err("\n");
+    }
+    // 任务真跑完：结算那一步必须还能把完成通知 push 出来
+    if !bgn_job_wait_done(&jt, 0) {
+        ty_fail(tag, "子进程 3 s 还没结算", &ok);
+    }
+    if bg_notes_len() != 1 {
+        ty_fail(tag, "结算后没有 push 完成通知（监工会睡死）", &ok);
+    } else {
+        const it: &const Buf = &g_bg_notes.items[0];
+        const head: &const byte = "[后台任务完成]" as &const byte;
+        if find_from(it.ptr as &const byte, it.len, head,
+            bufx_cstr_len(head), 0) != 0 {
+            ty_fail(tag, "通知正文不是后台任务完成", &ok);
+        }
+    }
+    bgn_job_cleanup(&jt, pid);
+    return ok;
+}
+
+// 腿 E-2：`wait=true` 但**超时**（50 ms，任务要睡 600 ms）—— 结果写 running，
+// 通知资格同样要留着；之后任务自己跑完，完成通知必须补上。
+fn bgn_job_peek_leg2(tag: &const byte) bool {
+    var ok: bool = true;
+    bg_notes_init();
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    jobs_init(&jt);
+    var lbl: Buf = buf_new(32);
+    defer { buf_free(&lbl); }
+    _ = buf_append_cstr(&lbl, "等超时的任务");
+    const pid: i32 = bgn_job_fork_sleep(600);
+    if pid < 0 {
+        ty_fail(tag, "fork 失败", &ok);
+        jobs_free(&jt);
+        return false;
+    }
+    const jid: i32 = job_register(&jt, pid, -1,
+        lbl.ptr as &const byte, lbl.len);
+    if jid < 0 {
+        ty_fail(tag, "job_register 失败", &ok);
+        bgn_job_cleanup(&jt, pid);
+        return false;
+    }
+    var raw: &void = malloc(4096);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "分配不了 JSON arena", &ok);
+        bgn_job_cleanup(&jt, pid);
+        return false;
+    }
+    defer { free(raw); }
+    var args: Buf = buf_new(96);
+    defer { buf_free(&args); }
+    bgn_job_args_into(&args, jid, 50);
+    var av: JsonValue = JsonValue.json_null();
+    if !bgn_job_parse(&args, raw, &av) {
+        ty_fail(tag, "timeout fixture 的 JSON 没解析成功", &ok);
+        bgn_job_cleanup(&jt, pid);
+        return false;
+    }
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    jobs_tool_output(&jt, &av, &out);
+    if jt.items[0].status != JOB_RUNNING {
+        ty_fail(tag, "timeout_ms=50 不该把还在睡的任务等完", &ok);
+    }
+    if !contains(&out, "[status: running" as &const byte) {
+        ty_fail(tag, "超时回执里没写 running", &ok);
+    }
+    if jt.items[0].noted {
+        ty_fail(tag, "wait 超时把完成通知销掉了（监工会睡死）", &ok);
+    }
+    if !bgn_job_wait_done(&jt, 0) {
+        ty_fail(tag, "子进程 3 s 还没结算", &ok);
+    }
+    if bg_notes_len() != 1 {
+        ty_fail(tag, "超时之后完工没有补通知（监工会睡死）", &ok);
+    } else {
+        const it: &const Buf = &g_bg_notes.items[0];
+        const head: &const byte = "[后台任务完成]" as &const byte;
+        if find_from(it.ptr as &const byte, it.len, head,
+            bufx_cstr_len(head), 0) < 0 {
+            ty_fail(tag, "通知正文不是后台任务完成", &ok);
+        }
+    }
+    bgn_job_cleanup(&jt, pid);
+    return ok;
+}
+
+// 一条轮子两条腿：`job_output` 瞄一眼 / 等超时都不许销掉完成通知。
+// Windows 没有 fork（`job_check` 要靠 waitpid 结算），跳过并点名。
+fn bgn_job_peek_round(tag: &const byte) bool {
+    var ok: bool = true;
+    if wincon_target() {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（Windows 没有 fork：这一轮要起真的后台子进程）\n");
+        return true;
+    }
+    bg_notify_set(true);
+    bg_notes_init();
+    // 两条腿都跑：第一条红了也要拿到第二条的证据
+    if !bgn_job_peek_leg1(tag) {
+        ok = false;
+    }
+    if !bgn_job_peek_leg2(tag) {
+        ok = false;
+    }
+    bg_notes_init();
+    bg_notify_set(false);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（瞄一眼 / 等超时都保留通知；完工照常入队）\n");
+    }
+    return ok;
+}
+
 // 三条腿一起跑（`--selftest` 与 `UYA_SELFTEST_NOTIFY_ONLY=1` 都走这里）。
 export fn bg_notify_rounds(base: &const Config) bool {
     inbox_globals_init();
@@ -1475,9 +1711,11 @@ export fn bg_notify_rounds(base: &const Config) bool {
         "worker-claim-stale" as &const byte);
     const n: bool = bgn_claim_ralph_round(
         "worker-claim-ralph" as &const byte);
+    // P104 回归：后台任务 `job_output` 瞄一眼 / 超时不许销掉完成通知
+    const o: bool = bgn_job_peek_round("job-peek-notify" as &const byte);
     bg_notify_set(false);      // 整轮跑完恢复「显式关」，别影响其它轮次
     bg_notes_free();
     inbox_globals_free();
     return a && b && c && d && e && f && g && h && i2 && j && k
-        && l && m && n && cap_ok;
+        && l && m && n && o && cap_ok;
 }
