@@ -126,7 +126,12 @@ milliseconds, zero dependencies.
 * **Delegation**: subagents, `ralph` loops, `/watch` live following, and
   `workflow` (orchestration from a `.ush` script). Up to 20 workers may run
   in parallel; monitor asks for independent tasks to be dispatched in
-  parallel (at most 20 workers).
+  parallel (at most 20 workers). The transcript area is tabbed: the `main`
+  transcript plus one tab per subagent, rendering the same content as
+  `/watch` (each tab owns its `Watch` and scroll position; a hidden tab is
+  caught up only when you switch to it). Switch with `ctrl+b`, a mouse click
+  on the tab bar, or `/tab` (list / next / prev / main / sub-N / close
+  N|done); with zero subagents the tab bar takes no rows at all.
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree
   sessions (execute → merge → delete, with leftover reclamation).
 * **Project memory**: remembers across sessions how a project is built, where

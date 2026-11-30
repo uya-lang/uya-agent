@@ -1,6 +1,6 @@
 # 转录区多标签（main / sub-N）：设计
 
-状态：设计 v1（待研究任务回填实现锚点后定稿）。
+状态：已实现（B1 `ebee1d3` / B2 `2a83ea3` / B3 本轮收口）。
 对应需求：用户提出「转录区能不能在 main 与各子代理之间切换，子代理也在虚拟 TUI 里，
 像 tmux；就像 web 页面一样多标签」。
 
@@ -223,7 +223,7 @@ export fn tui_scroll_set(scroll: usize, follow: bool) void
 ### 9.2 验收基线（改动前已存）
 
 `./build/uya-agent --no-dsh-config --tui-demo` 改动前的逐字节输出已存
-`/tmp/tabs-baseline-tui-demo.txt`（373 行）；B1/B2/B3 每轮都要重跑并 `cmp`。
+`/tmp/tabs-baseline-tui-demo.txt`（374 行）；B1/B2/B3 每轮都要重跑并 `cmp`。
 
 ### 9.3 B2 算法定稿（预研回填）
 
@@ -255,3 +255,55 @@ export fn tui_scroll_set(scroll: usize, follow: bool) void
    `atabs_tick` 推 sync 之前的一瞬间。
 9. **自测计数口**：`atabs_reads()` / `atabs_reset_reads()` 放 agent 层，断言
    「同一毫秒两次 tick 只读一次盘」「非活动标签 0 次读盘」「close 后不再读盘」。
+
+## 10. 实施与验收
+
+### 10.1 落地位置（与 §9.1 契约一致）
+
+| 层 | 文件 | 职责 |
+|---|---|---|
+| 显示层 | `src/term/tui/tabs.uya` | `TabView` 标签表、标签条绘制/命中/滑窗、子标签正文排版缓存；`tabsbar_drop_layout` 供 agent 层回收正文前先放手 |
+| agent 层 | `src/agent/ag_tabs.uya` | 1 Hz 只读对账、每标签一份 `Watch`、`/tab` 命令族、`Atab.started_ms` 秒数回退、2 MiB 全局上限回收 |
+| 自测 | `src/selftest/tuis_tabs.uya` | `tui-tabs` 轮：夹具日志 + 假 `g_deleg` 槽位，不 spawn 真子进程 |
+
+B3 相对 B1/B2 只做收口，三处功能补全：
+
+1. **结束行秒数回退**：`Atab` 增加 `started_ms`（`atabs_create` / `atabs_update`
+   从 `d.started_ms` 抄下来），`atabs_secs` 在槽位已被回收时回退到它 —— 否则标签
+   留驻之后结束行永远是 `[已结束 · idle 0s]`。
+2. **正文总量上限**：`ATABS_BODY_TOTAL_MAX = 2 MiB`，`g_atabs_cap` 可被自测口
+   （`atabs_test_cap`）改小；`atabs_enforce_cap` 反复挑**最老的非活动且有正文**的
+   标签回收（① `tabsbar_drop_layout` ② `watch_stop` + `watch_empty` ③
+   `seeded = false; gen++`），活动标签一个字节都不动。`tabsbar_sync_row` 收到
+   空正文指针时**真的**清 `body` / `has_body`。
+3. **`/tab` 清单标出活动与已结束**：活动项前加 `*`（main 也标），`Atab.ended`
+   的项尾巴加 `(已结束)`。既有逐字节断言相应更新两条（见 §10.2 的自测说明）。
+
+### 10.2 验收命令与结论（B3 收口轮实测）
+
+| 命令 | 结论 |
+|---|---|
+| `rm -rf build/uyacache && make build` | 通过：清缓存全量重编成功，链接后 `link-audit` 通过 |
+| `make lint-size` | 通过：本次改动的 3 个 `.uya` 文件满足 AGENTS.md 三条指标 |
+| `make tui-selftest` | 通过：`selftest[tui-tabs] ok（… /终态/上限/清空全过）` |
+| `make panel-selftest` | 通过：`SELFTEST PANEL PASS`（`subagent-panel` / `live-cfg` 全绿） |
+| `./build/uya-agent --no-dsh-config --tui-demo` 对比 `/tmp/tabs-baseline-tui-demo.txt` | 逐字节相同（`cmp` 无输出，`DEMO_IDENTICAL`） |
+| 全量 `--selftest`（清掉模型环境变量，`UYA_BIN=./uya/bin/uya`） | 仅 `workflow` 轮红：真 `uya run` 子进程的既有失败，预-B1 基线同样红；其余轮次全绿。`san-shell` 偶发红，与本轮无关 |
+
+> 零标签的判据是**逐字节**的：`--tui-demo` 快照 `cmp` 相同才算过，不是「看起来差不多」。
+
+同步更新的既有断言（规格真的变了，不是为了让测试变绿）：
+
+* `tuis_tabs_cmd_case` 的裸 `/tab` 清单：`标签：main · …` → `标签：*main · …`
+  （活动项加 `*`）；并新增两条：切到 sub-2 之后清单是
+  `标签：main · sub-1 ● · *sub-2 ✓（Ctrl+B 切换）`，槽位消失之后是
+  `标签：*main · sub-1 ●(已结束)（Ctrl+B 切换）`。
+
+### 10.3 已知限制
+
+* 只播种日志尾部 64 KiB（`ATABS_SEED_MAX`）：更早的历史不回放，要全量看走 `/watch`。
+* 子标签正文不支持拖选复制（main 支持）—— 拖选链路只认转录条目的编号。
+* `/watch` 模态浮层保留，与标签是两条查看路径；两者状态完全隔离，不共享滚动位置。
+* 标签位置固定在转录区顶部（设计 §9 定稿），不在面板下沿。
+* 2 MiB 是**软闸门**：如果活动标签自己的正文就超上限，它不回收（用户正看着），
+  上限只在有非活动正文可丢时生效。

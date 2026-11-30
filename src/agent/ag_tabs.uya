@@ -26,6 +26,9 @@ const ATABS_TICK_MAX: usize = 65536;
 const ATABS_PUMP_MAX: usize = 4;
 // 首次播种的窗口：从日志尾部往前找一个行首，刚建标签时不从头重放。
 const ATABS_SEED_MAX: usize = 65536;
+// 全部标签的正文总量上限（2 MiB）：rendered 与显示层排版缓存之和。超了从**最老的
+// 非活动**标签回收正文（记录与标题留着），下次切过去从日志尾部重新播种。
+const ATABS_BODY_TOTAL_MAX: usize = 2 * 1024 * 1024;
 
 // 一个标签的 agent 侧记录。`slot` 是 g_deleg 的下标（会被回收复用，不是 id）。
 // `w` 是这个标签自己的跟随状态（与 /watch 的单例 g_watch 完全不共享）：
@@ -45,6 +48,7 @@ struct Atab {
     reads: usize,     // 自测计数：这个标签读过几拍盘
     path_override: Buf,   // **自测注入口**：headless 没法真 spawn，就硬塞日志路径
     last_ms: u64,     // 上次读盘的时刻（同一毫秒不读第二次，自测要钉）
+    started_ms: u64,  // 建标签时从槽位抄下的起点（槽位回收后结束行还能算秒数）
 }
 
 // 零值记录（释放后复位用；全局固定数组的初始化式必须是常量式，见下面那份字面量）。
@@ -63,6 +67,7 @@ fn atabs_empty() Atab {
         reads: 0,
         path_override: buf_empty(),
         last_ms: 0,
+        started_ms: 0,
     };
 }
 
@@ -97,7 +102,8 @@ const ATAB_BLANK: Atab = Atab{
     seeded: false,
     reads: 0,
     path_override: Buf{ ptr: null, len: 0, cap: 0 },
-    last_ms: 0
+    last_ms: 0,
+    started_ms: 0
 };
 
 var g_atabs: [Atab: TABS_MAX] = [ATAB_BLANK: TABS_MAX];
@@ -109,6 +115,8 @@ var g_atabs_clean: bool = true;   // 已经清空过（没有子代理时避免�
 var g_atabs_changed: bool = false;   // 本拍有没有变化（变了才置脏）
 var g_atabs_in_tick: bool = false;   // 重入闸门（泵点/心跳可能叠着进来）
 var g_atabs_moved: i32 = 0;          // 上次看到的**活动标签**（变了就跳过时间节流）
+// 正文总量上限：默认 ATABS_BODY_TOTAL_MAX，自测口可以改小来逼出回收那条路。
+var g_atabs_cap: usize = ATABS_BODY_TOTAL_MAX;
 
 // i32 id → u64（只为拼 "sub-N"；非正数一律按 0）。
 fn atabs_id_u64(id: i32) u64 {
@@ -207,8 +215,9 @@ export fn atabs_reads() usize {
     return n;
 }
 
-// **自测注入口**：清读盘计数，并把两道时间闸门（全局 1 Hz / 每标签同一毫秒）一起
-// 放开 —— 否则同一毫秒里的第二次 tick 按设计根本不读盘，自测没法驱动增量读。
+// **自测注入口**：清读盘计数，把两道时间闸门（全局 1 Hz / 每标签同一毫秒）一起
+// 放开 —— 否则同一毫秒里的第二次 tick 按设计根本不读盘，自测没法驱动增量读；
+// 顺带把正文上限恢复默认（上限也是自测会改的状态，别让它漏到下一段）。
 export fn atabs_test_reset() void {
     var i: usize = 0;
     while i < TABS_MAX {
@@ -216,8 +225,19 @@ export fn atabs_test_reset() void {
         g_atabs[i].last_ms = 0;
         i = i + 1;
     }
+    g_atabs_cap = ATABS_BODY_TOTAL_MAX;
     g_atabs_ms = 0;
     g_atabs_moved = tabsbar_active();
+}
+
+// **自测注入口**：把全局正文上限改小（0 = 恢复默认），用来逼出回收那条路。
+// 生产代码不调它（默认就是 ATABS_BODY_TOTAL_MAX）。
+export fn atabs_test_cap(bytes: usize) void {
+    if bytes == 0 {
+        g_atabs_cap = ATABS_BODY_TOTAL_MAX;
+        return;
+    }
+    g_atabs_cap = bytes;
 }
 
 // 这个 id 在 closed 表里吗。
@@ -339,6 +359,7 @@ fn atabs_create(d: &const Deleg, slot: usize) void {
         a.status = d.status;
         a.seen = true;
         a.ended = false;
+        a.started_ms = d.started_ms;
         atabs_label_set(a, d);
         g_atabs_changed = true;
         g_atabs_clean = false;
@@ -349,6 +370,10 @@ fn atabs_create(d: &const Deleg, slot: usize) void {
 fn atabs_update(a: &Atab, d: &const Deleg, slot: usize) void {
     a.seen = true;
     a.slot = slot;
+    // 起点只落账一次（子代理记录自己不会改它）；0 = 还没记到，别拿它覆盖已知起点。
+    if d.started_ms != 0 {
+        a.started_ms = d.started_ms;
+    }
     if a.status != d.status {
         a.status = d.status;
         g_atabs_changed = true;
@@ -503,12 +528,13 @@ export fn atabs_tail_off(path: &const Buf, want: usize) usize {
 }
 
 // 结束行的秒数：槽位还在就用它的 started_ms（与 /watch 的结束行同口径）；
-// 槽位已经没了 ⇒ 0（没有可用的起点）。
+// 槽位被回收了（编号可能已经换成别人）就回退到**建标签时抄下的** started_ms ——
+// 否则标签虽然留驻，结束行永远是 0 秒。
 fn atabs_secs(a: &const Atab) u64 {
-    var start: u64 = 0;
+    var start: u64 = a.started_ms;
     if a.slot < DELEG_MAX {
         const d: &const Deleg = &g_deleg.items[a.slot];
-        if d.used && d.id == a.id {
+        if d.used && d.id == a.id && d.started_ms != 0 {
             start = d.started_ms;
         }
     }
@@ -595,6 +621,68 @@ fn atabs_pump_active(now: u64) void {
         watch_mark_ended(&a.w, deleg_status_name(a.status), atabs_secs(a));
         a.gen = a.gen + 1;
     }
+}
+
+// 可回收的标签里最老的那个（**非活动** + 还有正文 + last_ms 最小）。
+// 没有可回收的返回 TABS_MAX（越界哨兵：证明器只认正区间索引）。
+fn atabs_oldest_body() usize {
+    const act: i32 = tabsbar_active();
+    var best: usize = TABS_MAX;
+    var best_ms: u64 = 0;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        const a: &const Atab = &g_atabs[i];
+        if a.used && a.id != act && a.w.rendered.len > 0 {
+            if best >= TABS_MAX || a.last_ms < best_ms {
+                best = i;
+                best_ms = a.last_ms;
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+// 回收一格正文（下标证明放在函数里 —— 循环里的 `break` 证明器不认，惯例见
+// deleg.uya 的 deleg_status_at）。调用方保证 i < TABS_MAX。
+fn atabs_drop_body(i: usize) void {
+    if i >= TABS_MAX {
+        return;
+    }
+    const a: &Atab = &g_atabs[i];
+    tabsbar_drop_layout(a.id);      // ① 显示层放手（先）
+    watch_stop(&a.w);               // ② agent 侧释放（后）
+    a.w = watch_empty();
+    a.seeded = false;               // ③ 下次切过去重新播种
+    a.gen = a.gen + 1;
+}
+
+// 正文总量上限的回收：超过 g_atabs_cap 就一次丢一个**最老的非活动**标签的正文，
+// 直到回到上限之内或没有可丢的（**活动标签一律不动**：用户正看着它）。
+// 三步顺序与 close 相同：① 显示层先放手（tabsbar_drop_layout，释放 rows/md/ix）
+// ② 再 watch_stop + watch_empty（agent 侧缓冲）③ seeded=false + gen++（下次切过去
+// 从日志尾部重新播种，而不是拿一个空正文当「已经追平」）。
+fn atabs_enforce_cap() void {
+    if g_atabs_cap == 0 {
+        return;
+    }
+    var dropped: usize = 0;
+    var guard: usize = 0;
+    while atabs_live_bytes() > g_atabs_cap && guard < TABS_MAX {
+        guard = guard + 1;
+        const idx: usize = atabs_oldest_body();
+        if idx >= TABS_MAX {
+            break;                     // 剩下的全是活动标签 / 空正文：丢无可丢
+        }
+        atabs_drop_body(idx);
+        dropped = dropped + 1;
+    }
+    if dropped == 0 {
+        return;
+    }
+    g_atabs_changed = true;
+    atabs_push_tui();
+    tui_mark_dirty();
 }
 
 // **自测注入口**：headless 里没法真 spawn，就把日志路径硬塞给某个标签
@@ -725,6 +813,7 @@ export fn atabs_tick() void {
         return;
     }
     atabs_pump_active(now);
+    atabs_enforce_cap();               // 超过全局上限 ⇒ 丢最老的非活动正文
     atabs_push_tui();
     if g_atabs_changed {
         tui_mark_dirty();
@@ -800,17 +889,31 @@ fn atabs_bad(out: &Buf, msg: &const byte) void {
     _ = buf_append_cstr(out, msg);
 }
 
-// 裸 `/tab` 的一行清单：`标签：main · sub-1 ● · sub-2 ✓（Ctrl+B 切换）`。
+// 裸 `/tab` 的一行清单：`标签：*main · sub-1 ● · *sub-2 ✓(已结束)（Ctrl+B 切换）`。
+// `*` 前缀 = 当前活动项（main 也标：清单里必须一眼看出「现在在看哪个」）；
+// `(已结束)` 尾巴 = 槽位已经消失、只留驻到 close 的标签。
 fn atabs_list(out: &Buf) void {
-    _ = buf_append_cstr(out, "标签：main");
+    const act: i32 = tabsbar_active();
+    _ = buf_append_cstr(out, "标签：");
+    if act == 0 {
+        _ = buf_append_cstr(out, "*");
+    }
+    _ = buf_append_cstr(out, "main");
     var i: usize = 0;
     while i < TABS_MAX {
-        if g_atabs[i].used {
+        const a: &const Atab = &g_atabs[i];
+        if a.used {
             _ = buf_append_cstr(out, " · ");
-            atabs_name(out, g_atabs[i].id);
-            const g: &const byte = view_status_glyph(g_atabs[i].status);
+            if a.id == act {
+                _ = buf_append_cstr(out, "*");
+            }
+            atabs_name(out, a.id);
+            const g: &const byte = view_status_glyph(a.status);
             _ = buf_append_cstr(out, " ");
             _ = buf_append(out, g, bufx_cstr_len(g));
+            if a.ended {
+                _ = buf_append_cstr(out, "(已结束)");
+            }
         }
         i = i + 1;
     }

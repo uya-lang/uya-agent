@@ -331,6 +331,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径]`
 `/watch [sub-N|off]` `/stop [sub-N|all]`（叫停子代理：裸命令开**现役清单**，回车停选中的那个；
 `all` 全停；与模型工具 `interrupt_agent` 共用**同一份状态机**，连它起的 bash 一起收）
+`/tab`（转录标签：清单 / next / prev / main / sub-N / close N|done；`ctrl+b` 或鼠标点标签条也能切）
 `/monitor`（build 与 monitor 之间切换；monitor 下代码文件不可写、文档放行）`/msg [sub-N <text>]`（给 worker 补一句话：运行中排队到
 下一步边界，已经跑完的用同一个会话续跑；裸命令列现役 worker）
 `/paste` `/fullscreen [on|off]` `/mouse on|off` `/exit`（`/quit` 同义）
@@ -904,6 +905,13 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   只有在前台跑（交互模式）才有。
   另外：`/watch` 是**进程状态**（`--resume` 不回填）；被跟随的子代理跑完或槽位被回收时跟随自动
   结束；`ralph` 跟随的是**当前轮**的日志，换轮时插一行 `[轮次切换]` 并从新日志头开始读。
+* **转录区多标签（P153）**：每个子代理在转录区顶部占一格标签（`main` + `sub-N`），
+  内容与 `/watch` **同源**（同一个 `watch_render_event_w` + mdview，逐字节一致），
+  但每格有自己的 `Watch` 与滚动位置 —— **非活动标签不读盘**，切过去才从日志尾部追平。
+  `ctrl+b` 循环、鼠标左键点标签条、或 `/tab`（清单 / next / prev / main / sub-N /
+  close N|done）切换与关闭。零子代理时标签条**根本不占行**（几何与 `--tui-demo`
+  快照逐字节不变）；正文总量 2 MiB 上限，超了先回收最老的非活动标签（切回去重新
+  播种）。`/watch` 浮层保留，两条查看路径并存。
 * **`/stop` 是「人叫停子代理」的那个动词（P127）**：以前叫停只有一个入口 —— 模型自己调
   `interrupt_agent`；人这边（键层、命令表、面板）一个动词都没有，后台子代理跑飞了只能等它
   自己结束或者把整个进程退掉。现在：裸 `/stop` 开**现役清单**（回车停选中的那个，游标默认落在
