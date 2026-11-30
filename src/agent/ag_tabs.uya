@@ -1,0 +1,608 @@
+// src/agent/ag_tabs.uya — 转录区多标签的 agent 侧：1 Hz 对账 + `/tab` 命令
+//
+// 本文件：`Atab` 标签记录（每个子代理一格）、按 `g_deleg` 的**只读对账**
+//   （atabs_reconcile / atabs_tick）、把标签表推给显示层、`/tab` 参数解析
+//   （清单 / next / prev / main / sub-N / close）、会话切换时整表清空。
+// 不变量：① 对账**只读** `g_deleg` 字段，绝不调 deleg_check/deleg_drain/deleg_poll_all
+//   （那几条内部走泵点，会把 /watch 的重入蛇请进来）；② 关过的 id 记在 closed 表里，
+//   槽位还在时不重建；槽位消失（id 不会复用）就把它忘掉；③ 用户切到哪个标签是 TUI 层
+//   的事，本文件只管「有哪些标签」，不碰 active。
+// 依赖：agent/deleg（g_deleg 与状态常量）、term/view（view_status_glyph）、
+//   term/tui/tabs（tabsbar_*）、term/tui/style（tui_active / tui_now_ms /
+//   tui_mark_dirty）。
+// 命名：`atabs_` / `ATABS_`（与显示层的 `tabsbar_` / `TABS_` 分开）。
+
+const ATABS_TICK_MS: u64 = 1000;      // 1 Hz：状态字形与槽位变化足够快，又不读盘
+
+// 一个标签的 agent 侧记录。`slot` 是 g_deleg 的下标（会被回收复用，不是 id）；
+// B2 会在这里加 `Watch` 与正文缓冲（先留好扩展位，B1 不分配正文）。
+struct Atab {
+    used: bool,
+    id: i32,
+    slot: usize,
+    status: u8,
+    ended: bool,      // 槽位消失了（标签留驻到 close）
+    seen: bool,       // 本拍在 g_deleg 里出现过（对账用）
+    label: Buf,       // 同步来的标题（空时兜 sub-N）
+}
+
+// 零值记录（释放后复位用；全局固定数组的初始化式必须是常量式，见下面那份显式字面量）。
+fn atabs_empty() Atab {
+    return Atab{
+        used: false,
+        id: 0,
+        slot: 0,
+        status: 0,
+        ended: false,
+        seen: false,
+        label: buf_empty(),
+    };
+}
+
+var g_atabs: [Atab: TABS_MAX] = [Atab{
+    used: false,
+    id: 0,
+    slot: 0,
+    status: 0,
+    ended: false,
+    seen: false,
+    label: Buf{ ptr: null, len: 0, cap: 0 }
+}: TABS_MAX];
+// 用户 close 过、但槽位还在的 id：对账时跳过它们，否则关掉又立刻被建回来。
+var g_atabs_closed: [i32: TABS_MAX] = [0: TABS_MAX];
+var g_atabs_closed_n: usize = 0;
+var g_atabs_ms: u64 = 0;          // 上次对账的时刻（1 Hz 节流）
+var g_atabs_clean: bool = true;   // 已经清空过（没有子代理时避免每秒重复清）
+var g_atabs_changed: bool = false;   // 本拍有没有变化（变了才置脏）
+
+// i32 id → u64（只为拼 "sub-N"；非正数一律按 0）。
+fn atabs_id_u64(id: i32) u64 {
+    if id <= 0 {
+        return 0 as u64;
+    }
+    const v: usize = id as usize;
+    return v as u64;
+}
+
+// 把 `sub-N` 或 `main` 追加进 out（只拼名字，不带状态字形）。
+fn atabs_name(out: &Buf, id: i32) void {
+    if id == 0 {
+        _ = buf_append_cstr(out, "main");
+        return;
+    }
+    _ = buf_append_cstr(out, "sub-");
+    _ = buf_append_u64(out, atabs_id_u64(id));
+}
+
+// 按 id 找记录，没有返回 TABS_MAX（越界哨兵：证明器只认正区间索引）。
+fn atabs_find(id: i32) usize {
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used && g_atabs[i].id == id {
+            return i;
+        }
+        i = i + 1;
+    }
+    return TABS_MAX;
+}
+
+// 这个 id 现在有没有标签（main 恒有）。
+fn atabs_has(id: i32) bool {
+    if id == 0 {
+        return true;
+    }
+    return atabs_find(id) < TABS_MAX;
+}
+
+// 现役记录数（只数 sub；main 不在 Atab 表里）。
+export fn atabs_count() usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 活动标签 id（活动是 TUI 侧的用户选择，这里只是转发；0 = main）。
+export fn atabs_active_id() i32 {
+    return tabsbar_active();
+}
+
+// B1 不持有正文缓冲（B2 起才有真实值），恒返 0。
+export fn atabs_live_bytes() usize {
+    return 0;
+}
+
+// 这个 id 在 closed 表里吗。
+fn atabs_id_closed(id: i32) bool {
+    var i: usize = 0;
+    while i < g_atabs_closed_n {
+        if g_atabs_closed[i] == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 记一个关过的 id（表满就不再记：最坏只是这个标签可能被重建一次，不丢数据）。
+fn atabs_closed_add(id: i32) void {
+    if id == 0 || atabs_id_closed(id) {
+        return;
+    }
+    if g_atabs_closed_n >= TABS_MAX {
+        return;
+    }
+    g_atabs_closed[g_atabs_closed_n] = id;
+    g_atabs_closed_n = g_atabs_closed_n + 1;
+}
+
+// g_deleg 里还有 used 槽位用着这个 id 吗（closed 表的忘记条件）。
+fn atabs_id_in_deleg(id: i32) bool {
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        if g_deleg.items[i].used && g_deleg.items[i].id == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 忘掉「槽位已经消失」的 closed id：id 不复用（next_id 只增），所以它们绝不会回来。
+fn atabs_closed_prune() void {
+    if g_atabs_closed_n == 0 {
+        return;
+    }
+    var keep: [i32: TABS_MAX] = [0: TABS_MAX];
+    var kn: usize = 0;
+    var i: usize = 0;
+    while i < g_atabs_closed_n {
+        if atabs_id_in_deleg(g_atabs_closed[i]) && kn < TABS_MAX {
+            keep[kn] = g_atabs_closed[i];
+            kn = kn + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < kn {
+        g_atabs_closed[i] = keep[i];
+        i = i + 1;
+    }
+    g_atabs_closed_n = kn;
+}
+
+// 记录的标题与槽位当前的标题一致吗（空标题按「已经有兜底名」算一致）。
+fn atabs_label_eq(a: &const Atab, d: &const Deleg) bool {
+    if d.label.len == 0 {
+        return a.label.len > 0;
+    }
+    if a.label.len != d.label.len {
+        return false;
+    }
+    return bufx_mem_eq(a.label.ptr as &const byte,
+        d.label.ptr as &const byte, d.label.len);
+}
+
+// 把槽位的标题（空时兜 sub-N）写进记录。
+fn atabs_label_set(a: &Atab, d: &const Deleg) void {
+    if !buf_valid(&a.label) {
+        a.label = buf_new(64);
+    }
+    buf_reset(&a.label);
+    if d.label.len > 0 {
+        _ = buf_append(&a.label, d.label.ptr as &const byte, d.label.len);
+        return;
+    }
+    _ = buf_append_cstr(&a.label, "sub-");
+    _ = buf_append_u64(&a.label, atabs_id_u64(d.id));
+}
+
+// 内置一个子代理标签（按 g_deleg 的槽位字段取 id/状态/标题）。
+fn atabs_create(d: &const Deleg, slot: usize) void {
+    // 空槽用 TABS_MAX 当哨兵（证明器只认正区间索引，-1 那套过不了）。
+    var idx: usize = TABS_MAX;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if !g_atabs[i].used {
+            idx = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if idx < TABS_MAX {
+        const a: &Atab = &g_atabs[idx];
+        a[0] = atabs_empty();
+        a.used = true;
+        a.id = d.id;
+        a.slot = slot;
+        a.status = d.status;
+        a.seen = true;
+        a.ended = false;
+        atabs_label_set(a, d);
+        g_atabs_changed = true;
+        g_atabs_clean = false;
+    }
+}
+
+// 用槽位的最新字段刷新一条记录（状态/标题/槽位号）。
+fn atabs_update(a: &Atab, d: &const Deleg, slot: usize) void {
+    a.seen = true;
+    a.slot = slot;
+    if a.status != d.status {
+        a.status = d.status;
+        g_atabs_changed = true;
+    }
+    if !atabs_label_eq(a, d) {
+        atabs_label_set(a, d);
+        g_atabs_changed = true;
+    }
+    if a.ended {
+        a.ended = false;
+        g_atabs_changed = true;
+    }
+}
+
+// 删一条记录（释放标题缓冲）。返回 false = 没有这个 id。
+fn atabs_remove(id: i32) bool {
+    var removed: bool = false;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used && g_atabs[i].id == id {
+            const a: &Atab = &g_atabs[i];
+            if buf_valid(&a.label) {
+                buf_free(&a.label);
+            }
+            a[0] = atabs_empty();
+            g_atabs_changed = true;
+            removed = true;
+        }
+        i = i + 1;
+    }
+    return removed;
+}
+
+// 把当前记录表整份推给显示层（先 main，再按 Atab 顺序推 sub）。
+fn atabs_push_tui() void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0);
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used {
+            const st: u8 = g_atabs[i].status;
+            const g: &const byte = view_status_glyph(st);
+            tabsbar_sync_row(TABS_K_SUB, g_atabs[i].id, st,
+                g_atabs[i].label.ptr as &const byte, g_atabs[i].label.len,
+                g, bufx_cstr_len(g), null as &const Buf, 0);
+        }
+        i = i + 1;
+    }
+    tabsbar_sync_end();
+}
+
+// 按 g_deleg **只读**对账：建 / 刷 / 标 ended / 清空 / 推给 TUI。
+// 非 export：atabs_tick 与自测共用同一份实现（节流在 tick 里，这里一跑就真对账）。
+fn atabs_reconcile() void {
+    g_atabs_changed = false;
+    atabs_closed_prune();
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used {
+            g_atabs[i].seen = false;
+        }
+        i = i + 1;
+    }
+    var live: usize = 0;
+    i = 0;
+    while i < DELEG_MAX {
+        const d: &const Deleg = &g_deleg.items[i];
+        if d.used {
+            live = live + 1;
+            if !atabs_id_closed(d.id) {
+                const idx: usize = atabs_find(d.id);
+                if idx < TABS_MAX {
+                    atabs_update(&g_atabs[idx], d, i);
+                } else {
+                    atabs_create(d, i);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // 槽位消失：标签**留驻**（等 close），只标 ended；状态保留最后一次已知值。
+    i = 0;
+    while i < TABS_MAX {
+        const a: &Atab = &g_atabs[i];
+        if a.used && !a.seen && !a.ended {
+            a.ended = true;
+            g_atabs_changed = true;
+        }
+        i = i + 1;
+    }
+    // 没有子代理且一条记录都没有：清空一次就短路 —— 零分配、零读盘。
+    if live == 0 && atabs_count() == 0 {
+        if !g_atabs_clean {
+            tabsbar_clear();
+            g_atabs_clean = true;
+            g_atabs_changed = true;
+        }
+        if g_atabs_changed {
+            tui_mark_dirty();
+        }
+        return;
+    }
+    g_atabs_clean = false;
+    atabs_push_tui();
+    if g_atabs_changed {
+        tui_mark_dirty();
+    }
+}
+
+// 1 Hz 对账（自己节流）。非 TUI 直接返回：没有标签条可对。
+export fn atabs_tick() void {
+    if !tui_active() {
+        return;
+    }
+    const now: u64 = tui_now_ms();
+    if now != 0 && g_atabs_ms != 0 && now >= g_atabs_ms
+        && now - g_atabs_ms < ATABS_TICK_MS {
+        return;
+    }
+    g_atabs_ms = now;
+    atabs_reconcile();
+}
+
+// 整表清空并回 main（会话切换 / 自测复位）。幂等。
+export fn atabs_clear_all() void {
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used && buf_valid(&g_atabs[i].label) {
+            buf_free(&g_atabs[i].label);
+        }
+        g_atabs[i] = atabs_empty();
+        i = i + 1;
+    }
+    i = 0;
+    while i < TABS_MAX {
+        g_atabs_closed[i] = 0;
+        i = i + 1;
+    }
+    g_atabs_closed_n = 0;
+    g_atabs_ms = 0;
+    g_atabs_clean = true;
+    g_atabs_changed = false;
+    tabsbar_clear();
+}
+
+// 参数是否逐字节等于一个命令词。
+fn atabs_eq(p: &const byte, n: usize, lit: &const byte) bool {
+    const ln: usize = bufx_cstr_len(lit);
+    if n != ln {
+        return false;
+    }
+    return bufx_mem_eq(p, lit, n);
+}
+
+// 解析 `N` 或 `sub-N`（返回 false = 不是正数编号）。
+fn atabs_parse_id(p: &const byte, n: usize, out_id: &i32) bool {
+    var i: usize = 0;
+    if n > 4 && bufx_mem_eq(p, "sub-" as &const byte, 4) {
+        i = 4;
+    }
+    if i >= n {
+        return false;
+    }
+    var v: i32 = 0;
+    while i < n {
+        const c: byte = p[i];
+        if c < 48 as byte || c > 57 as byte {
+            return false;
+        }
+        const d: i32 = (c as i32) - 48;
+        v = v * (10 as i32) + d;
+        if v > 1000000 {
+            return false;
+        }
+        i = i + 1;
+    }
+    if v <= 0 {
+        return false;
+    }
+    out_id[0] = v;
+    return true;
+}
+
+// 失败回执：把原因写进 out（调用方用返回码 1 表示 BAD，不打印）。
+fn atabs_bad(out: &Buf, msg: &const byte) void {
+    _ = buf_append_cstr(out, msg);
+}
+
+// 裸 `/tab` 的一行清单：`标签：main · sub-1 ● · sub-2 ✓（Ctrl+B 切换）`。
+fn atabs_list(out: &Buf) void {
+    _ = buf_append_cstr(out, "标签：main");
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used {
+            _ = buf_append_cstr(out, " · ");
+            atabs_name(out, g_atabs[i].id);
+            const g: &const byte = view_status_glyph(g_atabs[i].status);
+            _ = buf_append_cstr(out, " ");
+            _ = buf_append(out, g, bufx_cstr_len(g));
+        }
+        i = i + 1;
+    }
+    _ = buf_append_cstr(out, "（Ctrl+B 切换）");
+}
+
+// 把「当前标签」写成回执（`标签：sub-1 ●` / `标签：main`）。
+fn atabs_note_active(out: &Buf) void {
+    const id: i32 = tabsbar_active();
+    _ = buf_append_cstr(out, "标签：");
+    atabs_name(out, id);
+    const idx: usize = atabs_find(id);
+    if idx < TABS_MAX {
+        const g: &const byte = view_status_glyph(g_atabs[idx].status);
+        _ = buf_append_cstr(out, " ");
+        _ = buf_append(out, g, bufx_cstr_len(g));
+    }
+}
+
+// 循环切到目标 id（借 tabsbar_cycle 走 TUI 层唯一的切换实现；上限 TABS_MAX 步防死循环）。
+fn atabs_switch_to(id: i32) bool {
+    var guard: usize = 0;
+    while tabsbar_active() != id && guard < TABS_MAX {
+        tabsbar_cycle();
+        guard = guard + 1;
+    }
+    return tabsbar_active() == id;
+}
+
+// `prev`：往前一个。TUI 层只导出了 tabsbar_cycle（下一个），所以等价地走
+// 「count-1 次 next」—— 中间经过的标签会各自存/取一次滚动状态，与直接切换等价。
+fn atabs_cycle_prev() void {
+    const n: usize = tabsbar_count();
+    if n <= 1 {
+        return;
+    }
+    var k: usize = 0;
+    while k + 1 < n {
+        tabsbar_cycle();
+        k = k + 1;
+    }
+}
+
+// `/tab 主`：切到指定 id（0 = main）。
+fn atabs_cmd_switch(id: i32, out: &Buf) i32 {
+    if !tui_active() {
+        atabs_bad(out, "（/tab 只在全屏 TUI 里）");
+        return 1;
+    }
+    if !atabs_has(id) {
+        atabs_bad(out, "没有这个标签（/tab 看清单）");
+        return 1;
+    }
+    if !atabs_switch_to(id) {
+        atabs_bad(out, "切换失败（标签条还没同步？）");
+        return 1;
+    }
+    atabs_note_active(out);
+    return 0;
+}
+
+// 关掉所有已结束（槽位消失）的标签，返回关掉的个数；一个都没关时不重推 TUI。
+fn atabs_close_done() usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used && g_atabs[i].ended {
+            atabs_closed_add(g_atabs[i].id);
+            if buf_valid(&g_atabs[i].label) {
+                buf_free(&g_atabs[i].label);
+            }
+            g_atabs[i] = atabs_empty();
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    if n > 0 {
+        g_atabs_changed = true;
+        atabs_reconcile();
+    }
+    return n;
+}
+
+// `/tab close <N|sub-N|done>` 的解析与执行。
+fn atabs_cmd_close(p: &const byte, m: usize, out: &Buf) i32 {
+    if !tui_active() {
+        atabs_bad(out, "（/tab 只在全屏 TUI 里）");
+        return 1;
+    }
+    if atabs_eq(p, m, "done") {
+        const n: usize = atabs_close_done();
+        if n == 0 {
+            _ = buf_append_cstr(out, "没有已结束的标签可关");
+            return 0;
+        }
+        _ = buf_append_cstr(out, "已关闭 ");
+        _ = buf_append_u64(out, n as u64);
+        _ = buf_append_cstr(out, " 个已结束标签（当前：");
+        atabs_name(out, tabsbar_active());
+        _ = buf_append_cstr(out, "）");
+        return 0;
+    }
+    var id: i32 = 0;
+    if !atabs_parse_id(p, m, &id) {
+        atabs_bad(out, "用法：/tab close <N|sub-N|done>");
+        return 1;
+    }
+    if !atabs_remove(id) {
+        atabs_bad(out, "没有这个标签（/tab 看清单）");
+        return 1;
+    }
+    atabs_closed_add(id);
+    atabs_closed_prune();
+    atabs_reconcile();
+    _ = buf_append_cstr(out, "已关闭标签 ");
+    atabs_name(out, id);
+    _ = buf_append_cstr(out, "（当前：");
+    atabs_name(out, tabsbar_active());
+    _ = buf_append_cstr(out, "）");
+    return 0;
+}
+
+// `/tab` 的参数解析。返回 0 = OK（out 是回执，可为空）/ 1 = BAD（out 是原因）。
+// 不打印：回执由调用方（TUI 打一条 notice、滚动模式打一句「只在 TUI 里」）决定去处。
+export fn atabs_cmd(cfg: &const Config, args: &const byte, n: usize,
+    out: &Buf) i32 {
+    _ = cfg;
+    buf_reset(out);
+    var a: usize = 0;
+    while a < n && (args[a] == 32 as byte || args[a] == 9 as byte) {
+        a = a + 1;
+    }
+    const p: &const byte = args + a;
+    const m: usize = n - a;
+    if m == 0 {
+        atabs_list(out);
+        return 0;
+    }
+    if atabs_eq(p, m, "next") {
+        if !tui_active() {
+            atabs_bad(out, "（/tab 只在全屏 TUI 里）");
+            return 1;
+        }
+        tabsbar_cycle();
+        atabs_note_active(out);
+        return 0;
+    }
+    if atabs_eq(p, m, "prev") {
+        if !tui_active() {
+            atabs_bad(out, "（/tab 只在全屏 TUI 里）");
+            return 1;
+        }
+        atabs_cycle_prev();
+        atabs_note_active(out);
+        return 0;
+    }
+    if atabs_eq(p, m, "main") {
+        return atabs_cmd_switch(0, out);
+    }
+    if atabs_eq(p, m, "close") {
+        atabs_bad(out, "用法：/tab close <N|sub-N|done>");
+        return 1;
+    }
+    if m > 6 && bufx_mem_eq(p, "close " as &const byte, 6) {
+        return atabs_cmd_close(p + 6, m - 6, out);
+    }
+    var id: i32 = 0;
+    if atabs_parse_id(p, m, &id) {
+        return atabs_cmd_switch(id, out);
+    }
+    atabs_bad(out, "用法：/tab [next|prev|main|sub-N|close <N|done>]");
+    return 1;
+}
