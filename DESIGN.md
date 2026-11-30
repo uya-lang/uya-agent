@@ -216,7 +216,8 @@ main()                                    src/agent/agent.uya:9884
 |---|---|---|
 | `fsctx_init` | 权限模式 → 沙箱探测（`san_probe`，fail closed） | `g_fsctx` / `g_fsobs` |
 | `jobs_init` | 后台任务表 | `g_jobs` |
-| `deleg_init` | 子代理槽位表（4 个） | `g_deleg` |
+| `deleg_init` | 建 20 个 `DELEG_MAX` 子代理槽位 | `g_deleg` |
+| 默认起点（本次变更） | 新会话默认 monitor（`plan_init` / `g_mode` / `g_plan` 静态初值 / `g_tui_mode` / `tuis_reset` 同源）；显式模式 flag 覆盖 |
 | `view_init` / `diffx_init` | 显示层与 diff 层 | — |
 | `st_reset` | 会话统计折叠 | `Stats` |
 | `agent_session_scoped_reset` | **只清** todo 与标题的会话标志 | `g_todos` / `g_title_*` |
@@ -241,7 +242,7 @@ main()                                    src/agent/agent.uya:9884
 | `g_home` / `g_dsh_home` | `Buf` | 进程 | agent home / `$DSH_HOME` |
 | `g_turn` | `i64` | 会话 | 回合号（`turn/start` 用） |
 | `g_jobs` | `JobTable` | 进程 | 后台任务（§6.5） |
-| `g_deleg` | `DelegTable` | 进程 | 子代理 4 槽（§9） |
+| `g_deleg` | `DelegTable` | 进程 | 子代理 20 槽（`DELEG_MAX`，§9） |
 | `g_last_prompt_tokens` | `i64` | 回合 | 上一次 `usage_in + usage_cache_read` —— **压缩压力的口径**（§5.3） |
 | `g_compact_enabled` | `bool` | 进程 | `--no-compact` |
 | `g_skills` | `SkillSet` | 进程（懒扫描） | 技能目录（§5.1） |
@@ -776,7 +777,7 @@ Current runtime context. This snapshot supersedes earlier runtime-context snapsh
 | `workspace` | `Current workspace: <path> (…)` | 工作区是**当前会话**的状态、运行中会被切（`workspace` 工具 / `/workspace`）—— 模型每轮都要一眼看到自己在哪 |
 | `plan` | plan 模式激活时的「不许改文件，先出计划」 | 与 §7.4 的写闸门配对（提示 + 硬拒） |
 | `chat` | chat 模式激活时的「只回答问题，要改就请人切 build」 | 与 `plan` 那句**互斥**（三态里只有一个模式成立），同样与写闸门配对 |
-| `monitor` | monitor 模式激活时的「监工协议 + worker profiles」 | 与上面两句**互斥**（四态里只有一个成立）；写权限同 build |
+| `monitor` | monitor 模式激活时的「监工协议 + worker profiles；独立任务尽量并行，最多 20 个 worker」 | 与上面两句**互斥**（四态里只有一个成立）；写权限同 build |
 
 **「supersedes earlier snapshots」这句话是有功能的**：工作区 / 权限 / plan 都可能在会话中途变，
 历史里会堆积多份快照。模型需要知道**以最后一份为准**，否则会按已经失效的工作区去解析路径。
@@ -1857,7 +1858,7 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 
 | 常量 | 值 | 含义 |
 |---|---|---|
-| `DELEG_MAX` | 4 | 槽位数 |
+| `DELEG_MAX` | 20（原 4；见 monitor-default-tab20-design.md） | 并行槽位数 |
 | `DELEG_RUNNING/DONE/FAILED/KILLED` | 0/1/2/3 | 状态 |
 | `DELEG_KIND_SUB/RALPH` | 0/1 | 种类 |
 | `DELEG_BUF_MAX` | `262144` | 管道读取缓冲上限 |
@@ -1897,9 +1898,11 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
   `/new`、`/resume` 换会话仍按旧口径收掉；崩溃孤儿不在承诺内。
   没有会话日志（`--no-save`）时没有地方写 detach，直接收树 —— 不留
   「说了能认领、其实没有记录」的活孤儿。
-* 上限仍是 `DELEG_MAX = 4`：退出时最多 4 个 worker，认领直接复用
-  这 4 个槽位。持久化那套（事件 / 探活 / detach / 认领）单独放在
+* 上限现为 `DELEG_MAX = 20`（原 4）：退出时最多 20 个 worker，认领直接复用
+  这些槽位。持久化那套（事件 / 探活 / detach / 认领）单独放在
   `src/agent/deleg_persist.uya`，`deleg.uya` 保持在 2000 行以内。
+* `SEC_MONITOR` 另要求：独立任务尽量并行派发，最多 20 个 worker；
+  并发上限是 `DELEG_MAX=20`，面板展示上限 `VIEW_AG_MAX=4` 不变。
 
 #### 父↔子通信协议
 
@@ -1935,7 +1938,7 @@ deleg_child_main
 
 **槽位回收 `deleg_reclaim`**：
 
-> **也是一个修过的真 bug**：原实现 `used` 只置 true **从不复位** ⇒ 4 个槽用满之后
+> **也是一个修过的真 bug**：原实现 `used` 只置 true **从不复位** ⇒ 槽位用满之后
 > `subagent`/`fork`/`ralph`/`send_message` **全部永久失败**（真机实测卡死）。
 > 现在：先 `deleg_poll_all` 收僵尸，再优先回收「输出已被父读空」的终态槽，
 > 否则回收**最早开始**的。
@@ -2031,15 +2034,20 @@ ralph → `<watch_base>-rN`，N 由管道里已收到的 `[round N]` 行推出
 | **列表不再注入回上下文** | 与 DSH 一致 —— 那是 UI/replay 状态，不是模型输入（**落盘 ≠ 注入**：恢复折的是屏幕/报告上的那份，模型那边一个字节都看不到） |
 | **执行中的提醒（P131）** | step 边界（组请求之前）按间隔补一条几十字节的**计数**提醒（`todo_remind_step`）：`1 in_progress, 1 completed, 1 pending` + 一句「刚做完就整表重发」。只在有 `in_progress` 时说话；提交成功 / 回合开始清零计时；历史里**只留一条**（`hist_drop_user_prefix` 按前缀撤旧的，与运行时快照 supersede 同一手法）。**不抄清单正文**：正文就在上一次 `todo_write` 的 `tool_calls` 参数里，模型看得见 —— 缺的是「回头看它一眼」这个动作（§19.43） |
 
-**会话模式（`agent/plan.uya`）**：见 §7.4。三态 `MODE_BUILD` / `MODE_PLAN` / `MODE_CHAT`，
-状态 `PlanState{mode, pending}` —— **互斥由一个 `u8` 保证**（P126 之前是一对 `bool`，
-加第三态时才看出「两个开关」表达不了它）。`pending` 是 DSH `set()` 语义的简化（这里只在
-step 边界检查，所以立即改 `mode`）。
+**会话模式（`agent/plan.uya`）**：见 §7.4。四态 `MODE_BUILD` / `MODE_PLAN` /
+`MODE_CHAT` / `MODE_MONITOR`，状态 `PlanState{mode, pending}` —— **互斥由一个 `u8`
+保证**（P126 之前是一对 `bool`，加第三态时才看出「两个开关」表达不了它）。
+`pending` 是 DSH `set()` 语义的简化（这里只在 step 边界检查，所以立即改 `mode`）。
+
+新会话默认起点是 monitor（原 P132 起是 chat）：`plan_init` / `g_mode` /
+`g_plan` 静态初值 / `g_tui_mode` / `tuis_reset` 同源；显式 flag 仍覆盖。
+tab 轮转新序：monitor → chat → build → plan → monitor（只在 `tui_mode_next`
+定义一次；原序 chat → plan → build → monitor）。
 
 | 出口 | 谁能切 | 走哪条路 |
 |---|---|---|
 | tab（TUI） | 人 | 键层 `tui_mode_cycle()` 翻 chip + 置 `TUI_REQ_MODE`；空闲主循环 `agent_mode_apply`（整份）；回合运行中泵点 `agent_mode_force(tui_mode())` 只落地状态那一半（P129） |
-| `/plan`、`/chat`（两种界面都有） | 人 | `agent_mode_apply(cfg, h, MODE_*)` |
+| `/plan`、`/chat`、`/monitor`（两种界面都有） | 人 | `agent_mode_apply(cfg, h, MODE_*)` |
 | `exit_plan_mode`（审阅浮窗「确认执行」） | 模型 | `mode_set(s, MODE_BUILD)`（只在 plan 模式可用） |
 | `--plan` / `--chat` / `--build` / `--monitor` | 人（启动时） | `agent_texts_ensure` 里一次 `mode_set`（都给时 plan > chat > monitor > build） |
 | **恢复会话**（`--resume` / `--continue` / `/resume`） | 日志 | `agent_session_mode_pick` → `mode_set`：读日志**最后一条** `plan/mode`；显式 flag 优先（P146，§19.51） |
@@ -2634,7 +2642,7 @@ READY ──wt_finish──▶ FINISHED
 
 | 键 | 行为 |
 |---|---|
-| `tab` | 输入为空 = **轮转会模式** plan → chat → build → plan（P126；起点是会话默认的 plan）；否则插入两空格 |
+| `tab` | 输入为空 = **轮转会模式** monitor → chat → build → plan → monitor（新序；起点默认 monitor）；否则插入两空格 |
 | `shift+tab` | 输入为空 = 访问模式选择器；否则插入两空格 |
 | `esc` | **运行中 = 中断本回合**；空闲 = 清行 |
 | `F2` | 切换鼠标上报（**关掉即可拖选复制**） |
@@ -4487,7 +4495,8 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 | session | 会话 id | 16 字节 urandom | version 4 / variant 10 |
 | session | 索引排序 | O(n log n) 归并 | 与老插入排序**逐字节等价**（比较键是严格全序） |
 | session | goal 文件读上限 | 65536 | `goal_load` |
-| delegation | `DELEG_MAX` / `DELEG_BUF_MAX` | 4 / `262144` | 槽位 / 管道缓冲（超出丢前缀并同步 `read_off`） |
+| delegation | `DELEG_MAX` / `DELEG_BUF_MAX` | `20`（原 4）/ `262144` | 槽位 / 管道缓冲（超出丢前缀并同步 `read_off`） |
+| view | `VIEW_AG_MAX` | 4 | 面板**展示**上限（最后 4 个 worker 窗口），不是并发上限 |
 | delegation | `subagent_output wait` 上限 | 600 次 × 100 ms、墙钟 30000 ms | 防无限等待 |
 | delegation | `ralph` rounds | 默认 4 / 上限 20 | 防无限轮 |
 | goal | `max_goal_rounds` | 默认 256 / 上限 1000 | P116 从 20/200 提上来（与 DSH 的默认 256 对齐） |
@@ -4651,7 +4660,9 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 | **自动起标题是同步的** | 见 §11.7 |
 | **退出与中断**：任何时刻都退得出去（P28） | 中断在**下一个 step 边界**生效；esc 当场杀工具；`ctrl+d` 5 秒内退出 |
 | **工具目录跨模式恒定可见** | 前缀缓存不会因为模式变了而失效 |
-| **monitor 默认关**（P1） | 只有显式 `--monitor` / `/monitor` 才进；新会话起点不变。`tab` 在 build 后多一档；权限与 build 相同，但**代码文件不可写**（文档 / 设计 / todo 放行，见 §9.1）；plan / chat 才是全拒 |
+| **monitor 已是新会话默认**（原 P1「默认关」） | 无 flag 起在 monitor；
+  `--monitor` 保留为显式入口。权限同 build，但**代码文件不可写**
+  （文档 / 设计 / todo 放行，见 §9.1）；plan / chat 才是全拒 |
 | **detach 只承诺优雅退出**（P6） | 只在进程退出路径放手；`/new`、`/resume` 换会话、SIGKILL / 断电留下的孤儿都不在承诺内。退出必须打印「N 个 worker detached」，否则等于静默留孤儿 |
 | **外部 CLI worker 本期不开**（P7） | 只出设计与计划，v2 才实现；默认关 + read-only 禁用，避免绕过 access / sandbox |
 
@@ -11720,14 +11731,16 @@ system 重算不多花一分钱。反过来「为了缓存不动 system」正是
 ### 19.51 P146：恢复会话之后模式没跟着回来 —— 会话模式落日志、按会话恢复
 
 **需求**（人报的）：「恢复会话也要恢复模式」。会话在 monitor（或 plan / build）里退出，
-`--resume` / `--continue` / `/resume` 回来却从起点 chat 起步 —— chip、写闸门、system
-prompt 里的模式段一起错，模型按 chat 行事，人还得再按 tab 把它找回来。
+  `--resume` / `--continue` / `/resume` 回来却从默认起点起步 —— chip、写闸门、system
+  prompt 里的模式段一起错，模型按旧起点行事，人还得再按 tab 把它找回来。
+  （当时默认起点是 chat，本次变更后是 monitor；见 monitor-default-tab20-design.md）
 
 **根因**：会话模式只有**进程级**这一份状态，日志里没有它：
 
 | 那一处 | 修复前 |
 |---|---|
-| 会话日志 | `plan/mode` 只在 `agent_plan_snapshot_sync` 里写（模式**变了**才写）—— 起点模式（默认 chat / `--monitor` 等）一条都不写；`agent_hist_from_log` 也根本不折它 |
+| 会话日志 | `plan/mode` 只在模式变了才写 —— 起点模式（现默认 monitor /
+  `--monitor` 等）一条都不写；`agent_hist_from_log` 也不折它 |
 | 恢复后 | `agent_texts_ensure` 的 `plan_init` + 起点 flag 再给一遍 ⇒ 永远是起点模式，与上次退出那一刻无关 |
 
 `permission/mode`（访问模式）**不**跟着会话：那是安全策略，按进程求值（§7.1）。
@@ -11752,7 +11765,9 @@ prompt 里的模式段一起错，模型按 chat 行事，人还得再按 tab �
 | 旧日志（没有 `plan/mode`）不猜 | 保持起点模式，并在**这一次**会话开始时补写一条 —— 下一次恢复就有真相了 |
 | 记录与当前一致时**一个字节都不写** | 恢复一条本来就在该模式的会话不该多出一串审计事件 |
 | `plan/mode` 是**元数据**，不进「空会话」判据 | 会话一开就写一条；若它算「有事件」，一条刚开出来、一句话没说就退出的会话会被恢复路径判成「日志损坏，改为新建会话」—— 踩坑 154（id 换掉、goal.json 找不到、多造空目录）当场回归。`sess_has_events` 因此跳过 `plan/mode`：真正的会话事件一行都没有 = 空会话，沿用同一 id |
-| `--print-config` 加 `session_mode = …` | 与 `session_workspace` 同款：`--resume` 会落到哪种模式必须可证。顺带修 `mode =` 行 —— 它一直按 flag 推导，没 flag 时印 `build`，而 P132 起默认是 **chat** |
+| `--print-config` 加 `session_mode = …` | 与 `session_workspace` 同款：
+  `--resume` 会落到哪种模式必须可证。顺带修 `mode =` 行 —— 它一直按 flag
+  推导，没 flag 时按起点模式（P132 起是 chat，本次变更后是 monitor） |
 
 **验收**：
 
@@ -11823,3 +11838,13 @@ NUL；四条腿挂在既有 `worktree` 轮里，MODEL / 全量两处都跑到，
 **没顺手做的**：`WT_E_MERGE` 的返回码仍一族（真冲突 / 非冲突都返回 -5）—— 调用方只看
 失败/成功，文案已经分开，本轮不为它新增错误码；`git merge` 的 stdout 仍未进回执
 （只留 stderr，那是用户真正要看的报错）。
+
+### 19.53 本次变更：默认 monitor + tab 新序 + 20 槽
+
+设计定稿见 [monitor-default-tab20-design.md](docs/monitor-default-tab20-design.md)，
+执行按同目录的 todo。本节只记口径，前面 §19 各期是当时的历史现场。
+
+| 项 | 现口径（原口径保留在对应历史节） |
+|---|---|
+| 模式段/入口/起点 | 已同步：默认 monitor、tab 新序、20 槽（本文件 §3.3 / §7.4 / §9.1） |
+| P10 | 默认 monitor + tab 新序 + 20 槽 | 见 monitor-default-tab20-todo.md 的验收记录 |

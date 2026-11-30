@@ -1453,12 +1453,14 @@ open(os.path.join(home,'index.jsonl'),'w').write(json.dumps({'id':sid,'cwd':a,'l
 
 
 # P146：会话模式跟着会话走（离线，真二进制）：日志是真相、显式 flag 优先。
-#   ① `--print-config --resume` 印的是**恢复后**会落到的模式（session_mode），
-#      没有 flag 时 `mode =` 是默认起点 chat（以前按 flag 推导，印的是 build）；
-#   ② `--resume` 一条记录 monitor 的日志 ⇒ stderr 说「模式跟随会话」，且**不再写**
-#      一条 plan/mode（记录与当前一致时一个字节都不写）；
+#   ① `--print-config --resume` 印的是**恢复后**会落到的模式（session_mode = chat，
+#      即会话记录的那一条）；没有 flag 时 `mode =` 是默认起点 monitor
+#      （以前按 flag 推导，印的是 build）；
+#   ② `--resume` 一条记录 chat 的日志（与默认 monitor 不同）⇒ stderr 说
+#      「模式跟随会话：chat」，且**不再写**一条 plan/mode
+#      （跟随后与记录一致时一个字节都不写）；
 #   ③ 显式 `--build` 压过记录 ⇒ 说「按显式指定」，并把实际模式补记进日志；
-#   ④ 旧日志（无记录）⇒ 保持起点 chat，并补写一条（下一次恢复才有真相）；
+#   ④ 旧日志（无记录）⇒ 保持起点 monitor，并补写一条（下一次恢复才有真相）；
 #   ⑤ 只有 header + 一条 plan/mode 的「空会话」⇒ 不许被当成损坏日志（踩坑 154）：
 #      stderr 说「空会话，沿用这条会话继续」，会话目录数不增。
 # 夹具的 header cwd 用 `$$ws`（真目录）：恢复时 `agent_session_workspace_pick`
@@ -1478,7 +1480,7 @@ e2e-mode-restore: build
 	mkdir -p $$d1 $$d2 $$d3; \
 	printf '%s\n' \
 		"{\"type\":\"session\",\"version\":0,\"id\":\"$$sid\",\"createdAt\":1790993000000,\"cwd\":\"$$ws\",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}" \
-		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"monitor\"}}" \
+		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"chat\"}}" \
 		"{\"type\":\"user/message\",\"seq\":1,\"time\":1790993000002,\"data\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"source\":{\"kind\":\"user\"}}}" \
 		> $$log1; \
 	printf '%s\n' \
@@ -1487,7 +1489,7 @@ e2e-mode-restore: build
 		> $$log2; \
 	printf '%s\n' \
 		"{\"type\":\"session\",\"version\":0,\"id\":\"$$sid3\",\"createdAt\":1790993000000,\"cwd\":\"$$ws\",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}" \
-		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"monitor\"}}" \
+		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"chat\"}}" \
 		> $$log3; \
 	pc() { env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) \
 		--no-dsh-config --no-tui --no-dsh-writeback --no-worktree \
@@ -1499,11 +1501,11 @@ e2e-mode-restore: build
 		--agent-home $$home/agent --api-key dummy-key "$$@" 2>&1 || true; }; \
 	: "① --print-config：session_mode + 起点模式"; \
 	out=$$(pc --resume $$sid 2>&1); \
-	echo "$$out" | grep -q '^mode = chat$$' \
-		|| { echo "FAIL: --print-config 的起点模式不是 chat（还按 flag 推导？）"; \
+	echo "$$out" | grep -q '^mode = monitor$$' \
+		|| { echo "FAIL: --print-config 的起点模式不是 monitor（还按 flag 推导？）"; \
 		echo "$$out" | head -3; exit 1; }; \
-	echo "$$out" | grep -q '^session_mode = monitor' \
-		|| { echo "FAIL: --print-config 没有说出会话记录的模式"; \
+	echo "$$out" | grep -q '^session_mode = chat' \
+		|| { echo "FAIL: --print-config 没有说出会话记录的模式（chat）"; \
 		echo "$$out" | head -3; exit 1; }; \
 	out=$$(pc --build --resume $$sid 2>&1); \
 	echo "$$out" | grep -q '^mode = build$$' \
@@ -1511,8 +1513,8 @@ e2e-mode-restore: build
 		echo "$$out" | head -3; exit 1; }; \
 	: "② --resume 跟随会话记录，且不重复写"; \
 	out=$$(resume --resume $$sid); \
-	echo "$$out" | grep -qF '[session] 会话模式跟随会话：monitor' \
-		|| { echo "FAIL: --resume 没有跟随会话记录的模式（monitor）"; \
+	echo "$$out" | grep -qF '[session] 会话模式跟随会话：chat' \
+		|| { echo "FAIL: --resume 没有跟随会话记录的模式（chat）"; \
 		echo "$$out" | tail -3; exit 1; }; \
 	n=$$(grep -c '"type":"plan/mode"' $$log1 || true); \
 	[ "$$n" = "1" ] \
@@ -1520,7 +1522,7 @@ e2e-mode-restore: build
 		exit 1; }; \
 	: "③ 显式 --build 压过记录，并补记实际模式"; \
 	out=$$(resume --build --resume $$sid); \
-	echo "$$out" | grep -qF '[session] 会话模式按显式指定（会话记录的是 monitor）' \
+	echo "$$out" | grep -qF '[session] 会话模式按显式指定（会话记录的是 chat）' \
 		|| { echo "FAIL: 显式 --build 没有压过会话记录"; \
 		echo "$$out" | tail -3; exit 1; }; \
 	grep -q '"mode":"build"' $$log1 \
@@ -1534,8 +1536,8 @@ e2e-mode-restore: build
 	if echo "$$out" | grep -qF '模式跟随会话'; then \
 		echo "FAIL: 旧日志没有记录却报了「跟随会话」"; \
 		echo "$$out" | tail -3; exit 1; fi; \
-	grep -q '"mode":"chat"' $$log2 \
-		|| { echo "FAIL: 旧日志没有补写生效模式（chat）"; exit 1; }; \
+	grep -q '"mode":"monitor"' $$log2 \
+		|| { echo "FAIL: 旧日志没有补写生效模式（monitor）"; exit 1; }; \
 	n=$$(grep -c '"type":"plan/mode"' $$log2 || true); \
 	[ "$$n" = "1" ] \
 		|| { echo "FAIL: 旧日志补写的 plan/mode 不是正好一条（n=$$n）"; \

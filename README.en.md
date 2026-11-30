@@ -95,11 +95,12 @@ milliseconds, zero dependencies.
 * **Browser UI** (`--web`): a tab per session showing **that session's real
   TTY**, with a `+` to create one. The page has zero external dependencies —
   no xterm.js, no CDN; the terminal emulator runs server-side.
-* **Four session modes, cycled with `tab`**: chat → plan → build → monitor → chat
-  (monitor is the worker-supervision mode: same permissions as build, but code
-  files are not writable — see DESIGN §9.1). The session starts in **chat**;
-  `--plan` / `--chat` / `--build` / `--monitor` start elsewhere and `/plan` /
-  `/chat` switch. **The mode follows the session** across `--resume` /
+* **Four session modes, cycled with `tab`**: monitor → chat → build → plan →
+  monitor (monitor is the worker-supervision mode: same permissions as
+  build, but code files are not writable — see DESIGN §9.1). A new session
+  starts in **monitor**; `--plan` / `--chat` / `--build` still override it,
+  `--monitor` remains as an explicit entry, and `/plan` / `/chat` /
+  `/monitor` switch too. **The mode follows the session** across `--resume` /
   `--continue` / `/resume` (P146); an explicit start flag still wins.
 * **Scrolling mode** (`--no-tui`) falls back to a plain-text transcript, for
   pipes and CI.
@@ -121,7 +122,9 @@ milliseconds, zero dependencies.
   repository); `ctrl+s` in the picker (or `/sessions all`) widens it to every
   workspace (`--list-sessions-all` on the CLI).
 * **Delegation**: subagents, `ralph` loops, `/watch` live following, and
-  `workflow` (orchestration from a `.ush` script).
+  `workflow` (orchestration from a `.ush` script). Up to 20 workers may run
+  in parallel; monitor asks for independent tasks to be dispatched in
+  parallel (at most 20 workers).
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree
   sessions (execute → merge → delete, with leftover reclamation).
 * **Project memory**: remembers across sessions how a project is built, where

@@ -10,6 +10,13 @@ P9（监工不写代码 / 合并串行）已实现并验收（本轮提交）。
 收工前更新状态。
 设计口径见 [monitor-design.md](monitor-design.md)。
 
+* **默认 monitor + 新 tab 序 + 20 槽**（本次变更）：新会话默认 monitor（显式
+  `--plan` / `--chat` / `--build` 仍覆盖，`--monitor` 保留）；tab 轮转
+  monitor → chat → build → plan → monitor；`DELEG_MAX=20`，monitor 提示词
+  要求独立任务尽量并行、最多 20 个 worker。设计见
+  [monitor-default-tab20-design.md](monitor-default-tab20-design.md)。
+  §0 以下与 P0–P9 的条目都是当时的历史验收记录，按原样保留。
+
 ## 0. 已定决策
 
 - [x] 名字：monitor（显示 Monitor）
