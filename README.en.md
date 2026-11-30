@@ -120,7 +120,9 @@ milliseconds, zero dependencies.
   `/sessions` lists the
   current project by default (session worktrees are folded back to the main
   repository); `ctrl+s` in the picker (or `/sessions all`) widens it to every
-  workspace (`--list-sessions-all` on the CLI).
+  workspace (`--list-sessions-all` on the CLI). The picker only lists titled
+  sessions; a never-named monitor session (the default mode) still gets one
+  automatic title, so it cannot stay invisible.
 * **Delegation**: subagents, `ralph` loops, `/watch` live following, and
   `workflow` (orchestration from a `.ush` script). Up to 20 workers may run
   in parallel; monitor asks for independent tasks to be dispatched in

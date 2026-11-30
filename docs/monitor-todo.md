@@ -87,7 +87,8 @@ P9（监工不写代码 / 合并串行）已实现并验收（本轮提交）。
 - [x] `--monitor` / `/monitor`；优先级 plan > chat > monitor > build
 - [x] `tui_mode_next` 加 monitor（build 后）
 - [x] `SEC_MONITOR` + runtime context 互斥分支
-- [x] monitor 下自动起标题关闭；标题归监工
+- [x] monitor 下自动起标题：**已有标题**时关闭（标题归监工）；**没有标题**时
+      仍跑一次兜底 —— 否则默认 monitor 的新会话不进 `/sessions`
 - [x] `create_goal` / `/goal` 成功后的提示
 - [x] 帮助文本 / 模式表格
 - [x] 测试：`st_responses` 模式状态机、`tuis_core` tab、
