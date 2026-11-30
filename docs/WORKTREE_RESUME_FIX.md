@@ -76,6 +76,9 @@ round2: --resume <sid> → 工作区跟随到同一个 worktree
 - `wt_provision`：工作区**本身已经是一个 dsh worktree** 却认不回来（sid 对不上）时，
   `FAILED` 的 note 说人话（「这个工作区已经在某个会话的 worktree 里；在共享 checkout 里
   start，或直接在当前目录 finish」），不再只剩 `git worktree add failed`。
+  判据是**精确探针** `wt_foreign_worktree`（与认领共用 `git worktree list --porcelain`
+  的解析，只跳过「目录名 == slug」那条）—— **不是**路径子串（第一版用子串，误报
+  「在 worktree 的 `build/` 下跑的普通仓库」，见 §7 返工记录）。
 - `wt_status_into`：`NONE` 且 note 为空时给可操作文案（`worktree start`），
   不再输出空尾巴的 `no worktree: `。
 
@@ -99,7 +102,9 @@ round2: --resume <sid> → 工作区跟随到同一个 worktree
 - **非目标**：DSH preset 的 per-session `Map` 语义；同一 worktree 被两个进程同时 finish 的锁；
   `--fork` 的子代理（共享父 worktree，本来就不许 finish）。
 
-## 6. 后续（同一句「经常无效」的另一半，单独提交）
+## 6. 后续（同一句「经常无效」的另一半，本轮**未做**）
+
+这两项都不在本次提交里，留作后续（各自单独提交、各自带自测）：
 
 - **P2 冲突回执可执行化**：`wt_merge_conflict_receipt` 在 abort **之前**抓
   `diff --name-only --diff-filter=U`，回执里列出冲突路径 + 给出精确命令
@@ -109,3 +114,21 @@ round2: --resume <sid> → 工作区跟随到同一个 worktree
   「removed worktree / deleted branch」并置 `FINISHED`。改成：失败 ⇒ 保留 `READY`、
   返回非零、回执给重试命令（可测：`git worktree lock` 后 finish 必须失败，
   unlock 后重试必须成功）。
+
+## 7. 验收记录（2026-11-30，本 worktree）
+
+| # | 命令 / 场景 | 结果 |
+|---|---|---|
+| 1 | `make build`（含 link-audit） | 通过（真静态，无 PT_INTERP / NEEDED） |
+| 2 | `make check` | 通过 |
+| 3 | `make lint-size` | 通过（`worktreex.uya` 1669 行 / `wtreclaim.uya` 552 行） |
+| 4 | 真进程复现 `/tmp/wt_repro.sh`（建会话 → 写文件 → 退出 → `--resume` → finish） | 修复前：`no worktree is provisioned` + 未合并 + 目录还在；修复后：`worktree: …` + `merged …` + `removed worktree …` + `MERGED_OK` + `WT_GONE` |
+| 5 | `selftest[worktree-adopt]`（MODEL 快档） | ok（错误 sid / 子代理不认 + 认回后 finish 成功 + 硬化文案） |
+| 6 | `make e2e-worktree` | 通过（含新增 ⑤ resume leg：两段式真进程） |
+| 7 | 误报回归（普通仓库的绝对路径含 `/.git/dsh-worktrees/`：`build/rt_probe`） | 修复前 `no worktree: … already inside a session worktree`；修复后正常 provision 出 worktree |
+| 8 | `make doc-cover` | **既有欠账 4 处**（`src/term/watch.uya` 2、`src/selftest/st_goal_worktree.uya` 2）；base commit `5c3a0a8` 上同样 4 处，与本轮无关；新文件 `wtreclaim.uya` 无缺口 |
+
+**返工记录**：① 硬化第一版是路径子串判定，把「在 worktree 的 `build/` 下跑的普通仓库」
+误判（`make e2e-worktree` 在 worktree 里跑当场红；共享 checkout 里跑看不见）⇒ 改成精确
+探针 `wt_foreign_worktree`；② `worktreex.uya` 涨到 2175 行（>2000）⇒ P49 回收整段
+**纯搬移**到 `src/vcs/wtreclaim.uya`（`worktreex.uya` 回到 1669 行）。

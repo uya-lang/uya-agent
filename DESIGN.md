@@ -2528,7 +2528,11 @@ worktree_path / branch / base` 全是空的。用户看到的是「明明在里�
 **附带硬化**：`wt_provision` 若发现「工作区本身已经是一个 dsh worktree，却认不回来」
 （sid 对不上 / 分支名不符），不再白撞 `worktree add`，直接 `FAILED` 并给一句
 人能照着做的 note；`wt_status_into` 在 NONE 且 note 空时给可操作文案
-（`worktree start`），不再输出空尾巴的 `no worktree: `。
+（`worktree start`），不再输出空尾巴的 `no worktree: `。判据用
+`wt_foreign_worktree`（与认领共用 `worktree list --porcelain` 的解析，只跳过
+「目录名 == slug」那条），**不是**路径子串 —— 第一版用 `/.git/dsh-worktrees/`
+子串判定，把「在 worktree 的 `build/` 下跑的普通仓库」全误判了（`make e2e-worktree`
+在 worktree 里跑时 leg ① 当场红），已修（见 §16 踩坑 172 的补记）。
 
 **测试**：`selftest[worktree-adopt]`（真 git fixture：错误 sid / 子代理不认 ⇒ 正确
 sid 认回后 finish 成功；认不回来时 note 是人话）+ `make e2e-worktree` 的 ⑤
@@ -7475,6 +7479,13 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     后只凭磁盘认领），错误 sid / 子代理必须不认；`make e2e-worktree` 的 ⑤ 用
     **两个真进程**（建会话 → 留改动 → 退出 → `--resume` → finish）钉原始场景。
 
+    补记（同一轮的返工）：硬化判定第一版用「绝对路径里含 `/.git/dsh-worktrees/`」
+    的**子串**测试，于是任何在 dsh worktree 的 `build/` 下跑的普通仓库都被误判成
+    「已站在会话 worktree 里」—— `make e2e-worktree` 在 worktree 里跑时 leg ① 当场红
+    （共享 checkout 里跑却全绿，所以只跑「平时那条路」看不见）。改成与认领共用
+    `worktree list --porcelain` 解析的精确探针（`wt_foreign_worktree`）才对：
+    **判据要落在 git 的磁盘事实上，不是路径字符串的形状上。**
+
 ---
 
 ## 17. 工具实现要点
@@ -11967,4 +11978,12 @@ NUL；四条腿挂在既有 `worktree` 轮里，MODEL / 全量两处都跑到，
 （P114 的结论不变 —— 冲突仍要人/模型解，回执可执行化是下一步）；不做多进程同时
 finish 同一 worktree 的锁；`--fork` 的子代理仍不认领（共享父的 worktree，本来就不许
 finish）。
+
+**同轮返工**：① 硬化第一版是**路径子串**判定，会把「在 worktree 的 `build/` 下跑的
+普通仓库」误判成「已站在会话 worktree 里」（`make e2e-worktree` 在 worktree 里跑
+当场红）⇒ 改成与认领共用 `worktree list --porcelain` 解析的精确探针
+（`wt_foreign_worktree`）；② `worktreex.uya` 因此涨到 2175 行（>2000）⇒ 把 P49
+残留回收整段**纯搬移**到 `src/vcs/wtreclaim.uya`（552 行），`worktreex.uya` 回到
+1669 行（AGENTS.md 三条指标全过）。
+
 
