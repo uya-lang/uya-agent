@@ -484,6 +484,223 @@ export fn wt_repo_of(ws: &const byte, wsn: usize, out: &Buf) i32 {
     return 0;
 }
 
+// ============================================================
+// P147：认领（adopt）—— 进程重启 / `--resume` 之后 WtState 是空的，但工作区已经
+// 跟着会话回到那个 worktree 里了。按**磁盘事实**把它认回来：不重建、不落盘，
+// 修复前建的 worktree 同样能认。四条校验缺一不认（宁可 false —— 行为退回「什么
+// 都没有」，不会更糟）：
+//   ① ws 在主工作树 `<main>/.git/dsh-worktrees/` 之下，且 main != ws；
+//   ② 分支带 `dsh/` 前缀，去掉前缀后**逐字节等于** ws 的目录名；
+//   ③ 给了 sid 时目录名还必须等于 `wt_slug(sid)`（别的会话的 worktree 绝不认领）；
+//   ④ 分支 != 基分支（基分支按 `wt_detect_base(主工作树)` 现探，不猜历史值）。
+// ============================================================
+
+// 解析 `git worktree list --porcelain`：第一块 `worktree <路径>` 是**主工作树**
+// （共享 checkout），`ws` 那一块的 `branch refs/heads/<b>` 就是会话分支。
+// 两处都拿到才算解析成功；行尾的 `\r` 一并裁掉。
+fn wt_adopt_parse(o: &const Buf, ws: &const byte, wsn: usize,
+        main: &Buf, br: &Buf) bool {
+    buf_reset(main);
+    buf_reset(br);
+    var seen_main: bool = false;
+    var in_target: bool = false;
+    const refp: &const byte = "branch refs/heads/" as &const byte;
+    var pos: usize = 0;
+    while pos < o.len {
+        var nl: usize = o.len;
+        var i: usize = pos;
+        while i < o.len {
+            if o.ptr[i] == 10 as byte {
+                nl = i;
+                break;
+            }
+            i = i + 1;
+        }
+        var e: usize = nl;
+        if e > pos && o.ptr[e - 1] == 13 as byte {
+            e = e - 1;
+        }
+        if e >= pos + 9 &&
+                bufx_mem_eq(o.ptr + pos, "worktree " as &const byte, 9) {
+            const s: usize = pos + 9;
+            // 每条 `worktree` 行都开一个新块：上一块的 in_target 到此为止
+            in_target = false;
+            if !seen_main {
+                _ = buf_append(main, o.ptr + s, e - s);
+                seen_main = main.len > 0;
+            } else if e - s == wsn && bufx_mem_eq(o.ptr + s, ws, wsn) {
+                in_target = true;
+            }
+        } else if in_target && br.len == 0 && e >= pos + 18 &&
+                bufx_mem_eq(o.ptr + pos, refp, 18) {
+            const s2: usize = pos + 18;
+            _ = buf_append(br, o.ptr + s2, e - s2);
+        }
+        if nl >= o.len {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if !seen_main || main.len == 0 || br.len == 0 {
+        return false;
+    }
+    // 下面 wt_detect_base 要把它当 git 的 `-C` 参数（C 字符串）：
+    // 补 NUL 但不算进 len，与 provision 同口径。
+    wt_nul(main);
+    wt_nul(br);
+    return true;
+}
+
+// 认领的四条校验（见上面那段注释）。base 只在返回 true 时被填（现探的基分支）。
+fn wt_adopt_validate(cfg: &const Config, main: &const Buf, br: &const Buf,
+        sid: &const byte, sidn: usize, base: &Buf) bool {
+    const wsn: usize = cfg.workspace.len;
+    const ws: &const byte = cfg.workspace.ptr as &const byte;
+    const mln: usize = main.len;
+    // 同长度 ⇒ 不可能是「主工作树 / 工作区」这一对（下面 ① 还要它严格长于前缀）
+    if mln == 0 || wsn == 0 || mln == wsn {
+        return false;
+    }
+    // ① `<main>/.git/dsh-worktrees/` 前缀（WT_ROOT / WT_SEP 拼，不重复字面量）
+    var pfx: Buf = buf_new(mln + 32);
+    defer { buf_free(&pfx); }
+    _ = buf_append(&pfx, main.ptr as &const byte, mln);
+    _ = buf_append_byte(&pfx, WT_SEP);
+    _ = buf_append_cstr(&pfx, WT_ROOT);
+    _ = buf_append_byte(&pfx, WT_SEP);
+    if wsn <= pfx.len || !bufx_mem_eq(ws, pfx.ptr as &const byte, pfx.len) {
+        return false;
+    }
+    // ② 目录名 = ws 最后一个 '/' 之后的部分（非空）
+    var d0: usize = wsn;
+    var i: usize = 0;
+    while i < wsn {
+        if ws[i] == WT_SEP {
+            d0 = i + 1;
+        }
+        i = i + 1;
+    }
+    const dn: usize = wsn - d0;
+    if dn == 0 {
+        return false;
+    }
+    const pfxb: usize = bufx_cstr_len(WT_BRANCH_PREFIX);
+    if br.len != pfxb + dn ||
+            !bufx_mem_eq(br.ptr as &const byte, WT_BRANCH_PREFIX, pfxb) ||
+            !bufx_mem_eq(br.ptr + pfxb, ws + d0, dn) {
+        return false;
+    }
+    // ③ 目录名 == 本会话的 slug（别的会话的 worktree 绝不认领）
+    if sidn > 0 {
+        var slug: Buf = buf_new(64);
+        defer { buf_free(&slug); }
+        wt_slug(sid, sidn, &slug);
+        if dn != slug.len ||
+                !bufx_mem_eq(ws + d0, slug.ptr as &const byte, dn) {
+            return false;
+        }
+    }
+    // ④ 分支 != 基分支
+    buf_reset(base);
+    if !buf_valid(base) {
+        // 调用方应给一个已分配的缓冲；这里不替它分配（失败路径不留副作用）
+        return false;
+    }
+    wt_detect_base(main.ptr as &const byte, base);
+    if base.len == 0 {
+        return false;
+    }
+    const bp: &const byte = base.ptr as &const byte;
+    const rp: &const byte = br.ptr as &const byte;
+    if base.len == br.len && bufx_mem_eq(bp, rp, br.len) {
+        return false;
+    }
+    return true;
+}
+
+// 认领成功之后填状态：四个路径字段都补尾 NUL（与 provision 同口径）、READY、清 note。
+fn wt_adopt_fill(main: &const Buf, ws: &const byte, wsn: usize,
+        br: &const Buf, base: &const Buf) void {
+    wt_reset();
+    g_wt.repo_root = buf_new(main.len + 2);
+    _ = buf_append(&g_wt.repo_root, main.ptr as &const byte, main.len);
+    wt_nul(&g_wt.repo_root);
+    g_wt.worktree_path = buf_new(wsn + 2);
+    _ = buf_append(&g_wt.worktree_path, ws, wsn);
+    wt_nul(&g_wt.worktree_path);
+    g_wt.branch = buf_new(br.len + 2);
+    _ = buf_append(&g_wt.branch, br.ptr as &const byte, br.len);
+    wt_nul(&g_wt.branch);
+    g_wt.base = buf_new(base.len + 2);
+    _ = buf_append(&g_wt.base, base.ptr as &const byte, base.len);
+    wt_nul(&g_wt.base);
+    g_wt.phase = WT_PHASE_READY;
+    g_wt.skip = WT_SKIP_NONE;
+    wt_set_note("");
+}
+
+// P147：认领当前工作区（**不重建、不落盘**）。进程刚起来 / 工具第一次被调用时，
+// 如果 `cfg.workspace` 已经是一个本会话的 worktree，就按磁盘事实把 WtState 填回来。
+// 返回 true = 已 READY（幂等）；false = 不认，且**不改任何状态**（调用方退回原来的路）。
+export fn wt_adopt(cfg: &const Config, sid: &const byte, sidn: usize) bool {
+    if !g_wt_on {
+        return false;
+    }
+    if cfg.is_subagent || cfg.deleg_depth > 0 {
+        return false;
+    }
+    if g_wt.phase == WT_PHASE_READY {
+        return true;
+    }
+    const wsn: usize = cfg.workspace.len;
+    if wsn == 0 {
+        return false;
+    }
+    var wsc: Buf = buf_new(wsn + 1);
+    defer { buf_free(&wsc); }
+    _ = buf_append(&wsc, cfg.workspace.ptr as &const byte, wsn);
+    _ = buf_append_byte(&wsc, 0);
+    // 从**当前工作区**问 git：它就是那个 linked worktree 时也答得出来
+    var av: [&const byte: 8] = [null as &const byte: 8];
+    av[0] = "git" as &const byte;
+    av[1] = "-C" as &const byte;
+    av[2] = wsc.ptr as &const byte;
+    av[3] = "worktree" as &const byte;
+    av[4] = "list" as &const byte;
+    av[5] = "--porcelain" as &const byte;
+    av[6] = null as &const byte;
+    var o: Buf = buf_new(16384);
+    defer { buf_free(&o); }
+    if wt_git(&av[0], &o) != 0 {
+        return false;
+    }
+    var main: Buf = buf_empty();
+    defer { buf_free(&main); }
+    var br: Buf = buf_empty();
+    defer { buf_free(&br); }
+    const ws: &const byte = cfg.workspace.ptr as &const byte;
+    if !wt_adopt_parse(&o, ws, wsn, &main, &br) {
+        return false;
+    }
+    var base: Buf = buf_new(128);
+    defer { buf_free(&base); }
+    if !wt_adopt_validate(cfg, &main, &br, sid, sidn, &base) {
+        return false;
+    }
+    wt_adopt_fill(&main, ws, wsn, &br, &base);
+    return true;
+}
+
+// 这个路径里含 `<WT_SEP><WT_ROOT><WT_SEP>` 吗（= 它本身就在 dsh worktree 根下）？
+fn wt_is_under_root(path: &const byte, pn: usize) bool {
+    var mark: Buf = buf_new(64);
+    defer { buf_free(&mark); }
+    _ = buf_append_byte(&mark, WT_SEP);
+    _ = buf_append_cstr(&mark, WT_ROOT);
+    _ = buf_append_byte(&mark, WT_SEP);
+    return wt_contains(path, pn, mark.ptr as &const byte, mark.len);
+}
+
 // 建这个会话的 worktree + 分支（幂等：已注册就直接认）。返回 WT_E_*（0 = 成功）。
 // session_id 空时用 "session" 兜底（子代理/自测会给确定的值）。
 export fn wt_provision(cfg: &const Config, ws: &const byte, wsn: usize, session_id: &const byte, sidn: usize) i32 {
@@ -503,6 +720,11 @@ export fn wt_provision(cfg: &const Config, ws: &const byte, wsn: usize, session_
         }
         buf_reset(&g_wt.note);
         _ = buf_append_cstr(&g_wt.note, "subagent shares its parent's worktree");
+        return WT_E_NONE;
+    }
+    // P147：新进程的**第一次** provision 先认领 —— 工作区已经在这个会话的
+    // worktree 里（重启 / `--resume`）就不该再 `git worktree add`（只会失败）。
+    if wt_adopt(cfg, session_id, sidn) {
         return WT_E_NONE;
     }
     var wsc: Buf = buf_new(wsn + 1);
@@ -532,6 +754,17 @@ export fn wt_provision(cfg: &const Config, ws: &const byte, wsn: usize, session_
     }
     // git 的 argv 是 C 字符串：repo_root 立刻补 NUL（detect_base / branch_exists 马上就用它）
     wt_nul(&g_wt.repo_root);
+    // P147：工作区**本来就在**某个 dsh worktree 里，但上面没认回来（sid 对不上 /
+    // 分支名不符）：再 `git worktree add` 只会得到 "already exists"。直接说人话。
+    const rp: &const byte = g_wt.repo_root.ptr as &const byte;
+    const in_wt_root: bool = g_wt.repo_root.len == wsn &&
+        bufx_mem_eq(rp, ws, wsn) && wt_is_under_root(rp, g_wt.repo_root.len);
+    if in_wt_root {
+        g_wt.phase = WT_PHASE_FAILED;
+        // 行宽豁免：一整句给用户照着做的话（note 是单行文本，断了不成句）
+        wt_set_note("this workspace is already inside a session worktree; finish or discard it here, or start from the shared checkout");
+        return WT_E_ADD;
+    }
     // slug / 路径 / 分支 / 基分支
     var slug: Buf = buf_new(64);
     defer { buf_free(&slug); }
@@ -1297,8 +1530,16 @@ export fn wt_status_into(out: &Buf) void {
         return;
     }
     if g_wt.phase == WT_PHASE_SKIPPED || g_wt.phase == WT_PHASE_FAILED || g_wt.phase == WT_PHASE_NONE {
-        _ = buf_append_cstr(out, "no worktree: ");
-        _ = buf_append(out, g_wt.note.ptr as &const byte, g_wt.note.len);
+        // P147：note 空（典型：恢复后的新进程、还没 provision）时也得给一句
+        // 可操作的 —— 不再输出空尾巴的 `no worktree: `。
+        if g_wt.note.len > 0 {
+            _ = buf_append_cstr(out, "no worktree: ");
+            _ = buf_append(out, g_wt.note.ptr as &const byte, g_wt.note.len);
+        } else {
+            _ = buf_append_cstr(out,
+                "no worktree has been provisioned for this session; ");
+            _ = buf_append_cstr(out, "`worktree start` creates one");
+        }
         _ = buf_append_byte(out, 10);
         return;
     }
