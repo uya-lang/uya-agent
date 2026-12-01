@@ -54,6 +54,20 @@ const ATABS_BODY_TOTAL_MAX: usize = 2 * 1024 * 1024;
 // V5：自定义显示名的字节上限（64）—— 够写「我的终端 / build-watch」，也不至于
 // 把标签条挤爆（名字只在显示层占列，id 仍是 tty-N / sub-N）。
 const ATABS_NAME_MAX: usize = 64;
+// P155：标题的**显示列**上限（32 列，中文 2 列）。超了按码点边界截到 31 列再补
+// `…`（U+2026，3 字节、1 列）—— 实时标题来自子进程的 OSC 0/2，长度完全不受本仓
+// 控制，不截断就会把标签条整个挤掉。
+const ATABS_TITLE_COLS: usize = 32;
+// 32 列 × 每列最多 3 字节（CJK）+ `…` 的 3 字节，再留一点余量。解析标题时的
+// 临时缓冲按它分配（栈上/局部，**不新增每标签长驻缓冲**）。
+const ATABS_TITLE_BYTES: usize = 128;
+// 显示名缓冲：custom 上限 64 字节 + 一份标题（清洗后 ≤ ATABS_TITLE_BYTES）。
+const ATABS_NAME_BYTES: usize = ATABS_NAME_MAX + ATABS_TITLE_BYTES;
+// 窗口列表条目缓冲：TABS_MAX ×（规范名 + 标题）再留头尾两份字面量的位置。
+// 旧值是写死的 2048 —— 21 个带标题的标签放不下（超了 buf_append 静默失败，
+// 列表会少行），这里按容量算出来。
+const ATABS_OV_BYTES: usize =
+    TABS_MAX * (ATABS_NAME_MAX + ATABS_TITLE_BYTES) + 256;
 
 // 一个标签的 agent 侧记录。`slot` 是 g_deleg 的下标（会被回收复用，不是 id）。
 // `w` 是这个标签自己的跟随状态（与 /watch 的单例 g_watch 完全不共享）：
@@ -177,8 +191,95 @@ fn atabs_name(out: &Buf, id: i32) void {
     _ = buf_append_u64(out, atabs_id_u64(id));
 }
 
-// 这个标签的**显示名**，优先级：用户改的名字（custom）> 同步来的标题（label）>
-// 规范名（atabs_name）。
+// 把一份**外来标题**（自定义名 / pane 实时标题 / 派发标题）清洗 + 截断后追加进 out。
+// 规则（P155，设计 §2）：
+//   * 单行清洗：控制字节（C0 `< 0x20`、DEL `0x7F`、C1 `0x80..0x9F`，含 \n \t ESC）
+//     与非法 UTF-8（解码得 U+FFFD）一律换成一个空格 —— 标题来自子进程的 OSC 0/2、
+//     派发描述来自 JSON，带一个换行就能把标签条撕成两行；
+//   * 显示列上限 32 列（中文 2 列）：超了按码点边界截到 31 列，再补 `…`（1 列）。
+//     折成空格的这一档**按 1 列计**（不能用 `tty_char_cols` 的 0 列，否则 40 个
+//     换行会输出 40 个空格却白嫖宽度，封顶失效）。
+// 返回 false = 源为空（什么都没追加）。截断路径会把 out 收回到 base + 保留长度，
+// 所以**调用方必须**只在「这一份就是它要的全部」时调用（不要在中间夹别的字）。
+fn atabs_title_put(out: &Buf, p: &const byte, n: usize) bool {
+    if n == 0 || (p as usize) == 0 {
+        return false;
+    }
+    const base: usize = out.len;
+    var cols: usize = 0;
+    var i: usize = 0;
+    var cut: bool = false;
+    while i < n {
+        // 注意：`tty_utf8_next` 返回的是**下一个下标**（不是字节数），
+        // 所以这一字符的字节数是 step - i。
+        const step: usize = tty_utf8_next(p, i, n);
+        const blen: usize = step - i;
+        const cp: u32 = tty_utf8_decode(p, i, n);
+        // 控制类（C0 / DEL / C1）与坏序列（解码给 U+FFFD）都**折成一个空格、按
+        // 1 列算**。不能用 `tty_char_cols(cp)`：它对这几档返回 0 列，于是 40 个
+        // `\n` 会折成 40 个空格却一直计 0 列 —— 32 列封顶就被绕过了（派发描述与
+        // OSC 标题都没有 `/tab rename` 那道校验，脏值是真会进来的）。
+        const ctrl: bool = cp < 32 as u32 || cp == 127 as u32
+            || (cp >= 128 as u32 && cp <= 159 as u32) || cp == 0xFFFD as u32;
+        var w: usize = tty_char_cols(cp);
+        if ctrl {
+            w = 1;
+        }
+        if cols + w > ATABS_TITLE_COLS {
+            cut = true;
+            break;
+        }
+        if ctrl {
+            if !buf_append_byte(out, 32) {
+                out.len = base;
+                return false;
+            }
+        } else if !buf_append(out, p + i, blen) {
+            out.len = base;
+            return false;
+        }
+        cols = cols + w;
+        i = step;
+    }
+    if out.len <= base {
+        return false;
+    }
+    if cut {
+        const sp: &const byte = out.ptr as &const byte;
+        const keep: usize = tty_clip_bytes(sp + base, out.len - base,
+            ATABS_TITLE_COLS - 1);
+        out.len = base + keep;
+        _ = buf_append_cstr(out, "…");
+    }
+    return true;
+}
+
+// 解析这个标签**标题这一档**（不含规范名兜底），优先级（P155 设计 §2）：
+//   1) custom —— `/tab rename` 改过的名字，永远赢；
+//   2) pane 实时标题 —— `a.pane.grid.title`（子进程 OSC 0/2 写的终端标题，
+//      USER 的 `$SHELL` 会写 `user@host: cwd`）；**只在 pane 非空时读**，
+//      标签释放路径（atabs_free_slot）绝不走这里碰已释放的网格；
+//   3) Atab.label —— 子代理的派发描述（AGENT 的默认标题）/ USER 的 `tty-N`。
+// 返回 false = 三档都没有（调用方退回规范名）。只影响显示，id 解析口径不变。
+fn atabs_title_of(out: &Buf, a: &const Atab) bool {
+    if buf_valid(&a.custom) && a.custom.len > 0 {
+        return atabs_title_put(out, a.custom.ptr as &const byte, a.custom.len);
+    }
+    if (a.pane as usize) != 0 && buf_valid(&a.pane.grid.title)
+        && a.pane.grid.title.len > 0 {
+        if atabs_title_put(out, a.pane.grid.title.ptr as &const byte,
+            a.pane.grid.title.len) {
+            return true;
+        }
+    }
+    if buf_valid(&a.label) && a.label.len > 0 {
+        return atabs_title_put(out, a.label.ptr as &const byte, a.label.len);
+    }
+    return false;
+}
+
+// 这个标签的**显示名**（三处显示共用这一份）：
+// custom > pane 实时标题 > 同步来的标题（label）> 规范名（atabs_name）。
 //
 // label 这一档是**子代理标题**的显示位：`atabs_label_set` 在委派标题为空时才
 // 兜 `sub-N`，所以「有标题就显示标题」必须走 label —— 只认 custom / atabs_name
@@ -186,12 +287,7 @@ fn atabs_name(out: &Buf, id: i32) void {
 // 只影响显示；id 解析口径不变 —— 切换 / 关闭 / 窗口列表选行一律按 atabs_name 拼的
 // `main` / `tty-N` / `sub-N`，绝不按显示名去认标签。
 fn atabs_display_name(out: &Buf, a: &const Atab) void {
-    if a.custom.len > 0 {
-        _ = buf_append(out, a.custom.ptr as &const byte, a.custom.len);
-        return;
-    }
-    if buf_valid(&a.label) && a.label.len > 0 {
-        _ = buf_append(out, a.label.ptr as &const byte, a.label.len);
+    if atabs_title_of(out, a) {
         return;
     }
     atabs_name(out, a.id);
@@ -533,13 +629,15 @@ fn atabs_remove(id: i32) bool {
 
 // 把当前记录表整份推给显示层（先 main，再按 Atab 顺序推 sub）。
 // 正文用 `&a.w.rendered` + `a.gen`：显示层只在 gen 变了时重排（设计 §9.1 契约）。
-// 标签的**显示名**走 atabs_display_name（custom > 同步来的 label > tty-N / sub-N）；
-// 改名只改显示、不减 id（label 是子代理标题的显示位，不能在这里丢）。
+// 标签的**显示名**走 atabs_display_name（custom > pane 实时标题 > 派发标题 >
+// tty-N / sub-N）；改名只改显示、不减 id（label 是子代理标题的显示位，不能在这里丢）。
+// P155：推之前先和显示层已存的名字逐字节比对（`tabsbar_label_same`）—— pane 的实时
+// 标题随时可能变，但绝大多数拍是同一个值；不比较就每拍置脏、每拍重绘。
 fn atabs_push_tui() void {
     tabsbar_sync_begin();
     tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
         "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
-    var name: Buf = buf_new(ATABS_NAME_MAX + 32);
+    var name: Buf = buf_new(ATABS_NAME_BYTES);
     defer { buf_free(&name); }
     var i: usize = 0;
     while i < TABS_MAX {
@@ -560,8 +658,14 @@ fn atabs_push_tui() void {
             buf_reset(&name);
             if buf_valid(&name) {
                 atabs_display_name(&name, a);
-                lp = name.ptr as &const byte;
-                ln = name.len;
+                if name.len > 0 {
+                    lp = name.ptr as &const byte;
+                    ln = name.len;
+                }
+            }
+            // 显示名变了才置脏（实时标题最迟 1 秒上屏；不变就零重绘）。
+            if !tabsbar_label_same(a.id, lp, ln) {
+                g_atabs_changed = true;
             }
             // pane 每次都整份推过去：显示层只持有指针，不判「有没有变」——
             // 由 agent 层保证「有 pane 的标签这一拍一定把同一个指针推过来」。
@@ -1220,9 +1324,21 @@ fn atabs_bad(out: &Buf, msg: &const byte) void {
     _ = buf_append_cstr(out, msg);
 }
 
-// 裸 `/tab` 的一行清单：`标签：*main · sub-1 我的终端 ● · *sub-2 ✓(已结束)（Ctrl+B 切换）`。
+// 两个 Buf 的内容逐字节相同吗（清单 / 窗口列表的「标题 == 规范名」去重判据）。
+fn atabs_same(a: &const Buf, b: &const Buf) bool {
+    if a.len != b.len {
+        return false;
+    }
+    if a.len == 0 {
+        return true;
+    }
+    return bufx_mem_eq(a.ptr as &const byte, b.ptr as &const byte, a.len);
+}
+
+// 裸 `/tab` 的一行清单：`标签：*main · sub-1 构建监视 ● · *sub-2 ✓(已结束)（Ctrl+B 切换）`。
 // `*` 前缀 = 当前活动项（main 也标：清单里必须一眼看出「现在在看哪个」）；
-// 自定义名（custom）非空时跟在规范名后面（`tty-1 我的终端`）；
+// 规范名之后追加**同一份标题**（`atabs_title_of`：custom > pane 实时标题 > 派发标题），
+// **标题与规范名逐字节相同就不追**（USER 标签的 label 就是 `tty-N`，追加等于重复）；
 // `(已结束)` 尾巴 = 槽位已经消失、只留驻到 close 的标签。
 fn atabs_list(out: &Buf) void {
     const act: i32 = tabsbar_active();
@@ -1231,6 +1347,10 @@ fn atabs_list(out: &Buf) void {
         _ = buf_append_cstr(out, "*");
     }
     _ = buf_append_cstr(out, "main");
+    var canon: Buf = buf_new(ATABS_NAME_BYTES);
+    defer { buf_free(&canon); }
+    var title: Buf = buf_new(ATABS_TITLE_BYTES);
+    defer { buf_free(&title); }
     var i: usize = 0;
     while i < TABS_MAX {
         const a: &const Atab = &g_atabs[i];
@@ -1239,10 +1359,13 @@ fn atabs_list(out: &Buf) void {
             if a.id == act {
                 _ = buf_append_cstr(out, "*");
             }
-            atabs_name(out, a.id);
-            if a.custom.len > 0 {
+            buf_reset(&canon);
+            atabs_name(&canon, a.id);
+            _ = buf_append(out, canon.ptr as &const byte, canon.len);
+            buf_reset(&title);
+            if atabs_title_of(&title, a) && !atabs_same(&title, &canon) {
                 _ = buf_append_byte(out, 32);
-                _ = buf_append(out, a.custom.ptr as &const byte, a.custom.len);
+                _ = buf_append(out, title.ptr as &const byte, title.len);
             }
             const g: &const byte = view_status_glyph(a.status);
             _ = buf_append_cstr(out, " ");
@@ -1337,35 +1460,51 @@ export fn atabs_close_active() bool {
 // 列表永远画在 main 的聊天屏上（几何不用为 pane 改）。Esc 取消就留在 main（恢复原
 // pane 需要额外的「上一个活动 id」记账，V3 不做，见 REMAINING）。
 // 条目一行一个：`* main`（活动项前缀 `*`）、`tty-N` / `sub-N`（按 g_atabs 顺序，
-// **每行都以规范名开头**，保证可解析）、末尾 `＋ 新建终端`。自定义名（custom）非空
-// 时追加在规范名后面（`tty-1 我的终端`），选行时只看第一段。空行不要 ——
-// `tui_ov_count_items` 会把空段也算一项。
+// **每行都以规范名开头**，保证可解析）、末尾 `＋ 新建终端`。规范名之后追加**同一份
+// 标题**（`atabs_title_of`：custom > pane 实时标题 > 派发标题）；**标题与规范名逐字节
+// 相同就不追**，免得 `tty-1 tty-1` 这种重复。选行只看第一段（`atabs_ov_pick`），
+// 绝不按标题认标签。空行不要 —— `tui_ov_count_items` 会把空段也算一项。
 export fn atabs_ov_open() void {
     tabsbar_show_main();
-    var items: Buf = buf_new(2048);
+    var items: Buf = buf_new(ATABS_OV_BYTES);
     defer { buf_free(&items); }
+    var canon: Buf = buf_new(ATABS_NAME_BYTES);
+    defer { buf_free(&canon); }
+    var title: Buf = buf_new(ATABS_TITLE_BYTES);
+    defer { buf_free(&title); }
     _ = buf_append_cstr(&items, "* main");
     var i: usize = 0;
     while i < TABS_MAX {
         if g_atabs[i].used {
-            _ = buf_append_cstr(&items, "\n");
-            atabs_name(&items, g_atabs[i].id);
-            if g_atabs[i].custom.len > 0 {
-                _ = buf_append_byte(&items, 32);
-                _ = buf_append(&items, g_atabs[i].custom.ptr as &const byte,
-                    g_atabs[i].custom.len);
+            if !buf_append_cstr(&items, "\n") {
+                break;             // 缓冲满了：宁可少一行，也不写半行骗解析器
+            }
+            buf_reset(&canon);
+            atabs_name(&canon, g_atabs[i].id);
+            if !buf_append(&items, canon.ptr as &const byte, canon.len) {
+                break;
+            }
+            buf_reset(&title);
+            if atabs_title_of(&title, &g_atabs[i])
+                && !atabs_same(&title, &canon) {
+                if !buf_append_byte(&items, 32) {
+                    break;
+                }
+                if !buf_append(&items, title.ptr as &const byte, title.len) {
+                    break;
+                }
             }
         }
         i = i + 1;
     }
     _ = buf_append_cstr(&items, "\n＋ 新建终端");
-    const title: &const byte = "窗口（↑/↓ 选 · 回车切 · esc 关闭）";
-    tui_overlay_list(TUI_OVK_TABS, title, bufx_cstr_len(title),
+    const title_txt: &const byte = "窗口（↑/↓ 选 · 回车切 · esc 关闭）";
+    tui_overlay_list(TUI_OVK_TABS, title_txt, bufx_cstr_len(title_txt),
         items.ptr as &const byte, items.len);
 }
 
 // V3/V5：窗口列表的结果（浮层回车交回的那一行原文）。先剥行首 `* `（活动项标记），
-// 再**只取第一段**（到第一个空格）认名字 —— 行尾可能挂着自定义名
+// 再**只取第一段**（到第一个空格）认名字 —— 行尾可能挂着标题
 //（`tty-1 我的终端`），忽略它即可。`main` / `tty-N` / `sub-N` 走 `atabs_parse_id`
 // 那一条唯一的口径（按 id，不按显示名）；`＋ 新建终端` 调 `/tty` 的薄壳；
 // 认不出的行落 notice（静默吃掉是最难查的一种）。

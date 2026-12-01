@@ -68,7 +68,7 @@
 |---|---|---|
 | E1 | 行式 shell 可用 | LF 到底行滚屏、CR/BS/BEL、TAB（8 列制表位）、CSI A/B/C/D/E/F/G/H/f/d/`、CSI s/u、ESC 7/8、ED/EL（J/K 0/1/2/3）、ECH X、SU/SD（S/T） |
 | E2 | 全屏程序可用 | 备用屏双缓冲（`?1049h/l` 保存/恢复主屏）、IL/DL（L/M）、ICH/DCH（@/P）、滚屏区（r）+ IND/RI/NEL（D/M/E）、DEC 特殊图形字符集（`ESC ( 0` / `ESC ( B`）、光标可见性（已有 25）、resize 后重排 |
-| E3 | tmux 级体验 | 滚动回看 + 复制模式（前缀 `[`）、鼠标上报转发（1000/1002/1006）、括号粘贴（2004）、OSC 标题/52 剪贴板、窗口列表里的实时标题 |
+| E3 | tmux 级体验 | 滚动回看 + 复制模式（前缀 `[`）、鼠标上报转发（1000/1002/1006）、括号粘贴（2004）、OSC 标题/52 剪贴板 |
 
 * E1/E2 是「能当终端用」的硬门槛；E3 是「好用」。
 * 每个 E 步都用**字节序列喂入 → 断言网格文本/光标**的离线自测钉住，并跑
@@ -77,7 +77,11 @@
   `src/web/ttyemu.uya` **纯移动**到 `src/term/emu.uya`（term 不再反向依赖 web），
   再把 `cells` 改成按实际 `cols*rows` 动态分配（120×40 ≈ 134 KiB/个），
   alt-screen 双缓冲另加一块。20 个 pane 约 5–10 MiB。
-* 已知不做（E3 之前）：滚动回看/复制模式、鼠标、括号粘贴、外部终端 attach。
+* 已知不做（E3 之前）：滚动回看/复制模式、鼠标转发、括号粘贴、外部终端 attach。
+* 窗口标题（P155，E3 之前只落到本层）：每个标签显示一份显示名，优先级
+  `/tab rename` 自定义名 > pane 实时标题（OSC 0/2）> 派发描述 > 规范名；单行
+  清洗 + 32 列截断（补 `…`），标签条 / 窗口列表 / `/tab` 清单共用。
+  **不**把标题转发给外层终端。
 
 ## 4. 子进程：单次 TUI（AGENT）
 
@@ -103,9 +107,13 @@ RALPH 在同一 TUI 里一轮一轮跑（新会话 + `tui_add_notice("── Rou
 * 子进程：`setsid` + 打开 slave 拿控制终端（TIOCSCTTY）+ dup2 0/1/2 +
   `execve($SHELL, ["$SHELL"], env)`；`$SHELL` 缺失按 `/bin/bash` → `/bin/sh`
   退档；工作目录 = 当前 agent cwd；环境继承。
-* 关闭：`×` / 前缀 `x` / 列表 `x` ⇒ `kill(-pid, SIGHUP)`（再 SIGKILL 兜底）+
-  收尸 + 关 master + `emu_free`。**用户终端是用户自己的进程，关标签就是杀它**。
+* 关闭：前缀 `x`（关活动窗口）或 `/tab close tty-N` ⇒ `kill(-pid, SIGHUP)`
+  （再 SIGKILL 兜底）+ 收尸 + 关 master + `emu_free`。**用户终端是用户自己的
+  进程，关标签就是杀它**。窗口条/列表行上的 `×` 点击是增强项，尚未做。
 * 退出：shell `exit` / EOF ⇒ 自动关标签（若活动则回 main 或下一个 pane）。
+* 改名：`/tab rename <新名字>` 改**活动窗口**（main 不改；`tty-*`/`sub-*` 都行，
+  空名字 = 恢复默认 `tty-N` / `sub-N`）。名字只影响显示层（窗口条 + 列表），
+  id 仍是 `tty-N` / `sub-N`，`/tab` 切换与关闭的解析口径不变。
 * 首版不做 `/tty <cmd>` 的任意命令（先把 shell 跑稳；后续可加）。
 
 ## 6. 键盘（tmux 前缀）
@@ -114,26 +122,38 @@ pane 活动时（AGENT 或 USER 一样）：
 
 * `Ctrl+B` 是**前缀键**，本身不转发；进入前缀态后：
   `c` 新建终端 / `n` `p` 上一个下一个 / `g` 或 `w` 窗口列表 /
-  `x` 关当前 / `[` 滚动回看（E3）/ `Esc` 取消 / 再按 `Ctrl+B` 把字面 Ctrl+B
-  发给 pane（tmux 习惯）。
+  `x` 关当前 / `[` 滚动回看（E3）/ `Esc` 取消。
+* **前缀必须看得见**：按下后窗口条右侧换成
+  `前缀：c 新终端 · n/p 切 · g 列表 · x 关 · esc 取消`；main（零窗口条）时
+  画在脚注那一行。再按一个键（无论认不认识）提示消失 —— 这也是「Ctrl+B
+  没反应」的第一诊断口：有提示 = 前缀进来了，没提示 = 字节根本没到（外层
+  tmux / 旧进程 / 终端占用）。
 * 前缀态之外的**所有字节原样转发**（回车、方向键、Ctrl+C、Ctrl+Z、Ctrl+X、
   括号粘贴序列），父输入行一个字符都不收。
 * 实现：`tui_key_feed` 把到达字节原样 tee 进 pane 的待写 Buf（不解析），现有
   解码器只用来识别前缀键；`tui_handle_one` 在 pane 模式下只处理前缀态。粘贴态
   （`g_tui_esc==5/6`）里的 0x02 不当前缀。
-* main 标签活动时保持现有快捷键（`Ctrl+B` 循环、`/tab ...`、`/tty`），不进入
-  前缀态——这样老用户的行为不变。
-* 鼠标 v1 不转发；进 pane 时 `tui_set_mouse(false)`、离开恢复 `cfg.mouse`。
+* **main 也走前缀**（v3 实际口径）：零标签时按 `Ctrl+B c` 开第一个终端；
+  `n`/`p` 在 main 与现有窗口之间切，`g` 弹列表。旧 B1 的「`Ctrl+B` 循环」已删。
+* 鼠标 v1 不转发，但**上报一直开着**（关掉就点不中标签条）：pane 活动时只有
+  标签条那一行的按下/拖动/抬起被本层消费，其余事件丢弃；`shift+拖选` 走宿主
+  终端原生选择。每个鼠标事件的坐标**只消费一次**（`tui_handle_one` 入口读）。
 
 ## 7. 窗口条与窗口列表
 
-* 顶部 1 行：`[tty-1] 3 个窗口 · Ctrl+B 前缀`；前缀态换成
-  `前缀：c 新建 n/p 切换 g 列表 x 关闭`。标签多时不再挤全部标签（滑动窗口只
-  显示当前项 + 计数）。
-* `g` / `/tab`：弹出全量列表（overlay 新 kind `TUI_OVK_TABS`）：
-  `* main` / `  tty-1 $` / `  sub-3 ● 运行 12s`，右侧 `×`，底部
-  `＋ 新建终端`；↑↓ 选、Enter 切、`x` 关、`c` 新建、Esc 取消，鼠标点行/点 ×。
-* 列表打开期间 pane 继续 drain/渲染；关掉列表回原 pane。
+* 顶部 1 行：窗口条。前缀态右侧换成
+  `前缀：c 新终端 · n/p 切 · g 列表 · x 关 · esc 取消`；main 时画在脚注
+  （零标签不占行，`--tui-demo` 逐字节不变）。
+* **裸 `/tab` = 弹列表**（TUI 里；滚动模式仍打一行文字清单）：
+  `* main` / `  tty-1 winger@box: ~/src $` / `  sub-3 构建监视 ● 运行 12s`，
+  底部 `＋ 新建终端`；每行 = 规范名 + 空格 + 标题（标题与规范名逐字节相同就
+  不重复追加，如 `tty-1` 还没有标题时只有规范名）；↑↓ 选、Enter 切、Esc 取消。
+  `Ctrl+B g` / `w` 同一张表。**点选只按规范名第一段认窗口**，标题里出现什么
+  字符都不影响解析。
+* **改名**：`/tab rename <名字>` 改活动窗口；窗口条与列表都显示新名字，
+  列表行仍以 `tty-N` / `sub-N` 开头（解析口径不靠显示名）。
+* 列表打开期间 pane 继续 drain/渲染；Esc 取消留在 main（回原 pane 的记账
+  留 E3）。列表里的 `×`/鼠标点行、`c` 新建仍是增强项，不在本轮。
 
 ## 8. 几何 / resize / 生命周期
 
@@ -160,6 +180,7 @@ pane 活动时（AGENT 或 USER 一样）：
 | E2 | `term/emu*.uya` | 备用屏双缓冲、插入/删除/滚屏区、DEC 字符集、DSR/DA、resize；`web-selftest` 回归 | ✅ `d7ca7e5` |
 | V2 | `term/pane.uya`、`term/tui/paneblit.uya`、`term/tui/tabs.uya`、`term/tui/screen.uya`、`term/tui/hook.uya`、`agent/ag_user.uya` | 用户终端 spawn、drain→emu、整块显示区 blit、光标、resize、自动收口、`/tty`。落地分两批：**V2a** = pane 抽象 + AGENT PTY 显示/自动收口；**V2b** = USER `/tty` spawn + 命令/关闭/真 shell 往返 | ✅ `4ce71a5` / `7ab7a71` |
 | V3 | `term/pane.uya`（写队列）、`term/tui/panein.uya`（新）、`term/tui/hook.uya`、`term/tui/overlay.uya`、`term/tui/tabs.uya`、`agent/ag_tabs.uya`、`agent/ag_user.uya`、`agent/ag_plan_pump.uya` | 前缀态 + 原始字节转发 + 写队列；`Ctrl+B` 前缀 `c/n/p/g/w/x`、`TUI_OVK_TABS` 列表（含新建终端）；鼠标开关 | ✅ `b62b605` |
+| P155 | `term/tui/tabs.uya`、`term/tui/hook.uya`、`agent/ag_tabs.uya`、`selftest/tuis_tabs.uya`、`selftest/tuis_panein.uya` | 标签显示名（三处共用）、鼠标坐标每事件一次、`tabsbar_sync_end` 搬列区间、pane 提示改 `shift+拖选 = 原生选择` | ✅（本轮） |
 | E3 | `term/emu.uya`、`term/tui/*` | 滚动回看/复制模式、鼠标上报转发、括号粘贴、OSC 52/8 | 下一批（本文 §12） |
 | V4 | `selftest/tuis_ptytab.uya`（新）+ `tuiselftest.uya` 注册、`Makefile` | 合成 PTY 帧、网格==显示区文本、真实 `/bin/sh` 往返、前缀/转发、resize、退出→自动关、AGENT PTY EOF 自动关、列表、零标签快照 | ✅ `c49b1be` |
 | V4 | `DESIGN.md` §11.10 / §11.10.1、README、本文件 | 文档收口 | ✅（本轮） |
@@ -184,8 +205,10 @@ pane 活动时（AGENT 或 USER 一样）：
    * resize：`TIOCGWINSZ == (cols, rows-1)`；尺寸没变不重发 SIGWINCH。
    * 列表：多窗口时 `g` 全量列表、↑↓/Enter/Esc、`＋ 新建终端`、自动收口后行
      消失且选中不越界。**与旧计划的偏差**：列表里不绑 `x`（用前缀 `x` 关活动
-     窗口）；Esc 取消后留在 main（恢复原 pane 的 `g_pi_prev` 留 E3）；列表不走
-     鼠标（通用浮层本来只认键盘）。这是刻意的范围收敛，不是漏测。
+     窗口）；Esc 取消后留在 main（恢复原 pane 的 `g_pi_prev` 留 E3）；列表选项
+     本身不接鼠标（通用浮层只认键盘），但**浮层打开时鼠标坐标照样按事件消费**
+     ——漏读一个，关掉浮层后的标签点选就整体错位（P155 修的就是这个）。这是
+     刻意的范围收敛，不是漏测。
 4. ⚠️ 全屏程序冒烟（vim/htop）：**本轮没做**。E1/E2 的向量已覆盖 `~` 行、
    滚屏、备用屏、光标定位，但「真 vim 起得来」属于 E3 的验收；不写成已过。
 5. ✅ `./build/uya-agent --no-dsh-config --tui-demo` 与改动前快照逐字节相同
@@ -204,7 +227,9 @@ pane 活动时（AGENT 或 USER 一样）：
 * 键盘前缀与转发边界：粘贴态、X10 鼠标序列、裸 ESC 落实、Ctrl+B 前缀；
   转发错一个字节可能把子 TUI 卡在粘贴模式。
 * `EmuGrid` 内存与每拍 drain 的 CPU：动态 cells + 上限，20 个 pane 也要有账。
-* `tui_set_mouse(false)` 是全局状态：进/出 pane、异常退出路径必须恢复。
+* 鼠标坐标队列是全局 FIFO：`TUI_K_MOUSE_{PRESS,DRAG,RELEASE}` 必须**每个事件
+  恰好一次** `tui_mouse_xy`，任何早返回分支漏读/多读都会让后续点击错位；
+  新增分支时把「入口读一次」当铁律（`tui_handle_one` 已经这么写）。
 * 退出与最后一帧竞态：先 drain 到 EOF 再删 pane/`emu_free`。
 * 用户终端绕过 agent 的审批/沙箱（它就是你自己的 shell，与 tmux 同权限）；
   文档写明这是用户显式动作。
