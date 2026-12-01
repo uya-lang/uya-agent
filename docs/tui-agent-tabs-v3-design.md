@@ -158,7 +158,7 @@ pane 活动时（AGENT 或 USER 一样）：
 | V1 ✅ | `term/pty*.uya`、`agent/deleg*.uya`、`agent/ag_tabs.uya`、`term/tui/hook.uya`、`Makefile` | AGENT PTY spawn + child 单次 TUI + 结果管道 + 父层安全 drain |
 | E1 | `term/emu.uya`（由 `web/ttyemu.uya` 纯移动）、`web/websrv.uya`（PTY 原语转调）、`Makefile` | 动态 cells；行式 shell 的滚屏/光标/擦除/制表位 |
 | E2 | `term/emu.uya` | 备用屏双缓冲、插入/删除/滚屏区、DEC 字符集、resize；`web-selftest` 回归 |
-| V2 | pane 管理（`agent/ag_tabs.uya` 扩展 kind=USER + 统一的 master/emu/pending 表）、`term/tui/tabs.uya`、`term/tui/screen.uya`、`term/tui/hook.uya` | 用户终端 spawn、drain→emu、整块显示区 blit、光标、resize、自动收口、`/tty` |
+| V2 | pane 管理（`agent/ag_tabs.uya` 扩展 kind=USER + 统一的 master/emu/pending 表）、`term/tui/tabs.uya`、`term/tui/screen.uya`、`term/tui/hook.uya` | 用户终端 spawn、drain→emu、整块显示区 blit、光标、resize、自动收口、`/tty`。落地分两批：**V2a** = pane 抽象（`term/pane.uya`）+ AGENT PTY 显示/自动收口；**V2b** = USER `/tty` spawn + 命令/关闭/真 shell 往返 |
 | V3 | `term/tui/keys.uya`、`term/tui/hook.uya`、`term/tui/overlay.uya` | 前缀态 + 原始字节 tee/转发 + 写队列；`Ctrl+B` 前缀、`×`/前缀 x、`TUI_OVK_TABS` 列表（含新建终端）；鼠标开关 |
 | E3 | `term/emu.uya`、`term/tui/*` | 滚动回看/复制模式、鼠标上报转发、括号粘贴、OSC 52/8 |
 | V4 | `selftest/tuis_ptytab.uya`（新）+ `tuiselftest.uya` 注册、`Makefile` | 合成 PTY 帧、网格==显示区文本、真实 `/bin/sh` 往返、前缀/转发、resize、退出→自动关、列表、零标签快照 |

@@ -5,8 +5,10 @@
 //   `emu_erase_cell`）、快照与差分（`emu_snapshot` / `emu_frame_changed` /
 //   `emu_row_diff` / `emu_row_text` / `emu_text`）、JSON 输出（`emu_row_json` /
 //   `emu_json_frame`）、外部对象锚点（`emu_obj_put` / `emu_obj_at`，图片用）。
-//   VT 解析器在 `term/emu_vt.uya`，编辑/滚屏/光标/制表位/字符集在
+//   VT 解析器在 `term/emu_vt.uya`，编辑/滚屏/光标/制表位/字符集/备用屏在
 //   `term/emu_op.uya`（同一合并命名空间，调用方只认 `emu_*`）。
+//   E2：两块网格（主 / 备用屏，`cells` 永远是当前活动那块）与响应通道
+//   （`resp` / `emu_take_resp`，DSR/DA 的答案给子进程，不进网格）。
 // 不变量：
 //   ① **只解白名单里的序列**（见 `emu_csi_exec`）：遇到不认识的 CSI 一律整条吃掉
 //   并丢弃 —— 绝不把序列字节当正文写进网格（否则屏幕上会出现 `[3m` 这种垃圾），
@@ -32,6 +34,10 @@
 //   ⑦ 空白格与「擦除出来的格」不是一回事：**擦除/滚屏产生的新格用当前
 //   bg/fg/attr**（BCE，vim 等依赖背景色擦除），而 `emu_init` / `emu_resize` 造出
 //   的新格用默认色（0 / `EMU_COLOR_DEFAULT`）。
+//   ⑧ **主备两块网格各自独立**：切换只换指针（`cells` ↔ `alt_cells`），从不拷贝
+//   内容；`alt` 就是「当前活动的是备用屏」。所以任何操作都只碰 `g.cells`，谁都不
+//   许按「主屏就是 cells、备用屏是另一块」写第二份索引 —— 换屏后那份就错了。
+//   `emu_resize` 是唯一同时改两块的地方（尺寸不齐就会按错的 cols 扫内存）。
 // 依赖：无 `use` 行（合并命名空间拿 libc 的符号）；本仓 foundation/bufx
 //   （Buf / buf_*）、term/tty（`tty_utf8_decode` / `tty_char_cols` /
 //   `tty_utf8_next` —— 显示宽度的**唯一**真值就在那里，不另写一份）。
@@ -87,6 +93,10 @@ const EMU_MAX_PARAMS: usize = 16;
 
 // 保存光标的小栈深度（ESC 7 / CSI s 共用；嵌套保存能存 8 组）
 const EMU_SAVED_MAX: usize = 8;
+
+// 应答通道上限（spec §7）：超出丢弃。最长的一条 DSR 也就十几个字节，256 足够
+// 把一屏的查询全接住；写死上限是为了「子进程狂问位置」不会把内存问没。
+const EMU_RESP_MAX: usize = 256;
 
 // `emu_init` 的标记：`cells` 是动态指针，而 EmuGrid 有一处是 `malloc` 出来的
 // （`term/tui/mp4.uya`、`st_mp4` 用 `buf_new(@size_of(EmuGrid))` 装结构体，
@@ -183,6 +193,22 @@ export struct EmuGrid {
     saved: [EmuSaved: EMU_SAVED_MAX],
     saved_n: usize,
     last_cp: u32,               // 上一次打印的字符（REP `CSI b` 重复它）
+    // ---- E2：主/备双缓冲 + 响应通道 ----
+    // **非活动**缓冲（`cells/cell_cap` 永远是**当前活动**那一块；`alt` 就是
+    // 「当前活动的是备用屏」）。`alt_cells` 惰性分配：只有 `?47h/?1047h/?1049h`
+    // 首次进入时才建，之后一直留着复用（spec §7「切换不拷贝」—— 切换只换指针）。
+    alt_cells: &EmuCell,
+    alt_cap: usize,
+    // `?1049h` 的保存槽（光标+属性+字符集+原点）。**不进** `saved` 栈：1049 是
+    // 「进一次存、出一次取」的单槽，与 ESC 7/8 / CSI s/u 的嵌套栈是两件事
+    // （混用会让 vim 里的 `ESC 7` 把备用屏的进屏位置挤掉）。
+    alt_saved: EmuSaved,
+    alt_saved_ok: bool,
+    // DSR/DA 的应答字节，`emu_take_resp` 取走并清空（上限 `EMU_RESP_MAX`）。
+    // 用固定数组而不是 Buf：没有分配就没有「分配失败之后还能不能应答」这种
+    // 二义状态，`emu_free` 也不必管它（spec §7 的上限是 256 字节）。
+    resp: [byte: EMU_RESP_MAX],
+    resp_n: usize,
 }
 
 // 建一块网格。失败返回 false（cell / osc / title 分配不出来），失败时调用方仍应
@@ -211,6 +237,10 @@ export fn emu_init(g: &EmuGrid, cols: usize, rows: usize) bool {
     g.magic = EMU_MAGIC;
     g.cells = null;
     g.cell_cap = 0;
+    g.alt_cells = null;          // 备用屏惰性：`?47h/?1047h/?1049h` 首次进入才分配
+    g.alt_cap = 0;
+    g.alt_saved_ok = false;
+    g.resp_n = 0;
     g.cols = c;
     g.rows = r;
     g.cx = 0;
@@ -259,13 +289,15 @@ export fn emu_init(g: &EmuGrid, cols: usize, rows: usize) bool {
     return buf_valid(&g.osc) && buf_valid(&g.title);
 }
 
-// 分配 cols*rows 个格子并全部写成空白（默认色）。成功时才改 g.cells/cell_cap。
-fn emu_cells_alloc(g: &EmuGrid, c: usize, r: usize) bool {
+// 分配一块 c*r 的**空白**网格（默认色、`ch=0`）。失败返回 null。
+// 单独抽出来是因为 E2 有两块缓冲（主 / 备用屏）要建：两处分配必须走同一条路，
+// 否则「新格用默认色还是当前色」这条口径就会各写一份（见不变量 ⑦）。
+fn emu_cells_new(c: usize, r: usize) &EmuCell {
     const n: usize = c * r;
     const sz: usize = @size_of(EmuCell);
     const raw: &void = malloc(n * sz);
     if (raw as usize) == 0 {
-        return false;
+        return null;
     }
     const p: &EmuCell = raw as &EmuCell;
     var i: usize = 0;
@@ -274,8 +306,35 @@ fn emu_cells_alloc(g: &EmuGrid, c: usize, r: usize) bool {
             fg_v: 0, bg_v: 0, obj_id: 0, attr: 0, wide: 0 };
         i = i + 1;
     }
+    return p;
+}
+
+// 把旧网格按左上角 min 拷进 dst（dc*dr）：缩小时右下角自然丢掉，放大时新露出的
+// 格子保持 dst 建块时的空白。主缓冲与备用缓冲的重分配共用它（同一口径）。
+fn emu_grid_copy_into(dst: &EmuCell, dc: usize, dr: usize,
+    src: &EmuCell, sc: usize, sr: usize) void {
+    if (src as usize) == 0 {
+        return;
+    }
+    var y: usize = 0;
+    while y < dr && y < sr {
+        var x: usize = 0;
+        while x < dc && x < sc {
+            dst[y * dc + x] = src[y * sc + x];
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// 分配 cols*rows 个格子并全部写成空白（默认色）。成功时才改 g.cells/cell_cap。
+fn emu_cells_alloc(g: &EmuGrid, c: usize, r: usize) bool {
+    const p: &EmuCell = emu_cells_new(c, r);
+    if (p as usize) == 0 {
+        return false;
+    }
     g.cells = p;
-    g.cell_cap = n;
+    g.cell_cap = c * r;
     return true;
 }
 
@@ -287,7 +346,11 @@ export fn emu_free(g: &EmuGrid) void {
         if (g.cells as usize) != 0 {
             free(g.cells as &void);
         }
+        if (g.alt_cells as usize) != 0 {   // 备用屏：各自判空（惰性分配可能从没建过）
+            free(g.alt_cells as &void);
+        }
         g.cell_cap = 0;
+        g.alt_cap = 0;
         var i: usize = 0;
         while i < EMU_MAX_ROWS {
             buf_free(&g.prev[i]);
@@ -299,11 +362,16 @@ export fn emu_free(g: &EmuGrid) void {
         g.magic = 0;
     }
     g.cells = null;
+    g.alt_cells = null;
+    g.alt = false;
+    g.alt_saved_ok = false;
+    g.resp_n = 0;
     // 收掉尺寸：万一有调用方在 free 之后还扫网格（曾经有过一处），这里让
     // 「扫描」退化成空循环，而不是拿空指针去踩内存（失败模式从 SIGSEGV 变成空屏）。
     g.cols = 0;
     g.rows = 0;
     g.cell_cap = 0;
+    g.alt_cap = 0;
     g.have_prev = false;
     g.prev_n = 0;
 }
@@ -334,34 +402,37 @@ export fn emu_resize(g: &EmuGrid, cols: usize, rows: usize) void {
     const old_c: usize = g.cols;
     const old_r: usize = g.rows;
     const old_cells: &EmuCell = g.cells;
+    const old_alt: &EmuCell = g.alt_cells;
     const n: usize = c * r;
-    const sz: usize = @size_of(EmuCell);
-    const raw: &void = malloc(n * sz);
-    if (raw as usize) == 0 {
+    const p: &EmuCell = emu_cells_new(c, r);
+    if (p as usize) == 0 {
         return;
     }
-    const p: &EmuCell = raw as &EmuCell;
-    var i: usize = 0;
-    while i < n {
-        p[i] = EmuCell{ ch: 0, fg: EMU_COLOR_DEFAULT, bg: EMU_COLOR_DEFAULT,
-            fg_v: 0, bg_v: 0, obj_id: 0, attr: 0, wide: 0 };
-        i = i + 1;
-    }
-    // 左上角拷贝（缩小时右下角自然丢掉；放大时新露出的格子是空白）
-    var y: usize = 0;
-    while y < r && y < old_r {
-        var x: usize = 0;
-        while x < c && x < old_c {
-            p[y * c + x] = old_cells[y * old_c + x];
-            x = x + 1;
-        }
-        y = y + 1;
-    }
+    emu_grid_copy_into(p, c, r, old_cells, old_c, old_r);
     if (old_cells as usize) != 0 {
         free(old_cells as &void);
     }
     g.cells = p;
     g.cell_cap = n;
+    // 备用缓冲**也要**按新尺寸重建（spec #32：resize 时正在 alt，内容也不能丢）。
+    // 只改活动那块的话，切回主屏就是一块大小对不上的内存（按新 cols 扫旧块）。
+    if (old_alt as usize) != 0 {
+        const pa: &EmuCell = emu_cells_new(c, r);
+        if (pa as usize) != 0 {
+            emu_grid_copy_into(pa, c, r, old_alt, old_c, old_r);
+            free(old_alt as &void);
+            g.alt_cells = pa;
+            g.alt_cap = n;
+        } else {
+            // 备用屏重建失败：只能丢掉它（留着尺寸不符的块更危险）。`alt` 一并
+            // 归零，语义退回主屏 —— 宁可丢一屏内容，也不留一块自相矛盾的指针。
+            free(old_alt as &void);
+            g.alt_cells = null;
+            g.alt_cap = 0;
+            g.alt = false;
+            g.alt_saved_ok = false;
+        }
+    }
     g.cols = c;
     g.rows = r;
     if g.cx >= c {
@@ -1127,4 +1198,63 @@ export fn emu_find_col(g: &const EmuGrid, y: usize, lit: &const byte) isize {
 export fn emu_invalidate(g: &EmuGrid) void {
     g.have_prev = false;
     g.prev_n = 0;
+}
+
+// ============================================================
+// 响应通道（DSR / DA）
+// ============================================================
+//
+// 为什么要一条独立通道：`ESC[6n` / `ESC[c` 的答案是**给子进程**的（vim 用它量
+// 窗口、less 用它认终端），不是给屏幕的。写进网格就变成屏幕上的垃圾字节；丢掉
+// 又会让每个问位置的程序卡在自己的超时里（vim 启动慢一拍、less 不认宽终端都是
+// 这个症状）。所以攒进 `g.resp`，由调用方（pane 层）每拍 `emu_take_resp` 取走
+// 写回 master —— 与差分帧走的是两条路，互不干扰。
+
+// 追加一个应答字节（满了丢弃：绝不越界，也绝不为了腾地方去动网格）。
+fn emu_resp_byte(g: &EmuGrid, b: byte) void {
+    if g.resp_n >= EMU_RESP_MAX {
+        return;
+    }
+    g.resp[g.resp_n] = b;
+    g.resp_n = g.resp_n + 1;
+}
+
+// 追加一段 C 串（逐字节走上限判据，所以超长串会被截断而不是溢出）。
+fn emu_resp_str(g: &EmuGrid, s: &const byte) void {
+    const n: usize = bufx_cstr_len(s);
+    var i: usize = 0;
+    while i < n {
+        emu_resp_byte(g, s[i]);
+        i = i + 1;
+    }
+}
+
+// 追加一个无符号十进制数（1 基坐标也用它；0 也要写成 `0` 而不是空串）。
+fn emu_resp_u64(g: &EmuGrid, v: usize) void {
+    var d: [byte: 24] = [0: 24];
+    var n: usize = 0;
+    var x: usize = v;
+    while x > 0 && n < 24 {
+        d[n] = ((x % (10 as usize)) + 48) as byte;
+        x = x / (10 as usize);
+        n = n + 1;
+    }
+    if n == 0 {
+        emu_resp_byte(g, 48);            // '0'
+        return;
+    }
+    while n > 0 {
+        n = n - 1;
+        emu_resp_byte(g, d[n]);
+    }
+}
+
+// 取走应答字节：追加进 out 后清空 resp。**幂等**（空时什么也不做），
+// 所以调用方可以每拍无条件调一次，不必先问「有没有」。
+export fn emu_take_resp(g: &EmuGrid, out: &Buf) void {
+    if g.resp_n == 0 {
+        return;
+    }
+    _ = buf_append(out, &g.resp[0] as &const byte, g.resp_n);
+    g.resp_n = 0;
 }
