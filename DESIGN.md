@@ -4278,6 +4278,23 @@ g_deleg（只读对账）── 1 Hz ──▶ Atab[i].w ──watch_poll_max─
   `waitpid(WNOHANG)`；EOF 之后才 `deleg_pty_close_id` / `atabs_remove`，否则
   最后几帧会丢。USER 的 `EIO` 不能当 EOF（父层关 slave 与子进程重开 slave 之间
   有瞬时 EIO），只认 `waitpid` 真的收到。
+* **一个显示名，三处落点（P155）**：优先级 `/tab rename` 的自定义名 > pane 的
+  实时标题（`a.pane.grid.title`，OSC 0/2；pane 非空才读，释放路径绝不碰）>
+  `Atab.label`（AGENT 的派发描述、USER 的 `tty-N`）> 规范名（`main`/`tty-N`/
+  `sub-N`）。清洗成单行（C0 `<0x20`、DEL `0x7F`、C1 `0x80..0x9F`、非法 UTF-8
+  一律换成一个空格，**这一档按 1 列计宽** —— 用 `tty_char_cols` 的 0 列会让
+  40 个换行折成 40 个空格却绕过 32 列封顶）、32 列封顶（超了
+  `tty_clip_bytes` 截到 31 列再补 `…`）。标签条 / 窗口列表 / `/tab` 清单共用
+  `atabs_display_name`；窗口列表一行是「规范名 标题」，标题与规范名逐字节相同就
+  不重复追加，`atabs_ov_pick` 仍然只认第一段（**不许按标题认窗口**）。
+  `main` 那一格恒为 `"main"`。
+* **鼠标坐标每个事件只消费一次（P155）**：`tui_handle_one` 在入口把
+  `TUI_K_MOUSE_{PRESS,DRAG,RELEASE}` 的坐标取进局部量，之后浮层、pane 内点击、
+  pane 内拖动三条早返回分支**都不再调** `tui_mouse_xy`。多消费一次，后续点击就
+  整体错位一格（表面症状是「点很多次才中一次」）；漏消费一次则相反。
+  `TUI_K_MOUSE_TOGGLE` 没有坐标，不参与。
+* **标签条列区间跟着槽位搬**：`tabsbar_sync_end` 压缩 `g_tabsbar_tab` 时必须同时
+  搬 `g_tabsbar_col0/col1` 并把腾空的槽位清零，否则点选命中算的是上一帧的列。
 
 **窗口与键位**（`Ctrl+B` 前缀在 main 与 pane 里都生效）：
 
@@ -4285,7 +4302,7 @@ g_deleg（只读对账）── 1 Hz ──▶ Atab[i].w ──watch_poll_max─
 |---|---|
 | `Ctrl+B c` | 新建 USER 终端（等价 `/tty`）并切过去 |
 | `Ctrl+B n` / `p` | 下一个 / 上一个窗口 |
-| `Ctrl+B g` / `w` | 窗口列表（main / tty-N / sub-N / `＋ 新建终端`） |
+| `Ctrl+B g` / `w` | 窗口列表：每行「规范名 标题」，`＋ 新建终端` 收尾 |
 | `Ctrl+B x` | 关活动窗口（main 只回一句；AGENT 只关视图，USER 杀进程组） |
 | `Ctrl+B Esc` | 取消前缀 |
 | `/tty` | 起一个 USER 终端；`/tab`、`/tab tty-1`、`/tab close tty-1` 同一套 id 口径 |
@@ -4297,7 +4314,8 @@ AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解�
 侧）、`--tui-demo` 逐字节。验收命令见 §20 / `CODING.md`。
 
 **已知限制（E3 及以后，不假装有）**：没有滚动回看/复制模式（`Ctrl+B [` 未做）、
-pane 活动期间鼠标事件只关上报不转发、没有括号粘贴与 OSC 52/标题转发；
+pane 活动期间鼠标事件只关上报不转发（`shift+拖选` 走宿主终端原生选择）、
+标题不转发到外层终端（只在本层标签上显示）、没有括号粘贴与 OSC 52；
 窗口列表按 Esc 取消会留在 main（不自动回原 pane）；USER 终端不设 `TERM`
 以外的兼容包装（`$SHELL` 起不来时回执给原因）。这些都不是「坏掉」，是明确
 的下一批。
