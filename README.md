@@ -67,7 +67,8 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 1. **没有 libc 的通用设施** → TLS、OpenAI 两种线协议、SSE、YAML、diff、markdown 全自己实现
    （`src/net/` 9.8k 行、`src/diff/` 2.2k 行）。
 2. **不能引 xterm.js**（要么走 CDN、要么 vendor 几十万行压缩 JS，前者毁掉离线自测、
-   后者与「纯 Uya」冲突）→ **浏览器界面里的终端解释器写在服务端**（`src/web/ttyemu.uya`）。
+   后者与「纯 Uya」冲突）→ **终端解释器写在服务端**（`src/term/emu*.uya`；浏览器与
+   TUI 的 pane 共用同一套 E1/E2 实现）。
 3. **没有 zlib** → 图片缩放只能自己写，PNG/GIF/WebP 只能说"不支持"而不是"静默坏掉"。
 
 ### 0.1 能力一览
@@ -77,7 +78,8 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 * **DSH 对齐**：直接读 `~/.dsh`（零参数启动即可跑通真机网关）；工具用 DSH 原名；文件观察策略
   （read-before-write / 版本守卫）；system prompt 分节装配；能直接读 DSH 自己的会话（含 zstd）。
 * **界面**：纯 Uya 写的全屏 TUI（常驻状态区 + 思考实时行 + 统计行/`ctx`/`cpu`/`内存` + 任务块 +
-  `/diff` 浮窗 + markdown 渲染 + 浮层全屏 + 终端标题）；放不下的文本**滚动显示**
+  `/diff` 浮窗 + markdown 渲染 + 浮层全屏 + 终端标题 + **内置 tmux**：真 PTY 上的
+  USER 终端与子代理 TUI，`ctrl+b` 前缀切窗口）；放不下的文本**滚动显示**
   （脚注的工作区路径固定 30 列窗口，装不下就一列一列滚过去；列表浮层那种「一格一条」的
   一组行里**只有光标选中那一行**滚，且命令名钉住、只滑后面的说明 —— 见 DESIGN §11.5）；
   `cpu` / `内存` 统计的是**本会话
@@ -331,7 +333,10 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径]`
 `/watch [sub-N|off]` `/stop [sub-N|all]`（叫停子代理：裸命令开**现役清单**，回车停选中的那个；
 `all` 全停；与模型工具 `interrupt_agent` 共用**同一份状态机**，连它起的 bash 一起收）
-`/tab`（转录标签：清单 / next / prev / main / sub-N / close N|done；`ctrl+b` 或鼠标点标签条也能切）
+`/tty`（**开一个你自己的交互终端**：独立 PTY + 控制终端 + 真 `$SHELL`，关标签杀整个进程组；
+`/tab` 与 `ctrl+b` 前缀都能切过去。这是内置 tmux 的 USER 窗口，不套 agent 沙箱）
+`/tab`（转录/窗口标签：清单 / next / prev / main / sub-N / tty-N / close N|done；
+`ctrl+b` 是 tmux 前缀：`c` 新终端 · `n`/`p` 切 · `g`/`w` 窗口列表 · `x` 关 · `Esc` 取消）
 `/monitor`（build 与 monitor 之间切换；monitor 下代码文件不可写、文档放行）`/msg [sub-N <text>]`（给 worker 补一句话：运行中排队到
 下一步边界，已经跑完的用同一个会话续跑；裸命令列现役 worker）
 `/paste` `/fullscreen [on|off]` `/mouse on|off` `/exit`（`/quit` 同义）
@@ -908,10 +913,19 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
 * **转录区多标签（P153）**：每个子代理在转录区顶部占一格标签（`main` + `sub-N`），
   内容与 `/watch` **同源**（同一个 `watch_render_event_w` + mdview，逐字节一致），
   但每格有自己的 `Watch` 与滚动位置 —— **非活动标签不读盘**，切过去才从日志尾部追平。
-  `ctrl+b` 循环、鼠标左键点标签条、或 `/tab`（清单 / next / prev / main / sub-N /
+  `ctrl+b` 前缀、鼠标左键点标签条、或 `/tab`（清单 / next / prev / main / sub-N /
   close N|done）切换与关闭。零子代理时标签条**根本不占行**（几何与 `--tui-demo`
   快照逐字节不变）；正文总量 2 MiB 上限，超了先回收最老的非活动标签（切回去重新
   播种）。`/watch` 浮层保留，两条查看路径并存。
+* **内置 tmux（v3，P154）**：`ctrl+b` 不是「循环下一个」，而是 **tmux 前缀** ——
+  `c` 新开 USER 终端、`n`/`p` 切窗口、`g`/`w` 窗口列表（`main` / `tty-N` / `sub-N` /
+  `＋ 新建终端`）、`x` 关活动窗口、`Esc` 取消。**USER 终端**（`/tty`）在独立 PTY 上
+  起真 `$SHELL`，有控制终端与自己的进程组，`exit` 或 `x` 会杀整组并**自动收标签**；
+  **子代理标签**跑的是它自己的真 TUI（PTY 上的全屏界面），父层用 E1/E2 的 VT 仿真
+  整块画出来，子代理跑完自动关标签。pane 活动时键盘字节**原样进 PTY**（方向键、
+  Alt、粘贴、UTF-8 半包都不过父层键解码器）；窗口大小变化会同步到每条 PTY 并发
+  `SIGWINCH`。零窗口时仍然**一行都不占**，`--tui-demo` 逐字节不变。滚动回看/复制
+  模式/鼠标转发/括号粘贴属于 E3，尚未做（见 DESIGN §11.10.1）。
 * **`/stop` 是「人叫停子代理」的那个动词（P127）**：以前叫停只有一个入口 —— 模型自己调
   `interrupt_agent`；人这边（键层、命令表、面板）一个动词都没有，后台子代理跑飞了只能等它
   自己结束或者把整个进程退掉。现在：裸 `/stop` 开**现役清单**（回车停选中的那个，游标默认落在

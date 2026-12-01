@@ -1,0 +1,413 @@
+// src/agent/ag_user.uya — 内置 tmux 的 USER 标签：真 `$SHELL` + 独立 PTY
+//
+// 本文件：`atabs_user_open`（`/tty` 的唯一入口：开 PTY → fork → 子进程
+//   `setsid` / 拿控制终端 / execve($SHELL) → 父进程建 Pane + 挂标签 + 切过去）、
+//   `atabs_user_drain`（每拍读 master、WNOHANG 收尸、EOF 收口 = 先杀进程组再删
+//   标签）、`atabs_user_close`（`/tab close tty-N` 的杀组 + 收尸 + 删标签）、
+//   `atabs_user_kill`（关标签 / 整表清空共用的「杀组 + 收尸」），以及自测口
+//   `atabs_user_count` / `atabs_user_note` / `atabs_user_reset_ids`。
+// 不变量：
+//   ① **关标签 = 杀用户自己的进程**（设计 §5）：一律先 `kill(-pid)`（负 pid =
+//   进程组，setsid 之后 pgid == pid）再补一发单 pid，收尸之后 `pane.pid=0`，
+//   最后才 `pane_free`（它 `owns_fd`，关 master）。顺序反了就是「僵尸留着 /
+//   master 先关、子进程还在写」。
+//   ② **先读后收尸**：最后一批字节还在 master 里，`pane_read` 排在 `waitpid`
+//   之前；读到 EOF（`tty_read_stdin` 给 -2）之后才做收口那一半。
+//   ③ USER 的 fd/pid **归 Pane 自己**（`owns_fd=true`），不在 `g_deleg` 里；所以
+//   EOF 收口**绝不**调 `deleg_pty_close_id`（那条按 Deleg 槽位找 fd，这里没有
+//   槽位可以找）。
+//   ④ 负 id 从 -1 往下发（`g_user_next`），与 `sub-N` 的正 id 分居两端：
+//   `atabs_find` 与标签条的 id 比较不用改口径；id 不复用（只有整表清空才复位）。
+//   ⑤ 子进程必须 `setsid()` 之后**不带 O_NOCTTY** 打开从设备（open 即拿到控制
+//   终端），再用 `pty_make_ctty` 兜底；没有 ctty 就没有前台进程组，Ctrl+C /
+//   作业控制全废（设计 §5）。
+// 依赖：term/pty（pty_open / pty_slave_path / pty_set_winsize / pty_close /
+//   pty_make_ctty）、term/pane（Pane / pane_new / pane_free / pane_read）、
+//   term/tui/style（tui_active / tui_cols / tui_rows / tui_mark_dirty）、
+//   agent/ag_tabs（Atab 表 / atabs_find / atabs_remove / atabs_push_tui /
+//   atabs_switch_to）、tools/shellx（sh_env_prepare_kv / sh_env_array）、
+//   session/sigx（sigx_reset_for_child）、foundation/bufx、libc（sys_*）。
+// 命名：`atabs_user_*` / `USER_*`。
+
+use libc.signal;
+use libc.fcntl;
+
+// 从设备打开标志：**不带 O_NOCTTY**（见不变量 ⑤）。父进程 `pty_open` 那一侧仍然
+// 带 O_NOCTTY（term/pty.uya 的口径），只有这个 setsid 之后的子进程要拿 ctty。
+const USER_O_RDWR: i32 = 2;
+
+// 下一批发给用户终端的 id（-1 起往下）。整表清空时复位（自测每段都从 tty-1 数）。
+var g_user_next: i32 = -1;
+
+// glibc 的 setsid()：工具链没有 sys_setsid 包装（与 shellx / websrv 同一个写法）。
+extern "libc" fn setsid() i32;
+
+// ============================================================
+// 小工具：名字 / shell / 杀组
+// ============================================================
+
+// 负 id → 正数（拼 `tty-N` 用）。只有 id<0 才该调它。
+fn atabs_user_abs(id: i32) u64 {
+    if id < 0 {
+        return (0 -% (id as i64)) as u64;
+    }
+    return id as u64;
+}
+
+// 用户终端的 shell：`$SHELL` 非空就用它，否则退 `/bin/sh`（设计 §5 的退档）。
+// **必须返回进程环境里的 C 串**：子进程 execve 直接用这个指针（fork 之后父子
+// 同地址），退回的字面量在只读段里不会失效。
+fn atabs_user_shell() &const byte {
+    const p: &byte = getenv("SHELL" as &const byte);
+    if (p as usize) == 0 {
+        return "/bin/sh" as &const byte;
+    }
+    const c: &const byte = p as &const byte;
+    if bufx_cstr_len(c) == 0 {
+        return "/bin/sh" as &const byte;
+    }
+    return c;
+}
+
+// 杀一个**还没进 Pane** 的子进程（`pane_new` 失败那一格用；语义同
+// `atabs_user_kill`）。
+fn atabs_user_kill_pid(pid: i32) void {
+    if pid <= 0 {
+        return;
+    }
+    const z0: i64 = 0 as i64;
+    const pd: i64 = pid as i64;
+    _ = sys_kill(z0 -% pd, SIGKILL) catch {};
+    _ = sys_kill(pd, SIGKILL) catch {};
+    var st: i32 = 0;
+    _ = sys_waitpid(pid, &st, 0) catch { 0; };
+}
+
+// 杀掉用户终端的进程组并收尸（**幂等**：`pane.pid==0` = 已经收过）。
+// 为什么先组后单 pid：setsid 之后 pgid == pid，负数一把收掉 shell 派生的子孙；
+// 单 pid 那一发是兜底（子进程在 setsid 之前就被信号抢走时 pgid 可能还不等于
+// pid）。收尸走**阻塞** waitpid：SIGKILL 之后它必然退出，这里等的是内核清理而
+// 不是用户态。收完把 pid 清零 —— 否则 pane_free 之后 pid 被复用，下一次 kill
+// 会误伤别人（本仓踩坑同族：把下标/编号当身份）。
+export fn atabs_user_kill(p: &Pane) void {
+    if (p as usize) == 0 || p.pid <= 0 {
+        return;
+    }
+    atabs_user_kill_pid(p.pid);
+    p.pid = 0;
+    p.eof = true;
+}
+
+// 取一个没人用的负 id（-1 起往下）。返回 false = 标签条满（含 main 共 TABS_MAX
+// 格）/ 连 TABS_MAX 个候选都被占了。**只在 fork 之前调**：失败时还没有子进程。
+fn atabs_user_id_take(out_id: &i32) bool {
+    if atabs_count() + 1 >= TABS_MAX {
+        return false;
+    }
+    var id: i32 = g_user_next;
+    var guard: usize = 0;
+    while atabs_find(id) < TABS_MAX && guard < TABS_MAX {
+        id = id -% 1;              // 包绕减法：证明器不认「-1 起往下」的区间
+        guard = guard + 1;
+    }
+    if guard >= TABS_MAX {
+        return false;
+    }
+    g_user_next = id -% 1;
+    out_id[0] = id;
+    return true;
+}
+
+// 把新开的用户终端挂进标签表（agent 侧）：占一格、kind=USER、标题 `tty-N`。
+// `slot` 用 TABS_MAX 当哨兵（用户终端不在 g_deleg 里；`atabs_secs` /
+// `atabs_path_for` 都拿 `slot < DELEG_MAX` 判「有没有槽位」）。返回 false =
+// 没有空格（调用方负责收掉 pane 与子进程）。
+fn atabs_user_attach(p: &Pane, id: i32) bool {
+    var idx: usize = TABS_MAX;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if !g_atabs[i].used {
+            idx = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if idx >= TABS_MAX {
+        return false;
+    }
+    const a: &Atab = &g_atabs[idx];
+    a[0] = atabs_empty();
+    a.used = true;
+    a.id = id;
+    a.slot = TABS_MAX;
+    a.kind = ATAB_K_USER;
+    a.pane = p;
+    a.status = 0;
+    a.ended = false;
+    a.seen = true;
+    a.label = buf_new(24);
+    _ = buf_append_cstr(&a.label, "tty-");
+    _ = buf_append_u64(&a.label, atabs_user_abs(id));
+    g_atabs_changed = true;
+    g_atabs_clean = false;
+    return true;
+}
+
+// ============================================================
+// 子进程：setsid → 拿控制终端 → execve($SHELL)
+// ============================================================
+
+// 子进程侧。**不返回**。顺序不能换：
+//   ① 父进程那两把 fd 都不要（master 归父进程，从设备要重新 open 才能拿 ctty）；
+//   ② `setsid` 必须在 open **之前**（会话首进程 + 没有 ctty 才会在 open 时抢到
+//      控制终端；先 open 再 setsid，内核会当成「从别的会话抢」而可能失败）；
+//   ③ 开从设备**不带 O_NOCTTY** ⇒ 它成为本会话的控制终端；`pty_make_ctty` 只
+//      是兜底（有的平台/时序要显式要一次）；
+//   ④ dup2 到 0/1/2 之后把多出来的 fd 关掉，再 execve。
+// 失败一律写一行再 127 退出：静默退出的话用户只看到一个空白标签（父进程那侧
+// 只会看到 EOF）。这一行落在 PTY 上时父进程读得到；开从设备就失败时 fd 2 还是
+// 父终端的 stderr —— 至少不会吞掉原因。
+fn atabs_user_child(m: i32, s: i32, sp: &const Buf, sh: &const byte) void {
+    _ = sys_close(m) catch {};
+    _ = sys_close(s) catch {};
+    _ = setsid();
+    sigx_reset_for_child();
+    const sf: i32 = sys_open(sp.ptr as *const byte, USER_O_RDWR, 0) catch {
+        -1;
+    };
+    if sf < 0 {
+        const msg: &const byte = "[tty] 打不开 PTY 从设备\n";
+        _ = sys_write(2, msg as *const byte, bufx_cstr_len(msg)) catch {};
+        sys_exit(127);
+    }
+    _ = pty_make_ctty(sf);
+    _ = sys_dup2(sf, 0) catch {};
+    _ = sys_dup2(sf, 1) catch {};
+    _ = sys_dup2(sf, 2) catch {};
+    if sf > 2 {
+        _ = sys_close(sf) catch {};
+    }
+    var av: [&const byte: 2] = [sh, null as &const byte];
+    _ = sys_execve(sh, &av[0], sh_env_array()) catch {};
+    const emsg: &const byte = "[tty] 起不来 $SHELL（execve 失败）\n";
+    _ = sys_write(2, emsg as *const byte, bufx_cstr_len(emsg)) catch {};
+    sys_exit(127);
+}
+
+// ============================================================
+// 开 / 关 / 每拍
+// ============================================================
+
+// 父进程侧：关从设备、master 非阻塞、建 pane、挂标签、切过去。
+// `m`/`s` 由调用方开好；这一支接管 `m` 的所有权（成功 = Pane，失败 = 当场关）。
+fn atabs_user_parent(m: i32, s: i32, id: i32, pid: i32, cols: usize,
+        rows: usize, sh: &const byte, out: &Buf) i32 {
+    _ = sys_close(s) catch {};
+    _ = sys_fcntl(m, F_SETFL, O_NONBLOCK) catch {};
+    const p: &Pane = pane_new(PANE_K_USER, id, m, pid, true, cols, rows);
+    if (p as usize) == 0 {
+        atabs_user_kill_pid(pid);
+        pty_close(m);
+        _ = buf_append_cstr(out, "建不出 pane（内存不够）");
+        return 1;
+    }
+    // 超大终端：网格已经被 `emu_init` 夹到 `EMU_MAX_*`，子进程必须和网格说**同一
+    // 个数**（否则它按 800 列折行、屏幕只有 500 列，右下角一片花）。
+    if p.cols != cols || p.rows != rows {
+        pty_set_winsize(m, p.cols, p.rows);
+    }
+    if !atabs_user_attach(p, id) {
+        atabs_user_kill(p);
+        pane_free(p);
+        _ = buf_append_cstr(out, "标签条满了（先 /tab close 掉一个）");
+        return 1;
+    }
+    atabs_push_tui();                  // 新标签立刻进标签条
+    _ = atabs_switch_to(id);           // 并切过去（用户敲 /tty 就是想看它）
+    _ = buf_append_cstr(out, "已开 tty-");
+    _ = buf_append_u64(out, atabs_user_abs(id));
+    _ = buf_append_cstr(out, "（");
+    _ = buf_append_cstr(out, sh);
+    _ = buf_append_cstr(out, "）");
+    tui_mark_dirty();
+    return 0;
+}
+
+// `/tty`：在当前活动会话里开一个用户终端标签。返回 0 成功 / 1 失败（失败原因
+// 写进 out，调用方打一条 notice —— 绝不静默落空）。
+// 布局与 fork 前那条口径一致：`tui_cols() × (tui_rows()-1)`（顶部 1 行是标签条，
+// 设计 §8）。winsize 在 fork **之前**设好，子进程一起跑就是对的尺寸。
+export fn atabs_user_open(out: &Buf) i32 {
+    buf_reset(out);
+    if !tui_active() {
+        _ = buf_append_cstr(out, "(/tty 只在全屏 TUI 里；这里没有标签条)");
+        return 1;
+    }
+    const sh: &const byte = atabs_user_shell();
+    if (sys_access(sh as *const byte, 1) catch { -1; }) != 0 {
+        _ = buf_append_cstr(out, "找不到可执行的 $SHELL（");
+        _ = buf_append_cstr(out, sh);
+        _ = buf_append_cstr(out, "）；设 SHELL=/bin/sh 再试");
+        return 1;
+    }
+    const total: usize = tui_rows();
+    if total < 2 {
+        _ = buf_append_cstr(out, "画布太矮（没有标签条以下的正文区）");
+        return 1;
+    }
+    const cols: usize = tui_cols();
+    const rows: usize = total - 1;
+    var m: i32 = -1;
+    var s: i32 = -1;
+    if !pty_open(&m, &s) {
+        _ = buf_append_cstr(out, "打不开 /dev/ptmx（pty 用完了？）");
+        return 1;
+    }
+    pty_set_winsize(m, cols, rows);
+    var sp: Buf = buf_new(256);
+    defer { buf_free(&sp); }
+    if !pty_slave_path(m, &sp) || sp.len == 0 {
+        pty_close(m);
+        pty_close(s);
+        _ = buf_append_cstr(out, "取不到 PTY 从设备路径（/dev/pts 不可用？）");
+        return 1;
+    }
+    var id: i32 = 0;
+    if !atabs_user_id_take(&id) {
+        pty_close(m);
+        pty_close(s);
+        _ = buf_append_cstr(out, "标签条满了（先 /tab close 掉一个）");
+        return 1;
+    }
+    // 环境数组在 fork **之前**排好（子进程只读父进程那份内存）：继承环境 +
+    // `SHELL` 落到子进程里（作业控制的 shell 习惯读它）。
+    sh_env_prepare_kv("SHELL" as &const byte, sh, "" as &const byte,
+        "" as &const byte);
+    const pid64: i64 = sys_fork() catch {
+        pty_close(m);
+        pty_close(s);
+        _ = buf_append_cstr(out, "fork 失败（进程/内存不够）");
+        return 1;
+    };
+    if pid64 == 0 {
+        atabs_user_child(m, s, &sp, sh);
+    }
+    return atabs_user_parent(m, s, id, i64_to_i32(pid64), cols, rows, sh, out);
+}
+
+// V3：`Ctrl+B c` 的薄壳 —— 开一个用户终端并落一条回执（成功/失败都说一声）。
+// `/tty` 命令族走 `atabs_user_open` + 调用方打印；前缀键没有「调用方」，所以把
+// 「开 + 回执」收在这里一处。失败时 `atabs_user_open` 一定写了原因（绝不静默）。
+export fn atabs_user_cmd_open() void {
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    const rc: i32 = atabs_user_open(&out);
+    if out.len > 0 {
+        tui_add_notice(out.ptr as &const byte, out.len);
+    } else if rc != 0 {
+        const msg: &const byte = "(/tty 打不开终端：没有给出原因)";
+        tui_add_notice(msg, bufx_cstr_len(msg));
+    }
+    tui_mark_dirty();
+}
+
+// 每拍一拍：把 USER 标签的 master 读空、非阻塞收尸、EOF 之后自动关标签。
+// `tui_tick` 经 `atabs_drain_pty` 调它（与 AGENT 的 drain 同一个泵点）。
+// **先读后收尸**（不变量 ②）：`pane_read` 在前，`waitpid(WNOHANG)` 在后 ——
+// 反过来就是「子进程退出那一瞬间把还没读的最后一屏丢掉」。
+// 顺序收口：先 `atabs_user_kill`（负 pid 杀组）**再** `atabs_remove`（里面
+// `pane_free` 关 master）。反了就是子进程还活着、master 已经没了。
+export fn atabs_user_drain() void {
+    var dead: [i32: TABS_MAX] = [0: TABS_MAX];
+    var dead_n: usize = 0;
+    var dirty: bool = false;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        const a: &Atab = &g_atabs[i];
+        if a.used && a.kind == ATAB_K_USER && (a.pane as usize) != 0 {
+            const p: &Pane = a.pane;
+            // V3：父层键盘攒在 Pane.out 里，每拍写进 master（非阻塞，EAGAIN 留到
+            // 下一拍）。USER 的 fd 所有权在 pane 自己身上，直接用 p.fd。
+            pane_flush(p, p.fd);
+            if pane_read(p, p.fd) > 0 {
+                dirty = true;
+            }
+            // **USER 的 EOF 只认收尸**：从父进程关掉从设备 `s` 到子进程 `setsid`
+            // 之后重新 open 之间，Linux 的 master 会短暂给 EIO + POLLHUP —— 那
+            // 不是「终端没了」，是「从设备这一侧暂时没人开」。把它当真就会把刚
+            // 开出来、还没画过一帧的标签自己收掉。只在**子进程还活着**时清这个
+            // 标记（pid 已经是 0 说明收过尸，那一拍就该让它走 `dead` 收口）。
+            if p.pid > 0 {
+                p.eof = false;
+                var st: i32 = 0;
+                const r: i32 = sys_waitpid(p.pid, &st, 1) catch { 0; };
+                if r == p.pid {
+                    p.pid = 0;
+                    // 读-收尸-再读：最后一屏可能还压在 master 的缓冲里。
+                    if pane_read(p, p.fd) > 0 {
+                        dirty = true;
+                    }
+                    p.eof = true;     // 子进程没了：master 里不会再来新字节
+                }
+            }
+            if p.eof && dead_n < TABS_MAX {
+                dead[dead_n] = a.id;
+                dead_n = dead_n + 1;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < dead_n {
+        const idx: usize = atabs_find(dead[i]);
+        if idx < TABS_MAX {
+            atabs_user_kill(g_atabs[idx].pane);   // 先杀组
+            _ = atabs_remove(dead[i]);            // 再删标签（关 master）
+            dirty = true;
+        }
+        i = i + 1;
+    }
+    if dirty {
+        tui_mark_dirty();
+    }
+}
+
+// `/tab close tty-N` 的入口：找到 USER 标签就杀组 + 收尸 + 删标签。
+// 返回 false = 没有这个 id / 它不是用户终端（调用方按「没有这个标签」回执）。
+export fn atabs_user_close(id: i32) bool {
+    const idx: usize = atabs_find(id);
+    if idx >= TABS_MAX || g_atabs[idx].kind != ATAB_K_USER {
+        return false;
+    }
+    atabs_user_kill(g_atabs[idx].pane);
+    if !atabs_remove(id) {
+        return false;
+    }
+    tui_mark_dirty();
+    return true;
+}
+
+// 现役用户终端数（自测 / 回执用）。
+export fn atabs_user_count() usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        if g_atabs[i].used && g_atabs[i].kind == ATAB_K_USER {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 关掉一个用户终端之后的回执（`/tab close tty-N` 与自测共用一份话术）。
+export fn atabs_user_note(out: &Buf, id: i32) void {
+    _ = buf_append_cstr(out, "已关 tty-");
+    _ = buf_append_u64(out, atabs_user_abs(id));
+}
+
+// 整表清空时复位 id 计数（`atabs_clear_all` 调）：清空之后从 tty-1 重新数，
+// 自测每段都能拿到确定的编号。
+export fn atabs_user_reset_ids() void {
+    g_user_next = -1;
+}

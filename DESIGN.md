@@ -4143,6 +4143,11 @@ code/reason**（`dwh_log_close`，`invalid Remote stream frame`）—— 两者�
 几条差点走错的岔路。设计过程与契约在
 [docs/tui-agent-tabs-design.md](docs/tui-agent-tabs-design.md)。
 
+B1/B2 先做了「日志正文标签」；用户随后明确要**真 tmux**（「就是要 tmux 式的
+多路复用模式，还能直接开 tty」）。v3 因此把**子代理的真 TUI 屏幕**与**用户自己
+的 `$SHELL`** 都放进独立 PTY，父层只做 VT 仿真 + 整块 blit + 原始字节转发 ——
+见 §11.10.1。日志正文仍保留给 headless 子代理（`--no-tui` / 自测 / 嵌套）。
+
 #### 形态：标签条在转录区顶部，零标签时整层隐形
 
 转录区第 0 行是**浏览器式标签条**：`[main]  sub-1 ●  sub-2 ✓`。活动项反显、
@@ -4155,11 +4160,12 @@ code/reason**（`dwh_log_close`，`invalid Remote stream frame`）—— 两者�
 > 这条判据可以机器验，不用靠人眼看。这条约束反过来决定了实现：标签条不是
 > 「永远画一行再留白」，而是**根本没占行**。
 
-#### 数据流：子代理是无头的，正文只能从它的会话日志来
+#### 数据流（B1/B2，headless 子代理）：正文只能从它的会话日志来
 
-子代理是 fork 出来的同二进制进程，fd 1/2 指向 `/dev/null`，只把**终态答复**
+无头子代理是 fork 出来的同二进制进程，fd 1/2 指向 `/dev/null`，只把**终态答复**
 回传管道。所以「它现在说到哪了」的唯一来源是它的会话日志（与 `/watch`
-同一份数据源）。每个标签一份自己的 `Watch`（`ag_tabs.uya` 的 `Atab.w`）：
+同一份数据源）。**跑 TUI 的子代理不在这里**：它在自己的 PTY 里跑真 TUI，父层
+把 master 的字节喂进 VT 解释器后整块画出来（§11.10.1）。每个标签一份自己的 `Watch`（`ag_tabs.uya` 的 `Atab.w`）：
 
 ```
 g_deleg（只读对账）── 1 Hz ──▶ Atab[i].w ──watch_poll_max──▶ rendered
@@ -4198,7 +4204,7 @@ g_deleg（只读对账）── 1 Hz ──▶ Atab[i].w ──watch_poll_max─
 
 | 输入 | 行为 |
 |---|---|
-| `Ctrl+B`（0x02） | 循环下一个标签（只有 main 时是空操作） |
+| `Ctrl+B` 前缀 | v3 起是 **tmux 前缀**：`c` 新终端 / `n` `p` 切窗口 / `g` 或 `w` 窗口列表 / `x` 关活动窗口 / `Esc` 取消。前缀在 main 与 pane 里都生效，跨 read 边界不丢（`term/tui/panein.uya`）。B1/B2 时期它是「直接循环」，v3 删除旧分支 |
 | 鼠标左键点标签条 | 切到该格；窄屏时按**本帧实际列**做滑动窗口，活动格永远完整可见 |
 | `/tab` | 一行清单：`标签：*main · sub-1 ● · sub-2 ✓(已结束)（Ctrl+B 切换）`（`*` = 活动项，`(已结束)` = 槽位已回收、留驻到 close） |
 | `/tab next` / `/tab prev` | 循环 |
@@ -4207,7 +4213,7 @@ g_deleg（只读对账）── 1 Hz ──▶ Atab[i].w ──watch_poll_max─
 
 `/tab` 与 `/watch` 同属**只读命令**：回合运行中在泵点当场派发，滚动模式给一句
 「只在全屏 TUI 里」。输入行仍只属于 main（子标签右侧那句 `输入仍发给主代理`
-就是提醒）。
+就是提醒）；**pane 活动时键盘字节直接进 PTY，不进输入行**（§11.10.1）。
 
 #### 自测：`tui-tabs` 轮钉了什么
 
@@ -4231,6 +4237,70 @@ g_deleg（只读对账）── 1 Hz ──▶ Atab[i].w ──watch_poll_max─
 * 子标签正文不支持拖选复制（main 支持）—— 拖选链路只认转录条目的编号。
 * `/watch` 模态浮层保留（两条查看路径并存）；两者状态完全隔离，也不共享滚动位置。
 * 标签位置固定在转录区顶部（设计 §9 定稿），不在面板下沿。
+
+#### 11.10.1 v3：内置 tmux（P154，V1–V4）
+
+用户随后把方向钉死：「**就是要 tmux 式的多路复用模式，还用能直接开 tty**」，
+「我想要自己创建一个可以交互的 tty 和代理没关系」，「当 tmux 用」。这不是
+「把日志正文画得更像终端」，而是父层真的**多路复用多个 PTY 屏幕**。四条实现
+决定：
+
+1. **子进程跑真 TUI**：V1 起子代理在独立 PTY 上 fork（`deleg_pty_*`），它的
+   全屏 TUI 字节由父层解释，不再只回传终态答复。
+2. **父层是 VT 仿真器**：E1/E2 把 `src/term/emu*.uya` 做成动态网格（
+   `cells` + `cell_cap`，上限 200×500 只是夹取）＋滚屏/光标/擦除/制表/插入删除/
+   备用屏双缓冲/滚屏区/DEC 字符集/DSR-DA 应答。32 条序列向量在
+   [docs/tui-vt-emulator-spec.md](docs/tui-vt-emulator-spec.md)。
+3. **USER 终端是用户自己的 shell**：`/tty` 起真 `$SHELL`，独立 PTY、`setsid`
+   + `TIOCSCTTY` 拿控制终端；关标签按**进程组**杀（`kill(-pid)`），不是只杀
+   leader。这是用户显式开的「自己的终端」，**不套 agent 的沙箱**。
+4. **AGENT 终端跑完即退**：子代理 PTY EOF / 收尸之后标签自动关（用户定的
+   「跑完即退出、标签自动关」）；`x` 关 AGENT 标签只关**视图**，不杀 worker
+   （worker 由任务泵收口，设计 §5）。
+
+| 文件 | 职责 |
+|---|---|
+| `src/term/pane.uya` | `Pane`（fd/pid/kind/owns_fd/eof/grid/out 写队列/代号）：读、resize、写、flush、取应答；「fd 所有权」只有这里一个判据 |
+| `src/term/emu.uya` / `emu_op.uya` / `emu_vt.uya` | 网格、操作、VT 解析（E1/E2）；`emu_take_resp` 把 DSR/DA 应答交回写队列 |
+| `src/term/tui/paneblit.uya` | 把网格 + 每字节样式整块 blit 进 TUI 画布（16 色近似、run 合并、宽字符跳过），光标独立放置 |
+| `src/term/tui/panein.uya` | 键盘原始字节分流：活动 pane 直接进 `pane_write`；`Ctrl+B` 前缀 `c/n/p/g/w/x`；跨 read 边界、浮层优先 |
+| `src/agent/ag_user.uya` | USER 终端：`setsid`+ctty 的子进程、父层非阻塞 master、非阻塞 `waitpid`、关/自动关 |
+| `src/agent/ag_tabs.uya` | 标签与 pane 对账：`ATAB_K_LOG/AGENT/USER`，每拍 flush→读→收尸，resize 同步，窗口列表收口 |
+| `src/term/tui/tabs.uya` | 标签条绘制、活动项、`tabsbar_show_main/cycle_prev`；`TabView.pane` 是可写借用 |
+
+**不变量**（写代码/改代码前先读这三条）：
+
+* **零标签零影响**：没有 pane 时 `tabsbar_height()` 为 0，`--tui-demo` 输出与
+  v1 逐字节相同（65021 B）—— 这是整层唯一的机器 oracle。
+* **fd 所有权唯一**：AGENT 的 master 归 `deleg` 槽，USER 的 master 归 `Pane`
+  （`owns_fd=true`）；`pane_free` 只关自己拥有的 fd，GUI 层绝不替对方关。
+* **先读后收尸、再收标签**：每拍先 `pane_read` 把最后一段字节喂进网格，再
+  `waitpid(WNOHANG)`；EOF 之后才 `deleg_pty_close_id` / `atabs_remove`，否则
+  最后几帧会丢。USER 的 `EIO` 不能当 EOF（父层关 slave 与子进程重开 slave 之间
+  有瞬时 EIO），只认 `waitpid` 真的收到。
+
+**窗口与键位**（`Ctrl+B` 前缀在 main 与 pane 里都生效）：
+
+| 键 | 行为 |
+|---|---|
+| `Ctrl+B c` | 新建 USER 终端（等价 `/tty`）并切过去 |
+| `Ctrl+B n` / `p` | 下一个 / 上一个窗口 |
+| `Ctrl+B g` / `w` | 窗口列表（main / tty-N / sub-N / `＋ 新建终端`） |
+| `Ctrl+B x` | 关活动窗口（main 只回一句；AGENT 只关视图，USER 杀进程组） |
+| `Ctrl+B Esc` | 取消前缀 |
+| `/tty` | 起一个 USER 终端；`/tab`、`/tab tty-1`、`/tab close tty-1` 同一套 id 口径 |
+
+**自测**：`tui-pane`（合成 PTY、blit、resize、EOF）、`tui-user`（真 `$SHELL`、
+关/自动关、resize、坏 shell 原因）、`tui-panein`（转发/前缀/写队列/应答/窗口
+列表/零标签/真 shell 端到端）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
+AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解释器在浏览器
+侧）、`--tui-demo` 逐字节。验收命令见 §20 / `CODING.md`。
+
+**已知限制（E3 及以后，不假装有）**：没有滚动回看/复制模式（`Ctrl+B [` 未做）、
+pane 活动期间鼠标事件只关上报不转发、没有括号粘贴与 OSC 52/标题转发；
+窗口列表按 Esc 取消会留在 main（不自动回原 pane）；USER 终端不设 `TERM`
+以外的兼容包装（`$SHELL` 起不来时回执给原因）。这些都不是「坏掉」，是明确
+的下一批。
 
 ---
 

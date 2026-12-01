@@ -11,13 +11,17 @@
 //   ③ **会话 id 由父进程在 fork 之前预生成**（`sess_new_id`），父子共享这份内存 —— 原实现
 //   `d.sid` 恒空导致 `send_message` 每次新开会话、上下文全丢；
 //   ④ `deleg_reclaim` 必须**复位 `used`**（原实现只置 true 从不复位 ⇒ DELEG_MAX 个槽用满后永久失败）；
-//   ⑤ 子进程一律 `sigx_reset_for_child` + `sh_child_detach_stdio` + `tui_child_detach`；
+//   ⑤ 子进程一律 `sigx_reset_for_child` + `tui_child_detach`；stdin 分两条：headless
+//   走 `sh_child_detach_stdio`（/dev/null + 自成会话），TUI 跑法走 `setsid` +
+//   `dup2(slave)` —— 后者**不许**调 detach_stdio（它会把 TUI 的键路断掉）；
 //   ⑥ `deleg_wait_slice` 用**裸 nanosleep**，不许写成 poll 一个无效 fd（poll 对 fd<0 立刻返回，
 //   50 ms 等待会变成 50 ms 自旋）；⑦ ralph 每轮是**全新 agent**（`fork_from`/`resume_id` 清空），
-//   只有共享工作区是长期记忆。
+//   只有共享工作区是长期记忆；⑧ V1 的 PTY 只用来**喂子进程的 TUI**，父进程每拍
+//   `atabs_drain_pty` 读掉丢弃 —— 父层**不画**那块网格（V2 的 emu 才画）。
 // 依赖：libc（fcntl / signal / syscall / unistd）；本仓 foundation/bufx、foundation/jsonx、
 //   session/session（会话 id 与日志）、session/sigx、tools/shellx（stdio 分离与杀进程组）、
-//   agent/agent（跑 `agent_run`、泵点、`Config`）。
+//   agent/agent（跑 `agent_run`、泵点、`Config`）、term/pty（PTY 一对 fd + 尺寸）、
+//   agent/deleg_tui（子进程两条跑法的主体：headless 与单次 TUI）。
 // 命名：`deleg_*`、`Deleg`/`DelegTable`、`DELEG_*`。
 //
 // 设计：`subagent*` 用 **fork 而不 exec** —— 子进程是同二进制的一份拷贝，直接跑
@@ -34,6 +38,11 @@ use libc.syscall;
 use libc.unistd;
 use libc.fcntl;
 use libc.signal;
+
+// glibc 的 setsid()（工具链没有 sys_setsid 包装；与 web/websrv.uya 那条同一口径）。
+// 只用在 PTY 子进程里：自成会话之后它就没有控制终端了，父进程退出也不会把
+// SIGHUP 顺带发到它头上（V1 的 worker 要能活过父进程的 --resume 认领）。
+extern "libc" fn setsid() i32;
 
 export const DELEG_MAX: usize = 20;
 const DELEG_BUF_MAX: usize = 262144;
@@ -62,6 +71,12 @@ export struct Deleg {
     kind: u8,
     pid: i32,
     fd: i32,
+    // V1：真 TUI 子代理的 PTY master（-1 = 没有；headless / 孙代理 / 自测一律 -1）。
+    // `pty_cols`/`pty_rows` 是**给子进程的正文区**尺寸（父画布 rows-1，顶部 1 行
+    // 留给标签条）。父层每拍只读 fd 做 drain（V1 丢弃、V2 喂 emu），尺寸留给 V2。
+    pty: i32,
+    pty_cols: u16,
+    pty_rows: u16,
     status: u8,
     code: i32,
     reaped: bool,
@@ -115,6 +130,9 @@ fn deleg_empty() Deleg {
         kind: DELEG_KIND_SUB,
         pid: -1,
         fd: -1,
+        pty: -1,
+        pty_cols: 0,
+        pty_rows: 0,
         status: DELEG_RUNNING,
         code: 0,
         reaped: false,
@@ -173,6 +191,7 @@ export fn deleg_free(t: &DelegTable) void {
             if d.fd >= 0 {
                 _ = sys_close(d.fd) catch {};
             }
+            deleg_close_pty(d);
             if !d.reaped && d.pid > 0 {
                 // P6：认领来的不是本进程的子进程，pid 可能早已被复用 ——
                 // 必须先用 starttime 确认还是「同一个进程」才动杀。
@@ -245,6 +264,7 @@ fn deleg_release(t: &DelegTable, i: usize) void {
     if d.fd >= 0 {
         _ = sys_close(d.fd) catch {};
     }
+    deleg_close_pty(d);
     t.items[i] = deleg_empty();
 }
 
@@ -311,6 +331,50 @@ export fn deleg_fd_at(t: &const DelegTable, i: usize) i32 {
         return -1;
     }
     return t.items[i].fd;
+}
+
+// 关掉某个槽位的 PTY master（幂等；<0 是空操作）。收尸 / 关槽 / 叫停三条路共用。
+fn deleg_close_pty(d: &Deleg) void {
+    if d.pty >= 0 {
+        pty_close(d.pty);
+        d.pty = -1;
+        d.pty_cols = 0;
+        d.pty_rows = 0;
+    }
+}
+
+// V1：某个槽位的 PTY master fd（-1 = 没有）。父层 drain 只读它 —— **不许**据此
+// 调 `deleg_check` / `deleg_drain` / `deleg_poll_all`（对账层的只读纪律）。
+export fn deleg_pty_fd(id: i32) i32 {
+    const slot: isize = deleg_find(&g_deleg, id);
+    if slot < 0 {
+        return -1;
+    }
+    const si: usize = slot as usize;
+    if si >= DELEG_MAX {
+        return -1;
+    }
+    return g_deleg.items[si].pty;
+}
+
+// V1：某个槽位给子进程的正文区尺寸（cols × rows）。false = 这个槽位没有 PTY。
+// V2 的 emu 建网格 / resize 都以它为**唯一来源**（父层不许自己再算一遍 rows-1）。
+export fn deleg_pty_size(id: i32, cols: &usize, rows: &usize) bool {
+    const slot: isize = deleg_find(&g_deleg, id);
+    if slot < 0 {
+        return false;
+    }
+    const si: usize = slot as usize;
+    if si >= DELEG_MAX {
+        return false;
+    }
+    const d: &const Deleg = &g_deleg.items[si];
+    if d.pty < 0 {
+        return false;
+    }
+    cols[0] = d.pty_cols as usize;
+    rows[0] = d.pty_rows as usize;
+    return true;
 }
 
 // ============================================================
@@ -772,167 +836,62 @@ fn deleg_clone_cfg(src: &const Config, dst: &Config, prompt: &const Buf, label: 
     }
 }
 
-// 子进程主体：跑一个（或 Ralph 的多个）回合，把结果写进 wfd
+// 子进程主体：按跑法分派。headless（自测 / 孙代理 / 滚动模式 / PTY 开失败）走
+// `deleg_tui.uya` 的 `deleg_headless_child`，与历史行为逐字节一致；真 TUI 父进程
+// 派生的一层子代理在 PTY slave 上起一套干净 TUI（`deleg_tui_child`）。
+// 为什么必须分两条：headless 的契约是「一个字节都不许碰终端」，而 TUI 跑法反过来
+// 要求 0/1/2 全在 slave 上 —— 只能靠 `use_tui` 二选一，不许合流（合了就必然
+// 二选一地破坏其中一条）。
 fn deleg_child_main(src: &const Config, prompt: &const Buf,
         label: &const Buf, kind: u8, max_rounds: i32, fork_parent: bool,
-        forced_sid: &const Buf, wdir: &const Buf, wfd: i32) void {
-    // 先把 stdout/stderr 静音，避免污染父进程的界面
-    // （排查子代理时设 UYA_AGENT_DEBUG_SUBAGENT=1 保留 stderr）
-    const dbg: &byte = getenv("UYA_AGENT_DEBUG_SUBAGENT");
-    const keep_err: bool = (dbg as usize) != 0 && bufx_cstr_len(dbg) > 0;
-    const nullfd: i32 = sys_open("/dev/null" as *const byte, O_WRONLY as i32, 0) catch { -1; };
-    if nullfd >= 0 {
-        _ = sys_dup2(nullfd, 1) catch {};
-        if !keep_err {
-            _ = sys_dup2(nullfd, 2) catch {};
-        }
+        forced_sid: &const Buf, wdir: &const Buf, wfd: i32,
+        use_tui: bool) void {
+    if use_tui {
+        deleg_tui_child(src, prompt, label, kind, max_rounds, fork_parent,
+            forced_sid, wdir, wfd);
+        return;
     }
-    // 终端与 TUI 状态都是 fork 继承来的：子代理**一个字节都不许碰**。
-    // 不 detach 的话它的流式循环/工具循环会 tick 父进程的界面（把帧画到用户屏幕上），
-    // 还会从 fd 0 抢键 —— 用户按 esc/ctrl+c/ctrl+d 被子进程吃掉，父进程收不到，
-    // 就是「退不出」（踩坑 44）。
-    tui_child_detach();
-    // 标题通道也是 fork 继承来的：子代理**一个字节都不许写**父进程的标签页。
-    // 不 detach 的话，下面 agent_run → agent_log_user → agent_title_apply 会拿
-    // 子进程的基标题（worktree 名就是 `session-<id>`）把父进程刚起好的标题盖掉。
-    tty_title_detach();
-    // fork 会连 g_plan.mode 一起复制（`agent_texts_ensure` 幂等，子进程不会再跑
-    // 起点模式那段）。不显式落回 build，监工派出的 worker 会拿到 SEC_MONITOR
-    // 系统提示词——「别自己改文件、你才是唯一提交者」与 worker 的任务直接冲突，
-    // 既可能拒绝干活，也可能真的去 git commit。子代理一律 build。
-    mode_set(&g_plan, MODE_BUILD);
-    // P5：子进程记住自己的 worker 目录（step 边界从 <dir>/inbox 领取插话）。
-    buf_free(&g_worker_dir);
-    g_worker_dir = buf_empty();
-    if wdir.len > 0 {
-        g_worker_dir = buf_new(wdir.len + 8);
-        if buf_valid(&g_worker_dir) {
-            _ = buf_append(&g_worker_dir, wdir.ptr, wdir.len);
-        }
+    deleg_headless_child(src, prompt, label, kind, max_rounds, fork_parent,
+        forced_sid, wdir, wfd);
+}
+
+// V1：这次派生该走 TUI 跑法吗。判据全在**父进程这一侧**（子进程只留「尺寸不够
+// 就退回 headless」那层兜底）：
+//   * 父进程必须是**真 TUI**：`--no-tui` / headless / 自测（`tui_active()` 假）
+//     一律不派生 TUI —— 否则自测与 `--tui-demo` 的字节流就不再稳定了；
+//   * 只给**一层**子代理：`deleg_depth > 0` 的孙代理照旧 headless（V1 不做嵌套，
+//     嵌套要把 resize 一起做完，是 V2 的事）；
+//   * 画布太小不值得开 TUI（32×9 是 TUI 自己肯画的最小尺寸）。
+fn deleg_want_tui(src: &const Config) bool {
+    if !src.tui || src.tui_headless {
+        return false;
     }
-    // 槽位表也是 fork 继承来的：**子进程先把它清零**。不清的话这份拷贝里躺着父进程
-    // 那几个孩子（还有它们的 pid）—— 任何一条「收尾时清场」的路（`deleg_free`）在这个
-    // 进程里跑一遍就会把**自己的兄弟**杀掉。子代理自己起的孙代理从这张空表重新开始。
-    deleg_init(&g_deleg);
-    var c: Config = cfg_default();
-    deleg_clone_cfg(src, &c, prompt, label);
-    c.deleg_depth = src.deleg_depth +% 1;
-    // 用父进程预生成的会话 id 开自己的会话（父子因此对得上，send_message 才能续跑）
-    if forced_sid.len > 0 {
-        deleg_cfg_set(&c.force_session_id, forced_sid);
+    if !tui_active() || src.deleg_depth != 0 {
+        return false;
     }
-    // 父会话 = **父进程当前开的那个会话**（g_sess 在 fork 出来的副本里就是父的记录）
-    c.parent_session = buf_empty();
-    if g_sess.id.len > 0 {
-        deleg_cfg_set(&c.parent_session, &g_sess.id);
+    return tui_cols() >= 32 && tui_rows() >= 9;
+}
+
+// V1：给这次派生备一对 PTY。返回 true = 子进程该跑 TUI。
+// 尺寸取**正文区** cols × (rows-1)：父画布顶部 1 行留给标签条（设计 §5）。
+// 任何一步失败都把两个 fd 关回 -1 并返回 false —— PTY 是增强，不是前置条件：
+// 开不出来就老老实实走 headless，绝不能让 worker 起不来。
+fn deleg_tui_pty(src: &const Config, pm: &i32, ps: &i32,
+        pcols: &usize, prows: &usize) bool {
+    pm[0] = -1;
+    ps[0] = -1;
+    if !deleg_want_tui(src) {
+        return false;
     }
-    if fork_parent && g_sess.id.len > 0 {
-        deleg_cfg_set(&c.fork_from, &g_sess.id);
+    if !pty_open(pm, ps) {
+        return false;
     }
-    var rounds: i32 = 1;
-    if kind == DELEG_KIND_RALPH {
-        rounds = max_rounds;
-        if rounds < 1 {
-            rounds = 1;
-        }
-        if rounds > 20 {
-            rounds = 20;
-        }
-    }
-    var rep: Buf = buf_new(65536);
-    var round: i32 = 0;
-    var stopped: bool = false;
-    while round < rounds && !stopped {
-        round = round + 1;
-        buf_reset(&rep);
-        if kind == DELEG_KIND_RALPH {
-            // Ralph：每轮一个**全新**子代理（没有对话种子），workspace 就是长期记忆
-            _ = buf_append_cstr(&rep, "Round ");
-            _ = buf_append_u64(&rep, round as u64);
-            _ = buf_append_cstr(&rep, " of ");
-            _ = buf_append_u64(&rep, rounds as u64);
-            _ = buf_append_cstr(&rep, ". Objective (immutable): ");
-            _ = buf_append(&rep, prompt.ptr, prompt.len);
-            _ = buf_append_cstr(&rep, "\nYou are a fresh agent with no memory of earlier rounds; the shared workspace is the only durable memory. Inspect it first. Do the next unit of work, verify it, and end your final message with exactly one line: `RALPH: COMPLETE`, `RALPH: BLOCKED`, or `RALPH: CONTINUE`.");
-            var rcfg: Config = cfg_default();
-            deleg_clone_cfg(src, &rcfg, &rep, label);
-            rcfg.deleg_depth = src.deleg_depth +% 1;
-            rcfg.fork_from = buf_empty();
-            rcfg.resume_id = buf_empty();
-            rcfg.save_session = true;
-            // P42：本轮会话 id 由父进程预生成的基名推出来（<base>-rN）——
-            // 父进程因此能直接定位任意一轮的日志做 /watch（不必扫目录猜）。
-            deleg_cfg_set(&rcfg.parent_session, &c.parent_session);
-            if forced_sid.len > 0 {
-                var rid: Buf = buf_new(forced_sid.len + 24);
-                defer { buf_free(&rid); }
-                _ = buf_append(&rid, forced_sid.ptr, forced_sid.len);
-                _ = buf_append_cstr(&rid, "-r");
-                _ = buf_append_u64(&rid, round as u64);
-                deleg_cfg_set(&rcfg.force_session_id, &rid);
-            }
-            const rr: i32 = agent_run(&rcfg);
-            var line: Buf = buf_new(65536);
-            defer { buf_free(&line); }
-            _ = buf_append_cstr(&line, "[round ");
-            _ = buf_append_u64(&line, round as u64);
-            _ = buf_append_cstr(&line, "] ");
-            const ans: &[byte] = agent_last_answer();
-            _ = buf_append(&line, ans.ptr, ans.len);
-            _ = buf_append_byte(&line, 10);
-            write_all_fd(wfd, line.ptr as &const byte, line.len);
-            if sess_has_cstr(ans, "RALPH: COMPLETE") || sess_has_cstr(ans, "RALPH: BLOCKED") {
-                stopped = true;
-            }
-            cfg_free(&rcfg);
-            _ = rr;
-            continue;
-        }
-        const rc: i32 = agent_run(&c);
-        const ans2: &[byte] = agent_last_answer();
-        if ans2.len > 0 {
-            write_all_fd(wfd, ans2.ptr as &const byte, ans2.len);
-            write_all_fd(wfd, "\n" as &const byte, 1);
-        } else {
-            var fb: Buf = buf_new(64);
-            defer { buf_free(&fb); }
-            _ = buf_append_cstr(&fb, "(subagent finished with no final text, exit ");
-            _ = buf_append_i64(&fb, rc as i64);
-            _ = buf_append_cstr(&fb, ")");
-            write_all_fd(wfd, fb.ptr as &const byte, fb.len);
-            write_all_fd(wfd, "\n" as &const byte, 1);
-        }
-        // P5：终答另存一份到 <dir>/result（原子 rename）。父进程退出后
-        // 管道可能 EPIPE，这份文件是 detach / 认领时读结果的兜底。
-        if wdir.len > 0 {
-            var rz: Buf = buf_new(wdir.len + 16);
-            defer { buf_free(&rz); }
-            _ = buf_append(&rz, wdir.ptr, wdir.len);
-            _ = buf_append_cstr(&rz, "/result.tmp");
-            _ = buf_append_byte(&rz, 0);
-            const rfd: i32 = sys_open(&rz.ptr[0] as *const byte,
-                (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch { -1; };
-            if rfd >= 0 {
-                if ans2.len > 0 {
-                    _ = write_all_fd(rfd, ans2.ptr as &const byte,
-                        ans2.len);
-                }
-                _ = sys_close(rfd) catch {};
-                var fz: Buf = buf_new(wdir.len + 16);
-                defer { buf_free(&fz); }
-                _ = buf_append(&fz, wdir.ptr, wdir.len);
-                _ = buf_append_cstr(&fz, "/result");
-                _ = buf_append_byte(&fz, 0);
-                _ = sys_rename(&rz.ptr[0] as &const byte,
-                    &fz.ptr[0] as &const byte) catch {};
-            }
-        }
-        stopped = true;
-    }
-    buf_free(&rep);
-    // 子进程自己的会话在 agent_run 里已经收尾；这里直接退出，不跑父进程的 defer
-    _ = sys_close(wfd) catch {};
-    sys_exit(0);
+    const cols: usize = tui_cols();
+    const rows: usize = tui_rows();
+    pcols[0] = cols;
+    prows[0] = rows - 1;
+    pty_set_winsize(pm[0], cols, rows - 1);
+    return true;
 }
 
 // 派生：返回记录下标（-1 失败）。fork_parent=true 时子代理会继承父会话历史。
@@ -1043,9 +1002,18 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
         _ = buf_append_byte(&wz, 0);
         _ = sess_mkdir_p(&wz.ptr[0] as &const byte);
     }
+    // V1：真 TUI 父进程下先备好一对 PTY（任何一步失败都退回 headless）。
+    // 尺寸取**正文区** cols × (rows-1)：父画布顶部 1 行要留给标签条（设计 §5）。
+    var pm: i32 = -1;
+    var ps: i32 = -1;
+    var pcols: usize = 0;
+    var prows: usize = 0;
+    const use_tui: bool = deleg_tui_pty(src, &pm, &ps, &pcols, &prows);
     const pid64: i64 = sys_fork() catch {
         _ = sys_close(fds[0]) catch {};
         _ = sys_close(fds[1]) catch {};
+        pty_close(pm);
+        pty_close(ps);
         return -1;
     };
     if pid64 == 0 {
@@ -1055,16 +1023,40 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
         // 「PIPE 默认处置 = 还原终端」的假设在这里不成立：它自己也要发模型请求，
         // 一次连接 reset 不能当致命信号 —— 把 PIPE 重新忽略回来。
         sigx_ignore_pipe();
+        _ = sys_close(fds[0]) catch {};
+        if use_tui {
+            // 自成会话 + 把 **slave** dup 到 0/1/2：子进程从此只看得到这块 PTY
+            // （父终端一个字节都碰不到，它写什么都进不了用户的屏幕）。
+            // **不调 `sh_child_detach_stdio`**：它把 stdin 接到 /dev/null，子进程
+            // 的 TUI 就再也读不到键了 —— 两条跑法的 stdin 处置是相反的。
+            _ = setsid();
+            pty_close(pm);        // 子进程只留 slave
+            _ = sys_dup2(ps, 0) catch {};
+            _ = sys_dup2(ps, 1) catch {};
+            _ = sys_dup2(ps, 2) catch {};
+            if ps > 2 {
+                pty_close(ps);
+            }
+            deleg_child_main(src, task, label, kind, max_rounds, fork_parent,
+                &forced_sid, &wdir, fds[1], true);
+        }
         // P38：子代理进程不给终端（stdin=/dev/null + 自成会话）—— 它只跑回合循环，从来不问用户；
         // 以前 stdin 继承父进程的 TTY（见 agent.uya 的 agent_title_enabled 注释）
         sh_child_detach_stdio();
-        _ = sys_close(fds[0]) catch {};
         deleg_child_main(src, task, label, kind, max_rounds, fork_parent,
-            &forced_sid, &wdir, fds[1]);
+            &forced_sid, &wdir, fds[1], false);
         sys_exit(0);
     }
     _ = sys_close(fds[1]) catch {};
     _ = sys_fcntl(fds[0], F_SETFL, O_NONBLOCK) catch {};
+    // 父进程**只关从设备**：master 留着给每一拍的 drain 读（设成非阻塞，读不到就
+    // EAGAIN，绝不许把主循环的泵点卡住）。没有 PTY 的槽位两个都是 -1（空操作）。
+    pty_close(ps);
+    if use_tui {
+        _ = sys_fcntl(pm, F_SETFL, O_NONBLOCK) catch {};
+    } else {
+        pty_close(pm);
+    }
     const si: usize = slot as usize;
     if si >= DELEG_MAX {
         return -1;
@@ -1076,6 +1068,10 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
     d.kind = kind;
     d.pid = i64_to_i32(pid64);
     d.fd = fds[0];
+    // V1：PTY master 与「给子进程的正文区尺寸」一起记进槽位（没有就是 -1 / 0）。
+    d.pty = pm;
+    d.pty_cols = pcols as u16;
+    d.pty_rows = prows as u16;
     d.status = DELEG_RUNNING;
     d.code = 0;
     d.reaped = false;
@@ -1258,6 +1254,10 @@ export fn deleg_check(t: &DelegTable, idx: usize) void {
         _ = sys_close(d.fd) catch {};
         d.fd = -1;
     }
+    // V2a：这里**不关** PTY master（V1 是收尸即关）。子进程刚退，master 里还压着
+    // 最后一屏 —— 父层的 pane 要把它读到 EOF、把最后一帧画完再收（设计 §8
+    // 「先 drain 到 EOF 再 emu_free」）。关 fd 的正式路径是 pane 层读到 EOF 之后调
+    // `deleg_pty_close_id`；`deleg_free` / `deleg_release` / abort 仍各自兜底关。
     deleg_settled(t, idx);
 }
 
@@ -1389,6 +1389,9 @@ fn deleg_abort_slot(t: &DelegTable, si: usize) void {
     if t.items[si].status == DELEG_RUNNING {
         t.items[si].status = DELEG_KILLED;
     }
+    // V1：PTY 也一起关 —— 关掉 master 之后子进程那侧写会拿到 EIO，它自己就会
+    // 收工（不必等 SIGKILL 真的落地）。管道 fd 不动：收尸那条路还要读终答。
+    deleg_close_pty(&t.items[si]);
     deleg_settled(t, si);
 }
 
@@ -1509,6 +1512,7 @@ export fn deleg_tool_subagent(cfg: &const Config, t: &DelegTable, args: &const J
             if t.items[si].status == DELEG_RUNNING {
                 t.items[si].status = DELEG_KILLED;
             }
+            deleg_close_pty(&t.items[si]);   // V1：与 abort 同一条口径
             deleg_settled(t, si);
             _ = buf_append_cstr(out, "Error: subagent sub-");
             _ = buf_append_u64(out, id as u64);

@@ -1,0 +1,680 @@
+// src/selftest/emu_vt.uya — 终端解释器自测（E1 基础 + E2 全屏程序）
+//
+// 判据来自 docs/tui-vt-emulator-spec.md §9 的向量：E1 = #1–#17，E2 = #18–#32
+//（尺寸与喂入逐条照抄），外加 E2 必须成立、表格没覆盖的那些（见各组注释）：
+//   · 跨 feed：把 `\e[2;3HX` **逐字节**拆开喂，结果必须与整段喂逐字节相同；
+//   · 半个 UTF-8 码点：`中` 的前两个字节与最后一个字节分两次 feed，必须拼回来；
+//   · 宽字折行：4×2 的 `abc中` —— 中文宽 2，最后只剩 1 格时整字折到下一行；
+//   · `?7l` 关自动换行：`abcde` 之后再写 `f` 要**覆盖最后一列**，不许折行；
+//   · `emu_resize` 保内容：缩小按左上角裁、放大留空白、光标夹到新尺寸内；
+//   · `emu_init` / `emu_free` 可重入：再 init 一次、free 两次都不许崩；
+//   · SGR：256 色索引、真彩、39/49 回默认、22/23/24/27/29 关属性（spec §4）。
+//   · E2：备用屏三变体（47 只切 / 1047 进时清 / 1049 存取光标）、DSR/DA 应答与
+//     它的 256 字节上限、IL/DL 只在区内生效、CBT、宽字被 ICH/DCH 切开不崩、
+//     在备用屏里 resize（spec #32）后主备内容各自保留。
+// 另外钉住 DEC 图形字符集（`\e(0` / `\e(B`）与 `?25` 光标可见标志 —— 后者参与
+// `emu_frame_changed` 的判据（见 term/emu.uya 不变量 ⑤），错一次光标块就不动。
+//
+// ★ 规格表有几行的算术与真 VT 语义对不上，这里按**真 VT** 断言并注明（不去改实现
+//   迁就表格 —— 表格自己前后就不一致：#4 用 `\r\n`、#5 用裸 `\n`）：
+//   · #5 `a\nb\nc`：裸 LF 不回车，2 行屏上真结果是 r0=` b`、r1=`  c`（表格写 r0=`c`、
+//     r1 空 —— 那是**再按一次回车**之后的状态）；
+//   · #12 `abcd\e[2X`：光标在 4（不是 3），从 4 起擦 2 格只擦到右边那一格，行文本
+//     仍是 `abcd`。表格写 `ab··` 其实是「光标在 2」的效果 —— 用例里补一个
+//     `\e[1;3H` 把光标挪到 2，断言意图（从光标起擦 2 格 ⇒ 只剩 `ab`）就一字不差；
+//   · #7 / #8 的光标数（(1,2) / (0,0)）也是「打印前」的位置：真的写完 X 之后光标要
+//     前进一格，(1,3) / (0,1) 才是可观测值（#1 的 (0,3) 用的正是打印后的口径）；
+//   · #20 `\e[2L` 插的是**两**行，所以 3 行屏上 `abc` 落到 r2（表格写 r1，那是
+//     `\e[1L` 的结果）—— 两种都测：#20 断言 2L，`#20b` 断言 1L 的 r1。
+// 依赖：本仓 term/emu（`emu_*`）、term/emu_vt（`emu_feed`）、foundation/bufx
+//   （`Buf` / `buf_*`）；断言工具 `tuis_fail` / `tuis_ok` 来自 tuis_core。
+// 命名：对外只有 `emu_vt_round`；其余私有：`ev_*`（夹具与断言）。
+
+// 跑完 E1 + E2 的全部向量与增强用例。tag 是轮次名（`emu-vt`），失败消息带它。
+export fn emu_vt_round(tag: &const byte) bool {
+    var ok: bool = true;
+    ev_v1(tag, &ok);            // E1 #1–#4
+    ev_v2(tag, &ok);            // E1 #5 #6 #14 #15 #16
+    ev_v3(tag, &ok);            // E1 #7–#13
+    ev_v4(tag, &ok);            // E1 #17 + 宽字 / 半码点 / ?7l / 字符集
+    ev_v5(tag, &ok);            // 跨 feed / resize / ?25 / 可重入
+    ev_v6(tag, &ok);            // SGR（16/256/真彩 + 关属性 + 39/49）
+    ev_v7(tag, &ok);            // E2 #18–#23：备用屏/原点/IL/DL/ICH/DCH
+    ev_v8(tag, &ok);            // E2 #28–#30：DSR/DA + 备用屏三变体
+    ev_v9(tag, &ok);            // E2 #32：resize/宽字切开/边界/CBT/free
+    if ok {
+        tuis_ok(tag, "spec §9 E1 #1–#17 + E2 #18–#32 + DSR/DA/备用屏全绿");
+    }
+    return ok;
+}
+
+// ============================================================
+// 夹具与断言
+// ============================================================
+
+// 喂一段 C 串（自测里全是字面量，没有内嵌 NUL）。
+fn ev_feed(g: &EmuGrid, lit: &const byte) void {
+    emu_feed(g, lit, bufx_cstr_len(lit));
+}
+
+// 开一块网格（可重复调用：会先还掉旧块）。失败就记一条 FAIL 并返回 false。
+fn ev_open(g: &EmuGrid, cols: usize, rows: usize,
+    tag: &const byte, ok: &bool) bool {
+    if !emu_init(g, cols, rows) {
+        tuis_fail(tag, "emu_init 分配失败", ok);
+        return false;
+    }
+    return true;
+}
+
+// two 段字节串相等吗（长度先比）。
+fn ev_eq(got: &const Buf, want: &const byte) bool {
+    const wl: usize = bufx_cstr_len(want);
+    if got.len != wl {
+        return false;
+    }
+    var i: usize = 0;
+    while i < wl {
+        if got.ptr[i] != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 第 y 行的文本必须逐字节等于 want（want 不含行尾空白：`emu_row_text` 会裁掉）。
+fn ev_row(tag: &const byte, g: &const EmuGrid, y: usize,
+    want: &const byte, what: &const byte, ok: &bool) void {
+    var got: Buf = buf_new(0);
+    defer { buf_free(&got); }
+    emu_row_text(g, y, &got);
+    if !ev_eq(&got, want) {
+        tuis_fail(tag, what, ok);
+    }
+}
+
+// 光标必须在 (cy, cx)。
+fn ev_cur(tag: &const byte, g: &const EmuGrid, cy: usize, cx: usize,
+    what: &const byte, ok: &bool) void {
+    if g.cy != cy || g.cx != cx {
+        tuis_fail(tag, what, ok);
+    }
+}
+
+// 条件必须成立（失败消息就是 what）。
+fn ev_yes(tag: &const byte, cond: bool, what: &const byte, ok: &bool) void {
+    if !cond {
+        tuis_fail(tag, what, ok);
+    }
+}
+
+// 两个 usize 必须相等（失败时先打 got/want —— 只有一句文案的话，出错还得
+// 回来加打印再跑一遍）。
+fn ev_u(tag: &const byte, got: usize, want: usize, what: &const byte,
+    ok: &bool) void {
+    if got == want {
+        return;
+    }
+    tuis_puts("  got=");
+    tuis_num(got);
+    tuis_puts(" want=");
+    tuis_num(want);
+    tuis_puts("\n");
+    tuis_fail(tag, what, ok);
+}
+
+// 取走应答字节，必须逐字节等于 want（`resp` 也就被清空了；顺带把实际字节
+// 打出来 —— 应答是二进制，肉眼看不出来才最需要原文）。
+fn ev_resp(tag: &const byte, g: &EmuGrid, want: &const byte,
+    what: &const byte, ok: &bool) void {
+    var b: Buf = buf_new(0);
+    defer { buf_free(&b); }
+    emu_take_resp(g, &b);
+    if ev_eq(&b, want) {
+        return;
+    }
+    tuis_puts("  resp=");
+    if b.len > 0 {
+        _ = sys_write(2, b.ptr as *const byte, b.len) catch {};
+    }
+    tuis_puts("\n");
+    tuis_fail(tag, what, ok);
+}
+
+// ============================================================
+// #1–#4：打印、最后一列、折行、CR+LF
+// ============================================================
+
+fn ev_v1(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #1 基本打印
+    ev_feed(&g, "abc");
+    ev_row(tag, &g, 0, "abc", "#1 r0 应为 abc", ok);
+    ev_cur(tag, &g, 0, 3, "#1 光标应为 (0,3)", ok);
+    ev_yes(tag, !g.wrap_pending, "#1 不应置 wrap_pending", ok);
+    // #2 写满最后一列：光标停在 cols-1、置 wrap_pending
+    ev_feed(&g, "de");
+    ev_row(tag, &g, 0, "abcde", "#2 r0 应为 abcde", ok);
+    ev_cur(tag, &g, 0, 4, "#2 光标应为 (0,4)", ok);
+    ev_yes(tag, g.wrap_pending, "#2 应置 wrap_pending", ok);
+    // #3 下一个字符折行（CR+LF）
+    ev_feed(&g, "f");
+    ev_row(tag, &g, 0, "abcde", "#3 r0 应为 abcde", ok);
+    ev_row(tag, &g, 1, "f", "#3 r1 应为 f", ok);
+    ev_cur(tag, &g, 1, 1, "#3 光标应为 (1,1)", ok);
+    ev_yes(tag, !g.wrap_pending, "#3 折行后应清 wrap_pending", ok);
+    // #4 CR+LF（重新开屏，免得上一条的内容干扰）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\r\ndef");
+    ev_row(tag, &g, 0, "abc", "#4 r0 应为 abc", ok);
+    ev_row(tag, &g, 1, "def", "#4 r1 应为 def", ok);
+    ev_cur(tag, &g, 1, 3, "#4 光标应为 (1,3)", ok);
+}
+
+// ============================================================
+// #5 #6 #14 #15 #16：滚屏
+// ============================================================
+
+fn ev_v2(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 2, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #5 裸 LF 不回车（见文件头 ★）：a 在 (0,0)，b 落在 (1,1)，再 LF 滚屏，c 落 (1,1)
+    ev_feed(&g, "a\nb\nc");
+    ev_row(tag, &g, 0, " b", "#5 r0 应为 ' b'（裸 LF 不回车，见文件头 ★）", ok);
+    ev_row(tag, &g, 1, "  c", "#5 r1 应为 '  c'（b 占 (1,1)，c 落 (1,2)）", ok);
+    // #6 CR+LF 在 2 行屏上滚屏
+    if !ev_open(&g, 5, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "1\r\n2\r\n3");
+    ev_row(tag, &g, 0, "2", "#6 滚屏后 r0 应为 2", ok);
+    ev_row(tag, &g, 1, "3", "#6 r1 应为 3", ok);
+    ev_cur(tag, &g, 1, 1, "#6 光标应为 (1,1)", ok);
+    // #14 DECSTBM：设区 + 光标回 (0,0) + 在 bot 处 LF 只在区内上滚
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[1;3r\x1b[3;1H\n\n");
+    ev_yes(tag, g.top == 0 && g.bot == 2, "#14 滚屏区应为 0..2", ok);
+    ev_cur(tag, &g, 2, 0, "#14 光标应在 (2,0)", ok);
+    ev_feed(&g, "X\n");
+    ev_row(tag, &g, 1, "X", "#14 区内上滚后 X 应移到 r1", ok);
+    ev_row(tag, &g, 2, "", "#14 区内上滚后 r2 应为空", ok);
+    // #15 SU 2（先写三行再上滚两行，r0 应变成原来的 r2）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "a\r\nb\r\nc\x1b[2S");
+    ev_row(tag, &g, 0, "c", "#15 SU2 后 r0 应为 c", ok);
+    ev_row(tag, &g, 1, "", "#15 SU2 后 r1 应为空", ok);
+    ev_row(tag, &g, 2, "", "#15 SU2 后 r2 应为空", ok);
+    // #16 SD 2（下滚两行，原来的 r0 应掉到 r2）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "a\r\nb\r\nc\x1b[2T");
+    ev_row(tag, &g, 0, "", "#16 SD2 后 r0 应为空", ok);
+    ev_row(tag, &g, 2, "a", "#16 SD2 后 r2 应为原来的 r0（a）", ok);
+}
+
+// ============================================================
+// #7–#13：定位、擦除、制表位
+// ============================================================
+
+fn ev_v3(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #7 CUP（1 基）
+    ev_feed(&g, "\x1b[2;3HX");
+    ev_row(tag, &g, 1, "  X", "#7 r1 应为 '  X'", ok);
+    ev_cur(tag, &g, 1, 3, "#7 打印后光标应为 (1,3)", ok);
+    // #8 越界夹取：CUU/CUB 夹到 0，X 落在 (0,0)
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[H\x1b[9A\x1b[9DX");
+    ev_row(tag, &g, 0, "X", "#8 夹取后 X 应在 (0,0)", ok);
+    ev_cur(tag, &g, 0, 1, "#8 打印后光标应为 (0,1)", ok);
+    // #9 ED 2：整屏清空并把光标归零（emu_clear 的现有行为）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[2;2H\x1b[2J");
+    ev_row(tag, &g, 0, "", "#9 2J 后 r0 应为空", ok);
+    ev_row(tag, &g, 2, "", "#9 2J 后 r2 应为空", ok);
+    ev_cur(tag, &g, 0, 0, "#9 2J 应把光标归零", ok);
+    // #10 EL 1：光标及左侧（含光标格）擦掉，光标不动
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[1K");
+    ev_row(tag, &g, 0, "", "#10 1K 应把光标及左侧擦掉", ok);
+    ev_cur(tag, &g, 0, 3, "#10 光标应留在 (0,3)", ok);
+    // #11 EL 2：整行清空
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[2K");
+    ev_row(tag, &g, 0, "", "#11 2K 应整行清空", ok);
+    // #12 ECH 2：光标挪到第 3 列后擦 2 格 ⇒ 只剩 ab（见文件头 ★）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abcd\x1b[1;3H\x1b[2X");
+    ev_row(tag, &g, 0, "ab", "#12 从第 3 列擦 2 格应只剩 ab", ok);
+    ev_cur(tag, &g, 0, 2, "#12 ECH 不应移动光标", ok);
+    // #13 HT：8 宽屏上 a\tb 的 b 落在第 8 列（0 基 7），写满置 wrap_pending
+    if !ev_open(&g, 8, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "a\tb");
+    ev_row(tag, &g, 0, "a      b", "#13 HT 后 b 应在第 8 列", ok);
+    ev_cur(tag, &g, 0, 7, "#13 光标应在 (0,7)", ok);
+    ev_yes(tag, g.wrap_pending, "#13 写满第 8 列应置 wrap_pending", ok);
+    ev_feed(&g, "c");
+    ev_row(tag, &g, 1, "c", "#13 再写一个字符应折到 r1", ok);
+}
+
+// ============================================================
+// #17 + 宽字 / 半码点 / ?7l / DEC 图形
+// ============================================================
+
+fn ev_v4(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #17 REP：a 之后重复 3 次 ⇒ aaaa
+    ev_feed(&g, "a\x1b[3b");
+    ev_row(tag, &g, 0, "aaaa", "#17 REP 3 后应为 aaaa", ok);
+    ev_cur(tag, &g, 0, 4, "#17 光标应为 (0,4)", ok);
+    // 宽字折行：4 宽屏上 abc 之后只剩 1 格，中（宽 2）整字折到第 2 行
+    if !ev_open(&g, 4, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc中");
+    ev_row(tag, &g, 0, "abc", "宽字折行：r0 应为 abc", ok);
+    ev_row(tag, &g, 1, "中", "宽字折行：中 应整字折到 r1", ok);
+    ev_cur(tag, &g, 1, 2, "宽字折行：光标应在 (1,2)", ok);
+    // 半个 UTF-8 码点跨 feed：中 = E4 B8 AD，前 2 字节 + 后 1 字节
+    if !ev_open(&g, 4, 2, tag, ok) {
+        return;
+    }
+    emu_feed(&g, "\xe4\xb8" as &const byte, 2);
+    emu_feed(&g, "\xad" as &const byte, 1);
+    ev_row(tag, &g, 0, "中", "半码点跨 feed 应拼回一个 中", ok);
+    // ?7l 关自动换行：第 6 个字符覆盖最后一列，不折行
+    if !ev_open(&g, 5, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[?7labcdef");
+    ev_row(tag, &g, 0, "abcdf", "?7l 后应覆盖最后一列（abcdf）", ok);
+    ev_cur(tag, &g, 0, 4, "?7l 后光标应停在 (0,4)", ok);
+    ev_row(tag, &g, 1, "", "?7l 后不应折到第 2 行", ok);
+    // DEC 图形字符集：\e(0 下 l/q/k = ┌/─/┐，\e(B 回到 ASCII 后 q 是普通字母
+    if !ev_open(&g, 5, 1, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b(0lqk\x1b(Bq");
+    ev_row(tag, &g, 0, "┌─┐q", "DEC 图形：lqk 应为 ┌─┐，ESC(B 后回 ASCII", ok);
+}
+
+// ============================================================
+// 跨 feed / resize / ?25 / init-free 可重入
+// ============================================================
+
+fn ev_v5(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // 跨 feed：\e[2;3HX 逐字节拆开喂，必须与 #7 相同
+    const seq: &const byte = "\x1b[2;3HX" as &const byte;
+    const sn: usize = bufx_cstr_len(seq);
+    var i: usize = 0;
+    while i < sn {
+        emu_feed(&g, seq + i, 1);
+        i = i + 1;
+    }
+    ev_row(tag, &g, 1, "  X", "逐字节跨 feed 应与 #7 相同", ok);
+    ev_cur(tag, &g, 1, 3, "逐字节跨 feed 光标应为 (1,3)", ok);
+    // resize：缩小按左上角裁、光标夹取；再放大留空白
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc");
+    emu_resize(&g, 3, 2);
+    ev_yes(tag, g.cols == 3 && g.rows == 2, "resize 后尺寸应为 3x2", ok);
+    ev_row(tag, &g, 0, "abc", "resize 缩小应保留左上角内容", ok);
+    ev_cur(tag, &g, 0, 2, "resize 后光标应夹到 (0,2)", ok);
+    emu_resize(&g, 8, 4);
+    ev_yes(tag, g.cols == 8 && g.rows == 4, "resize 后尺寸应为 8x4", ok);
+    ev_row(tag, &g, 0, "abc", "resize 放大应保留原内容", ok);
+    ev_row(tag, &g, 1, "", "resize 放大新露出的行应为空", ok);
+    ev_yes(tag, g.bot == 3, "resize 后滚屏区应回到整屏（bot=3）", ok);
+    // ?25 光标可见标志（参与「这一帧变了没有」的判据）
+    ev_feed(&g, "\x1b[?25l");
+    ev_yes(tag, !g.cursor_on, "?25l 应让光标不可见", ok);
+    ev_feed(&g, "\x1b[?25h");
+    ev_yes(tag, g.cursor_on, "?25h 应让光标可见", ok);
+    // init / free 可重入：再 init 一次是一块干净网格，free 两次不崩
+    if !ev_open(&g, 6, 4, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "xy");
+    ev_row(tag, &g, 0, "xy", "重复 init 后应是一块干净网格", ok);
+    emu_free(&g);
+    emu_free(&g);
+    ev_yes(tag, (g.cells as usize) == 0, "free 两次后 cells 应为空", ok);
+}
+
+// ============================================================
+// SGR：16 / 256 / 真彩 + 关属性 + 39/49 回默认（spec §4 的 SGR 那一组）
+// ============================================================
+
+fn ev_v6(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 2, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // 256 色索引 1：`38;5;1` 的尾巴不能被再当成一条独立的 SGR 参数（否则 1 会被
+    // 解释成「加粗」，颜色反倒丢了 —— 这是 38/48 吃掉参数时最容易错的边界）
+    ev_feed(&g, "\x1b[38;5;1mX");
+    ev_yes(tag, g.cells[0].fg == EMU_COLOR_IDX && g.cells[0].fg_v == 1,
+        "SGR 38;5;1 应写索引色 1", ok);
+    ev_yes(tag, g.attr == 0, "SGR 38;5;1 不应顺手置上粗体", ok);
+    // 真彩
+    ev_feed(&g, "\x1b[38;2;1;2;3mY");
+    ev_yes(tag, g.cells[1].fg == EMU_COLOR_RGB && g.cells[1].fg_v == 0x010203,
+        "SGR 38;2;1;2;3 应写真彩 0x010203", ok);
+    // 39 / 49 回默认
+    ev_feed(&g, "\x1b[31;41mZ\x1b[39;49m");
+    ev_yes(tag, g.fg == EMU_COLOR_DEFAULT && g.bg == EMU_COLOR_DEFAULT,
+        "SGR 39;49 应让前景/背景回默认", ok);
+    // 1;2;3;4;7;9 全开，22;23;24;27;29 全关
+    const all: u8 = EMU_ATTR_BOLD | EMU_ATTR_DIM | EMU_ATTR_ITALIC
+        | EMU_ATTR_UNDERLINE | EMU_ATTR_REVERSE | EMU_ATTR_STRIKE;
+    ev_feed(&g, "\x1b[1;2;3;4;7;9m");
+    ev_yes(tag, g.attr == all, "SGR 1;2;3;4;7;9 应把六个属性位都置上", ok);
+    ev_feed(&g, "\x1b[22;23;24;27;29m");
+    ev_yes(tag, g.attr == 0, "SGR 22;23;24;27;29 应把六个属性位都清掉", ok);
+}
+
+// ============================================================
+// E2 #18–#23：备用屏回主屏、原点模式、IL/DL、ICH/DCH
+// ============================================================
+
+fn ev_v7(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #18 进备用屏（清屏、光标 0,0）再出来：主屏内容与光标都回来
+    ev_feed(&g, "main");
+    ev_feed(&g, "\x1b[?1049h");
+    ev_yes(tag, g.alt, "#18 ?1049h 后 alt 应为真", ok);
+    ev_row(tag, &g, 0, "", "#18 进备用屏应是一块空屏", ok);
+    ev_cur(tag, &g, 0, 0, "#18 进备用屏光标应回 (0,0)", ok);
+    ev_feed(&g, "\x1b[Halt");
+    ev_row(tag, &g, 0, "alt", "#18 备用屏 r0 应为 alt", ok);
+    ev_feed(&g, "\x1b[?1049l");
+    ev_yes(tag, !g.alt, "#18 ?1049l 后 alt 应为假", ok);
+    ev_row(tag, &g, 0, "main", "#18 退出备用屏后主屏 r0 应为 main", ok);
+    ev_cur(tag, &g, 0, 4, "#18 退出备用屏应恢复主屏光标 (0,4)", ok);
+    // #19 原点模式（?6）+ DECSTBM：CUP 的行号相对 top
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[?6h\x1b[2;3r\x1b[HX");
+    ev_yes(tag, g.top == 1 && g.bot == 2, "#19 滚屏区应为 1..2", ok);
+    ev_yes(tag, g.origin_mode, "#19 ?6h 后应进原点模式", ok);
+    ev_row(tag, &g, 1, "X", "#19 原点模式下 X 应落在 (top,0) 那一行", ok);
+    ev_cur(tag, &g, 1, 1, "#19 光标应为 (1,1)", ok);
+    // #20 IL：光标行下移，插进来的行是空白（★ 见文件头：2L 插两行 ⇒ abc 到 r2）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[1;1H\x1b[2L");
+    ev_row(tag, &g, 0, "", "#20 2L 后 r0 应为空", ok);
+    ev_row(tag, &g, 1, "", "#20 2L 后 r1 应为空", ok);
+    ev_row(tag, &g, 2, "abc", "#20 2L 插两行 ⇒ abc 应落到 r2", ok);
+    ev_cur(tag, &g, 0, 0, "#20 IL 后光标列应回 0（spec §5）", ok);
+    // #20b 1L：正好把 abc 顶到下一行（表格 #20 那条断言的意图）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[1;1H\x1b[1L");
+    ev_row(tag, &g, 0, "", "#20b 1L 后 r0 应为空", ok);
+    ev_row(tag, &g, 1, "abc", "#20b 1L 插一行 ⇒ abc 应落到 r1", ok);
+    // #21 DL：整行删掉
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[1;1H\x1b[1M");
+    ev_row(tag, &g, 0, "", "#21 DL1 后 r0 应为空", ok);
+    ev_row(tag, &g, 1, "", "#21 DL1 后 r1 应为空", ok);
+    // #22 DCH：从光标起删 2 格 ⇒ cde 左移上来
+    if !ev_open(&g, 5, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abcde\x1b[1;1H\x1b[2P");
+    ev_row(tag, &g, 0, "cde", "#22 DCH2 后 r0 应为 cde", ok);
+    ev_cur(tag, &g, 0, 0, "#22 DCH 不应移动光标", ok);
+    // #23 ICH：在第 3 列插 2 格 ⇒ ab + 2 空格 + c
+    if !ev_open(&g, 5, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "abc\x1b[1;3H\x1b[2@");
+    ev_row(tag, &g, 0, "ab  c", "#23 ICH2 后 r0 应为 'ab  c'", ok);
+    ev_cur(tag, &g, 0, 2, "#23 ICH 不应移动光标", ok);
+}
+
+// ============================================================
+// E2 #28–#30：DSR / DA 应答、应答上限、SGR 颜色值
+// ============================================================
+
+fn ev_v8(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #28 DSR 6n：1 基；取走后再取什么也不追加（幂等）
+    ev_feed(&g, "\x1b[6n");
+    ev_resp(tag, &g, "\x1b[1;1R", "#28 6n 应回 ESC[1;1R", ok);
+    ev_u(tag, g.resp_n, 0, "#28 take_resp 后 resp 应为空", ok);
+    ev_feed(&g, "abc\x1b[6n");
+    ev_resp(tag, &g, "\x1b[1;4R", "#28 写 abc 后 6n 应回 ESC[1;4R", ok);
+    ev_resp(tag, &g, "", "#28 取空后再取不应有字节", ok);
+    // 5n 状态报告
+    ev_feed(&g, "\x1b[5n");
+    ev_resp(tag, &g, "\x1b[0n", "#28 5n 应回 ESC[0n", ok);
+    // #29 主 DA / 次要 DA（`>` 分支）
+    ev_feed(&g, "\x1b[c");
+    ev_resp(tag, &g, "\x1b[?1;2c", "#29 主 DA 应回 ESC[?1;2c", ok);
+    ev_feed(&g, "\x1b[>c");
+    ev_resp(tag, &g, "\x1b[>0;10;1c", "#29 次要 DA 应回 ESC[>0;10;1c", ok);
+    // 应答上限 256：64 条 6n = 384 字节，只留 256；而且一个字都不许进网格
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    var k: usize = 0;
+    while k < 64 {
+        ev_feed(&g, "\x1b[6n");
+        k = k + 1;
+    }
+    ev_u(tag, g.resp_n, 256, "应答通道上限应为 256", ok);
+    ev_row(tag, &g, 0, "", "应答字节绝不能写进网格", ok);
+    var rb: Buf = buf_new(0);
+    defer { buf_free(&rb); }
+    emu_take_resp(&g, &rb);
+    ev_u(tag, rb.len, 256, "64 条 6n 取出来应恰好 256 字节", ok);
+    // #30 SGR 31 红：值必须是索引色 1（不是「有个颜色就算」）
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[31mX\x1b[0m");
+    ev_yes(tag, g.cells[0].fg == EMU_COLOR_IDX && g.cells[0].fg_v == 1,
+        "#30 X 的前景应为索引色 1（红）", ok);
+    ev_yes(tag, g.fg == EMU_COLOR_DEFAULT, "#30 0m 后当前前景应回默认", ok);
+    // 备用屏三变体的语义差（47 只切 / 1047 进时清 / 1049 存取光标）
+    ev_alt_modes(tag, ok);
+}
+
+// 备用屏三变体（spec §7）：47 只切缓冲、1047 进时清 alt、1049 保存/恢复光标
+// 与属性。三条都要求**主/备内容各自保留** —— 那是「退出 vim 后 shell 的滚动
+// 历史还在」的判据，也是「切换只换指针、从不拷贝」的可观测后果。
+fn ev_alt_modes(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // ?47h：不清屏、不重置光标
+    ev_feed(&g, "ab");
+    ev_feed(&g, "\x1b[?47h");
+    ev_yes(tag, g.alt, "?47h 应进备用屏", ok);
+    ev_row(tag, &g, 0, "", "?47h 进去应是空白块（不拷贝主屏）", ok);
+    ev_cur(tag, &g, 0, 2, "?47h 不应重置光标（应留在 (0,2)）", ok);
+    ev_feed(&g, "XY");
+    ev_row(tag, &g, 0, "  XY", "?47 备用屏 r0 应为 '  XY'", ok);
+    ev_feed(&g, "\x1b[?47l");
+    ev_yes(tag, !g.alt, "?47l 应回主屏", ok);
+    ev_row(tag, &g, 0, "ab", "?47l 回主屏后内容应保留（ab）", ok);
+    ev_cur(tag, &g, 0, 4, "?47l 不恢复光标（应留在 (0,4)）", ok);
+    // 再进一次：备用屏内容还在（切换不拷贝，也就不清）
+    ev_feed(&g, "\x1b[?47h");
+    ev_row(tag, &g, 0, "  XY", "?47h 再进应保留备用屏内容", ok);
+    ev_feed(&g, "\x1b[?47l");
+    // ?1047h：进时清 alt，退出不恢复光标
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "ab\x1b[?1047h");
+    ev_row(tag, &g, 0, "", "?1047h 进时应把备用屏清空", ok);
+    ev_feed(&g, "Z");
+    ev_row(tag, &g, 0, "  Z", "?1047 备用屏 r0 应为 '  Z'", ok);
+    ev_feed(&g, "\x1b[?1047l");
+    ev_row(tag, &g, 0, "ab", "?1047l 回主屏后内容应保留（ab）", ok);
+    ev_feed(&g, "\x1b[?1047h");
+    ev_row(tag, &g, 0, "", "?1047h 再次进入应把备用屏清空", ok);
+    ev_feed(&g, "\x1b[?1047l");
+    // ?1049：保存/恢复光标+属性；重复进/出都忽略
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[31mab");
+    ev_feed(&g, "\x1b[?1049h");
+    ev_feed(&g, "\x1b[32mZ");
+    ev_yes(tag, g.fg == EMU_COLOR_IDX && g.fg_v == 2,
+        "1049：备用屏里应能改成绿色", ok);
+    ev_cur(tag, &g, 0, 1, "1049：备用屏里光标应在 (0,1)", ok);
+    ev_feed(&g, "\x1b[?1049h");          // 重复进：忽略（不许覆盖保存槽）
+    ev_cur(tag, &g, 0, 1, "1049 重复进入不应重置光标", ok);
+    ev_row(tag, &g, 0, "Z", "1049 重复进入不应清掉备用屏内容", ok);
+    ev_feed(&g, "\x1b[?1049l");
+    ev_yes(tag, g.fg == EMU_COLOR_IDX && g.fg_v == 1,
+        "1049：退出应把前景色恢复成红", ok);
+    ev_cur(tag, &g, 0, 2, "1049：退出应恢复主屏光标 (0,2)", ok);
+    ev_row(tag, &g, 0, "ab", "1049：退出后主屏 r0 应为 ab", ok);
+    ev_feed(&g, "\x1b[?1049l");          // 重复退出：忽略
+    ev_yes(tag, g.fg == EMU_COLOR_IDX && g.fg_v == 1,
+        "1049 重复退出不应改属性", ok);
+    ev_cur(tag, &g, 0, 2, "1049 重复退出不应动光标", ok);
+}
+
+// ============================================================
+// E2 #32 + 边界：resize（含备用屏）、宽字被切开、IL/DL 区内外、CBT、free
+// ============================================================
+
+fn ev_v9(tag: &const byte, ok: &bool) void {
+    var g: EmuGrid = emu_value_empty();
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    defer { emu_free(&g); }
+    // #32 在备用屏里 resize：不崩、内容按左上角裁、退回主屏后主屏内容还在
+    ev_feed(&g, "main");
+    ev_feed(&g, "\x1b[?1049h");
+    ev_feed(&g, "alt");
+    emu_resize(&g, 3, 2);
+    ev_yes(tag, g.cols == 3 && g.rows == 2, "#32 resize 后尺寸应为 3x2", ok);
+    ev_yes(tag, g.alt, "#32 resize 后应仍在备用屏", ok);
+    ev_row(tag, &g, 0, "alt", "#32 备用屏内容应按左上角裁后保留", ok);
+    ev_feed(&g, "\x1b[?1049l");
+    ev_yes(tag, !g.alt, "#32 退出备用屏后 alt 应为假", ok);
+    ev_row(tag, &g, 0, "mai", "#32 主屏内容应还在（按 3 列裁成 mai）", ok);
+    // 宽字被 ICH/DCH 切开：允许切开（不重排整行），但绝不崩、绝不越界
+    if !ev_open(&g, 4, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "中中");
+    ev_feed(&g, "\x1b[1;2H\x1b[1@");
+    ev_row(tag, &g, 0, "中 中", "宽字被 ICH 切开后行文本应为 '中 中'", ok);
+    ev_yes(tag, g.cells[0].ch == 0x4E2D && g.cells[0].wide == 1,
+        "宽字首格应还在 (0,0)", ok);
+    ev_feed(&g, "\x1b[1;1H\x1b[2P");
+    ev_row(tag, &g, 0, "中", "宽字被 DCH 切开后行文本应为 '中'", ok);
+    // IL/DL 只在滚屏区内生效；区底边界只清最后那一行
+    if !ev_open(&g, 5, 3, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "a\r\nb\r\nc");
+    ev_feed(&g, "\x1b[2;3r");            // 区 1..2，光标回 (0,0) ⇒ 在区外
+    ev_feed(&g, "\x1b[1L");
+    ev_row(tag, &g, 0, "a", "区外的 IL 不应动第 0 行", ok);
+    ev_row(tag, &g, 1, "b", "区外的 IL 不应动第 1 行", ok);
+    ev_row(tag, &g, 2, "c", "区外的 IL 不应动第 2 行", ok);
+    ev_feed(&g, "\x1b[2;1H");            // 光标进区（cy=1）
+    ev_feed(&g, "\x1b[1L");              // 插一行：b 下移到 r2，r1 清空
+    ev_row(tag, &g, 0, "a", "区内 IL 不应动区外的第 0 行", ok);
+    ev_row(tag, &g, 1, "", "区内 IL 后 r1 应为空", ok);
+    ev_row(tag, &g, 2, "b", "区内 IL 后 b 应下移到 r2", ok);
+    ev_feed(&g, "\x1b[1M");              // 再删一行：b 回到 r1
+    ev_row(tag, &g, 1, "b", "区内 DL 后 b 应回到 r1", ok);
+    ev_row(tag, &g, 2, "", "区内 DL 后 r2 应为空", ok);
+    ev_feed(&g, "\x1b[3;1H\x1b[1L");     // 光标在区底（cy=2=bot）：只清 r2
+    ev_row(tag, &g, 1, "b", "区底 IL 不应动上面那行", ok);
+    ev_row(tag, &g, 2, "", "区底 IL 应把 r2 清空", ok);
+    // CBT / CHT：默认每 8 列一个制表位
+    if !ev_open(&g, 20, 1, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[1;16H");
+    ev_cur(tag, &g, 0, 15, "CBT 前置：光标应到第 16 列", ok);
+    ev_feed(&g, "\x1b[Z");
+    ev_cur(tag, &g, 0, 8, "CBT 1 应退到上一个制表位（8）", ok);
+    ev_feed(&g, "\x1b[2Z");
+    ev_cur(tag, &g, 0, 0, "CBT 2 应夹到行首 0", ok);
+    ev_feed(&g, "\x1b[Z");
+    ev_cur(tag, &g, 0, 0, "CBT 在行首应保持 0", ok);
+    ev_feed(&g, "\x1b[2I");
+    ev_cur(tag, &g, 0, 16, "CHT 2 应前进两个制表位（16）", ok);
+    // 备用屏分配之后 free 两次：两块都要判空，且不许崩（E1 的可重入 + alt）
+    if !ev_open(&g, 4, 2, tag, ok) {
+        return;
+    }
+    ev_feed(&g, "\x1b[?1049h");
+    ev_yes(tag, (g.alt_cells as usize) != 0, "备用屏应已分配一块网格", ok);
+    emu_free(&g);
+    emu_free(&g);
+    ev_yes(tag, (g.cells as usize) == 0 && (g.alt_cells as usize) == 0,
+        "free 两次后两块网格都应为空", ok);
+}

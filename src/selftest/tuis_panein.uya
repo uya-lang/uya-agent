@@ -1,0 +1,616 @@
+// src/selftest/tuis_panein.uya — tui-panein：V3 的 pane 输入转发 / 前缀 / 窗口列表
+//
+// 本文件：tui-panein 轮 —— ① **原始字节转发**（`panein_feed` → `pane_write` →
+//   `pane_flush` → 管道逐字节相等：普通字符 / 方向键 / UTF-8 半包，一个字节都不
+//   进父层输入行）；② **tmux 前缀**（Ctrl+B 被吃掉、`n`/`p` 切标签、跨两次 feed
+//   也生效且一个前缀只消化一条命令、`x` 关活动窗口且 0x02 不进管道）；③ **写队列**（超过
+//   上限丢最旧且不越界、EAGAIN 不清队列、读空后字节顺序正确）；④ **解释器应答**
+//   （DSR 的 `ESC[1;1R` 由 `pane_flush` 写回）；⑤ **窗口列表**（kind / 条目 /
+//   `atabs_ov_pick` 切窗口 / 认不出的行不静默）；⑥ **零标签零影响**；⑦ 真 `/bin/sh`
+//   的端到端（有余力那一档：写 `echo hi` 到网格出结果、`exit` 自动收标签）。
+// 不变量：
+//   ① 断言只看公开口与**字节**（管道里读回的东西、`tabsbar_active`、浮层条目原文、
+//   emu 网格行文本），不看内部记账；
+//   ② 每段开头 `tuis_pi_reset`（tuis_reset + headless 打开 + atabs_clear_all +
+//   panein_reset）—— 上一段悬着的前缀 / 标签 / pane 一律不许漏进下一段；
+//   ③ 管道 pane 的 `owns_fd=false`，fd 由本文件收；挂进 `g_atabs` 的 pane 由
+//   `atabs_clear_all` / `atabs_remove` 收 —— **两边都收就是 double free**；
+//   ④ 环境没有真 PTY / `$SHELL` 时不许静默跳过：把失败路径断言掉并打一行说明。
+// 依赖：见锚点 tuiselftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：`tuis_pi_*` 前缀（夹具/探针）；轮入口是 `tui_panein_round`。
+
+// 写队列上限（与 term/pane.uya 的 PANE_OUT_MAX 同值；那边没导出常量，这里写死
+// 并加注释，改的时候两边一起改 —— 断言只看行为，不看实现里的符号）。
+const TUIS_PI_OUT_MAX: usize = 262144;
+
+// 复位夹具：TUI 复位 + 「逻辑上在跑」+ 标签表清空 + 前缀态清零。
+// 顺序不能反：tuis_reset 让显示层先放掉 TabView，atabs_clear_all 才释放 agent 侧
+// （那里持有 pane / 真 shell），最后才清前缀。
+fn tuis_pi_reset(cols: usize, rows: usize) void {
+    tuis_reset(cols, rows);
+    tui_headless_enable(true);
+    atabs_clear_all();
+    panein_reset();
+}
+
+// 毫秒睡眠（真 shell 段等进程收口用）。
+fn tuis_pi_msleep(ms: u32) void {
+    var req: TimeSpec = TimeSpec{
+        tv_sec: (ms as i64) / (1000 as i64),
+        tv_nsec: (((ms as i64) % (1000 as i64)) * (1000000 as i64)),
+    };
+    var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+    _ = sys_nanosleep(&req, &rem) catch {};
+}
+
+// 建一对**两端都非阻塞**的管道：写端模拟 PTY master（pane_flush 的 EAGAIN 判定），
+// 读端模拟父进程收字节（drain 不会因为「还没写」而永远等）。
+fn tuis_pi_mkpipe(rfd: &i32, wfd: &i32) bool {
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        return false;
+    }
+    rfd[0] = fds[0];
+    wfd[0] = fds[1];
+    _ = sys_fcntl(rfd[0], F_SETFL, O_NONBLOCK) catch {};
+    _ = sys_fcntl(wfd[0], F_SETFL, O_NONBLOCK) catch {};
+    return true;
+}
+
+// 非阻塞读空 fd，把读到的字节追加进 out，返回字节数（EAGAIN = 读完了）。
+fn tuis_pi_drain(fd: i32, out: &Buf) usize {
+    var tmp: [byte: 4096] = [0: 4096];
+    var got: usize = 0;
+    while true {
+        const n: isize = sys_read(fd, &tmp[0], 4096) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        _ = buf_append(out, &tmp[0] as &const byte, n as usize);
+        got = got + (n as usize);
+    }
+    return got;
+}
+
+// (p, n) 与字面量逐字节相等吗（含长度）。
+fn tuis_pi_buf_is(b: &const Buf, want: &const byte) bool {
+    const n: usize = bufx_cstr_len(want);
+    if b.len != n {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    return bufx_mem_eq(b.ptr as &const byte, want, n);
+}
+
+// 显示层：只留 main + 一格（`label`），pane 可以为空（日志级标签也走这一格）。
+fn tuis_pi_attach(id: i32, kind: u8, label: &const byte, ln: usize,
+    p: &Pane) void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_row(kind, id, DELEG_RUNNING, label, ln,
+        "" as &const byte, 0, null as &const Buf, 0, p);
+    tabsbar_sync_end();
+}
+
+// 显示层只留 main（把测试挂上去的格子摘掉）。
+fn tuis_pi_detach() void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_end();
+}
+
+// 循环切到 id（借 tabsbar_cycle 这唯一的活动切换口；上限 TABS_MAX 步防死循环）。
+fn tuis_pi_activate(id: i32) bool {
+    var guard: usize = 0;
+    while tabsbar_active() != id && guard < TABS_MAX {
+        tabsbar_cycle();
+        guard = guard + 1;
+    }
+    return tabsbar_active() == id;
+}
+
+// 在 g_atabs 造一条假记录（不 spawn、不读盘）。调用前该槽位必须是 clear_all 之后
+// 的零值（本文件每段开头就是 reset，成立）；label 留空（atabs_name 只按 id 拼名）。
+fn tuis_pi_fake(slot: usize, id: i32, kind: u8, p: &Pane) bool {
+    if slot >= TABS_MAX {
+        return false;
+    }
+    const a: &Atab = &g_atabs[slot];
+    a.used = true;
+    a.id = id;
+    a.slot = TABS_MAX;
+    a.kind = kind;
+    a.pane = p;
+    a.status = 0;
+    a.ended = false;
+    a.seen = true;
+    return true;
+}
+
+// 浮层第 i 项是否逐字节等于 want（窗口列表的条目断言用）。
+fn tuis_pi_item_is(i: usize, want: &const byte) bool {
+    var off: usize = 0;
+    var len: usize = 0;
+    if !tui_overlay_item_span(i, &off, &len) {
+        return false;
+    }
+    const p: &const byte = tui_overlay_item_ptr() + off;
+    const w: usize = bufx_cstr_len(want);
+    if len != w {
+        return false;
+    }
+    if w == 0 {
+        return true;
+    }
+    return bufx_mem_eq(p, want, w);
+}
+
+// 网格里有没有一行（去掉尾部空白后）逐字节等于 want（真 shell 段的判据）。
+fn tuis_pi_grid_row_is(g: &const EmuGrid, want: &const byte) bool {
+    var row: Buf = buf_new(512);
+    defer { buf_free(&row); }
+    const w: usize = bufx_cstr_len(want);
+    var y: usize = 0;
+    while y < g.rows {
+        buf_reset(&row);
+        emu_row_text(g, y, &row);
+        var n: usize = row.len;
+        while n > 0 && row.ptr[n - 1] == 32 as byte {
+            n = n - 1;
+        }
+        if n == w {
+            if w == 0 {
+                return true;
+            }
+            if bufx_mem_eq(row.ptr as &const byte, want, w) {
+                return true;
+            }
+        }
+        y = y + 1;
+    }
+    return false;
+}
+
+// A 段：原始字节转发。活动 pane 存在 ⇒ panein_want 为真；普通字符 / 方向键 /
+// UTF-8 半包都逐字节进管道，父层输入行一个字节都不收。
+fn tuis_pi_forward_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(80, 24);
+    var rfd: i32 = -1;
+    var wfd: i32 = -1;
+    if !tuis_pi_mkpipe(&rfd, &wfd) {
+        tuis_fail(tag, "建管道失败（转发段起不来）", ok);
+        return;
+    }
+    const p: &Pane = pane_new(PANE_K_AGENT, 3, wfd, 0, false, 40, 10);
+    if (p as usize) == 0 {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+        tuis_fail(tag, "pane_new 建不出 pane", ok);
+        return;
+    }
+    defer {
+        tuis_pi_detach();
+        pane_free(p);
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+    }
+    tuis_pi_attach(3, TABS_K_SUB, "sub-3" as &const byte, 5, p);
+    if !tuis_pi_activate(3) {
+        tuis_fail(tag, "活动标签没有切到 sub-3", ok);
+        return;
+    }
+    if !tabsbar_pane_active() || !panein_want() {
+        tuis_fail(tag, "活动 pane 存在时 panein_want 应当为真", ok);
+    }
+    var got: Buf = buf_new(256);
+    defer { buf_free(&got); }
+    panein_feed("abc" as &const byte, 3);
+    pane_flush(p, wfd);
+    if tuis_pi_drain(rfd, &got) != 3 {
+        tuis_fail(tag, "abc 没有逐字节进 pane（转发路径断了）", ok);
+    }
+    if !tuis_pi_buf_is(&got, "abc" as &const byte) {
+        tuis_fail(tag, "转发进管道的不是 abc", ok);
+    }
+    // 方向键：ESC [ A 原样到 master（不许被父层解码成「上键」）。
+    buf_reset(&got);
+    panein_feed("\x1b[A" as &const byte, 3);
+    pane_flush(p, wfd);
+    _ = tuis_pi_drain(rfd, &got);
+    if !tuis_pi_buf_is(&got, "\x1b[A" as &const byte) {
+        tuis_fail(tag, "方向键没有被原样转发", ok);
+    }
+    // UTF-8 半包：E4 BD 先到、A0 后到，管道里必须还是同一个字符的三字节。
+    buf_reset(&got);
+    panein_feed("\xe4\xbd" as &const byte, 2);
+    pane_flush(p, wfd);
+    _ = tuis_pi_drain(rfd, &got);
+    if got.len != 2 {
+        tuis_fail(tag, "UTF-8 半包的前两字节没有原样转发", ok);
+    }
+    panein_feed("\xa0" as &const byte, 1);
+    pane_flush(p, wfd);
+    _ = tuis_pi_drain(rfd, &got);
+    if !tuis_pi_buf_is(&got, "\xe4\xbd\xa0" as &const byte) {
+        tuis_fail(tag, "UTF-8 半包拼起来不是原字节", ok);
+    }
+    // Ctrl+B：被父层吃掉（不进管道），单独一个前缀不改变活动标签。
+    buf_reset(&got);
+    panein_feed("\x02" as &const byte, 1);
+    if tabsbar_active() != 3 {
+        tuis_fail(tag, "只按 Ctrl+B 不该切标签", ok);
+    }
+    pane_flush(p, wfd);
+    _ = tuis_pi_drain(rfd, &got);
+    if got.len != 0 {
+        tuis_fail(tag, "Ctrl+B 被写进了 pane（前缀没有吃掉）", ok);
+    }
+}
+
+// B 段：tmux 前缀 —— `n` / `p` 切窗口、跨 feed 生效且只消化一次、`x` 关窗口。
+fn tuis_pi_prefix_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(80, 24);
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_row(TABS_K_SUB, 1, DELEG_RUNNING, "sub-1" as &const byte, 5,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_row(TABS_K_SUB, 2, DELEG_RUNNING, "sub-2" as &const byte, 5,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_end();
+    panein_feed("\x02n" as &const byte, 2);
+    if tabsbar_active() != 1 {
+        tuis_fail(tag, "Ctrl+B n 没有切到 sub-1", ok);
+    }
+    panein_feed("\x02n" as &const byte, 2);
+    if tabsbar_active() != 2 {
+        tuis_fail(tag, "Ctrl+B n 第二次没有切到 sub-2", ok);
+    }
+    panein_feed("\x02p" as &const byte, 2);
+    if tabsbar_active() != 1 {
+        tuis_fail(tag, "Ctrl+B p 没有退回 sub-1", ok);
+    }
+    // 前缀跨两次 feed：0x02 在上一拍悬着、命令字节在下一拍才到，也必须生效。
+    panein_feed("\x02" as &const byte, 1);
+    panein_feed("n" as &const byte, 1);
+    if tabsbar_active() != 2 {
+        tuis_fail(tag, "跨两次 feed 的前缀没有生效", ok);
+    }
+    // 一个前缀只许消化一条命令：命令之后的 n 是普通输入，不许再切。
+    panein_feed("n" as &const byte, 1);
+    if tabsbar_active() != 2 {
+        tuis_fail(tag, "前缀没有在命令之后清掉（n 连着切了两次）", ok);
+    }
+    // `x` 关活动窗口：造一个 id=-5 的假 USER 标签（pid=0，不 spawn）。
+    var rfd: i32 = -1;
+    var wfd: i32 = -1;
+    if !tuis_pi_mkpipe(&rfd, &wfd) {
+        tuis_fail(tag, "建管道失败（前缀段起不来）", ok);
+        return;
+    }
+    const p: &Pane = pane_new(PANE_K_USER, -5, wfd, 0, false, 20, 5);
+    if (p as usize) == 0 {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+        tuis_fail(tag, " pane_new 建不出 USER pane", ok);
+        return;
+    }
+    defer {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+    }
+    if !tuis_pi_fake(0, -5, ATAB_K_USER, p) {
+        tuis_fail(tag, " g_atabs 里没有空槽放假 USER 标签", ok);
+        _ = atabs_remove(-5);
+    }
+    tuis_pi_attach(-5, TABS_K_USER, "tty-5" as &const byte, 5, p);
+    if !tuis_pi_activate(-5) {
+        tuis_fail(tag, "活动标签没有切到 tty-5", ok);
+        return;
+    }
+    panein_feed("\x02x" as &const byte, 2);
+    if atabs_user_count() != 0 {
+        tuis_fail(tag, "Ctrl+B x 没有关掉活动用户标签", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "关掉活动标签之后没有回 main", ok);
+    }
+    if panein_want() {
+        tuis_fail(tag, "关掉活动 pane 之后 panein_want 仍为真", ok);
+    }
+    // 上面 atabs_remove 里已经 pane_free 了 p（owns_fd=false ⇒ 管道 fd 还在）。
+}
+
+// C 段：写队列 —— 超过 256 KiB 丢最旧、EAGAIN 时不丢、读空后字节顺序正确。
+fn tuis_pi_queue_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(80, 24);
+    var rfd: i32 = -1;
+    var wfd: i32 = -1;
+    if !tuis_pi_mkpipe(&rfd, &wfd) {
+        tuis_fail(tag, "建管道失败（写队列段起不来）", ok);
+        return;
+    }
+    const p: &Pane = pane_new(PANE_K_AGENT, 9, wfd, 0, false, 40, 10);
+    if (p as usize) == 0 {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+        tuis_fail(tag, "pane_new 建不出 pane", ok);
+        return;
+    }
+    defer {
+        pane_free(p);
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+    }
+    // 字节图案 = 全局偏移 % 251：顺序与「丢最旧」都只用这一条判据。
+    const total: usize = TUIS_PI_OUT_MAX + 5000;
+    var chunk: [byte: 4096] = [0: 4096];
+    var written: usize = 0;
+    while written < total {
+        var m: usize = total - written;
+        if m > 4096 {
+            m = 4096;
+        }
+        var i: usize = 0;
+        while i < m {
+            chunk[i] = ((written + i) % (251 as usize)) as byte;
+            i = i + 1;
+        }
+        pane_write(p, &chunk[0], m);
+        written = written + m;
+    }
+    if p.out.len != TUIS_PI_OUT_MAX {
+        tuis_fail(tag, "写队列没有夹到 256 KiB 上限", ok);
+        return;
+    }
+    const dropped: usize = total - TUIS_PI_OUT_MAX;
+    if p.out.ptr[0] != ((dropped % (251 as usize)) as byte) {
+        tuis_fail(tag, "超上限时丢的不是最旧的字节", ok);
+    }
+    var tmp: [byte: 4096] = [0: 4096];
+    var got: usize = 0;
+    var guard: usize = 0;
+    var bad: bool = false;
+    while p.out.len > 0 && guard < 64 {
+        guard = guard + 1;
+        pane_flush(p, wfd);
+        while true {
+            const n: isize = sys_read(rfd, &tmp[0], 4096) catch { 0 as isize; };
+            if n <= 0 {
+                break;
+            }
+            var k: usize = 0;
+            while k < (n as usize) {
+                const want: byte = ((dropped + got) % (251 as usize)) as byte;
+                if tmp[k] != want {
+                    bad = true;
+                }
+                got = got + 1;
+                k = k + 1;
+            }
+        }
+    }
+    if bad {
+        tuis_fail(tag, "EAGAIN 之后重新写出的字节顺序不对", ok);
+    }
+    if p.out.len != 0 {
+        tuis_fail(tag, "读端一直读，写队列却排不空", ok);
+    }
+    if got != TUIS_PI_OUT_MAX {
+        tuis_fail(tag, "读回的字节数不等于队列上限", ok);
+    }
+}
+
+// D 段：解释器应答 —— 子进程问 DSR，pane_flush 要把它写回 master。
+fn tuis_pi_resp_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(80, 24);
+    var rfd: i32 = -1;
+    var wfd: i32 = -1;
+    if !tuis_pi_mkpipe(&rfd, &wfd) {
+        tuis_fail(tag, "建管道失败（应答段起不来）", ok);
+        return;
+    }
+    const p: &Pane = pane_new(PANE_K_AGENT, 11, wfd, 0, false, 40, 10);
+    if (p as usize) == 0 {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+        tuis_fail(tag, "pane_new 建不出 pane", ok);
+        return;
+    }
+    defer {
+        pane_free(p);
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+    }
+    emu_feed(&p.grid, "\x1b[6n" as &const byte, 4);
+    pane_flush(p, wfd);
+    var got: Buf = buf_new(64);
+    defer { buf_free(&got); }
+    _ = tuis_pi_drain(rfd, &got);
+    if !tuis_pi_buf_is(&got, "\x1b[1;1R" as &const byte) {
+        tuis_fail(tag, "DSR 应答没有写回 master（子进程会等到超时）", ok);
+    }
+}
+
+// E 段：窗口列表 —— kind / 条目（`* main` / `tty-N` / `sub-N` / `＋ 新建终端`）/
+// 选中切窗口；认不出的行不许静默。
+fn tuis_pi_list_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(80, 24);
+    // 显示层与 agent 表各摆两条：tty-1（kind=USER）+ sub-2（kind=SUB），pane 都空。
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_row(TABS_K_USER, -1, DELEG_RUNNING, "tty-1" as &const byte, 5,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_row(TABS_K_SUB, 2, DELEG_RUNNING, "sub-2" as &const byte, 5,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_end();
+    if !tuis_pi_fake(0, -1, ATAB_K_USER, null as &Pane) {
+        tuis_fail(tag, "g_atabs 没有空槽放 tty-1", ok);
+        return;
+    }
+    if !tuis_pi_fake(1, 2, ATAB_K_LOG, null as &Pane) {
+        tuis_fail(tag, "g_atabs 没有空槽放 sub-2", ok);
+        return;
+    }
+    atabs_ov_open();
+    if tui_overlay_kind() != TUI_OVK_TABS {
+        tuis_fail(tag, "窗口列表的浮层 kind 不是 TUI_OVK_TABS", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "开窗口列表之前没有先切回 main（浮层会被 pane 挡住）", ok);
+    }
+    if tui_overlay_item_count() != 4 {
+        tuis_fail(tag, "窗口列表的条目数不是 4", ok);
+    }
+    if !tuis_pi_item_is(0, "* main" as &const byte) {
+        tuis_fail(tag, "窗口列表第一项不是 `* main`", ok);
+    }
+    if !tuis_pi_item_is(1, "tty-1" as &const byte) {
+        tuis_fail(tag, "窗口列表第二项不是 tty-1", ok);
+    }
+    if !tuis_pi_item_is(2, "sub-2" as &const byte) {
+        tuis_fail(tag, "窗口列表第三项不是 sub-2", ok);
+    }
+    if !tuis_pi_item_is(3, "＋ 新建终端" as &const byte) {
+        tuis_fail(tag, "窗口列表末项不是「＋ 新建终端」", ok);
+    }
+    var line: Buf = buf_new(64);
+    defer { buf_free(&line); }
+    _ = buf_append_cstr(&line, "tty-1");
+    atabs_ov_pick(&line);
+    if tabsbar_active() != -1 {
+        tuis_fail(tag, "从窗口列表选 tty-1 没有切过去", ok);
+    }
+    buf_reset(&line);
+    _ = buf_append_cstr(&line, "* main");
+    atabs_ov_pick(&line);
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "窗口列表选 main 没有切回 main", ok);
+    }
+    buf_reset(&line);
+    _ = buf_append_cstr(&line, "zzz");
+    atabs_ov_pick(&line);
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "认不出的行居然切了标签", ok);
+    }
+    tui_overlay_close();
+    if tui_overlay_open() {
+        tuis_fail(tag, "浮层关不掉（会吃掉后面的键）", ok);
+    }
+}
+
+// F 段：零标签零影响 —— 没有 pane 时 panein_want 恒 false、标签条高度 0；
+// 前缀仍能开合（`x` 对 main 只回一句，不崩）。
+fn tuis_pi_zero_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(100, 28);
+    if panein_want() {
+        tuis_fail(tag, "零标签时 panein_want 应当为假", ok);
+    }
+    if tabsbar_height() != 0 {
+        tuis_fail(tag, "零标签时标签条应当占 0 行", ok);
+    }
+    // 没有 pane 时 `tui_poll_keys` 靠这个扫描把 Ctrl+B 交给 panein —— 不扫的话
+    // 前缀在 main 上根本进不来（键解码器会把它丢成没人处理的 TUI_K_CTRL_B）。
+    if !panein_has_prefix("\x02n" as &const byte, 2) {
+        tuis_fail(tag, "带 Ctrl+B 的批次没有被认出来", ok);
+    }
+    if panein_has_prefix("ab" as &const byte, 2) {
+        tuis_fail(tag, "普通批次被误认成带前缀", ok);
+    }
+    panein_feed("\x02" as &const byte, 1);
+    if !panein_want() {
+        tuis_fail(tag, "前缀悬着时 panein_want 应当为真", ok);
+    }
+    panein_feed("x" as &const byte, 1);
+    if panein_want() {
+        tuis_fail(tag, "前缀消化完之后 panein_want 应当回假", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "对 main 按 Ctrl+B x 不该切标签", ok);
+    }
+}
+
+// G 段（V3 的加菜）：真 `$SHELL` 端到端 —— 键盘经 panein 转发到 PTY、网格出
+// 命令输出、`exit` 之后标签自动收口。环境没有 PTY / shell 时把失败路径断言掉。
+fn tuis_pi_shell_case(tag: &const byte, ok: &bool) void {
+    tuis_pi_reset(60, 16);
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    if atabs_user_open(&out) != 0 {
+        if out.len == 0 {
+            tuis_fail(tag, "开真终端失败却没有给出原因", ok);
+        }
+        tuis_puts("[tui-panein] 本机没有真 PTY / $SHELL：真 shell 段按失败路径断言\n");
+        return;
+    }
+    if tabsbar_active() != -1 {
+        tuis_fail(tag, "真终端开出来没有切过去", ok);
+        _ = atabs_user_close(-1);
+        return;
+    }
+    panein_feed("echo hi\r" as &const byte, 8);
+    const idx: usize = atabs_find(-1);
+    if idx >= TABS_MAX {
+        tuis_fail(tag, "真终端标签找不到", ok);
+        return;
+    }
+    const p: &Pane = g_atabs[idx].pane;
+    var waited: i32 = 0;
+    var seen: bool = false;
+    while waited < 2000 && !seen {
+        atabs_drain_pty();
+        if (p as usize) != 0 && tuis_pi_grid_row_is(&p.grid,
+            "hi" as &const byte) {
+            seen = true;
+            break;
+        }
+        tuis_pi_msleep(20);
+        waited = waited + 20;
+    }
+    if !seen {
+        tuis_fail(tag, "转发进真 shell 的 echo hi 没在网格里出结果", ok);
+        _ = atabs_user_close(-1);
+        return;
+    }
+    panein_feed("exit\r" as &const byte, 5);
+    waited = 0;
+    while waited < 2000 && atabs_user_count() != 0 {
+        atabs_drain_pty();
+        if atabs_user_count() == 0 {
+            break;
+        }
+        tuis_pi_msleep(10);
+        waited = waited + 10;
+    }
+    if atabs_user_count() != 0 {
+        tuis_fail(tag, "shell exit 之后标签没有自动收口", ok);
+        _ = atabs_user_close(-1);
+    }
+}
+
+// tui-panein 轮：V3 的原始输入转发 / tmux 前缀 / 写队列 / 应答 / 窗口列表 /
+// 零标签零影响 / 真 shell 端到端。返回 false = 本轮有红。
+export fn tui_panein_round(tag: &const byte) bool {
+    var ok: bool = true;
+    tuis_pi_forward_case(tag, &ok);
+    tuis_pi_prefix_case(tag, &ok);
+    tuis_pi_queue_case(tag, &ok);
+    tuis_pi_resp_case(tag, &ok);
+    tuis_pi_list_case(tag, &ok);
+    tuis_pi_zero_case(tag, &ok);
+    tuis_pi_shell_case(tag, &ok);
+    if atabs_user_count() != 0 || atabs_pane_count() != 0 {
+        tuis_fail(tag, "轮末还留着用户终端 / pane（夹具漏收）", &ok);
+        atabs_clear_all();                 // 收尾：杀掉漏下的 shell
+    }
+    panein_reset();
+    if ok {
+        tuis_ok(tag, "转发/前缀/写队列/应答/窗口列表/零标签/真 shell 全绿");
+    }
+    return ok;
+}
