@@ -9,6 +9,8 @@
 //   即它在自己那套 TUI 里跑），就给它建一块 `Pane`（`term/pane.uya`）并每拍把
 //   master 上的字节喂进网格（`atabs_drain_pty`）；读到 EOF 就自动关标签、把 fd 与
 //   网格一起收掉。父终端 resize 由 `atabs_panes_resize` 同步到子 PTY。
+//   V2b 起还集成 `/tty` 的用户终端标签（kind=USER）：spawn / 每拍 drain / 关标签
+//   杀进程组都在 `agent/ag_user.uya`，本文件只管推标签条、对账、resize、释放。
 // 不变量：① 对账**只读** `g_deleg` 字段，绝不调 deleg_check/deleg_drain/deleg_poll_all
 //   （那几条内部走泵点，会把 /watch 的重入蛇请进来）；② **非活动标签一律不读盘**
 //   （切过去才追平），终态（w.ended）之后一拍都不读；③ 释放顺序固定为「显示层先放手
@@ -153,10 +155,16 @@ fn atabs_id_u64(id: i32) u64 {
     return v as u64;
 }
 
-// 把 `sub-N` 或 `main` 追加进 out（只拼名字，不带状态字形）。
+// 把 `sub-N` / `tty-N` / `main` 追加进 out（只拼名字，不带状态字形）。
+// 负 id 是 V2b 的用户终端（`/tty`），正 id 是子代理 —— 两族分居正负，不会撞。
 fn atabs_name(out: &Buf, id: i32) void {
     if id == 0 {
         _ = buf_append_cstr(out, "main");
+        return;
+    }
+    if id < 0 {
+        _ = buf_append_cstr(out, "tty-");
+        _ = buf_append_u64(out, atabs_user_abs(id));
         return;
     }
     _ = buf_append_cstr(out, "sub-");
@@ -356,6 +364,11 @@ fn atabs_label_set(a: &Atab, d: &const Deleg) void {
 fn atabs_free_slot(a: &Atab) void {
     watch_stop(&a.w);
     if (a.pane as usize) != 0 {
+        // V2b：用户终端是用户自己的进程，关标签就是杀它 —— 先杀进程组 + 收尸
+        //（`pid=0` 之后才 free：pid 会被系统复用，留着下次 kill 就误伤别人）。
+        if a.kind == ATAB_K_USER {
+            atabs_user_kill(a.pane);
+        }
         // pane 的网格（cells）与结构体一起还掉。**必须**排在显示层放手之后：
         // TabView.pane 也是这个指针，释放时还挂着就是悬空读（见不变量 ③ 的顺序）。
         pane_free(a.pane);
@@ -500,10 +513,16 @@ fn atabs_push_tui() void {
             const a: &Atab = &g_atabs[i];
             const st: u8 = a.status;
             const g: &const byte = view_status_glyph(st);
-            const body: &const Buf = &a.w.rendered;
+            // 用户终端没有 B2 的日志正文：推空 body（显示层只看 pane）。
+            var body: &const Buf = &a.w.rendered;
+            var k: u8 = TABS_K_SUB;
+            if a.kind == ATAB_K_USER {
+                body = null as &const Buf;
+                k = TABS_K_USER;
+            }
             // pane 每次都整份推过去：显示层只持有指针，不判「有没有变」——
             // 由 agent 层保证「有 pane 的标签这一拍一定把同一个指针推过来」。
-            tabsbar_sync_row(TABS_K_SUB, a.id, st,
+            tabsbar_sync_row(k, a.id, st,
                 a.label.ptr as &const byte, a.label.len,
                 g, bufx_cstr_len(g), body, a.gen, a.pane);
         }
@@ -645,6 +664,11 @@ fn atabs_pump_active(now: u64) void {
         return;
     }
     const a: &Atab = &g_atabs[idx];
+    // V2b：有 pane 的标签（AGENT 的终端屏 / USER 的 $SHELL）显示区不来自日志，
+    // 这里一拍盘都不读 —— 读出来的正文没人画，纯属白花 IO。
+    if a.kind != ATAB_K_LOG || (a.pane as usize) != 0 {
+        return;
+    }
     if a.w.ended {
         return;                        // 终态之后一拍都不读盘
     }
@@ -706,7 +730,8 @@ fn atabs_oldest_body() usize {
     var i: usize = 0;
     while i < TABS_MAX {
         const a: &const Atab = &g_atabs[i];
-        if a.used && a.id != act && a.w.rendered.len > 0 {
+        if a.used && a.kind == ATAB_K_LOG && (a.pane as usize) == 0
+            && a.id != act && a.w.rendered.len > 0 {
             if best >= TABS_MAX || a.last_ms < best_ms {
                 best = i;
                 best_ms = a.last_ms;
@@ -724,6 +749,9 @@ fn atabs_drop_body(i: usize) void {
         return;
     }
     const a: &Atab = &g_atabs[i];
+    if a.kind != ATAB_K_LOG || (a.pane as usize) != 0 {
+        return;                    // 有 pane 的标签没有「日志正文」可回收
+    }
     tabsbar_drop_layout(a.id);      // ① 显示层放手（先）
     watch_stop(&a.w);               // ② agent 侧释放（后）
     a.w = watch_empty();
@@ -822,7 +850,9 @@ fn atabs_sync_table() usize {
     i = 0;
     while i < TABS_MAX {
         const a: &Atab = &g_atabs[i];
-        if a.used && !a.seen && !a.ended {
+        // V2b：用户终端**不在 g_deleg 里**，没 seen 是常态 —— 不能误标 ended
+        //（那会让 /tab close done 把活着的 shell 当成「已结束」）。
+        if a.used && a.kind != ATAB_K_USER && !a.seen && !a.ended {
             a.ended = true;
             g_atabs_changed = true;
         }
@@ -972,7 +1002,10 @@ export fn atabs_drain_pty() void {
     i = 0;
     while i < TABS_MAX {
         const a: &const Atab = &g_atabs[i];
-        if a.used && (a.pane as usize) != 0 && deleg_pty_fd(a.id) < 0 {
+        // V2b：USER 标签本来就没有 Deleg 槽位（`deleg_pty_fd(-1)` 永远 -1）——
+        // 不排除的话新开的 tty 会被当成「槽位已经消失的死标签」当场收掉。
+        if a.used && a.kind != ATAB_K_USER && (a.pane as usize) != 0
+            && deleg_pty_fd(a.id) < 0 {
             if dead_n < TABS_MAX {
                 dead[dead_n] = a.id;
                 dead_n = dead_n + 1;
@@ -987,6 +1020,9 @@ export fn atabs_drain_pty() void {
         dirty = true;
         i = i + 1;
     }
+    // 第三遍（V2b）：USER 标签。上面两遍都按 g_deleg 找 —— 用户终端没有 Deleg
+    // 槽位，读 / 收尸 / EOF 收口的逻辑全在 `agent/ag_user.uya`（一处实现）。
+    atabs_user_drain();
     if created {
         atabs_push_tui();                  // 新标签立刻进标签条
         dirty = true;
@@ -1026,7 +1062,17 @@ export fn atabs_panes_resize() void {
                 pane_resize(p, cols, rows);
                 // 以**网格的实际尺寸**通知子进程：`emu_resize` 会夹到 `EMU_MAX_*`，
                 // 两边各说一套的话子 TUI 会按错的宽度折行、右下角一片花。
-                deleg_pty_resize(a.id, p.cols, p.rows);
+                if a.kind == ATAB_K_USER {
+                    // V2b：用户终端的 fd/pid 在 pane 自己身上，没有 Deleg 槽位。
+                    if p.fd >= 0 {
+                        pty_set_winsize(p.fd, p.cols, p.rows);
+                    }
+                    if p.pid > 0 {
+                        _ = sys_kill(p.pid as i64, SIGWINCH) catch {};
+                    }
+                } else {
+                    deleg_pty_resize(a.id, p.cols, p.rows);
+                }
                 changed = true;
             }
         }
@@ -1071,6 +1117,7 @@ export fn atabs_clear_all() void {
     g_atabs_changed = false;
     g_atabs_in_tick = false;
     g_atabs_moved = 0;
+    atabs_user_reset_ids();            // V2b：用户终端编号从 tty-1 重新数
 }
 
 // ============================================================
@@ -1086,11 +1133,18 @@ fn atabs_eq(p: &const byte, n: usize, lit: &const byte) bool {
     return bufx_mem_eq(p, lit, n);
 }
 
-// 解析 `N` 或 `sub-N`（返回 false = 不是正数编号）。
+// 解析 `N`（子代理）/ `sub-N`（子代理）/ `tty-N`（V2b 的用户终端，返回负 id）。
+// 返回 false = 不是可认的编号。正负两族不会撞：`atabs_name` 按同一口径反向拼。
 fn atabs_parse_id(p: &const byte, n: usize, out_id: &i32) bool {
     var i: usize = 0;
-    if n > 4 && bufx_mem_eq(p, "sub-" as &const byte, 4) {
-        i = 4;
+    var neg: bool = false;
+    if n > 4 {
+        if bufx_mem_eq(p, "sub-" as &const byte, 4) {
+            i = 4;
+        } else if bufx_mem_eq(p, "tty-" as &const byte, 4) {
+            i = 4;
+            neg = true;
+        }
     }
     if i >= n {
         return false;
@@ -1111,7 +1165,7 @@ fn atabs_parse_id(p: &const byte, n: usize, out_id: &i32) bool {
     if v <= 0 {
         return false;
     }
-    out_id[0] = v;
+    out_id[0] = if neg { 0 - v } else { v };
     return true;
 }
 
@@ -1235,7 +1289,7 @@ fn atabs_close_done() usize {
     return n;
 }
 
-// `/tab close <N|sub-N|done>` 的解析与执行。
+// `/tab close <N|sub-N|tty-N|done>` 的解析与执行。
 fn atabs_cmd_close(p: &const byte, m: usize, out: &Buf) i32 {
     if !tui_active() {
         atabs_bad(out, "（/tab 只在全屏 TUI 里）");
@@ -1256,8 +1310,20 @@ fn atabs_cmd_close(p: &const byte, m: usize, out: &Buf) i32 {
     }
     var id: i32 = 0;
     if !atabs_parse_id(p, m, &id) {
-        atabs_bad(out, "用法：/tab close <N|sub-N|done>");
+        atabs_bad(out, "用法：/tab close <N|sub-N|tty-N|done>");
         return 1;
+    }
+    if id < 0 {
+        // V2b：关用户终端 = 杀它自己的进程组（不是「关视图」）。
+        if !atabs_user_close(id) {
+            atabs_bad(out, "没有这个标签（/tab 看清单）");
+            return 1;
+        }
+        atabs_user_note(out, id);
+        _ = buf_append_cstr(out, "（当前：");
+        atabs_name(out, tabsbar_active());
+        _ = buf_append_cstr(out, "）");
+        return 0;
     }
     if !atabs_remove(id) {
         atabs_bad(out, "没有这个标签（/tab 看清单）");
@@ -1312,7 +1378,7 @@ export fn atabs_cmd(cfg: &const Config, args: &const byte, n: usize,
         return atabs_cmd_switch(0, out);
     }
     if atabs_eq(p, m, "close") {
-        atabs_bad(out, "用法：/tab close <N|sub-N|done>");
+        atabs_bad(out, "用法：/tab close <N|sub-N|tty-N|done>");
         return 1;
     }
     if m > 6 && bufx_mem_eq(p, "close " as &const byte, 6) {
@@ -1322,6 +1388,6 @@ export fn atabs_cmd(cfg: &const Config, args: &const byte, n: usize,
     if atabs_parse_id(p, m, &id) {
         return atabs_cmd_switch(id, out);
     }
-    atabs_bad(out, "用法：/tab [next|prev|main|sub-N|close <N|done>]");
+    atabs_bad(out, "用法：/tab [next|prev|main|sub-N|tty-N|close <N|done>]");
     return 1;
 }
