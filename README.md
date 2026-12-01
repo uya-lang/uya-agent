@@ -335,7 +335,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `all` 全停；与模型工具 `interrupt_agent` 共用**同一份状态机**，连它起的 bash 一起收）
 `/tty`（**开一个你自己的交互终端**：独立 PTY + 控制终端 + 真 `$SHELL`，关标签杀整个进程组；
 `/tab` 与 `ctrl+b` 前缀都能切过去。这是内置 tmux 的 USER 窗口，不套 agent 沙箱）
-`/tab`（转录/窗口标签：清单 / next / prev / main / sub-N / tty-N / close N|done；
+`/tab`（窗口标签：**裸命令弹窗口列表** / next / prev / main / sub-N / tty-N /
+`rename <名字>` 改活动窗口 / close N|done；
 `ctrl+b` 是 tmux 前缀：`c` 新终端 · `n`/`p` 切 · `g`/`w` 窗口列表 · `x` 关 · `Esc` 取消）
 `/monitor`（build 与 monitor 之间切换；monitor 下代码文件不可写、文档放行）`/msg [sub-N <text>]`（给 worker 补一句话：运行中排队到
 下一步边界，已经跑完的用同一个会话续跑；裸命令列现役 worker）
@@ -913,10 +914,12 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
 * **转录区多标签（P153）**：每个子代理在转录区顶部占一格标签（`main` + `sub-N`），
   内容与 `/watch` **同源**（同一个 `watch_render_event_w` + mdview，逐字节一致），
   但每格有自己的 `Watch` 与滚动位置 —— **非活动标签不读盘**，切过去才从日志尾部追平。
-  `ctrl+b` 前缀、鼠标左键点标签条、或 `/tab`（清单 / next / prev / main / sub-N /
-  close N|done）切换与关闭。零子代理时标签条**根本不占行**（几何与 `--tui-demo`
-  快照逐字节不变）；正文总量 2 MiB 上限，超了先回收最老的非活动标签（切回去重新
-  播种）。`/watch` 浮层保留，两条查看路径并存。
+  `ctrl+b` 前缀、鼠标左键点标签条、或 `/tab`（裸命令弹窗口列表；next / prev /
+  main / sub-N / tty-N / `rename <名字>` 改活动窗口 / close N|done）切换、改名与
+  关闭。**pane 活动时鼠标上报仍然开着**：点标签条照常切窗口，只有点标签条以外
+  的鼠标事件被忽略（E3 才做转发/回看）。零子代理时标签条**根本不占行**（几何与
+  `--tui-demo` 快照逐字节不变）；正文总量 2 MiB 上限，超了先回收最老的非活动标签
+  （切回去重新播种）。`/watch` 浮层保留，两条查看路径并存。
 * **内置 tmux（v3，P154）**：`ctrl+b` 不是「循环下一个」，而是 **tmux 前缀** ——
   `c` 新开 USER 终端、`n`/`p` 切窗口、`g`/`w` 窗口列表（`main` / `tty-N` / `sub-N` /
   `＋ 新建终端`）、`x` 关活动窗口、`Esc` 取消。**USER 终端**（`/tty`）在独立 PTY 上
@@ -924,7 +927,10 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   **子代理标签**跑的是它自己的真 TUI（PTY 上的全屏界面），父层用 E1/E2 的 VT 仿真
   整块画出来，子代理跑完自动关标签。pane 活动时键盘字节**原样进 PTY**（方向键、
   Alt、粘贴、UTF-8 半包都不过父层键解码器）；窗口大小变化会同步到每条 PTY 并发
-  `SIGWINCH`。零窗口时仍然**一行都不占**，`--tui-demo` 逐字节不变。滚动回看/复制
+  `SIGWINCH`。**前缀有可见反馈**：按下 `ctrl+b` 后脚注（pane 活动时是标签条）
+  会显示 `ctrl+b 前缀：…`，直到按命令键 / `Esc` 取消 —— 这是「前缀到底进没进来」
+  的第一诊断口；`/tab rename <名字>` 改的是窗口显示名，`tty-N` / `sub-N` 的解析
+  口径不变。零窗口时仍然**一行都不占**，`--tui-demo` 逐字节不变。滚动回看/复制
   模式/鼠标转发/括号粘贴属于 E3，尚未做（见 DESIGN §11.10.1）。
 * **`/stop` 是「人叫停子代理」的那个动词（P127）**：以前叫停只有一个入口 —— 模型自己调
   `interrupt_agent`；人这边（键层、命令表、面板）一个动词都没有，后台子代理跑飞了只能等它
