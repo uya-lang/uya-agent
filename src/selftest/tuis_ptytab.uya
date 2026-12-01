@@ -1,0 +1,599 @@
+// src/selftest/tuis_ptytab.uya — tui-ptytab：V4 的端到端（真 PTY → 网格 → 屏幕）
+//
+// 本文件：tui-ptytab 轮 —— 内置 tmux 的**最后一道**：所有分段都走真 PTY / 真
+//   子进程，把「PTY 字节 → emu 网格 → 标签条以下的显示区」整条链钉死。
+//   A：合成 PTY 帧（子进程写 hello/world 后退出）→ 父 pane 网格 → 逐行屏幕文本 →
+//      EOF；再把它挂到显示层上断言整块 blit 与光标，最后摘掉（零标签零影响）。
+//   B：真 `/bin/sh` 经 `/tty` + V3 转发 —— 写 `echo hi` 出结果、resize 到
+//      `(cols, rows-1)` 且同尺寸不重下指令、`exit` 之后自动关标签 + 收尸。
+//   C：前缀 `/tty` 多窗口（Ctrl+B c 两次）→ n/p 切换 → Ctrl+B g 窗口列表 →
+//      `atabs_ov_pick` 切窗口 → 关浮层 → Ctrl+B x 关窗 → 整表清空。
+//   D：AGENT PTY 端到端（V2a REMAINING 的真路径）—— 造一条 Deleg 槽 + 真子进程，
+//      字节进网格、EOF 自动删标签、`deleg_pty_close_id` 真关 fd。
+//   E：零标签：`tabsbar_height()==0`、没有 pane、`panein_want()==false`、
+//      `tui_build()` 不崩（demo 的逐字节等价由验收命令单独钉，不在轮内重复）。
+// 不变量：
+//   ① 每段开头固定 `tuis_reset` + `tui_headless_enable(true)` + `atabs_clear_all`；
+//      段尾**无条件** `atabs_clear_all()`（即使 ok 已假），别让上一段的进程 / pane
+//      漏给下一段；
+//   ② 资源归谁：自测自己 `pane_new` 的由自测 `pane_free`（**一次**），挂进
+//      `g_atabs` 的让 `atabs_clear_all` / `atabs_remove` 收 —— 两边都收就是
+//      double free；
+//   ③ 真子进程只在 fork 的 child 分支里 `sys_exit`，父分支先关从设备（不然
+//      master 永远等不到 EOF），master 一律非阻塞；
+//   ④ 环境没有 `/dev/ptmx` / `$SHELL` 时**不静默跳过**：把失败路径断言掉（返回 1
+//      且 out 非空）再打一行说明；
+//   ⑤ 断言只看公开口与**字节**（网格 / 屏幕行文本、计数、active），不看内部记账。
+// 依赖：见锚点 tuiselftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：`tuis_pt_*` 前缀（夹具/探针）；轮入口是 `tui_ptytab_round`。
+
+// 复位夹具：TUI 复位 + 「逻辑上在跑」+ 标签表清空 + 前缀清零。
+// 顺序不能反：`tuis_reset` 让显示层先放掉 TabView，`atabs_clear_all` 才释放 agent
+// 侧（那里持有 pane / 真 shell），最后清前缀。
+fn tuis_pt_reset(cols: usize, rows: usize) void {
+    tuis_reset(cols, rows);
+    tui_headless_enable(true);         // 不是 tui_set_headless！
+    atabs_clear_all();
+    panein_reset();
+}
+
+// 毫秒睡眠（等真子进程出字节 / 等收尸用）。
+fn tuis_pt_msleep(ms: u32) void {
+    var req: TimeSpec = TimeSpec{
+        tv_sec: (ms as i64) / (1000 as i64),
+        tv_nsec: (((ms as i64) % (1000 as i64)) * (1000000 as i64)),
+    };
+    var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+    _ = sys_nanosleep(&req, &rem) catch {};
+}
+
+// 网格里有没有一行（去掉尾部填白后）逐字节等于 want —— 真子进程输出的判据。
+fn tuis_pt_grid_has_row(g: &const EmuGrid, want: &const byte) bool {
+    const w: usize = bufx_cstr_len(want);
+    var row: Buf = buf_new(512);
+    defer { buf_free(&row); }
+    var y: usize = 0;
+    while y < g.rows {
+        buf_reset(&row);
+        emu_row_text(g, y, &row);
+        var n: usize = row.len;
+        while n > 0 && row.ptr[n - 1] == 32 as byte {
+            n = n - 1;
+        }
+        if n == w && (w == 0 || bufx_mem_eq(row.ptr as &const byte, want, w)) {
+            return true;
+        }
+        y = y + 1;
+    }
+    return false;
+}
+
+// 当前帧第 r 行（去掉尾部填白后）是否逐字节等于 want（整块 blit 的判据）。
+fn tuis_pt_row_is(r: usize, want: &const byte) bool {
+    var row: Buf = buf_new(4096);
+    defer { buf_free(&row); }
+    tui_row_text(r, &row);
+    var n: usize = row.len;
+    while n > 0 && row.ptr[n - 1] == 32 as byte {
+        n = n - 1;
+    }
+    const w: usize = bufx_cstr_len(want);
+    if n != w {
+        return false;
+    }
+    if w == 0 {
+        return true;
+    }
+    return bufx_mem_eq(row.ptr as &const byte, want, w);
+}
+
+// 按 id 取 pane（没有 = null）。**每拍按 id 重取**：标签一被收口，旧指针就悬空。
+fn tuis_pt_pane(id: i32) &Pane {
+    const idx: usize = atabs_find(id);
+    if idx >= TABS_MAX {
+        return null as &Pane;
+    }
+    return g_atabs[idx].pane;
+}
+
+// 把这个 pane 挂到显示层的 sub-1 上并切过去（A 段专用；**不进** `g_atabs`）。
+fn tuis_pt_attach(p: &Pane) void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_row(TABS_K_SUB, 1, DELEG_RUNNING, "sub-1" as &const byte, 5,
+        "" as &const byte, 0, null as &const Buf, 0, p);
+    tabsbar_sync_end();
+    if tabsbar_active() != 1 {
+        tabsbar_cycle();               // main → sub-1（唯一的活动切换口）
+    }
+}
+
+// 显示层只留 main（把 A 段挂上去的格子摘掉）：`tabsbar_height()` 必须回到 0。
+fn tuis_pt_detach() void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &Pane);
+    tabsbar_sync_end();
+}
+
+// A 段（后半）：把这块 pane 挂上显示层，断言「标签条以下 = 网格第 0/1 行」与
+// 光标落点、底部不留输入面板，最后摘掉（`tabsbar_height()` 回 0）。
+fn tuis_pt_frame_blit(tag: &const byte, p: &Pane, ok: &bool) void {
+    tuis_pt_attach(p);
+    if tabsbar_height() != 1 {
+        tuis_fail(tag, "挂上 pane 之后标签条高度不是 1", ok);
+    }
+    tui_build();
+    if !tuis_pt_row_is(1, "hello" as &const byte) {
+        tuis_fail(tag, "标签条以下第一行不是 hello", ok);
+    }
+    if !tuis_pt_row_is(2, "world" as &const byte) {
+        tuis_fail(tag, "标签条以下第二行不是 world", ok);
+    }
+    if !tui_row_blank(19) {
+        tuis_fail(tag, "最后一行不空（pane 模式下画了输入面板）", ok);
+    }
+    if tuis_screen_has("Ask anything" as &const byte) {
+        tuis_fail(tag, "pane 模式下画了输入面板占位", ok);
+    }
+    var cr: usize = 0;
+    var cc: usize = 0;
+    var cv: bool = false;
+    if !paneblit_cursor(&cr, &cc, &cv) {
+        tuis_fail(tag, "网格有光标却报没有落点", ok);
+    } else if cr != 1 +| p.grid.cy || cc != p.grid.cx || !cv {
+        tuis_fail(tag, "光标落点不是 (1+cy, cx, 可见)", ok);
+    }
+    if !tui_caret_visible() {
+        tuis_fail(tag, "tui_build 之后光标是隐藏的", ok);
+    }
+    tuis_pt_detach();
+    if tabsbar_height() != 0 {
+        tuis_fail(tag, "摘掉 pane 之后标签条没有收起来", ok);
+    }
+    if tabsbar_pane_active() {
+        tuis_fail(tag, "摘掉 pane 之后活动标签还挂着 pane", ok);
+    }
+}
+
+// A 段：合成 PTY 帧 → 父 pane 网格 → 显示区逐行。
+// 子进程往从设备写两行就退出；父进程读 master（非阻塞）喂网格，直到 EOF；
+// 再把这块 pane 交给 `tuis_pt_frame_blit` 断言显示区，最后摘掉。
+fn tuis_pt_frame_case(tag: &const byte, ok: &bool) void {
+    tuis_pt_reset(40, 20);
+    var m: i32 = -1;
+    var s: i32 = -1;
+    if !pty_open(&m, &s) {
+        tuis_fail(tag, "打不开 /dev/ptmx（合成 PTY 段起不来）", ok);
+        return;
+    }
+    pty_set_winsize(m, 40, 10);
+    const frame: &const byte = "\x1b[Hhello\r\nworld";
+    const pid64: i64 = sys_fork() catch {
+        pty_close(m);
+        pty_close(s);
+        tuis_fail(tag, "fork 失败（合成 PTY 段起不来）", ok);
+        return;
+    };
+    if pid64 == 0 {
+        // child：master 不要；写完**必须** sys_exit（返回父层就成第二个测试了）。
+        _ = sys_close(m) catch {};
+        _ = sys_write(s, frame as *const byte, bufx_cstr_len(frame)) catch {};
+        sys_exit(0);
+    }
+    const pid: i32 = tuis_i32(pid64);
+    pty_close(s);                      // 父进程不留从设备，否则 master 读不到 EOF
+    rt_set_nonblock(m);
+    const p: &Pane = pane_new(PANE_K_AGENT, 7777, m, pid, true, 40, 10);
+    if (p as usize) == 0 {
+        var st: i32 = 0;
+        _ = sys_waitpid(pid, &st, 1) catch {};
+        pty_close(m);
+        tuis_fail(tag, "pane_new 建不出 pane（合成 PTY 段）", ok);
+        return;
+    }
+    defer {
+        tuis_pt_detach();
+        pane_free(p);                  // owns_fd=true ⇒ 连 master 一起关（只这一次）
+    }
+    var seen: bool = false;
+    var waited: i32 = 0;
+    while waited < 2000 && !(seen && p.eof) {
+        _ = pane_read(p, m);
+        if tuis_pt_grid_has_row(&p.grid, "hello" as &const byte) {
+            seen = true;
+        }
+        if seen && p.eof {
+            break;
+        }
+        tuis_pt_msleep(20);
+        waited = waited + 20;
+    }
+    if !seen {
+        tuis_fail(tag, "合成 PTY 的字节没有变成网格上的 hello", ok);
+    }
+    if !p.eof {
+        tuis_fail(tag, "子进程退出之后 master 没有 EOF", ok);
+    }
+    var text: Buf = buf_new(4096);
+    defer { buf_free(&text); }
+    emu_text(&p.grid, &text);
+    if !tuis_has(&text, "hello" as &const byte) {
+        tuis_fail(tag, "emu_text 里没有 hello", ok);
+    }
+    if !tuis_has(&text, "world" as &const byte) {
+        tuis_fail(tag, "emu_text 里没有 world", ok);
+    }
+    var st2: i32 = 0;
+    if !tuis_wait_raw(pid, &st2, 2000) {
+        tuis_fail(tag, "合成 PTY 的子进程没被收尸", ok);
+        _ = sys_kill(pid as i64, SIGKILL) catch {};
+    }
+    // 挂上显示层：标签条 1 行，其余整块是网格。
+    tuis_pt_frame_blit(tag, p, ok);
+    atabs_clear_all();                 // 段尾无条件收口（本段没有进 g_atabs）
+}
+
+// B 段：真 `/bin/sh` 经 `/tty` + V3 转发 → 输出 → resize → exit 自动关。
+// 收尸判据用 pid：标签收口之后 `waitpid` 应 ECHILD、`kill(-pid, 0)` 应失败。
+fn tuis_pt_shell_case(tag: &const byte, ok: &bool) void {
+    tuis_pt_reset(60, 16);
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    if atabs_user_open(&out) != 0 {
+        if out.len == 0 {
+            tuis_fail(tag, "开真终端失败却没有给出原因（静默落空）", ok);
+        }
+        tuis_puts("[tui-ptytab] 本机没有真 PTY / $SHELL：B 段按失败路径断言\n");
+        atabs_clear_all();
+        return;
+    }
+    if tabsbar_active() != -1 {
+        tuis_fail(tag, "真终端开出来没有切过去", ok);
+    }
+    if atabs_user_count() != 1 {
+        tuis_fail(tag, "open 之后用户终端计数不是 1", ok);
+    }
+    // 键盘走 V3 的转发路径（panein_feed → Pane.out → pane_flush → master）。
+    panein_feed("echo hi\r" as &const byte, 8);
+    var seen: bool = false;
+    var waited: i32 = 0;
+    while waited < 3000 && !seen {
+        atabs_drain_pty();
+        const pp: &Pane = tuis_pt_pane(-1);
+        if (pp as usize) != 0
+            && tuis_pt_grid_has_row(&pp.grid, "hi" as &const byte) {
+            seen = true;
+            break;
+        }
+        tuis_pt_msleep(20);
+        waited = waited + 20;
+    }
+    if !seen {
+        tuis_fail(tag, "转发进真 shell 的 echo hi 没在网格里出结果", ok);
+        _ = atabs_user_close(-1);
+        atabs_clear_all();
+        tui_set_size(100, 28);
+        return;
+    }
+    // 证据：真 shell 的输出来到了网格（转发 → PTY → emu 这一整条通了）。
+    tuis_puts("[tui-ptytab] B：真 shell 网格出现 hi（转发/PTY/网格通）\n");
+    // 后半：resize → `exit` 自动收口 → 收尸判据。
+    tuis_pt_shell_tail(tag, ok);
+}
+
+// B 段（后半）：resize 对齐 (72, 19) 且同尺寸不重下指令；`exit` 之后自动关标签，
+// 再用 pid 断言「收过尸、进程组没了」（ECHILD / ESRCH）。
+fn tuis_pt_shell_tail(tag: &const byte, ok: &bool) void {
+    const p0: &Pane = tuis_pt_pane(-1);
+    if (p0 as usize) == 0 {
+        tuis_fail(tag, "出过结果之后真终端标签不见了", ok);
+        atabs_clear_all();
+        return;
+    }
+    const pid: i32 = p0.pid;
+    if pid <= 0 {
+        tuis_fail(tag, "真终端没有记下子进程 pid（收尸判据没法做）", ok);
+    }
+    // resize：网格与 PTY winsize 一起对齐 (72, 19)，同尺寸再来一拍不重下指令。
+    tui_set_size(72, 20);
+    atabs_panes_resize();
+    const p1: &Pane = tuis_pt_pane(-1);
+    if (p1 as usize) == 0 {
+        tuis_fail(tag, "resize 之后真终端标签不见了", ok);
+        atabs_clear_all();
+        return;
+    }
+    if p1.cols != 72 || p1.rows != 19 {
+        tuis_fail(tag, "resize 之后用户网格不是 72×19", ok);
+    }
+    var wc: usize = 0;
+    var wr: usize = 0;
+    if !pty_get_winsize(p1.fd, &wc, &wr) {
+        tuis_fail(tag, "读不回用户 PTY 的 winsize", ok);
+    } else if wc != 72 || wr != 19 {
+        tuis_fail(tag, "用户 PTY 的 winsize 没跟着父终端走", ok);
+    }
+    const gen_before: usize = p1.gen;
+    atabs_panes_resize();              // 同尺寸：不许再动网格 / 再发 SIGWINCH
+    const p2: &Pane = tuis_pt_pane(-1);
+    if (p2 as usize) == 0 {
+        tuis_fail(tag, "同尺寸 resize 之后真终端标签不见了", ok);
+    } else if p2.gen != gen_before || p2.cols != 72 || p2.rows != 19 {
+        tuis_fail(tag, "同尺寸的 atabs_panes_resize 又动了网格", ok);
+    }
+    // 退出：shell `exit` ⇒ 读到 EOF ⇒ 自动关标签、回 main、标签条收起。
+    panein_feed("exit\r" as &const byte, 5);
+    var waited: i32 = 0;
+    while waited < 5000 && atabs_user_count() != 0 {
+        atabs_drain_pty();
+        if atabs_user_count() == 0 {
+            break;
+        }
+        tuis_pt_msleep(20);
+        waited = waited + 20;
+    }
+    if atabs_user_count() != 0 {
+        _ = atabs_user_close(-1);      // 先收尾（别把活进程漏给下一段）再报红
+        tuis_fail(tag, "shell exit 之后标签没有自动收口", ok);
+        atabs_clear_all();
+        tui_set_size(100, 28);
+        return;
+    }
+    if atabs_pane_count() != 0 {
+        tuis_fail(tag, "自动收口之后还有 pane（网格漏了）", ok);
+    }
+    if atabs_find(-1) < TABS_MAX {
+        tuis_fail(tag, "自动收口之后留着死标签 tty-1", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "自动收口之后活动标签没有回 main", ok);
+    }
+    if tabsbar_height() != 0 {
+        tuis_fail(tag, "自动收口之后标签条没有收起来", ok);
+    }
+    var st: i32 = 0;
+    const w: i32 = sys_waitpid(pid, &st, 1) catch { -1; };
+    if w != -1 {
+        tuis_fail(tag, "子进程没被收尸（waitpid 还能等到它）", ok);
+    }
+    const kr: !i32 = sys_kill(0 -% (pid as i64), 0);
+    const k: i32 = kr catch { -1; };
+    if k != -1 {
+        tuis_fail(tag, "进程组还在（关标签没杀干净）", ok);
+    }
+    // 证据：收尸与进程组两条都干净（ECHILD = -1 / ESRCH = -1）。
+    tuis_puts("[tui-ptytab] B：echild + 进程组没了（收尸干净）\n");
+    atabs_clear_all();
+    tui_set_size(100, 28);
+}
+
+// C 段：前缀 `/tty` 多窗口 + 窗口列表 + 关窗。
+// 先用一次 `atabs_user_open` 探环境（失败就把「返回 1 + 有原因」断言掉再跳过），
+// 成功则关掉探针、编号复位，让下面两格都由 Ctrl+B c 开出来。
+fn tuis_pt_prefix_case(tag: &const byte, ok: &bool) void {
+    tuis_pt_reset(60, 16);
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    if atabs_user_open(&out) != 0 {
+        if out.len == 0 {
+            tuis_fail(tag, "开真终端失败却没有给出原因（静默落空）", ok);
+        }
+        tuis_puts("[tui-ptytab] 本机没有真 PTY / $SHELL：C 段跳过\n");
+        atabs_clear_all();
+        return;
+    }
+    if !atabs_user_close(-1) {
+        tuis_fail(tag, "探针终端关不掉（前缀段起不来）", ok);
+    }
+    atabs_user_reset_ids();
+    panein_feed("\x02c" as &const byte, 2);
+    if atabs_user_count() != 1 {
+        tuis_fail(tag, "Ctrl+B c 没有开出第一个终端", ok);
+        atabs_clear_all();
+        return;
+    }
+    panein_feed("\x02c" as &const byte, 2);
+    if atabs_user_count() != 2 {
+        tuis_fail(tag, "Ctrl+B c 第二次没有开出第二个终端", ok);
+        atabs_clear_all();
+        return;
+    }
+    if atabs_find(-2) >= TABS_MAX {
+        tuis_fail(tag, "第二个终端不是 tty-2", ok);
+    }
+    if tabsbar_active() != -2 {
+        tuis_fail(tag, "第二个终端开出来没有切过去", ok);
+    }
+    // n / p：从最后一个绕回 main、再退回来。
+    panein_feed("\x02n" as &const byte, 2);
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "Ctrl+B n 没有切到 main（回绕）", ok);
+    }
+    panein_feed("\x02p" as &const byte, 2);
+    if tabsbar_active() != -2 {
+        tuis_fail(tag, "Ctrl+B p 没有退回 tty-2", ok);
+    }
+    // 窗口列表：先切 main 再画（pane 分支会挡住浮层）。
+    panein_feed("\x02g" as &const byte, 2);
+    if tui_overlay_kind() != TUI_OVK_TABS {
+        tuis_fail(tag, "窗口列表的浮层 kind 不是 TUI_OVK_TABS", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "开窗口列表之前没有先切回 main", ok);
+    }
+    var line: Buf = buf_new(64);
+    defer { buf_free(&line); }
+    _ = buf_append_cstr(&line, "* tty-1");
+    atabs_ov_pick(&line);
+    if tabsbar_active() != -1 {
+        tuis_fail(tag, "从窗口列表选 tty-1 没有切过去", ok);
+    }
+    tui_overlay_close();
+    if tui_overlay_open() {
+        tuis_fail(tag, "浮层关不掉（会吃掉后面的键）", ok);
+    }
+    // 前缀 x：关掉 tty-1，活动标签跟着回 main（或无标签可切时回 main）。
+    panein_feed("\x02x" as &const byte, 2);
+    if atabs_user_count() != 1 {
+        tuis_fail(tag, "Ctrl+B x 之后用户终端计数不是 1", ok);
+    }
+    if atabs_find(-1) < TABS_MAX {
+        tuis_fail(tag, "Ctrl+B x 没有删掉 tty-1 的标签", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "关掉活动标签之后没有回 main", ok);
+    }
+    if atabs_find(-2) >= TABS_MAX {
+        tuis_fail(tag, "Ctrl+B x 误杀了没被关的 tty-2", ok);
+    }
+    atabs_clear_all();
+    if atabs_user_count() != 0 || atabs_pane_count() != 0 {
+        tuis_fail(tag, "整表清空之后还留着用户终端 / pane", ok);
+    }
+    if tabsbar_height() != 0 {
+        tuis_fail(tag, "整表清空之后标签条没有收起来", ok);
+    }
+}
+
+// D 段：AGENT PTY 端到端 —— 真子进程写一段可识别字节就退出，槽位记的是真
+// `pty`/`pid`；`atabs_create` 建标签 → `atabs_drain_pty` 读到字节进网格 → EOF
+// 之后自动删标签并 `deleg_pty_close_id` 真关 fd。
+fn tuis_pt_agent_case(tag: &const byte, ok: &bool) void {
+    tuis_pt_reset(40, 12);
+    var m: i32 = -1;
+    var s: i32 = -1;
+    if !pty_open(&m, &s) {
+        tuis_fail(tag, "打不开 /dev/ptmx（AGENT PTY 段起不来）", ok);
+        return;
+    }
+    pty_set_winsize(m, 40, 10);
+    const frame: &const byte = "\x1b[Hagent-hi";
+    const pid64: i64 = sys_fork() catch {
+        pty_close(m);
+        pty_close(s);
+        tuis_fail(tag, "fork 失败（AGENT PTY 段起不来）", ok);
+        return;
+    };
+    if pid64 == 0 {
+        _ = sys_close(m) catch {};
+        _ = sys_dup2(s, 0) catch {};
+        _ = sys_dup2(s, 1) catch {};
+        _ = sys_dup2(s, 2) catch {};
+        _ = sys_write(1, frame as *const byte, bufx_cstr_len(frame)) catch {};
+        sys_exit(0);
+    }
+    const pid: i32 = tuis_i32(pid64);
+    pty_close(s);
+    rt_set_nonblock(m);
+    const d: &Deleg = &g_deleg.items[0];
+    d[0] = deleg_empty();
+    d.used = true;
+    d.id = 999;
+    d.pty = m;
+    d.pty_cols = 40;
+    d.pty_rows = 10;
+    d.pid = pid;
+    d.status = DELEG_RUNNING;
+    defer {
+        // 收尾：残留 fd 兜底关掉，槽位整格归零（同 TU 可见的 `deleg_empty`）。
+        if d.pty >= 0 {
+            pty_close(d.pty);
+        }
+        d[0] = deleg_empty();
+    }
+    atabs_create(d, 0);
+    if atabs_find(999) >= TABS_MAX {
+        tuis_fail(tag, "atabs_create 没建出 AGENT 标签", ok);
+        atabs_clear_all();
+        return;
+    }
+    if atabs_pane_count() != 1 {
+        tuis_fail(tag, "AGENT 标签没有挂上 pane（PTY 字节进不了网格）", ok);
+    }
+    var seen: bool = false;
+    var waited: i32 = 0;
+    while waited < 2000 && atabs_find(999) < TABS_MAX {
+        atabs_drain_pty();
+        const pp: &Pane = tuis_pt_pane(999);
+        if (pp as usize) != 0
+            && tuis_pt_grid_has_row(&pp.grid, "agent-hi" as &const byte) {
+            seen = true;
+        }
+        if atabs_find(999) >= TABS_MAX {
+            break;
+        }
+        tuis_pt_msleep(20);
+        waited = waited + 20;
+    }
+    if !seen {
+        tuis_fail(tag, "真 PTY 的字节没有进 AGENT 的网格", ok);
+    } else {
+        // 证据：V2a REMAINING 的真路径（真 PTY 字节 → 网格）走通了。
+        tuis_puts("[tui-ptytab] D：真 AGENT PTY 字节进了网格（agent-hi）\n");
+    }
+    if atabs_find(999) < TABS_MAX {
+        tuis_fail(tag, "子进程 EOF 之后 AGENT 标签没有自动关", ok);
+        atabs_clear_all();
+    }
+    if atabs_pane_count() != 0 {
+        tuis_fail(tag, "自动关标签之后还留着 pane", ok);
+    }
+    if d.pty != -1 {
+        tuis_fail(tag, "EOF 收口没有关掉槽位的 PTY fd", ok);
+    }
+    var st: i32 = 0;
+    if !tuis_wait_raw(pid, &st, 2000) {
+        tuis_fail(tag, "AGENT 子进程没被收尸（还活着）", ok);
+        _ = sys_kill(pid as i64, SIGKILL) catch {};
+    }
+    atabs_clear_all();
+}
+
+// E 段：零标签 —— 标签条高度 0、没有 pane、`panein_want` 假、`tui_build` 不崩。
+fn tuis_pt_zero_case(tag: &const byte, ok: &bool) void {
+    tuis_pt_reset(100, 28);
+    atabs_clear_all();
+    if tabsbar_height() != 0 {
+        tuis_fail(tag, "零标签时标签条应当占 0 行", ok);
+    }
+    if atabs_pane_count() != 0 {
+        tuis_fail(tag, "零标签时还留着 pane", ok);
+    }
+    if panein_want() {
+        tuis_fail(tag, "零标签时 panein_want 应当为假", ok);
+    }
+    if tabsbar_pane_active() {
+        tuis_fail(tag, "零标签却报告活动标签挂着 pane", ok);
+    }
+    tui_build();                       // 不崩：走 main 分支（demo 由验收命令钉）
+    if tabsbar_height() != 0 {
+        tuis_fail(tag, "tui_build 之后标签条高度变了", ok);
+    }
+    if tabsbar_active() != 0 {
+        tuis_fail(tag, "零标签时活动标签不是 main", ok);
+    }
+}
+
+// tui-ptytab 轮：V4 的端到端（合成 PTY / 真 shell 往返与 resize / 前缀多窗口 /
+// AGENT PTY 自动收口 / 零标签）。返回 false = 本轮有红。
+export fn tui_ptytab_round(tag: &const byte) bool {
+    var ok: bool = true;
+    tuis_pt_frame_case(tag, &ok);
+    tuis_pt_shell_case(tag, &ok);
+    tuis_pt_prefix_case(tag, &ok);
+    tuis_pt_agent_case(tag, &ok);
+    tuis_pt_zero_case(tag, &ok);
+    // 轮末总收口：漏下的真进程 / pane 一律在这里清掉（夹具自己的收尸）。
+    if atabs_user_count() != 0 || atabs_pane_count() != 0 {
+        tuis_fail(tag, "轮末还留着用户终端 / pane（夹具漏收）", &ok);
+        atabs_clear_all();
+    }
+    tui_set_size(100, 28);
+    if ok {
+        tuis_ok(tag,
+            "合成 PTY/网格/显示区/真 shell 往返/resize/前缀窗口/AGENT 收口全绿");
+    }
+    return ok;
+}
