@@ -109,7 +109,9 @@ RALPH 在同一 TUI 里一轮一轮跑（新会话 + `tui_add_notice("── Rou
   退档；工作目录 = 当前 agent cwd；环境继承。
 * 关闭：前缀 `x`（关活动窗口）或 `/tab close tty-N` ⇒ `kill(-pid, SIGHUP)`
   （再 SIGKILL 兜底）+ 收尸 + 关 master + `emu_free`。**用户终端是用户自己的
-  进程，关标签就是杀它**。窗口条/列表行上的 `×` 点击是增强项，尚未做。
+  进程，关标签就是杀它**。窗口条每格右侧的 `×` 已做（P156，点它直接关那一格，
+  见 [tab-close-button-design.md](tab-close-button-design.md)）；窗口**列表行**
+  上的 `×` / 鼠标点行仍未做（浮层目前不吃鼠标）。
 * 退出：shell `exit` / EOF ⇒ 自动关标签（若活动则回 main 或下一个 pane）。
 * 改名：`/tab rename <新名字>` 改**活动窗口**（main 不改；`tty-*`/`sub-*` 都行，
   空名字 = 恢复默认 `tty-N` / `sub-N`）。名字只影响显示层（窗口条 + 列表），
@@ -153,7 +155,8 @@ pane 活动时（AGENT 或 USER 一样）：
 * **改名**：`/tab rename <名字>` 改活动窗口；窗口条与列表都显示新名字，
   列表行仍以 `tty-N` / `sub-N` 开头（解析口径不靠显示名）。
 * 列表打开期间 pane 继续 drain/渲染；Esc 取消留在 main（回原 pane 的记账
-  留 E3）。列表里的 `×`/鼠标点行、`c` 新建仍是增强项，不在本轮。
+  留 E3）。列表里的 `×`/鼠标点行、`c` 新建仍是增强项，不在本轮（窗口条的 `×`
+  已在 P156 落地，列表行不吃鼠标所以仍缺）。
 
 ## 8. 几何 / resize / 生命周期
 
@@ -257,6 +260,7 @@ pane 活动时（AGENT 或 USER 一样）：
 | V2b | `7ab7a71` | `/tty`：真 `$SHELL`、控制终端、进程组、关闭/自动关 |
 | V3 | `b62b605` | 原始字节转发 + `Ctrl+B` 前缀 + 写队列 + 窗口列表 |
 | V4 | `c49b1be` + 本提交 | `tui-ptytab` 端到端 + 本文/DESIGN/README 收口 |
+| P156 | 本轮 | 窗口条 `×` 关闭按钮：点哪格关哪格（几何/命中/hook 派发/`atabs_close_id` + 自测），另见 [tab-close-button-design.md](tab-close-button-design.md) |
 
 V3 提交前的验收（监工独立重跑）：`make build`、`make lint-size`、
 `make tui-selftest`（含 `selftest[tui-panein] ok`）、`make panel-selftest`、

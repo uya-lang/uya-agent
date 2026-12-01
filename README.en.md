@@ -131,7 +131,9 @@ milliseconds, zero dependencies.
   `/watch` (each tab owns its `Watch` and scroll position; a hidden tab is
   caught up only when you switch to it). Switch with `ctrl+b`, a mouse click
   on the tab bar, or `/tab` (list / next / prev / main / sub-N / close
-  N|done); with zero subagents the tab bar takes no rows at all.
+  N|done); click the `×` at the end of a tab to close that tab directly
+  (`main` has none; closing a `tty-N` kills its process group). With zero
+  subagents the tab bar takes no rows at all.
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree
   sessions (execute → merge → delete, with leftover reclamation).
 * **Project memory**: remembers across sessions how a project is built, where
