@@ -295,6 +295,13 @@ def capture(binary, port, workspace, prompt, cols, rows, settle_s, extra):
         return True
 
     drain(settle_s)
+    # 先切到 Build 模式再发 prompt：TUI 默认从 Monitor 起步，两个 Tab 走
+    # monitor → chat → build（顺序见 status.uya 的 `tui_mode_next`）。Monitor 的
+    # 写闸门会拒绝 edit，这一屏就会「假成功」：助手说改了、bash 回读还是旧串。
+    # 模式切换在下一圈主循环落地，所以每次 Tab 后给一小段 drain。
+    for _ in range(2):
+        os.write(fd, b'\t')
+        drain(0.4)
     os.write(fd, (prompt + '\r').encode('utf-8'))
     drain(settle_s * 3)
     try:
