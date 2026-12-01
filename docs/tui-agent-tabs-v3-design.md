@@ -153,39 +153,46 @@ pane 活动时（AGENT 或 USER 一样）：
 
 ## 9. 分批
 
-| 批 | 文件（预计） | 内容 |
-|---|---|---|
-| V1 ✅ | `term/pty*.uya`、`agent/deleg*.uya`、`agent/ag_tabs.uya`、`term/tui/hook.uya`、`Makefile` | AGENT PTY spawn + child 单次 TUI + 结果管道 + 父层安全 drain |
-| E1 | `term/emu.uya`（由 `web/ttyemu.uya` 纯移动）、`web/websrv.uya`（PTY 原语转调）、`Makefile` | 动态 cells；行式 shell 的滚屏/光标/擦除/制表位 |
-| E2 | `term/emu.uya` | 备用屏双缓冲、插入/删除/滚屏区、DEC 字符集、resize；`web-selftest` 回归 |
-| V2 | pane 管理（`agent/ag_tabs.uya` 扩展 kind=USER + 统一的 master/emu/pending 表）、`term/tui/tabs.uya`、`term/tui/screen.uya`、`term/tui/hook.uya` | 用户终端 spawn、drain→emu、整块显示区 blit、光标、resize、自动收口、`/tty`。落地分两批：**V2a** = pane 抽象（`term/pane.uya`）+ AGENT PTY 显示/自动收口；**V2b** = USER `/tty` spawn + 命令/关闭/真 shell 往返 |
-| V3 | `term/tui/keys.uya`、`term/tui/hook.uya`、`term/tui/overlay.uya` | 前缀态 + 原始字节 tee/转发 + 写队列；`Ctrl+B` 前缀、`×`/前缀 x、`TUI_OVK_TABS` 列表（含新建终端）；鼠标开关 |
-| E3 | `term/emu.uya`、`term/tui/*` | 滚动回看/复制模式、鼠标上报转发、括号粘贴、OSC 52/8 |
-| V4 | `selftest/tuis_ptytab.uya`（新）+ `tuiselftest.uya` 注册、`Makefile` | 合成 PTY 帧、网格==显示区文本、真实 `/bin/sh` 往返、前缀/转发、resize、退出→自动关、列表、零标签快照 |
-| V4 | `DESIGN.md` §11.10、README、本文件 | 文档收口 |
+| 批 | 文件（实际） | 内容 | 状态 |
+|---|---|---|---|
+| V1 | `term/pty*.uya`、`agent/deleg*.uya`、`agent/ag_tabs.uya`、`term/tui/hook.uya`、`Makefile` | AGENT PTY spawn + child 单次 TUI + 结果管道 + 父层安全 drain | ✅ `895e384` |
+| E1 | `term/emu.uya`（由 `web/ttyemu.uya` 纯移动）、`emu_op.uya`、`emu_vt.uya`、`Makefile` | 动态 cells；行式 shell 的滚屏/光标/擦除/制表位 | ✅ `508bc86` |
+| E2 | `term/emu*.uya` | 备用屏双缓冲、插入/删除/滚屏区、DEC 字符集、DSR/DA、resize；`web-selftest` 回归 | ✅ `d7ca7e5` |
+| V2 | `term/pane.uya`、`term/tui/paneblit.uya`、`term/tui/tabs.uya`、`term/tui/screen.uya`、`term/tui/hook.uya`、`agent/ag_user.uya` | 用户终端 spawn、drain→emu、整块显示区 blit、光标、resize、自动收口、`/tty`。落地分两批：**V2a** = pane 抽象 + AGENT PTY 显示/自动收口；**V2b** = USER `/tty` spawn + 命令/关闭/真 shell 往返 | ✅ `4ce71a5` / `7ab7a71` |
+| V3 | `term/pane.uya`（写队列）、`term/tui/panein.uya`（新）、`term/tui/hook.uya`、`term/tui/overlay.uya`、`term/tui/tabs.uya`、`agent/ag_tabs.uya`、`agent/ag_user.uya`、`agent/ag_plan_pump.uya` | 前缀态 + 原始字节转发 + 写队列；`Ctrl+B` 前缀 `c/n/p/g/w/x`、`TUI_OVK_TABS` 列表（含新建终端）；鼠标开关 | ✅ `b62b605` |
+| E3 | `term/emu.uya`、`term/tui/*` | 滚动回看/复制模式、鼠标上报转发、括号粘贴、OSC 52/8 | 下一批（本文 §12） |
+| V4 | `selftest/tuis_ptytab.uya`（新）+ `tuiselftest.uya` 注册、`Makefile` | 合成 PTY 帧、网格==显示区文本、真实 `/bin/sh` 往返、前缀/转发、resize、退出→自动关、AGENT PTY EOF 自动关、列表、零标签快照 | ✅ `c49b1be` |
+| V4 | `DESIGN.md` §11.10 / §11.10.1、README、本文件 | 文档收口 | ✅（本轮） |
 
-## 10. 验收判据
+## 10. 验收判据（已执行口径）
 
-1. `make build` / `make lint-size` / `make tui-selftest` / `make panel-selftest`
+1. ✅ `make build` / `make lint-size` / `make tui-selftest` / `make panel-selftest`
    通过；文件/函数硬指标不破。
-2. emu 离线测试：E1/E2 的字节序列（滚屏、光标、ED/EL、插入/删除、备用屏、
-   滚屏区、DEC 字符集）逐条断言网格文本/光标；宽字符跨 feed 切分；
+2. ✅ emu 离线测试：E1/E2 的字节序列（滚屏、光标、ED/EL、插入/删除、备用屏、
+   滚屏区、DEC 字符集、DSR/DA）逐条断言网格文本/光标；宽字符跨 feed 切分；
    `web-selftest` 不回归。
-3. 合成 PTY 测试（不依赖网络）：
+3. ✅ 合成 PTY 测试（不依赖网络）：
    * 活动 pane 的整块显示区（顶部 1 行之外）文本与 `emu_row_text` 逐行相同；
-     切走再切回不丢屏；父层状态/输入/面板一个都不画。
+     切走再切回不丢屏；父层状态/输入/面板一个都不画。覆盖在 `tui-pane` /
+     `tui-ptytab`。
    * 键盘：前缀态外字节原样到 master（假子进程回显）；前缀键与 `c/n/p/g/x`
-     被父层吃掉；粘贴态 0x02 不当前缀；关标签后子进程收尸、自动消失、活动回
-     main/下一 pane。
+     被父层吃掉；前缀跨 read 边界；关标签后子进程收尸、自动消失、活动回
+     main/下一 pane。覆盖在 `tui-panein` / `tui-ptytab`。
    * 用户终端（真 `/bin/sh`）：`/tty` 出现 `tty-1`；注入 `echo hi\r` 后网格有
-     `hi`；`exit\r` 后标签自动关；前缀 x 关一个正在 sleep 的 shell 后 pid 没了。
+     `hi`；`exit\r` 后标签自动关；`x` 关一个正在 sleep 的 shell 后进程组没了。
+     覆盖在 `tui-user` / `tui-panein` / `tui-ptytab`。
    * resize：`TIOCGWINSZ == (cols, rows-1)`；尺寸没变不重发 SIGWINCH。
-   * 列表：5+ 窗口时 `g` 全量列表、↑↓/Enter/x/Esc/鼠标、`＋ 新建终端`、
-     自动收口后行消失且选中不越界。
-4. 全屏程序冒烟（有 vim/htop 则跑，没有跳过）：`vim -u NONE` 屏幕出现 `~`
-   行、能 `:q!` 退出；`htop` 至少能画出表头。
-5. `./build/uya-agent --no-dsh-config --tui-demo` 与改动前快照逐字节相同。
-6. 全量 `make selftest` 与预基线比较（环境性红另行记录）。
+   * 列表：多窗口时 `g` 全量列表、↑↓/Enter/Esc、`＋ 新建终端`、自动收口后行
+     消失且选中不越界。**与旧计划的偏差**：列表里不绑 `x`（用前缀 `x` 关活动
+     窗口）；Esc 取消后留在 main（恢复原 pane 的 `g_pi_prev` 留 E3）；列表不走
+     鼠标（通用浮层本来只认键盘）。这是刻意的范围收敛，不是漏测。
+4. ⚠️ 全屏程序冒烟（vim/htop）：**本轮没做**。E1/E2 的向量已覆盖 `~` 行、
+   滚屏、备用屏、光标定位，但「真 vim 起得来」属于 E3 的验收；不写成已过。
+5. ✅ `./build/uya-agent --no-dsh-config --tui-demo` 与改动前快照逐字节相同
+   （65021 B / stderr 0）。
+6. ⚠️ 全量 `make selftest`：**不跑**。本仓已知环境性红（`web-childcfg` 需
+   `env -u UYA_AGENT_PROVIDER` 等），本轮按 `CODING.md` 跑分项套件；不把
+   「全量绿」写成已证。
 
 ## 11. 风险
 
@@ -213,3 +220,21 @@ pane 活动时（AGENT 或 USER 一样）：
   的 TUI 一个 PTY。
 * 滚动回看/复制模式、鼠标转发、括号粘贴、OSC 52 剪贴板 = E3。
 * `/tty <命令>` 任意命令、窗口分屏（split）、多客户端共享 = 后续。
+
+## 13. 落地记录
+
+| 批 | 提交 | 一句话 |
+|---|---|---|
+| V1 | `895e384` | 子代理在独立 PTY 上跑真 TUI，结果管道照旧 |
+| E1 | `508bc86` | `term/emu*.uya` 拆分 + 动态 cells + 行式滚屏/光标/擦除 |
+| E2 | `d7ca7e5` | 备用屏双缓冲、IL/DL/ICH/DCH、滚屏区、DEC 字符集、DSR/DA |
+| V2a | `4ce71a5` | `Pane` + `paneblit`：AGENT PTY 整块显示、光标、resize、EOF 收口 |
+| V2b | `7ab7a71` | `/tty`：真 `$SHELL`、控制终端、进程组、关闭/自动关 |
+| V3 | `b62b605` | 原始字节转发 + `Ctrl+B` 前缀 + 写队列 + 窗口列表 |
+| V4 | `c49b1be` + 本提交 | `tui-ptytab` 端到端 + 本文/DESIGN/README 收口 |
+
+V3 提交前的验收（监工独立重跑）：`make build`、`make lint-size`、
+`make tui-selftest`（含 `selftest[tui-panein] ok`）、`make panel-selftest`、
+`env -u UYA_AGENT_PROVIDER make web-selftest` 全 rc=0；`--tui-demo` 65021 B /
+stderr 0、与基线逐字节相同。V2b 之前同样的五条 + `tui-user` 真 shell 往返。
+V4 的验收命令与结果见最终提交说明；不把没跑过的「全量 selftest」写进记录。

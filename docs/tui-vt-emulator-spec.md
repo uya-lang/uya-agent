@@ -4,6 +4,12 @@
 `src/term/emu.uya`（由 `src/web/ttyemu.uya` 迁来）升级为实现规格；E1/E2 的
 worker 按本文实现、按 §9 的向量自测。
 
+> **状态（E1/E2 已落地）**：`src/term/emu.uya` + `emu_op.uya` + `emu_vt.uya`
+> 已提交（`508bc86` / `d7ca7e5`），§9 的 32 条向量在
+> `src/selftest/emu_vt.uya` 全绿，挂在 `make tui-selftest` 的
+> `selftest[emu-vt]`；`--web` 与 TUI pane 共用这套解释器，`make web-selftest`
+> 无回归。下面的规格保留为**实现契约**，不是待办。
+
 ## 1. 目标 / 非目标
 
 * 目标：把现有「只认 TUI 6 类序列」的解释器升级成能给 `$SHELL`、`less`、
@@ -14,7 +20,8 @@ worker 按本文实现、按 §9 的向量自测。
 
 ## 2. 文件拆分（硬指标：文件 ≤2000 行、函数 ≤100 行、行宽 ≤80 码点）
 
-现 `src/web/ttyemu.uya` 已 1450 行，加 VT 必然超。拆成（Makefile `SRC` 里按顺序）：
+原 `src/web/ttyemu.uya`（1450 行；E1 起纯移动成 `src/term/emu*.uya`，原文件已删）
+加 VT 必然超。拆成（Makefile `SRC` 里按顺序）：
 
 | 文件 | 内容 |
 |---|---|
@@ -239,14 +246,15 @@ EmuGrid {
 
 ## 10. 验收
 
-* `make build`、`make lint-size`、`make web-selftest`、`make tui-selftest`、
+* ✅ `make build`、`make lint-size`、`make web-selftest`、`make tui-selftest`、
   `make panel-selftest`。
-* 新增 `make emu-selftest`（或把这些向量并入 web 轮）：`UYA_SELFTEST_EMU_ONLY=1
-  $(OUT) --selftest`；新文件 `src/selftest/emu_vt.uya`，注册到 `tui_selftest_all`
-  或 web 轮，PTY 不可用不影响它。
-* `--tui-demo` 与 `/tmp/demo-before.txt` 逐字节相同（emu 不参与 TUI 渲染，但
-  防误伤）。
-* 文件/函数/行宽硬指标不破；新增文件≤2000 行。
+* ✅ 向量并入 `make tui-selftest`（`selftest[emu-vt]`，不单独加
+  `make emu-selftest`）：`src/selftest/emu_vt.uya` 注册在 `tui_selftest_all`，
+  PTY 不可用不影响它。
+* ✅ `--tui-demo` 与 `/tmp/demo-before.txt` 逐字节相同（emu 不参与 TUI 渲染，
+  但防误伤）：实际 65021 B / stderr 0。
+* ✅ 文件/函数/行宽硬指标不破；新增文件≤2000 行（`emu.uya` / `emu_op.uya` /
+  `emu_vt.uya` 均在限内）。
 
 ## 11. uya 踩坑提醒
 
