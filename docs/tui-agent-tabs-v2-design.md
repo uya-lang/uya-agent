@@ -4,7 +4,8 @@
 > [tui-agent-tabs-v3-design.md](tui-agent-tabs-v3-design.md)）。本文件保留作为
 > 「为什么日志级渲染看不到逐字思考」的分析与 v2 试错记录，实施以 v3 为准。
 
-状态：设计定稿，待实现（B1/B2/B3 已落地，本文件是用户试用后的 v2 收口）。
+状态：已被 v3 取代；其中「结束即收」（§1 目标 1）由 P157 落地到日志级标签，
+正文渲染口径以 v3 为准（见 [tab-auto-close-design.md](tab-auto-close-design.md)）。
 对应需求（用户原话）：
 
 > 已结束的子代理就应该删除标签，除非再用 `/watch` 查看，要有关闭标签的入口和
