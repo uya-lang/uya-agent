@@ -1,0 +1,163 @@
+// src/term/pane.uya — 内置 tmux 的 pane：一条 PTY 会话 + 它自己的终端屏幕
+//
+// 本文件：`Pane` 记录（一个 pane = 一条 PTY master + 一块 `EmuGrid`）、建 / 释放、
+//   非阻塞读（pane_read：把 master 上的字节喂进网格）、尺寸同步（pane_resize）、
+//   取解释器应答（pane_take_resp：V2b/V3 要写回 PTY，接口先留着）。
+// 不变量：
+//   ① **「读失败 / EOF」的判据只有一个**：`tty_read_stdin` 的返回值（>0 = 读到
+//   字节、-1 = 本拍没有数据、-2 = 真 EOF + POLLHUP）。EAGAIN / EIO / EINTR 的分类
+//   已经在那一层做完（它认 POLLHUP，见 `term/tty.uya` 的注释）。绝不自己
+//   `sys_read` 猜 errno —— 在 PTY master 上「把 EAGAIN 当 EOF」会丢掉最后一屏，
+//   「把 EIO 当没数据」会让主循环空转成 100% CPU（DESIGN 踩坑 105 同一形状）。
+//   ② 一次 `pane_read` 最多 4 × 16 KiB：单拍有硬上限，读不完下一拍接着读 ——
+//   绝不在泵点里死循环（那样会把主循环的每一次心跳都卡住）。
+//   ③ `fd` 的**所有权不在本文件**：AGENT 的 master 归 `Deleg` 槽位（`deleg_free` /
+//   `deleg_pty_close_id` 才关它），所以那边建 pane 时给 `owns_fd=false`；只有 USER
+//   那种自己开的 pane 才让本文件关。关错一次 = 关掉别人的 fd，症状是随机 EIO。
+//   ④ `grid` 由 `emu_init` 建、`emu_free` 还；`pane_free` 之后这个指针**不许再用**。
+//   所有持有者都靠「先让显示层放手（tabsbar_sync_*/clear），再释放 pane」这条
+//   固定顺序（见 `agent/ag_tabs.uya` 的 `atabs_free_slot`）。
+// 依赖：term/emu（`EmuGrid` / `emu_init` / `emu_free` / `emu_resize` / `emu_feed` /
+//   `emu_value_empty` / `emu_take_resp`）、term/tty（`tty_read_stdin`）、
+//   foundation/bufx（`Buf`）。
+// 命名：`pane_*` / `PANE_*`；显示层的绘制在 `term/tui/paneblit.uya`（`paneblit_*`），
+//   两侧前缀分开，免得「谁是数据、谁是画法」混在一起。
+
+// pane 的种类。V2a 只用到 AGENT（子代理在自己 PTY 里跑的那套 TUI）；USER 是 V2b
+// 的 `$SHELL` 终端，常量先留着 —— 表里的 kind 位现在就必须有，否则 V2b 要改
+// 记录布局（那会让所有历史自测夹具一起改）。
+export const PANE_K_AGENT: u8 = 1;
+export const PANE_K_USER: u8 = 2;
+
+// 一拍最多读几轮 / 每轮最多多少字节。4 × 16 KiB = 64 KiB = Linux 的 PTY 缓冲一屏，
+// 一轮读完就够把子进程从「write 阻塞」里放出来；剩下的留给下一拍。
+const PANE_READ_PUMP: usize = 4;
+const PANE_READ_CHUNK: usize = 16384;
+
+// `tty_read_stdin` 的两个负数返回值（同一份口径，不在这里重新分类 errno）。
+const PANE_RD_NONE: isize = 0 - 1 as isize;      // 本拍没有数据（EAGAIN / EINTR）
+const PANE_RD_EOF: isize = 0 - 2 as isize;       // 真 EOF（read==0 或 EIO+POLLHUP）
+
+// 一个 pane。字段刻意都很小：**大块内存（cells）在 grid 里**，pane 本身只做记账。
+export struct Pane {
+    used: bool,
+    kind: u8,        // PANE_K_AGENT / PANE_K_USER
+    id: i32,         // 归属键（AGENT = `Deleg.id`；USER = 自增的 `tty-N`）
+    fd: i32,         // PTY master（-1 = 没有）
+    pid: i32,        // 子进程（>0 才发 SIGWINCH；0 / -1 = 不知道或已经收尸）
+    owns_fd: bool,   // fd 的所有权在不在本 pane 上（AGENT 归 Deleg 槽位 ⇒ false）
+    eof: bool,       // 对端关了（`tty_read_stdin` 给过 -2，或槽位已经把 PTY 关了）
+    cols: usize,     // 网格尺寸 = 子进程看到的那个（`emu_resize` 夹过之后的值）
+    rows: usize,
+    gen: usize,      // 内容代号：喂进字节就自增（显示层记账 / 自测计数用）
+    grid: EmuGrid,   // 这块 pane 的屏幕（真 VT：主备屏、光标、SGR 全在里面）
+}
+
+// 建一个 pane：结构体 + 网格。失败返回 null，且**已经分配的那一半当场还掉**。
+// `fd` 由调用方给（AGENT = `deleg_pty_fd(id)`）；`owns_fd=false` 表示关 fd 是
+// 别人的事（见不变量 ③）。
+export fn pane_new(kind: u8, id: i32, fd: i32, pid: i32, owns_fd: bool,
+    cols: usize, rows: usize) &Pane {
+    const p: &Pane = malloc(@size_of(Pane)) as &Pane;
+    if (p as usize) == 0 {
+        return null;
+    }
+    p[0] = Pane{
+        used: false,
+        kind: kind,
+        id: id,
+        fd: fd,
+        pid: pid,
+        owns_fd: owns_fd,
+        eof: false,
+        cols: cols,
+        rows: rows,
+        gen: 0,
+        grid: emu_value_empty(),
+    };
+    if !emu_init(&p.grid, cols, rows) {
+        // 网格没建起来（OOM）：把结构体也还掉，绝不让调用方拿到半个 pane
+        //（半个 pane 的 cells 是 null，第一次 blit 就会读空指针）。
+        emu_free(&p.grid);
+        free(p as &void);
+        return null;
+    }
+    p.used = true;
+    // 尺寸以**网格**为准：`emu_init` 会把手里的 cols/rows 夹到 `EMU_MAX_*`，
+    // 记账跟着夹过的值走，否则 resize 的「尺寸没变就早退」会永远判不等。
+    p.cols = p.grid.cols;
+    p.rows = p.grid.rows;
+    return p;
+}
+
+// 释放一个 pane（幂等：null 是空操作）。`owns_fd` 时关 fd。
+// 调用前提：显示层已经不再持有它（tabs.yua 的 TabView.pane 必须先被清掉）。
+export fn pane_free(p: &Pane) void {
+    if (p as usize) == 0 {
+        return;
+    }
+    emu_free(&p.grid);
+    if p.owns_fd && p.fd >= 0 {
+        _ = sys_close(p.fd) catch {};
+    }
+    p.used = false;
+    p.fd = -1;
+    free(p as &void);
+}
+
+// 把一个 pane 的 master 读到空为止并喂进网格，返回本拍喂入的字节数。
+// `fd` 由调用方给（槽位里的那个），**不用** p.fd：fd 的所有权不在本文件，
+// 谁开的谁说话（见不变量 ③）。
+// 停手条件：-1（本拍没数据）/ -2（对端关了，置 eof）/ 读满 4 轮 / 不足一整块。
+export fn pane_read(p: &Pane, fd: i32) usize {
+    if (p as usize) == 0 || p.eof || fd < 0 {
+        return 0;
+    }
+    var tmp: [byte: PANE_READ_CHUNK] = [0: PANE_READ_CHUNK];
+    var fed: usize = 0;
+    var rounds: usize = 0;
+    while rounds < PANE_READ_PUMP {
+        rounds = rounds + 1;
+        const n: isize = tty_read_stdin(fd, &tmp[0], PANE_READ_CHUNK, 0);
+        if n == PANE_RD_EOF {
+            p.eof = true;          // 对端关了：本拍已读到的字节仍然算数
+            return fed;
+        }
+        if n == PANE_RD_NONE || n <= 0 {
+            return fed;            // 本拍没数据（EAGAIN/EINTR 都在这一档）
+        }
+        const got: usize = n as usize;
+        emu_feed(&p.grid, &tmp[0] as &const byte, got);
+        fed = fed + got;
+        p.gen = p.gen + 1;
+        if got < PANE_READ_CHUNK {
+            return fed;            // 这一轮没读满 ⇒ PTY 里已经空了
+        }
+    }
+    return fed;
+}
+
+// 把 pane 的网格改成 cols × rows（尺寸没变直接返回 —— `emu_resize` 自己也判等，
+// 但少一次函数调用少一次 `cells` 分配尝试，且这边的记账要跟着一起早退）。
+export fn pane_resize(p: &Pane, cols: usize, rows: usize) void {
+    if (p as usize) == 0 || cols == 0 || rows == 0 {
+        return;
+    }
+    if p.cols == cols && p.rows == rows {
+        return;
+    }
+    emu_resize(&p.grid, cols, rows);
+    // 记账跟网格走：分配失败时 `emu_resize` 保持旧网格不动，这里也必须保持旧尺寸
+    //（否则「记账说已经是新尺寸、网格还是旧的」，下一次 early return 就永远对不上）。
+    p.cols = p.grid.cols;
+    p.rows = p.grid.rows;
+}
+
+// 取走解释器攒下的应答字节（DSR / DA 的答案）。V2a **不消费**它：pane 还收不到
+// 键盘（V3 才做转发），子进程问 DSR 也只会等到一个安静的超时。接口先留着。
+export fn pane_take_resp(p: &Pane, out: &Buf) void {
+    if (p as usize) == 0 {
+        return;
+    }
+    emu_take_resp(&p.grid, out);
+}

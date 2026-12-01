@@ -1,0 +1,333 @@
+// src/selftest/tuis_pane.uya — tui-pane：V2a 的 pane（子代理真 TUI 屏幕）离线自测
+//
+// 本文件：tui-pane 轮 —— pane 读（管道 → `pane_read` → emu 网格）/ EOF 与重复读、
+//   假 pane 挂上标签条之后**整块显示区**的逐行文本与样式、底部没有输入面板/脚注、
+//   光标落点（1 + grid.cy）与「网格说隐藏 / 越界」两种情形、`pane_resize` 的裁剪、
+//   `atabs_panes_resize`（无 pane 时是空操作 / 尺寸对齐 `tui_cols() × (tui_rows()-1)`）。
+// 不变量：① 断言只看**字节**（`emu_row_text` / `tui_row_text` / `tui_screen_text` /
+//   `tui_row_style_at` / `tui_caret_visible`），不看内部状态；② 每段开头
+//   `tuis_pane_reset`（tuis_reset + atabs_clear_all），段与段之间不许串味；
+//   ③ 造出来的 pane **只由一个地方收**：自测自己 `pane_new` 的由自测 `pane_free`，
+//   挂进 `g_atabs` 的让 `atabs_clear_all` 收 —— 两边都收就是 double free。
+//   ④ `atabs_drain_pty`（真子代理 PTY 的端到端：spawn → 读到 EOF → 自动关标签）
+//   不在本轮：它要真的 fork 一个跑 TUI 的子代理，留给 V4 的合成 PTY 轮。
+// 依赖：见锚点 tuiselftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：`tuis_pane_*` 前缀（夹具/探针）；轮入口是 `tui_pane_round`。
+
+// 喂一段字面量进 pane 的网格（自测里全是 C 串，没有内嵌 NUL）。
+fn tuis_pane_feed(p: &Pane, lit: &const byte) void {
+    emu_feed(&p.grid, lit, bufx_cstr_len(lit));
+}
+
+// 复位夹具：TUI 复位 + 「逻辑上在跑」（tui_active() 为真）+ 标签表清空。
+// 顺序不能反：`tuis_reset` 里的 `tui_reset_all` 先让显示层放掉 TabView，再
+// `atabs_clear_all` 释放 agent 侧（那里才持有 pane，最后才还网格）。
+fn tuis_pane_reset(cols: usize, rows: usize) void {
+    tuis_reset(cols, rows);
+    tui_headless_enable(true);
+    atabs_clear_all();
+}
+
+// 第 r 行（本帧画布）去掉尾部填白之后，是否逐字节等于 want。
+fn tuis_pane_row_is(r: usize, want: &const byte) bool {
+    var row: Buf = buf_new(4096);
+    defer { buf_free(&row); }
+    tui_row_text(r, &row);
+    var n: usize = row.len;
+    while n > 0 && row.ptr[n - 1] == 32 as byte {
+        n = n - 1;
+    }
+    row.len = n;
+    const w: usize = bufx_cstr_len(want);
+    if n != w {
+        return false;
+    }
+    if w == 0 {
+        return true;
+    }
+    return bufx_mem_eq(row.ptr as &const byte, want, w);
+}
+
+// 网格第 y 行的文本（去掉尾部空白）是否逐字节等于 want。
+fn tuis_pane_grid_row_is(g: &const EmuGrid, y: usize, want: &const byte) bool {
+    var row: Buf = buf_new(4096);
+    defer { buf_free(&row); }
+    emu_row_text(g, y, &row);
+    const w: usize = bufx_cstr_len(want);
+    if row.len != w {
+        return false;
+    }
+    if w == 0 {
+        return true;
+    }
+    return bufx_mem_eq(row.ptr as &const byte, want, w);
+}
+
+// 把一块 pane 挂到显示层的 sub-1 上并切过去。`glyph` 给空串：本轮不测状态字形，
+// 标签条上只留 `[main]  [sub-1]`，宽度好算。
+fn tuis_pane_attach(p: &const Pane) void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &const Pane);
+    tabsbar_sync_row(TABS_K_SUB, 1, DELEG_RUNNING, "sub-1" as &const byte, 5,
+        "" as &const byte, 0, null as &const Buf, 0, p);
+    tabsbar_sync_end();
+    if tabsbar_active() != 1 {
+        tabsbar_cycle();               // main → sub-1（唯一的活动切换口）
+    }
+}
+
+// 只留 main（把 sub-1 从显示层摘掉）：`tabsbar_height()` 必须回到 0。
+fn tuis_pane_detach() void {
+    tabsbar_sync_begin();
+    tabsbar_sync_row(TABS_K_MAIN, 0, 0, "main" as &const byte, 4,
+        "" as &const byte, 0, null as &const Buf, 0, null as &const Pane);
+    tabsbar_sync_end();
+}
+
+// A 段：`pane_new` + 管道 → `pane_read` → 网格文本；EOF 置 eof、再读不崩。
+// 判据全部落在网格与返回值上：这里是「PTY 字节能不能变成一屏」的地基。
+fn tuis_pane_read_case(tag: &const byte, ok: &bool) void {
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        tuis_fail(tag, "建管道失败（pane_read 起不来）", ok);
+        return;
+    }
+    const rfd: i32 = fds[0];
+    const wfd: i32 = fds[1];
+    // owns_fd=false：fd 由本段自己收（收尾顺序见下面两个 defer）。
+    const p: &Pane = pane_new(PANE_K_AGENT, 7, rfd, 0, false, 40, 10);
+    if (p as usize) == 0 {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+        tuis_fail(tag, "pane_new 建不出 pane", ok);
+        return;
+    }
+    defer {
+        _ = sys_close(rfd) catch {};
+        _ = sys_close(wfd) catch {};
+        pane_free(p);
+    }
+    if p.cols != 40 || p.rows != 10 {
+        tuis_fail(tag, "pane 尺寸没有落成 40×10", ok);
+    }
+    // 一拍读两次写入（两次 write 之间不 drain，PTY/管道里会攒在一起）。
+    _ = write_all_fd(wfd, "hello\r\n" as &const byte, 7);
+    const n1: usize = pane_read(p, rfd);
+    if n1 != 7 {
+        tuis_fail(tag, "第一次 pane_read 没返回 7 字节", ok);
+    }
+    if !tuis_pane_grid_row_is(&p.grid, 0, "hello" as &const byte) {
+        tuis_fail(tag, "网格第一行不是 hello", ok);
+    }
+    _ = write_all_fd(wfd, "\x1b[1;31mred\x1b[0m" as &const byte, 14);
+    if pane_read(p, rfd) == 0 {
+        tuis_fail(tag, "第二次 pane_read 一个字节都没喂进来", ok);
+    }
+    if !tuis_pane_grid_row_is(&p.grid, 1, "red" as &const byte) {
+        tuis_fail(tag, "SGR 之后的那三个字没有落到网格第二行", ok);
+    }
+    if p.gen < 2 {
+        tuis_fail(tag, "喂进字节之后 gen 没有递增（显示层不会重画）", ok);
+    }
+    // 已经空了：本拍没有数据。
+    if pane_read(p, rfd) != 0 {
+        tuis_fail(tag, "管道空了还在往里喂字节", ok);
+    }
+    // 关掉写侧 ⇒ 下一次读到 -2：置 eof，返回 0（不许崩、不许再读）。
+    _ = sys_close(wfd) catch {};
+    if pane_read(p, rfd) != 0 || !p.eof {
+        tuis_fail(tag, "对端关掉之后没有置 eof", ok);
+    }
+    if pane_read(p, rfd) != 0 {
+        tuis_fail(tag, "eof 之后重复读不该再返回字节", ok);
+    }
+    if !tuis_pane_grid_row_is(&p.grid, 0, "hello" as &const byte) {
+        tuis_fail(tag, "重复读把已经画好的内容弄坏了", ok);
+    }
+}
+
+// B 段：假 pane 挂上标签条 → `tui_build()` 的整块显示区。
+// 钉住四件事：标签条之下的逐行文本、样式近似（红 → ERR）、**底部什么都不留**
+//（没有输入面板/脚注）、光标落点 = 1 + grid.cy。
+fn tuis_pane_blit_case(tag: &const byte, ok: &bool) void {
+    tuis_pane_reset(40, 20);
+    const p: &Pane = pane_new(PANE_K_AGENT, 1, -1, 0, false, 40, 8);
+    if (p as usize) == 0 {
+        tuis_fail(tag, "pane_new 建不出 pane（blit 段）", ok);
+        return;
+    }
+    defer { pane_free(p); }
+    tuis_pane_feed(p, "hello\r\n\x1b[1;31mred\x1b[0m");
+    tuis_pane_attach(p);
+    if !tabsbar_pane_active() {
+        tuis_fail(tag, "活动标签挂着 pane，tabsbar_pane_active 却是假", ok);
+    }
+    if (tabsbar_active_pane() as usize) != (p as usize) {
+        tuis_fail(tag, "tabsbar_active_pane 拿到的不是挂上去的那一块", ok);
+    }
+    tui_build();
+    tuis_scan_rows(40, ok, tag);
+    if !tui_row_has(0, "[sub-1]" as &const byte) {
+        tuis_fail(tag, "标签条那一行没有活动项的方括号", ok);
+    }
+    if !tuis_pane_row_is(1, "hello" as &const byte) {
+        tuis_fail(tag, "标签条以下第一行不是 hello", ok);
+    }
+    if !tuis_pane_row_is(2, "red" as &const byte) {
+        tuis_fail(tag, "标签条以下第二行不是 red", ok);
+    }
+    // 16 色近似：红（31）→ ERR。style.yua 的表不改，映射在 paneblit 里。
+    if tui_row_style_at(2, 0) != TUI_ST_ERR {
+        tuis_fail(tag, "红色前景没有映射成 TUI_ST_ERR", ok);
+    }
+    // 底部什么都不留：最后一行必须是空白，而且整屏里没有脚注的 cwd / 输入占位。
+    if !tui_row_blank(19) {
+        tuis_fail(tag, "最后一行不空（底部画了输入面板或脚注）", ok);
+    }
+    if tuis_screen_has("/home/tester/proj" as &const byte) {
+        tuis_fail(tag, "pane 模式下画了脚注（cwd 出现在屏幕上）", ok);
+    }
+    if tuis_screen_has("Ask anything" as &const byte) {
+        tuis_fail(tag, "pane 模式下画了输入面板占位", ok);
+    }
+    // 光标：子 TUI 的 (cx, cy) 平移标签条那一行。
+    var cr: usize = 0;
+    var cc: usize = 0;
+    var cv: bool = false;
+    if !paneblit_cursor(&cr, &cc, &cv) {
+        tuis_fail(tag, "网格有光标却报没有落点", ok);
+    }
+    const want_row: usize = 1 +| p.grid.cy;   // cy <= rows-1，远在 usize 之内
+    if cr != want_row || cc != p.grid.cx || !cv {
+        tuis_fail(tag, "光标落点不是 (1+cy, cx, 可见)", ok);
+    }
+    if !tui_caret_visible() {
+        tuis_fail(tag, "tui_build 之后光标是隐藏的", ok);
+    }
+    // 子 TUI 自己关光标（`?25l`）⇒ 落点报告 false、整帧光标隐藏。
+    tuis_pane_feed(p, "\x1b[?25l");
+    if paneblit_cursor(&cr, &cc, &cv) {
+        tuis_fail(tag, "网格说光标不可见，落点却报 true", ok);
+    }
+    tui_build();
+    if tui_caret_visible() {
+        tuis_fail(tag, "网格说光标不可见，整帧却还露着光标", ok);
+    }
+}
+
+// C 段：`pane_resize` 的裁剪；光标落到可视区之外时 `paneblit_cursor` 必须报 false。
+fn tuis_pane_resize_case(tag: &const byte, ok: &bool) void {
+    tuis_pane_reset(40, 20);
+    const p: &Pane = pane_new(PANE_K_AGENT, 2, -1, 0, false, 10, 5);
+    if (p as usize) == 0 {
+        tuis_fail(tag, "pane_new 建不出 pane（resize 段）", ok);
+        return;
+    }
+    defer { pane_free(p); }
+    tuis_pane_feed(p, "abcdefghij\r\nKLMNOPQRS");
+    if !tuis_pane_grid_row_is(&p.grid, 0, "abcdefghij" as &const byte) {
+        tuis_fail(tag, "10 列网格第一行装不下 abcdefghij", ok);
+    }
+    pane_resize(p, 6, 3);
+    if p.cols != 6 || p.rows != 3 || p.grid.cols != 6 || p.grid.rows != 3 {
+        tuis_fail(tag, "pane_resize 之后尺寸不是 6×3", ok);
+    }
+    if !tuis_pane_grid_row_is(&p.grid, 0, "abcdef" as &const byte) {
+        tuis_fail(tag, "缩窄之后第一行没有按左上角裁到 abcdef", ok);
+    }
+    if !tuis_pane_grid_row_is(&p.grid, 1, "KLMNOP" as &const byte) {
+        tuis_fail(tag, "缩窄之后第二行没有裁到 KLMNOP", ok);
+    }
+    // 尺寸没变 ⇒ 空操作（内容不许被清）。
+    pane_resize(p, 6, 3);
+    if !tuis_pane_grid_row_is(&p.grid, 1, "KLMNOP" as &const byte) {
+        tuis_fail(tag, "同尺寸的 pane_resize 把内容清掉了", ok);
+    }
+    tuis_pane_attach(p);
+    // 正例：网格只有 3 行、画布 20 行 —— 光标每下一行都还在可视区内。
+    tuis_pane_feed(p, "\r\nZZ");
+    var cr: usize = 0;
+    var cc: usize = 0;
+    var cv: bool = false;
+    if !paneblit_cursor(&cr, &cc, &cv) {
+        tuis_fail(tag, "光标落在最后一行时应当可见", ok);
+    }
+    // 越界判据不数死行号：把画布高度夹到光标那一行上下各测一次。
+    pane_resize(p, 40, 8);
+    tuis_pane_feed(p, "\r\n\r\n\r\nX");
+    const cy: usize = p.grid.cy;
+    if cy < 2 {
+        tuis_fail(tag, "三个回车之后光标没往下走", ok);
+    }
+    tui_set_size(40, cy +| 2);         // 标签条 1 + cy + 1 行：刚好够到
+    if !paneblit_cursor(&cr, &cc, &cv) {
+        tuis_fail(tag, "可视区刚好够到光标行，落点却报 false", ok);
+    }
+    tui_set_size(40, cy +| 1);         // 少一行：光标越界，必须报 false
+    if paneblit_cursor(&cr, &cc, &cv) {
+        tuis_fail(tag, "光标落在可视区之外，落点却报 true", ok);
+    }
+    tui_set_size(40, 20);              // 恢复：后面两段要用 20 行的画布
+}
+
+// D 段：`atabs_panes_resize` —— 无 pane 时是空操作；有 pane 时尺寸对齐
+// `tui_cols() × (tui_rows()-1)`，且**每拍调也不会重复下指令**（内部判等）。
+fn tuis_pane_atabs_case(tag: &const byte, ok: &bool) void {
+    tuis_pane_reset(40, 20);
+    atabs_panes_resize();              // 一块 pane 都没有：不许崩、不许分配
+    if atabs_pane_count() != 0 {
+        tuis_fail(tag, "没有标签却有 pane", ok);
+    }
+    // 造一条假 Atab（headless 里没法真 spawn）：只有 used/id/pane 三个字段参与
+    // `atabs_panes_resize` 的判据，`deleg_pty_resize` 找不到槽位就是空操作。
+    const p: &Pane = pane_new(PANE_K_AGENT, 99, -1, 0, false, 40, 19);
+    if (p as usize) == 0 {
+        tuis_fail(tag, "pane_new 建不出 pane（atabs 段）", ok);
+        return;
+    }
+    // ★ 这块 pane 交给 `atabs_clear_all` 收（不要在段尾自己 pane_free：double free）。
+    g_atabs[0].used = true;
+    g_atabs[0].id = 99;
+    g_atabs[0].pane = p;
+    if atabs_pane_count() != 1 {
+        tuis_fail(tag, "挂上去的 pane 没有被计数", ok);
+    }
+    tui_set_size(60, 12);
+    atabs_panes_resize();
+    if p.cols != 60 || p.rows != 11 {
+        tuis_fail(tag, "atabs_panes_resize 没把网格对齐成 60×11", ok);
+    }
+    const gen_before: usize = p.gen;
+    atabs_panes_resize();              // 同一尺寸再来一拍：不许重下指令
+    if p.gen != gen_before || p.cols != 60 || p.rows != 11 {
+        tuis_fail(tag, "同尺寸的 atabs_panes_resize 又动了一次网格", ok);
+    }
+    tui_set_size(30, 8);
+    atabs_panes_resize();
+    if p.cols != 30 || p.rows != 7 {
+        tuis_fail(tag, "第二次缩窗之后网格不是 30×7", ok);
+    }
+    // 收尾：整表清空必须把 pane 一起还掉（界面看不见的泄漏最贵）。
+    atabs_clear_all();
+    if atabs_pane_count() != 0 {
+        tuis_fail(tag, "atabs_clear_all 之后还留着 pane", ok);
+    }
+    if tabsbar_pane_active() {
+        tuis_fail(tag, "清空之后活动标签还挂着 pane", ok);
+    }
+    tui_set_size(40, 20);
+}
+
+// tui-pane 轮：V2a 的 pane 抽象 + 整块显示区。返回 false = 本轮有红。
+export fn tui_pane_round(tag: &const byte) bool {
+    var ok: bool = true;
+    tuis_pane_read_case(tag, &ok);
+    tuis_pane_blit_case(tag, &ok);
+    tuis_pane_resize_case(tag, &ok);
+    tuis_pane_atabs_case(tag, &ok);
+    if ok {
+        tuis_ok(tag, "pane 读/喂/整块 blit/光标/裁剪/尺寸对齐全绿");
+    }
+    return ok;
+}
