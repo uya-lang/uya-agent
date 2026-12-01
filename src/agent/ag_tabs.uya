@@ -18,7 +18,9 @@
 //   ④ 关过的 id 记在 closed 表里，槽位还在时不重建；槽位消失（id 不会复用）就忘掉它；
 //   ⑤ 用户切到哪个标签是 TUI 层的事，本文件只管「有哪些标签 + 每个的正文」；
 //   ⑥ **pane 的生命周期只有一处**：`atabs_pane_ensure` 建、`atabs_free_slot` 释放
-//   （含着 pane 的那一格被标 unused 之后，先 `atabs_push_tui` 让显示层放手再释放）。
+//   （含着 pane 的那一格被标 unused 之后，先 `atabs_push_tui` 让显示层放手再释放）；
+//   ⑦ 终态（或槽位消失）的**日志级**标签宽限一拍后自动收口，closed 表防重建；
+//   有 pane 的标签（AGENT / USER）仍由 EOF / shell 退出收口（P157）。
 // 依赖：agent/deleg（g_deleg、deleg_watch_path_parts、deleg_status_name、
 //   deleg_pty_fd / deleg_pty_size）、agent/deleg_tui（deleg_pty_pid /
 //   deleg_pty_close_id / deleg_pty_resize）、term/pane（Pane / pane_new /
@@ -81,6 +83,7 @@ struct Atab {
     status: u8,
     ended: bool,      // 槽位消失了（标签留驻到 close）
     seen: bool,       // 本拍在 g_deleg 里出现过（对账用）
+    done_seen: bool,  // 已经观察过终态一拍（下一拍自动收口，P157）
     label: Buf,       // 同步来的标题（空时兜 sub-N）
     custom: Buf,      // V5：用户改的名字（空 = 用默认 atabs_name；只影响**显示**）
     w: Watch,         // 本标签的跟随状态（正文 = w.rendered）
@@ -104,6 +107,7 @@ fn atabs_empty() Atab {
         status: 0,
         ended: false,
         seen: false,
+        done_seen: false,
         label: buf_empty(),
         custom: buf_empty(),
         w: watch_empty(),
@@ -127,6 +131,7 @@ const ATAB_BLANK: Atab = Atab{
     status: 0,
     ended: false,
     seen: false,
+    done_seen: false,
     label: Buf{ ptr: null, len: 0, cap: 0 },
     custom: Buf{ ptr: null, len: 0, cap: 0 },
     w: Watch{
@@ -588,6 +593,10 @@ fn atabs_update(a: &Atab, d: &const Deleg, slot: usize) void {
         a.status = d.status;
         g_atabs_changed = true;
     }
+    // 又见到 RUNNING（续跑 / 槽位被复用）：清掉陈旧的终态标记，别拿上一拍的 ✓ 收口。
+    if d.status == DELEG_RUNNING {
+        a.done_seen = false;
+    }
     if !atabs_label_eq(a, d) {
         atabs_label_set(a, d);
         g_atabs_changed = true;
@@ -963,6 +972,45 @@ export fn atabs_test_clear() void {
 // 对账：只读 g_deleg 字段（绝不调 deleg_check/drain/poll_all）
 // ============================================================
 
+// 终态日志标签的自动收口（P157 设计 §3）：**宽限一拍** —— 第一次看到终态只记
+// `done_seen` 并保留标签（✓/✗/■ 与结束行都要上屏一拍），下一次仍终态才关。
+// 只碰 `kind == LOG && pane == null` 的记录：有 pane 的标签由 EOF / shell 退出
+// 收口 —— 在 EOF 前关掉会把最后一屏和 PTY fd 一起收走。关的是**视图**，不杀 worker。
+// 返回关掉的个数。顺序与 atabs_close_done 相同：显示层先放手，agent 层后释放。
+fn atabs_auto_close() usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < TABS_MAX {
+        const a: &Atab = &g_atabs[i];
+        if a.used && a.kind == ATAB_K_LOG && (a.pane as usize) == 0
+            && atabs_done(a) {
+            if a.done_seen {
+                atabs_closed_add(a.id);    // 记 closed：别让下一拍对账把它建回来
+                a.used = false;
+                n = n + 1;
+            } else {
+                a.done_seen = true;        // 宽限这一拍：字形与结束行先上屏
+                g_atabs_changed = true;
+            }
+        }
+        i = i + 1;
+    }
+    if n == 0 {
+        return 0;
+    }
+    atabs_push_tui();                  // 显示层放手（先）
+    i = 0;
+    while i < TABS_MAX {
+        // 刚被标掉的格子：id 还是原值（atabs_free_slot 之后才归零）
+        if !g_atabs[i].used && g_atabs[i].id != 0 {
+            atabs_free_slot(&g_atabs[i]);
+        }
+        i = i + 1;
+    }
+    g_atabs_changed = true;
+    return n;
+}
+
 // 表这一步：建 / 刷 / 标 ended，返回本拍 g_deleg 里 used 的槽位数（清空判据）。
 // 不推 TUI、不读盘 —— 由 atabs_reconcile / atabs_tick 决定后面的步奏。
 fn atabs_sync_table() usize {
@@ -1004,6 +1052,8 @@ fn atabs_sync_table() usize {
         }
         i = i + 1;
     }
+    // P157：整张表扫完之后再收口 —— 本拍只观察终态，下一拍才真关（宽限一拍）。
+    _ = atabs_auto_close();
     return live;
 }
 
@@ -1166,6 +1216,10 @@ export fn atabs_drain_pty() void {
     i = 0;
     while i < dead_n {
         deleg_pty_close_id(dead[i]);       // 先关 fd（幂等：已经关了就是空操作）
+        // P157：记 closed —— 不记的话下一拍对账看见「槽位还在、状态是终态」的它，
+        // 会当 LOG 标签**重建**回来，「跑完自动关」就成了空话；槽位释放时
+        // `atabs_closed_prune` 会把这条忘掉（id 不复用）。
+        atabs_closed_add(dead[i]);
         _ = atabs_remove(dead[i]);         // 再删标签（里面 pane_free 还网格）
         dirty = true;
         i = i + 1;
@@ -1339,7 +1393,7 @@ fn atabs_same(a: &const Buf, b: &const Buf) bool {
 // `*` 前缀 = 当前活动项（main 也标：清单里必须一眼看出「现在在看哪个」）；
 // 规范名之后追加**同一份标题**（`atabs_title_of`：custom > pane 实时标题 > 派发标题），
 // **标题与规范名逐字节相同就不追**（USER 标签的 label 就是 `tty-N`，追加等于重复）；
-// `(已结束)` 尾巴 = 槽位已经消失、只留驻到 close 的标签。
+// `(已结束)` 尾巴 = 槽位已经消失、还在宽限拍里的标签（P157：下一拍自动收口）。
 fn atabs_list(out: &Buf) void {
     const act: i32 = tabsbar_active();
     _ = buf_append_cstr(out, "标签：");
@@ -1575,15 +1629,20 @@ fn atabs_cmd_switch(id: i32, out: &Buf) i32 {
     return 0;
 }
 
-// 关掉所有已结束（槽位消失）的标签，返回关掉的个数。
+// 关掉所有已结束的标签，返回关掉的个数。
+// 判据与 atabs_auto_close 相同（终态或槽位回收的日志级标签）—— 于是它就是
+// 「跳过宽限拍、立刻关」的入口；判据从 `ended` 改成 `atabs_done` 之前，终态但
+// 槽位还在的标签它一个都关不掉（P157）。有 pane 的标签归 EOF / shell 退出。
 // 顺序与 atabs_remove 相同：先让显示层放手（一次 push 全放掉），再释放 agent 侧。
 fn atabs_close_done() usize {
     var n: usize = 0;
     var i: usize = 0;
     while i < TABS_MAX {
-        if g_atabs[i].used && g_atabs[i].ended {
-            atabs_closed_add(g_atabs[i].id);
-            g_atabs[i].used = false;
+        const a: &Atab = &g_atabs[i];
+        if a.used && a.kind == ATAB_K_LOG && (a.pane as usize) == 0
+            && atabs_done(a) {
+            atabs_closed_add(a.id);
+            a.used = false;
             n = n + 1;
         }
         i = i + 1;

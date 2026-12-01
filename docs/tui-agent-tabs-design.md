@@ -83,6 +83,10 @@
 | `/new` `/resume` `tui_transcript_clear` | 整表清空，回 main |
 | 子代理进程不再是子进程（detach / resume 认领） | 同 start：按 `deleg_watch_path` 重新定位日志 |
 
+> **P157 更新**：v3 起「子代理 settle」这一行改成**结束即收** —— 日志级标签在
+> 终态宽限一拍后自动关（有 pane 的走 PTY EOF / shell 退出），见
+> [tab-auto-close-design.md](tab-auto-close-design.md)。
+
 ## 5. 键位与命令
 
 | 输入 | 行为 |

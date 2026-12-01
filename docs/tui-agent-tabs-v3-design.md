@@ -165,6 +165,9 @@ pane 活动时（AGENT 或 USER 一样）：
 * 父终端 resize：对所有 pane **只在尺寸真的变了时** `emu_resize` +
   `TIOCSWINSZ` + `kill(pid, SIGWINCH)`（防抖；状态区出现会触发一次）。
 * AGENT 标签：`deleg_check` 结算后自动删（用户定案）；关闭视图不杀 worker。
+  P157 起 EOF 收口同时记 closed，下一拍对账不会把结束的槽位重建成日志标签。
+  日志级标签（headless / 孙代理 / 认领 worker）同样结束即收：终态宽限一拍后
+  自动关（P157，见 [tab-auto-close-design.md](tab-auto-close-design.md)）。
   收尸**不许**立刻关 master：V1 目前 `deleg_check` 里直接 `deleg_close_pty`，V2 要
   改成「置结算标记、留着 fd」，由 pane 层 drain 到 EOF、画完最后一帧再调
   `deleg_pty_close(id)`；`deleg_release`/`deleg_free`/abort 仍兜底关。
@@ -261,6 +264,7 @@ pane 活动时（AGENT 或 USER 一样）：
 | V3 | `b62b605` | 原始字节转发 + `Ctrl+B` 前缀 + 写队列 + 窗口列表 |
 | V4 | `c49b1be` + 本提交 | `tui-ptytab` 端到端 + 本文/DESIGN/README 收口 |
 | P156 | 本轮 | 窗口条 `×` 关闭按钮：点哪格关哪格（几何/命中/hook 派发/`atabs_close_id` + 自测），另见 [tab-close-button-design.md](tab-close-button-design.md) |
+| P157 | 本轮 | 结束即收：终态日志标签宽限一拍后自动关、EOF 收口记 closed 防重建、`/tab close done` 同一判据，另见 [tab-auto-close-design.md](tab-auto-close-design.md) |
 
 V3 提交前的验收（监工独立重跑）：`make build`、`make lint-size`、
 `make tui-selftest`（含 `selftest[tui-panein] ok`）、`make panel-selftest`、
