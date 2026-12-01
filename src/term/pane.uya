@@ -2,7 +2,8 @@
 //
 // 本文件：`Pane` 记录（一个 pane = 一条 PTY master + 一块 `EmuGrid`）、建 / 释放、
 //   非阻塞读（pane_read：把 master 上的字节喂进网格）、尺寸同步（pane_resize）、
-//   取解释器应答（pane_take_resp：V2b/V3 要写回 PTY，接口先留着）。
+//   键盘字节的写队列（pane_write / pane_flush：V3 把父层键盘原样写回 master）、
+//   取解释器应答（pane_take_resp：自测用；生产路径由 pane_flush 一并写回）。
 // 不变量：
 //   ① **「读失败 / EOF」的判据只有一个**：`tty_read_stdin` 的返回值（>0 = 读到
 //   字节、-1 = 本拍没有数据、-2 = 真 EOF + POLLHUP）。EAGAIN / EIO / EINTR 的分类
@@ -38,6 +39,12 @@ const PANE_READ_CHUNK: usize = 16384;
 const PANE_RD_NONE: isize = 0 - 1 as isize;      // 本拍没有数据（EAGAIN / EINTR）
 const PANE_RD_EOF: isize = 0 - 2 as isize;       // 真 EOF（read==0 或 EIO+POLLHUP）
 
+// 写队列上限（256 KiB）与一拍最多写几轮。上限到了丢**最旧**的字节（键盘输入里
+// 最新的一批才是用户在看的那个程序最该收到的）；一拍 4 轮与 pane_read 同一节奏，
+// 绝不在 tick 里死循环等 master 腾地方（master 是 O_NONBLOCK）。
+const PANE_OUT_MAX: usize = 262144;
+const PANE_OUT_ROUNDS: usize = 4;
+
 // 一个 pane。字段刻意都很小：**大块内存（cells）在 grid 里**，pane 本身只做记账。
 export struct Pane {
     used: bool,
@@ -50,6 +57,7 @@ export struct Pane {
     cols: usize,     // 网格尺寸 = 子进程看到的那个（`emu_resize` 夹过之后的值）
     rows: usize,
     gen: usize,      // 内容代号：喂进字节就自增（显示层记账 / 自测计数用）
+    out: Buf,        // V3：待写往 master 的键盘字节（pane_write 追加，pane_flush 写）
     grid: EmuGrid,   // 这块 pane 的屏幕（真 VT：主备屏、光标、SGR 全在里面）
 }
 
@@ -73,6 +81,7 @@ export fn pane_new(kind: u8, id: i32, fd: i32, pid: i32, owns_fd: bool,
         cols: cols,
         rows: rows,
         gen: 0,
+        out: buf_empty(),
         grid: emu_value_empty(),
     };
     if !emu_init(&p.grid, cols, rows) {
@@ -97,6 +106,9 @@ export fn pane_free(p: &Pane) void {
         return;
     }
     emu_free(&p.grid);
+    if buf_valid(&p.out) {
+        buf_free(&p.out);          // V3：写队列跟着 pane 一起还（buf_free 幂等）
+    }
     if p.owns_fd && p.fd >= 0 {
         _ = sys_close(p.fd) catch {};
     }
@@ -155,9 +167,71 @@ export fn pane_resize(p: &Pane, cols: usize, rows: usize) void {
 
 // 取走解释器攒下的应答字节（DSR / DA 的答案）。V2a **不消费**它：pane 还收不到
 // 键盘（V3 才做转发），子进程问 DSR 也只会等到一个安静的超时。接口先留着。
+// V3 起生产路径走 `pane_flush`（它把应答并进写队列再一起写回）；本口留给自测。
 export fn pane_take_resp(p: &Pane, out: &Buf) void {
     if (p as usize) == 0 {
         return;
     }
     emu_take_resp(&p.grid, out);
+}
+
+// 往 pane 的写队列追加 n 字节（V3：父层键盘原样写进 PTY master）。
+// 上限 `PANE_OUT_MAX`：超了**丢最旧**（一次丢到不超）—— 对端暂时不读时，
+// 让最新的一批按键留在队里，用户才有「打的字终于进去了」的观感。
+// 一批就超过上限时只留最后 `PANE_OUT_MAX` 字节（粘贴大段时的路径）。
+export fn pane_write(p: &Pane, src: &const byte, n: usize) void {
+    if (p as usize) == 0 || n == 0 || (src as usize) == 0 {
+        return;
+    }
+    if n >= PANE_OUT_MAX {
+        p.out.len = 0;
+        _ = buf_append(&p.out, src + (n - PANE_OUT_MAX), PANE_OUT_MAX);
+        return;
+    }
+    _ = buf_append(&p.out, src, n);
+    if p.out.len > PANE_OUT_MAX {
+        buf_drop_prefix(&p.out, p.out.len - PANE_OUT_MAX);
+    }
+}
+
+// 把写队列刷进 master（每拍每 pane 一次，`atabs_drain_pty` / `atabs_user_drain`
+// 里调）：先把解释器攒的 DSR/DA 应答并进队列（子进程的初始化查询才不会超时），
+// 再最多 `PANE_OUT_ROUNDS` 轮非阻塞 write。
+//   * `w > 0` → 丢掉已写的前缀，接着写；
+//   * `w <= 0`（EAGAIN / EINTR / EPIPE）→ **停**，剩下的留在队列里下一拍再试。
+// 绝不能把 -1 当致命错误清空队列：slave 只是暂时满。只有 `p.eof` 才丢队列
+//（对端没了，再写也不会有人读；留着就是无界水位）。
+// `fd` 由调用方给：AGENT 用 `deleg_pty_fd(id)`（`p.fd` 可能已被槽位换掉/过期），
+// USER 用 `p.fd`（所有权在 pane 自己）。
+export fn pane_flush(p: &Pane, fd: i32) void {
+    if (p as usize) == 0 {
+        return;
+    }
+    if p.eof {
+        if p.out.len > 0 {
+            buf_reset(&p.out);
+        }
+        return;
+    }
+    emu_take_resp(&p.grid, &p.out);
+    if fd < 0 || p.out.len == 0 {
+        return;
+    }
+    var rounds: usize = 0;
+    while rounds < PANE_OUT_ROUNDS && p.out.len > 0 {
+        rounds = rounds + 1;
+        const w: isize = sys_write(fd, p.out.ptr as *const byte,
+            p.out.len) catch {
+            0 as isize;
+        };
+        if w <= 0 {
+            return;                // 本拍写不动了：剩下的留给下一拍
+        }
+        const wn: usize = w as usize;
+        if wn >= p.out.len {
+            buf_reset(&p.out);
+            return;
+        }
+        buf_drop_prefix(&p.out, wn);
+    }
 }
