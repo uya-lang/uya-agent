@@ -20,14 +20,22 @@
 //   —— 否则悬着的前缀会让浮层的键永远等不到 `tui_handle_keys`；
 //   ③ 只有**活动 pane 存在**或前缀悬着时 `panein_want()` 为真；零标签零影响
 //   （`--tui-demo` 逐字节不变）；
-//   ④ 进/出 pane 各恢复一次鼠标与键状态（`panein_sync` 每拍判等，变化才动）：
-//   进 pane 时关鼠标上报（点选不该落在父层）、清键队列（切走前的旧事件不许在
-//   pane 里被消化）；回 main 时把鼠标恢复到进之前的开关态。
+//   ④ 进/出 pane 各恢复一次**键**状态（`panein_sync` 每拍判等，变化才动）：
+//   进 pane 时清键队列（切走前的旧事件不许在 pane 里被消化）；鼠标上报**不关**
+//   —— pane 活动时点标签条要照常切窗口（否则点过一次就再也点不回来）。用户自己
+//   用 `/mouse off` 关掉的，这里也不替他开回来；
+//   ⑤ 前缀态必须有**可见反馈**：`panein_prefix_pending()` 是它的只读出口
+//   （status 的脚注提示 / tabs 的标签条提示 / 自测都只看这一个口，不摸 g_pi_prefix）；
+//   ⑥ **鼠标序列不进 pane**：pane 活动时只有两种批次走 panein —— 键盘字节（原样
+//   进 pane 的写队列）与**完整**的鼠标序列（SGR `ESC[<...M/m`、X10 `ESC[M` + 3 字节；
+//   路由给 `tui_key_feed`，由 `tui_handle_one` 命中标签条）。序列可能跨 read 边界，
+//   用一个小 pending 缓冲续接；超时（PANEIN_MOUSE_MS）把攒下的字节原样还给 pane
+//   —— 裸 `Esc` 必须能到 shell，不能被父层吞掉。
 // 依赖：term/pane（Pane / pane_write）、term/tui/tabs（tabsbar_*）、
 //   term/tui/keys（tui_key_feed / tui_key_reset）、term/tui/overlay
-//   （tui_overlay_open）、term/tui/frame（tui_set_mouse / tui_mouse_enabled）、
-//   term/tui/style（tui_mark_dirty）、agent/ag_tabs（atabs_ov_open /
-//   atabs_close_active）、agent/ag_user（atabs_user_cmd_open）。
+//   （tui_overlay_open）、term/tui/style（tui_mark_dirty / tui_now_ms）、
+//   agent/ag_tabs（atabs_ov_open / atabs_close_active）、
+//   agent/ag_user（atabs_user_cmd_open）。
 // 命名：`panein_*` / `PANEIN_*`（输入分流这一层只有这几个名字）。
 
 // 0x02 = Ctrl+B（tmux 的默认前缀键）。父层**任何**模式下都吃掉它。
@@ -41,12 +49,22 @@ const PANEIN_KEY_G: byte = 103;       // 'g'
 const PANEIN_KEY_W: byte = 119;       // 'w'
 const PANEIN_KEY_X: byte = 120;       // 'x'
 
+// 鼠标 pending 缓冲的上限：最长的一条 SGR 序列（三个参数各 5 位）也不到 30 字节；
+// 超过这个数还没收尾的一定不是鼠标序列，原样吐给 pane 重新同步。
+const PANEIN_MOUSE_MAX: usize = 64;
+// 半截鼠标序列的等待上限（毫秒）。40ms 足够跨过两次 read（真机一次 write 的序列
+// 通常在同一个批次里；被切开时下一次 poll 也在几毫秒内），又不至于让裸 Esc 等太久。
+const PANEIN_MOUSE_MS: u64 = 40;
+
 // 刚吃掉 Ctrl+B、等下一个字节；跨 read 边界保持（不变量 ①）。
 var g_pi_prefix: bool = false;
-// 进 pane 之前的鼠标上报开关：回 main 时按它恢复（不变量 ④）。
-var g_pi_mouse_saved: bool = true;
-// 上一拍「活动 pane 存在吗」：`panein_sync` 用它判等，只在变化时动鼠标/键队列。
+// 上一拍「活动 pane 存在吗」：`panein_sync` 用它判等，只在变化时动键队列。
 var g_pi_on: bool = false;
+// 半截鼠标序列（以 ESC 起头、还没等到终结字节）。只有 pane 活动时才会攒。
+var g_pi_mbuf: [byte: PANEIN_MOUSE_MAX] = [0: PANEIN_MOUSE_MAX];
+var g_pi_mn: usize = 0;
+// 这一条 pending 序列的第一个字节是什么时候到的（超时判据，单调毫秒）。
+var g_pi_mms: u64 = 0;
 
 // 这一批字节该不该走 pane 分流。前缀悬着时也算（pane 被关掉之后 `c` 仍要能
 // 开新终端、`n/p` 仍要能切标签 —— 前缀状态必须被消化完）。
@@ -54,13 +72,21 @@ export fn panein_want() bool {
     return g_pi_prefix || tabsbar_pane_active();
 }
 
-// 复位：清前缀、把「上一拍在不在 pane」归 false。
-// 鼠标不在这里恢复（下一步 `panein_sync` 会按 `g_pi_on` 的落差处理；置 false
-// 之后 sync 看到「本来就在 main」直接早退，不会把恢复写反）。
+// 前缀正在等命令字节吗（Ctrl+B 已吃进、还没消化完）。
+// 这是「Ctrl+B 到底有没有进来」的**第一诊断口**：status 的脚注提示、tabs 的
+// 标签条提示与自测都只读它（不直接摸 g_pi_prefix，内部状态不外露）。
+export fn panein_prefix_pending() bool {
+    return g_pi_prefix;
+}
+
+// 复位：清前缀、清半截鼠标序列、把「上一拍在不在 pane」归 false。
+// 鼠标开关不在这里动（进/出 pane 全程都保持用户的设置，见 panein_sync）。
 // 自测轮次之间也用它（否则上一轮悬着的前缀会吃掉下一轮的第一个键）。
 export fn panein_reset() void {
     g_pi_prefix = false;
     g_pi_on = false;
+    g_pi_mn = 0;
+    g_pi_mms = 0;
 }
 
 // 前缀后的那一个字节：执行动作，**本字节不转发**。认不出 = 只取消前缀（Esc 也
@@ -106,9 +132,139 @@ export fn panein_has_prefix(p: &const byte, n: usize) bool {
     return false;
 }
 
+// 攒着的半截序列现在是什么状态：0 = 不是鼠标序列（原样吐给 pane）、
+// 1 = 还可能是鼠标序列（继续等）、2 = 收全了（路由给父层键解码器）。
+fn panein_mouse_state() i32 {
+    if g_pi_mn == 0 {
+        return 0;
+    }
+    if g_pi_mbuf[0] != 27 as byte {
+        return 0;
+    }
+    if g_pi_mn < 2 {
+        return 1;
+    }
+    if g_pi_mbuf[1] != 91 as byte {
+        return 0;              // ESC 后面不是 '['：不是 CSI，更不是鼠标
+    }
+    if g_pi_mn < 3 {
+        return 1;
+    }
+    const k: byte = g_pi_mbuf[2];
+    if k == 77 as byte {
+        // X10：`ESC [ M` 之后固定还有 3 个字节（b / x / y 各 +32）
+        if g_pi_mn >= 6 {
+            return 2;
+        }
+        return 1;
+    }
+    if k != 60 as byte {
+        return 0;              // '[' 后不是 '<'：方向键 / 功能键，按原样转发
+    }
+    var i: usize = 3;
+    while i < g_pi_mn {
+        const b: byte = g_pi_mbuf[i];
+        if b == 77 as byte || b == 109 as byte {
+            return 2;          // 'M' = 按下 / 'm' = 抬起（SGR）
+        }
+        if (b < 48 as byte || b > 57 as byte) && b != 59 as byte {
+            return 0;          // 参数只允许数字与 ';'
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// 把攒着的字节原样写进活动 pane（不变量 ⑥ 的兜底：超时 / 不是鼠标序列时）。
+// 没有活动 pane（标签刚被关掉）就丢掉 —— 鼠标残片本来就不该进 shell。
+fn panein_mouse_raw() void {
+    if g_pi_mn > 0 {
+        const ap: &Pane = tabsbar_active_pane();
+        if (ap as usize) != 0 {
+            pane_write(ap, &g_pi_mbuf[0], g_pi_mn);
+        }
+        g_pi_mn = 0;
+    }
+}
+
+// 收一个字节进 pending 并看它是不是鼠标序列的一部分。
+//   * 收全了（SGR 终结 / X10 满 6 字节）→ `tui_key_feed`，父层按标签条命中处理；
+//   * 不可能是鼠标 → 把之前攒的**原样**吐给 pane，再按普通字节重新分派这一字节
+//     （Ctrl+B 之类的父层键不能因为前面悬着一个裸 Esc 就被吞掉）。
+fn panein_mouse_put(b: byte) void {
+    if g_pi_mn == 0 {
+        g_pi_mms = tui_now_ms();
+    }
+    if g_pi_mn >= PANEIN_MOUSE_MAX {
+        panein_mouse_raw();
+        g_pi_mms = tui_now_ms();
+    }
+    g_pi_mbuf[g_pi_mn] = b;
+    g_pi_mn = g_pi_mn + 1;
+    const st: i32 = panein_mouse_state();
+    if st == 2 {
+        tui_key_feed(&g_pi_mbuf[0], g_pi_mn);
+        g_pi_mn = 0;
+        return;
+    }
+    if st == 0 {
+        g_pi_mn = g_pi_mn - 1;     // 这一字节不属于鼠标序列，退回待重派
+        panein_mouse_raw();
+        panein_byte(b);
+    }
+}
+
+// 超时把攒着的半截序列还给 pane（裸 Esc 必须到 shell；半截鼠标序列也不许被吞）。
+// 每拍由 `panein_sync` 调；没有 pending 时是一次判空早退。
+fn panein_mouse_stale() void {
+    if g_pi_mn == 0 {
+        return;
+    }
+    if (tui_now_ms() -% g_pi_mms) < PANEIN_MOUSE_MS {
+        return;
+    }
+    panein_mouse_raw();
+}
+
+// 丢掉半截序列（进浮层 / 回 main / 复位时用）：鼠标残片没有「还给谁」这一说，
+// 不写进 pane（写进去就是在 shell 里插一段 ESC）。
+fn panein_mouse_clear() void {
+    g_pi_mn = 0;
+    g_pi_mms = 0;
+}
+
+// 单个字节的分流（panein_feed 的唯一动作；也供 pending 失配时重派）。
+// main 那一支与老路径逐字节相同（`tui_key_feed` 自带跨调用状态）。
+fn panein_byte(b: byte) void {
+    if g_pi_prefix {
+        g_pi_prefix = false;
+        panein_cmd(b);
+        return;
+    }
+    if b == PANEIN_CTRL_B {
+        g_pi_prefix = true;
+        return;
+    }
+    if tabsbar_pane_active() {
+        // ESC 是鼠标序列的头；已在攒的序列（g_pi_mn > 0）后面每个字节都要继续
+        // 交给同一个状态机，不能漏成「ESC 攒着、后续字节直接进 shell」（那样既
+        // 丢序列又把半截 ESC 悬在缓冲里）。其余字节原样进 pane。
+        if g_pi_mn > 0 || b == 27 as byte {
+            panein_mouse_put(b);
+            return;
+        }
+        const ap: &Pane = tabsbar_active_pane();
+        if (ap as usize) != 0 {
+            pane_write(ap, &b, 1);
+        }
+        return;
+    }
+    tui_key_feed(&b, 1);
+}
+
 // 一批键盘字节的分流（`tui_poll_keys` 在 `pass.len > 0` 之后调）。
-// 逐字节处理：原始字节（方向键 / 粘贴 / UTF-8 半包）在 `pane_write` 这一支里
-// 原样进队列；main 那一支与老路径逐字节相同（`tui_key_feed` 自带跨调用状态）。
+// 浮层优先（不变量 ②）；否则逐字节走 panein_byte：键盘原样进 pane，完整鼠标
+// 序列路由给父层（不变量 ⑥）。
 export fn panein_feed(p: &const byte, n: usize) void {
     if n == 0 || (p as usize) == 0 {
         return;
@@ -116,6 +272,7 @@ export fn panein_feed(p: &const byte, n: usize) void {
     if tui_overlay_open() {
         // 浮层优先（不变量 ②）：前缀作废，整段交给浮层自己的键机器。
         g_pi_prefix = false;
+        panein_mouse_clear();
         tui_key_feed(p, n);
         return;
     }
@@ -123,43 +280,28 @@ export fn panein_feed(p: &const byte, n: usize) void {
     while i < n {
         const b: byte = p[i];
         i = i + 1;
-        if g_pi_prefix {
-            g_pi_prefix = false;
-            panein_cmd(b);
-            continue;
-        }
-        if b == PANEIN_CTRL_B {
-            g_pi_prefix = true;
-            continue;
-        }
-        if tabsbar_pane_active() {
-            const ap: &Pane = tabsbar_active_pane();
-            if (ap as usize) != 0 {
-                pane_write(ap, &b, 1);
-            }
-            continue;
-        }
-        tui_key_feed(&b, 1);
+        panein_byte(b);
     }
 }
 
-// 每拍（渲染前）同步「进/出 pane」的显示态：鼠标上报与键队列（不变量 ④）。
-// 判等早退是常态 —— 切换时才动，别每拍都写终端序列或清键队列
-//（`tui_key_reset` 会清掉 submit/interrupt 标志，每拍调一次就会吞掉主界面的
-// 待提交请求）。
+// 每拍（渲染前）同步「进/出 pane」的键状态（不变量 ④）并给半截鼠标序列收尸。
+// 判等早退是常态 —— 切换时才清键队列（`tui_key_reset` 会清掉 submit/interrupt
+// 标志，每拍调一次就会吞掉主界面的待提交请求）。
+// 鼠标上报开关**一路不动**：pane 活动时点标签条要能切窗口；用户 `/mouse off`
+// 之后的关态也原样保留（这里不替他开回来）。
 export fn panein_sync() void {
     const on: bool = tabsbar_pane_active();
-    if on == g_pi_on {
-        return;
+    if on != g_pi_on {
+        if on {
+            tui_key_reset();
+        } else {
+            g_pi_prefix = false;   // 回 main：悬着的前缀不许吃掉第一个键
+            panein_mouse_clear();
+        }
+        g_pi_on = on;
+        tui_mark_dirty();
     }
     if on {
-        g_pi_mouse_saved = tui_mouse_enabled();
-        tui_set_mouse(false);
-        tui_key_reset();
-    } else {
-        g_pi_prefix = false;       // 回 main：悬着的前缀不许吃掉第一个键
-        tui_set_mouse(g_pi_mouse_saved);
+        panein_mouse_stale();
     }
-    g_pi_on = on;
-    tui_mark_dirty();
 }
