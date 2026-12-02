@@ -1,130 +1,136 @@
-# 剪贴板粘图两处修复：回合运行中贴不上 / 图片被当文本
+# 剪贴板粘图两处修复：回合运行中贴不上 + 图片被当乱码文本
 
-> 用户报告：「修复再思考中黏贴不了图片问题，和有时候黏贴图片编程乱码文本」。
-> 截图回执：`已粘贴剪贴板文本（9156 字节），回车发送`，**没有来源后缀**。
-> 本文是这条线的设计 / 取证 / 验收记录。
+> 现场：deepin-terminal 1592 列、TUI 标签页；两次粘贴的截图回执。
+> 结论先行：两个症状是**两条独立的缺陷**，各由一处代码修掉，改的文件不重叠。
 
 ## 1. 现象（用户报告的两种）
 
-1. **回合运行中贴不上图**：模型在思考 / 流式 / 跑工具时按 ctrl+v，
-   屏幕上什么都不发生（图没挂上，文本也没插进输入行）。
-2. **有时贴图变成乱码文本**：回执说「已粘贴剪贴板文本（N 字节）」，
-   输入行里是一段乱码；N 看起来是图片的字节数（截图是 9156）。
+1. **回合运行中按 ctrl+v 贴图没有反应** —— 模型在思考 / 流式输出 / 跑工具时贴图，
+   图既没挂上，文本也没进输入行（没有任何回执）。
+2. **图片有时被当文本贴上** —— 回执是「已粘贴剪贴板文本（9156 字节），回车发送」，
+   **没有来源后缀**，输入行是一串乱码。9156 字节正是那张 PNG 的大小。
 
 ## 2. 已确认的事实（读代码 + 现场）
 
-### 2.1 事实 1：ctrl+v 只置请求
+### 2.1 症状 1：请求槽是单槽，泵点不取 PASTE
 
-`src/term/tui/hook.uya` 的键处理里，ctrl+v 只写 `g_tui_req = TUI_REQ_PASTE`
-（ctrl+t / shift+tab / ctrl+z 同一套分工）。请求位是**单槽** `g_tui_req`:
-后续任何一条请求都会把它覆盖掉。
+- `src/term/tui/hook.uya`：ctrl+v 只是把 `TUI_REQ_PASTE` 写进**唯一**的请求槽
+  `g_tui_req`（`src/term/tui/hook.uya:58`）。
+- 空闲主循环会用 `tui_take_request()` 取走并执行 `agent_clip_paste(cfg)`；
+  但回合运行中的主循环是 `agent_pump_block()`（`src/agent/ag_plan_pump.uya` 路径），
+  它**只**取自己关心的那些请求（tasks / mode / copy / queue-undo / sess-all），
+  **没有 PASTE 的取用口** —— 于是在运行中按 ctrl+v，请求一直躺在槽里没人执行，
+  而任何后续按键（tab、ctrl+t……）写槽时又把它覆盖掉 → 「按了没反应」。
+- 实测：`selftest[tui-select]` 里原有用例只覆盖了空闲路径。
 
-### 2.2 事实 2：空闲路径有人收，运行中路径没人收
+### 2.2 症状 2：X11 读方向三处「该拒没拒」
 
-* 空闲：主循环 `tui_take_request()` → `req == TUI_REQ_PASTE` →
-  `agent_clip_paste(cfg)`（`src/agent/ag_plan_pump.uya` 主循环那一段）。
-* 回合运行中：主循环整段不跑，改由 `agent_pump_block` 收请求。它现在
-  **只收** TASKS / MODE / COPY / QUEUE_UNDO / SESS_ALL 五条（各有一个
-  「只认自己」的取用口）。**PASTE 没有任何消费者** ⇒ 运行中按 ctrl+v
-  既不执行、又会被下一条请求覆盖丢掉。这就是现象 1。
+现场环境（已核对）：`XDG_SESSION_TYPE=x11`、`DISPLAY=:0`；PATH 里**没有**
+`xclip` / `wl-paste` / `xsel` / `pngpaste`；deepin-terminal 6.5.21 不实现 OSC 5522。
+因此这次粘贴只能走 `src/media/clipx.uya` 的 X11 支路，且 `clip_src_hint()` 对
+「X11 且非 SSH」返回空串 —— 与回执里**没有来源后缀**完全吻合。
 
-### 2.3 事实 3：粘连文本的唯一来源是 X11 文本段
+`src/media/clipx.uya` 里三处缺陷叠加：
 
-回执文案由 `agent_clip_paste`（`src/agent/ag_interactive_tasks.uya`）在
-`code == CLIP_TEXT` 时打。`clip_paste`（`src/media/clip.uya`）只有三种来源
-能给出 `CLIP_TEXT`：终端 5522 / X11 / 外部 helper。本机：
+1. `clipx_convert()` 只按「事件类型 31」认领 SelectionNotify，**不校验
+   requestor / selection / target**。上一次 `image/png` 转换的**迟到**应答会被
+   这一次 `UTF8_STRING` 的等待窗口收下（`XSelectionEvent` 的 target 是图片 atom，
+   但函数直接返回了它的 property）。
+2. `clipx_getprop()` 用 `AnyPropertyType` 读、**不回传属性类型**，`clipx_read_target()`
+   也不校验 —— owner 对 `UTF8_STRING` 请求回一段属性类型为 `image/png` 的字节，
+   照样被塞进 `CLIP_TEXT` 的 Buf。
+3. 属性 atom 整轮复用，`buf_reset(out)` 在**取数之后**才执行，上一档的字节串到下一档。
 
-* deepin-terminal 6.5.21：不实现 OSC 5522（P85 已有实测记录），
-* PATH 里没有 `xclip` / `wl-paste` / `xsel` / `pngpaste`，
-* `XDG_SESSION_TYPE=x11`、`DISPLAY=:0`。
+顺带查出两个**既有** bug（都会让「对端拒绝」失效）：
 
-回执里**没有来源后缀**（`clip_src_hint` 对 X11 本机会话返回空串），
-因此命中的是 **X11 路**。也就是说：9156 字节的图片数据是在
-`clipx_paste` 的**文本分支**被读出来的。
-
-### 2.4 事实 4：X11 路的收数据段没有校验「这块数据是谁的」
-
-`src/media/clipx.uya`：
-
-* `clipx_convert`：只认事件类型 31（SelectionNotify），**不校验**事件里的
-  selection / target / requestor 三个字段。任何一个迟到的 SelectionNotify
-  都会被当前这次 convert 收下。
-* `clipx_read_target`：`clipx_getprop` 用 `type = AnyPropertyType` 读属性，
-  只回传 **format**、**不回传 type atom**；`clipx_read_target` 只拿
-  `fmt == 32 && len == 4` 判 INCR，**完全不校验属性类型**。于是
-  `image/png` 的属性内容（PNG 字节）会被当成 `UTF8_STRING` 的文本收下。
-* 同一次 `clipx_paste` 里所有 target 复用同一个属性 atom（`UYA_CLIP`），
-  且 `buf_reset(out)` 在 `clipx_getprop` **之后**才做 —— 属性里残留的
-  上一档数据不会被清掉。
-* 图片四个 target 各自跑一遍完整的 `TARGETS` 转换（4 次往返），
-  既慢又放大上面那个「迟到应答被错认」的窗口。
-
-⇒ 只要某一次图片转换的应答晚到（或对端把二进制塞进文本 target），
-PNG 字节就会被当成文本插进输入行。这正是现象 2；「有时」= 时序相关。
+- `SelectionNotify.property` 读的是 `[16]`（= target），正确是 `[20]`（已对照
+  `/usr/include/xcb/xproto.h:1129-1138` 的 `xcb_selection_notify_event_t` 线格式）。
+  property 永远非 0 → 「对端拒绝（property=None）」这条分支从未触发过。
+- `GetProperty` 用 **4 字节对齐后的应答长度**当数据长度（67 字节的 PNG 被读成 68，
+  多出的 1 个填充字节进了文本）。
 
 ## 3. 方案（两条线，改的文件互不重叠）
 
-### A. 回合运行中贴图（worker A）
+### 线 A：泵点当场执行 PASTE（`src/term/tui/hook.uya` + `src/agent/ag_plan_pump.uya`）
 
-1. `hook.uya`：加 `tui_take_paste_request()` —— **只认 PASTE**、不碰别的
-   请求（照抄 `tui_take_tasks_request` / `tui_take_copy_request` 的形状，
-   理由写进注释：拿 `tui_take_request()` 顶替会吃掉 shift+tab）。
-2. `ag_plan_pump.uya` 的 `agent_pump_block`：在 COPY 附近消费 PASTE 并
-   就地执行 `agent_clip_paste(cfg)`（只读剪贴板 + 写输入行/挂附件，
-   不动历史，与 COPY 同一条安全性论证）。
-3. **阻塞上限**：粘贴是用户显式动作，但运行中不能把流式/中断卡住。
-   要实测「回合中贴一张图」的最坏停顿（5522 探测 1500ms 已被缓存；
-   X11 每步 2500ms），并保证贴完之后中断检查与流式继续正常。
-   若停顿不可接受，只允许走已知快路径，并在报告里给出数字。
-4. 请求单槽覆盖：本轮不扩成多槽；泵点每圈都跑（流式 ≤50ms），
-   窗口很小。若实现时发现确有丢请求，再单独说明并给最小改法。
+- 新增 `tui_take_paste_request()`：**只**认 PASTE，其它请求原样留在槽里
+  （不能抢别人的请求 —— 槽是单槽，抢错一个就会吞掉 tab / mode 的意图）。
+- `agent_pump_block()` 每轮开头调 `agent_pump_paste_request()`：`g_pump_cfg == null`
+  时**不取**，留给空闲主循环（否则会把请求吞掉且不执行）。
+- `selftest[tui-select]` 增加「泵点确实取到了 ctrl+v 置的 PASTE」判据。
 
-### B. 图片被当文本（worker B）
+### 线 B：X11 读方向三重校验 + 字节兜底
 
-1. `clipx_convert`：校验 SelectionNotify 的 `selection` / `target` /
-   `requestor` 与本次请求一致；不一致就**丢弃并继续等**（迟到应答
-   不能再被后来的 target 收下）。
-2. 每次 convert 之前清一次属性（或按 target 用不同属性 atom），
-   保证「这一档拿到的数据一定是这一档的」。
-3. `clipx_getprop` 回传 **type atom**；`clipx_read_target` 校验：
-   图片 target 的属性类型必须就是该图片 atom；文本 target 只认
-   `UTF8_STRING` / `STRING` / `TEXT` / `text/plain*`。类型不符 →
-   丢弃该数据（`out` 清空）并返回失败，绝不跨档使用。
-4. `TARGETS` 只读一次（现在四个图片 target 各读一遍），在本地列表里
-   比对四档 atom —— 少 3 次往返，也少 3 个错认窗口。
-5. 兜底（`agent_clip_paste`）：拿到 `CLIP_TEXT` 后先嗅魔数
-   （PNG / JPEG / GIF / WebP）→ 是图片就走附件管线（`agent_image_attach_bytes`）；
-   文本里含 NUL / 非法 UTF-8 → 明确回执「剪贴板数据不像文本」，
-   **绝不**把二进制插进输入行。这是防回归的最后一层，不是替代 1–4。
+- `clipx_convert` 改为三元认领（`clipx_notify_ok`），不匹配的应答**跳过继续等**；
+  转换前先 `DeleteProperty` 清属性（`clipx_clear_prop`），`read_target` 入口清 out。
+- `clipx_getprop` 回传类型 atom 与 `format`，按 `n-items × format/8` 取**精确**字节数，
+  并循环处理 `bytes-after`。
+- `clipx_type_ok`：图片档的属性类型必须**就是**那一档的 atom；文本档只认
+  `UTF8_STRING` / `STRING` / `TEXT` / `text/plain`；TARGETS 只认 `ATOM`；
+  两档都接受 `INCR`（大图必然走这条）。
+- `clipx_paste` 把 TARGETS 读**一次**再本地比对（`clipx_list_has`），四档图片依次试，
+  最后试文本。
+- 兜底（`src/media/clipkind.uya`，纯函数 + `agent_clip_paste` 调用）：`CLIP_TEXT`
+  只说明「来源说是文本」，不说明字节真是文本 —— 按字节再判一次：认识的图片走
+  `agent_image_attach_bytes`，二进制明确回一句「不像文本，已忽略」，**绝不插进输入行**。
+- `selftest[clip-x11]`：应答三元 / 属性类型闸门 / TARGETS 本地比对 / 载荷分类。
 
 ## 4. 验收
 
-* A1 `make build` 通过。
-* A2 `make tui-selftest` 通过（含新增用例）。
-* A3 `make lint-size` 通过（新增行 ≤80 码点、函数 ≤100 行、文件 ≤2000 行）。
-* A4 `make codegen-audit` 通过。
-* A5 新增用例都要有「改前红、改后绿」的反证记录（把关键判断临时
-  改成 `while false` / 直接 return true 看它红）。
-* A6 真机 X11 证据：用 /tmp 下的 C/Xlib 夹具（不入库）复现
-  「图片字节被当文本」；修复后同一夹具不再复现。报告里给命令与输出。
+| 命令 | 结果 |
+|------|------|
+| `make build` | 通过（link-audit：无 PT_INTERP、无 NEEDED） |
+| `make tui-selftest` | 通过（在修复工作区与 `/tmp` 下全绿；主检出的环境注记见 §5） |
+| `UYA_SELFTEST_CLIP_ONLY=1 ./build/uya-agent --selftest` | 通过（6 轮，含新增 `clip-x11`） |
+| `make lint-size` | 通过（改动 5 个文件满足 AGENTS.md 三条指标） |
+| `make codegen-audit` | 通过（没有切片描述符强转） |
+
+红前证据（两个 worker 各自先做红再转绿）：
+
+- 线 A：把 `tui_take_paste_request` 临时改成 `return false` →
+  `selftest[tui-select] FAIL: ctrl+v 置的粘贴请求泵点没有取到`。
+- 线 B：把三元认领 / 属性类型 / 列表比对临时改成 `return true` →
+  `selftest[clip] FAIL: 文本档收下了 image/png 的属性（PNG 字节会被当文本）` 等 8 条失败。
 
 ## 5. 非目标 / 风险
 
-* 不改三源优先级、不改已有回执措辞、不动 imgx 的预算口径。
-* 运行中读剪贴板是阻塞 IO：必须实测并报告最坏停顿。
-* 请求位仍是单槽：本线只把 PASTE 接到泵点，不扩多槽。
-* 不动 `watch_since` / NOTICE 截断那条已修的线（docs/tui-notice-clip-utf8.md）。
+- **不改**桌面剪贴板来源的仲裁顺序（终端 OSC 5522 → Windows → X11 → helper）。
+- **不改** `CLIPT_READ_MS = 10000`（慢 SSH 下的读预算，既有风险，另案）。
+- X11 支路的理论最坏停顿仍是「每档图片各有一次 2.5 s 等待」；稳态实测 < 10 ms。
+  本次没有引入新的等待，反而把 TARGETS 的往返从「每档一次」减成「整轮一次」。
+- `src/agent/ag_interactive_tasks.uya` 已 **2289 行**（>2000 属既有欠账，本次 +22 行）；
+  `clipx_paste` 拆成 `clipx_setup` + `clipx_try_image` 是因为原函数已到 98/100 行。
+  两处都记在这里，不假装「已修」。
+- 归因注记（不是本改动的回归）：在**主检出**（`/home/winger/uya-agent`）里跑
+  `make tui-selftest` 会红在 `tui-worktree: wt_provision 没建出 worktree`
+  （note=「already inside a session worktree」）。同一个二进制在 `/tmp` 与
+  修复用的 linked worktree 里跑**全绿**，说明它取决于主检出这一份工作区状态
+  （本机 `.git/dsh-worktrees/` 下有 30 个注册 worktree），与本补丁的代码无关；
+  换新工作区验证即通过。
 
 ## 6. 文件清单（谁改谁）
 
-| 线 | 文件 |
-|----|------|
-| A | `src/term/tui/hook.uya`、`src/agent/ag_plan_pump.uya`、TUI 自测片 |
-| B | `src/media/clipx.uya`、`src/agent/ag_interactive_tasks.uya`、`src/selftest/st_clip.uya` |
-| 记录 | 本文件（monitor 写，两条线合入后补落地清单） |
+| 文件 | 改动 |
+|------|------|
+| `src/term/tui/hook.uya` | +`tui_take_paste_request()`（只认 PASTE） |
+| `src/agent/ag_plan_pump.uya` | 泵点每轮调 `agent_pump_paste_request()` |
+| `src/selftest/tuis_sel.uya` | 泵点取 PASTE 的判据 |
+| `src/media/clipx.uya` | 三元认领 / 类型闸门 / 清属性 / 精确字节数 / TARGETS 一次读 |
+| `src/media/clipkind.uya`（新） | 载荷分类纯函数 |
+| `src/agent/ag_interactive_tasks.uya` | `CLIP_TEXT` 按字节兜底分类 |
+| `src/selftest/st_clip.uya` | 新增 `clip-x11` 轮 |
+| `src/selftest/selftest.uya` | 注册 `clip-x11` |
+| `Makefile` | `clipkind.uya` 入 SRC |
 
 ## 7. 落地清单（合入后补）
 
 | 症状 | 修复 | 回归判据 |
 |------|------|----------|
-| （待填） | | |
+| 回合运行中 ctrl+v 贴图没反应 | 泵点新增 PASTE 取用口，`g_pump_cfg == null` 时留给空闲主循环（`a5f89b9`） | `selftest[tui-select]`：「粘贴只认自己」+ 泵点取到 PASTE |
+| 图片被当乱码文本贴上 | SelectionNotify 三元认领 + 属性类型闸门 + 精确字节数 + 载荷分类兜底（`6ad36f9`） | `selftest[clip-x11]`：应答三元 / 类型闸门 / TARGETS 比对 / 载荷分类；现场 9156 字节那一类 PNG 必须判为 `CLIPKIND_IMAGE` |
+
+未覆盖（诚实记账）：
+
+- 没有 PTY 级断言最终回执**措辞**（只有函数级判据 + 真机夹具）；
+- `latepng`（迟到应答）只在真机夹具上跑过修复后行为，修复前行为由纯函数用例证明；
+- 没有在 deepin-terminal 里做一次「运行中贴图」的人工回归（需要图形终端交互）。
