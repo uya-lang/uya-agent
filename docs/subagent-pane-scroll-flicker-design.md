@@ -122,3 +122,26 @@ const full: bool = viol != 0 || (all > 0 && changed * 10 > all * 6)
 
 按行宽线性外推：1592 列的终端上，「推进一行」由「40 行 × ~1620 B ≈ 65 KB」
 降到「1 行 ≈ 1.6 KB」—— 40 倍，且**一帧一次 16 KiB 读得完**。
+
+## 8. 合入与验收（68342da）
+
+| 命令 | 结果 |
+|------|------|
+| `make build` | 通过（link-audit：真静态） |
+| `selftest[tui-pane-scroll]` | ok（贴尾推进不清屏 + 滚屏区/上滚 + 网格与整屏重画逐字节一致） |
+| `make tui-selftest` | `SELFTEST TUI PASS`（既有全部帧快照断言未改） |
+| `make panel-selftest` | `SELFTEST PANEL PASS` |
+| `make lint-size` | 通过（改动 5 个文件） |
+| `make codegen-audit` | 通过 |
+
+红前凭据（同一用例，临时恢复旧行为）：贴尾推进 1 行抓到 `ESC[2J` 1 处、
+帧 9001 B，三条判据全红（字节量 / 清屏 / 没走滚屏区）；恢复后 247 B、0 处。
+
+未覆盖（诚实记账）：
+
+- 没有在真终端里人工看「子代理 pane 自动推进」的观感。字节级判据 + 把同一串字节
+  喂回 `emu` 网格（**pane 用的就是这一份 emu**）已经证明不会有空网格被 blit；
+  主标签页也走这条写出法，真终端是主流 VT（DECSTBM + SU 是标准序列），但没有在
+  deepin-terminal / QTermWidget 上逐帧录屏核对。
+- 父层兜底 B 没做（A2 之后一帧 < 1 个读分片，采样到中间态的机会已不存在）；
+  若将来出现「子代理一帧本来就很大」的场景（例如一次贴超大图），再回头做 B。
