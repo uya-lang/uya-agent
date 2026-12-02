@@ -128,17 +128,23 @@ deleg_check → deleg_settled（子代理结算）
 * 不降低 `TUI_NOTICE_MAX`（上限本身是对的：一条 4 KiB 网关错误体会冲掉整屏）。
 * 若 A3 定位到「成品面板块被直接写 fd 2」，再单开一条修复；本轮只出证据。
 
-## 9. 落地清单（本线三处，各一条 commit）
+## 9. 落地清单（本线六处，各带一条回归判据）
 
 | 症状 | 修复 | 回归判据 |
 |------|------|----------|
 | C 行开头的 `�`（512 B 切在字符中间） | `tui_notice_append` 截断回退到 UTF-8 字符边界 | `selftest[notice-utf8-clip]` |
 | B/C/D 整块「多余的输出」（堆尾巴进 NOTICE） | 三处结算通知/回执改 `tty_write` + 显式长度 | `selftest[agents-note-tail]` |
 | 滚动模式 `/watch` 每拍多撒一串垃圾（切片长度） | `watch_since` 用 `rendered.len - rel` | `selftest[watch-since-rel]` |
+| 超大工具块/回放块的首字节是半个字 | `tui_entry_append` 头部整块截断跳过续字节 | `selftest[entry-head-utf8]` |
+| 长流式正文中间一个坏字符（接缝） | 尾部丢弃先回退 `keep`，按实际丢弃记账 | `selftest[entry-seam-utf8]` |
+| 超长粘贴末尾半个字（会发给模型） | `tui_in_insert` 的上限切点回退到字符边界 | `selftest[in-cap-utf8]` |
 
-三处都用 `make build` + `make tui-selftest` + `make lint-size` +
+六处都用 `make build` + `make tui-selftest` + `make lint-size` +
 `make codegen-audit` 验收；`selftest/st_view_watch.uya` 保持 2000 行
-（新用例搬进 `selftest/tuis_watch_since.uya`）。同族但**未修**（审计表见
-`docs/tui-notice-clip-utf8.md` §6.3 与 sub-3 报告）：`tui_entry_append` 的
-256 KiB 头部/尾部硬切、`tui_keys` 的输入行上限切点，都可能在极长块上留一个
-半个字符 —— 症状相同（一个 `�`），触发面窄，单独排期。
+（新用例搬进 `selftest/tuis_watch_since.uya`）。三条「字节切点」用例都用
+「把回退循环改成 `while false`」反证过会红。
+
+审计里还剩一条**不同类**的可疑点（未修、另排期）：`src/term/tui/watch.uya`
+的浮层行预算用非饱和减法（`avail - 3` / `avail - 2`，循环条件只保证
+`avail > 2`），入口 `avail ∈ {3,4}` 时可能回绕成极大值，把动作项整段画到
+右边框之外。它是「预算下溢」不是「切片长度」，与本线不同源。
