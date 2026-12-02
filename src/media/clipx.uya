@@ -8,10 +8,18 @@
 // 不变量：① **只读、一次性** —— 不是常驻状态机，读完就关；② 长度字段 = 整条请求的
 //   **4 字节单位数**，**含 4 字节头与自己补的 pad**（先算 body pad 再加头，反过来会少算一格）；
 //   ③ `clipx_call` 里「应答就是成功」，**不要**把 `head[1]` 当错误码；④ `deadline` 是**每一步**的
-//   预算，不是整轮总预算；⑤ `SelectionNotify` 的事件类型在 `head[0] & 0x7f == 31`、property 在
-//   **偏移 16**；⑥ `GetProperty` 的 body **没有 delete 字段**（delete 走请求头 data 字节）；
+//   预算，不是整轮总预算；⑤ `SelectionNotify` 的事件类型在 `head[0] & 0x7f == 31`，字段在
+//   **32 字节事件**的 requestor[8] / selection[12] / target[16] /
+//   **property[20]**（把 property 读在 [16] 就是拿 target 当属性，等于永远认不出
+//   「对端拒绝」）；
+//   ⑥ `GetProperty` 的 body **没有 delete 字段**（delete 走请求头 data 字节），回传的
+//   `n-items` 在 **[16]**（[20] 是填充区，永远是 0），**精确字节数 = n-items × format/8**；
 //   ⑦ requestor 必须是自建的 InputOnly 窗口（用 root 会被对端拒，永远等不到 SelectionNotify），
-//   且 `CreateWindow` 之后要紧跟一条有应答请求做 Sync。
+//   且 `CreateWindow` 之后要紧跟一条有应答请求做 Sync；
+//   ⑧ **一条应答只属于一次请求**：SelectionNotify 会迟到，必须按
+//   requestor/selection/target 三元认领，且属性**类型**必须属于这一次的 target 档
+//   （图片档的属性类型必须就是那个图片 atom，文本档只认 UTF8_STRING/STRING/TEXT/
+//   text/plain*）—— 不校验类型就会把 PNG 字节当文本贴进输入行（本轮用户现场）。
 // 依赖：libc（heap / stdlib / syscall / unistd）；本仓 foundation/bufx、media/imgx（图片走附件管线）、
 //   term/tui/hook（读剪贴板期间 `tui_poll_tick` 泵界面，界面不假死、esc 进得来）。
 // 命名：`clipx_*`、`ClipxConn`、`CLIPX_*`（结果码与上限）。
@@ -49,6 +57,42 @@ export const CLIPX_NO_X11: i32 = 3;    // 没有 X11 会话（DISPLAY 没设 / �
 export const CLIPX_ERR: i32 = 4;       // 协议层失败（超时 / 畸形应答）
 export const CLIPX_TOO_BIG: i32 = 5;   // 超过我们的读取上限
 export const CLIPX_OK_UNUSED: i32 = 99;  // 自测用：一个「成功」码（不该有失败文案）
+
+// target 的**类别**：决定「这一次的应答里允许出现什么属性类型」。
+// 为什么要分类而不是只比 atom：同一块属性 atom 会在整轮里复用，只有「类型」能证明
+// 手上这堆字节确实是这一档的（见文件头不变量 ⑧）。0 = 不认识（一律拒绝）。
+export const CLIPX_K_NONE: u8 = 0;
+export const CLIPX_K_IMAGE: u8 = 1;    // 图片档：属性类型必须就是该图片 atom
+export const CLIPX_K_TEXT: u8 = 2;     // 文本档：只认 UTF8_STRING/STRING/TEXT/
+                                       // text-plain（见 clipx_type_ok）
+export const CLIPX_K_LIST: u8 = 3;     // TARGETS：属性类型必须是 ATOM
+
+// 一次读取要用的全部 atom（InternAtom 的产物）。
+// 为什么收成一张表：每次 InternAtom 都是一个往返，而整轮预算只有 2.5 秒；摊到每个
+// target 上重复 intern 会把预算花在位宽上，也让「迟到应答」的窗口变宽。
+struct ClipxAtoms {
+    clip: u32,
+    targets: u32,
+    utf8: u32,
+    png: u32,
+    jpg: u32,
+    gif: u32,
+    webp: u32,
+    incr: u32,
+    prop: u32,
+    str_a: u32,
+    text: u32,
+    plain: u32,
+    atom: u32,
+}
+
+// 全 0 的 atom 表（0 在 X11 里是 None = 「这一档用不了」）。
+fn clipx_atoms_empty() ClipxAtoms {
+    return ClipxAtoms{
+        clip: 0, targets: 0, utf8: 0, png: 0, jpg: 0, gif: 0, webp: 0,
+        incr: 0, prop: 0, str_a: 0, text: 0, plain: 0, atom: 0,
+    };
+}
 
 // 单次读取的字节上限：一张 4K 截图 PNG 通常 2–8 MiB，给到 24 MiB 足够；
 // 超过就明确拒绝（不静默截断 —— 半个 PNG 发给模型只会得到一个坏请求）。
@@ -557,11 +601,88 @@ export fn clipx_close(c: &ClipxConn) void {
 // 选区读取
 // ============================================================
 
-// GetProperty（delete=false 时保留属性；这里一律 delete=true）。
-// 按 bytes_after 循环取完。返回 false = 协议错。
-fn clipx_getprop(c: &ClipxConn, win: u32, prop: u32, out: &Buf, fmt_out: &u32) bool {
+// 两个 atom 列表（一串 u32）里有没有某个 atom。TARGETS 只读一次，之后全在本地比对。
+fn clipx_list_has(list: &const Buf, want: u32) bool {
+    if want == 0 {
+        return false;
+    }
+    var i: usize = 0;
+    while i + 4 <= list.len {
+        if (clipx_le32(clipx_at(list.ptr as &const byte, i)) as u32) == want {
+            return true;
+        }
+        i = i + 4;
+    }
+    return false;
+}
+
+// 这条 SelectionNotify 是不是**本次**请求的应答。纯函数（自测打 `_debug` 那个口子）。
+// 判据是三元 requestor/selection/target：SelectionNotify 是异步的，上一次转换的应答
+// 可能在下一次转换的等待窗口里才到，只认「类型 31」就会把它当成自己的。
+fn clipx_notify_ok(req: u32, sel: u32, target: u32,
+                   want_req: u32, want_sel: u32, want_target: u32) bool {
+    return req == want_req && sel == want_sel && target == want_target;
+}
+
+// 自测口子：与 `clipx_notify_ok` 同一份判据（`st_clipx` 的用例只走这里）。
+export fn clipx_notify_ok_debug(req: u32, sel: u32, target: u32,
+                                want_req: u32, want_sel: u32,
+                                want_target: u32) bool {
+    return clipx_notify_ok(req, sel, target, want_req, want_sel, want_target);
+}
+
+// 属性**类型**是否属于这一档。纯函数（自测打 `_debug` 那个口子）。
+//   * 图片档：必须是**这一档自己的** atom —— 问 image/png 却拿回一个文本类型的属性，
+//     说明这堆字节不是我们要的那一档，一律不认；
+//   * 文本档：只认 UTF8_STRING / STRING / TEXT / text/plain（有的 owner 会把
+//     UTF8_STRING 的请求答成 STRING —— 那是同一档，照收）；
+//   * TARGETS：属性类型必须是 ATOM（否则那不是一列 atom，后面按 atom 比对全是假命中）；
+//   * INCR 图片/文本两档都收（真正的数据在后续分块里），TARGETS 没有 INCR 这一说。
+fn clipx_type_ok(kind: u8, target: u32, got: u32, a: &const ClipxAtoms) bool {
+    if kind == CLIPX_K_LIST {
+        return got == a.atom;
+    }
+    if kind != CLIPX_K_IMAGE && kind != CLIPX_K_TEXT {
+        return false;
+    }
+    if got == a.incr {
+        return true;
+    }
+    if got == 0 {
+        return false;       // None = 对端拒绝这一档
+    }
+    if kind == CLIPX_K_IMAGE {
+        return got == target;
+    }
+    return got == a.utf8 || got == a.str_a || got == a.text || got == a.plain;
+}
+
+// 自测口子：与 `clipx_type_ok` 同一份判据。
+export fn clipx_type_ok_debug(kind: u8, target: u32, got: u32,
+                              a: &const ClipxAtoms) bool {
+    return clipx_type_ok(kind, target, got, a);
+}
+
+// 清一次属性（DeleteProperty，opcode 19，无应答）。必须在 ConvertSelection **之前**发：
+// 属性 atom 整轮复用，这一档拿不到数据时属性里还留着上一档的字节 —— 之后任何一次
+// GetProperty 都会把那堆字节当成这一档的数据收下（本轮用户的 9156 字节就是这么来的）。
+// 属性本来就不存在时它是空操作，不会报错。
+fn clipx_clear_prop(c: &const ClipxConn, win: u32, prop: u32) bool {
+    var body: Buf = buf_new(8);
+    defer { buf_free(&body); }
+    _ = clipx_put_u32(&body, win);
+    _ = clipx_put_u32(&body, prop);
+    return clipx_req(c, 19, 0, &body);
+}
+
+// GetProperty（一律 delete=true）。按 bytes_after 循环取完；除了数据，还回传属性
+// 的**类型 atom**、format 与精确字节数 —— 类型是「这堆字节属于哪一档」的唯一证据。
+fn clipx_getprop(c: &ClipxConn, win: u32, prop: u32, out: &Buf,
+                 fmt_out: &u32, type_out: &u32) bool {
     buf_reset(out);
     fmt_out[0] = 0;
+    type_out[0] = 0;
+    var off: i64 = 0;
     var guard: i32 = 0;
     while guard < 4096 {
         guard = guard + 1;
@@ -574,38 +695,53 @@ fn clipx_getprop(c: &ClipxConn, win: u32, prop: u32, out: &Buf, fmt_out: &u32) b
         defer { buf_free(&body); }
         _ = clipx_put_u32(&body, win);
         _ = clipx_put_u32(&body, prop);
-        _ = clipx_put_u32(&body, 0);        // type = AnyPropertyType
-        _ = clipx_put_u32(&body, 0);        // long-offset
-        _ = clipx_put_u32(&body, 262144);   // long-length（4 字节单位）
+        _ = clipx_put_u32(&body, 0);             // type = AnyPropertyType
+        _ = clipx_put_u32(&body, off as u32);    // long-offset（4 字节单位）
+        _ = clipx_put_u32(&body, 262144);        // long-length（1 MiB）
         var head: [byte: 32] = [0: 32];
         var extra: Buf = buf_new(1024);
         defer { buf_free(&extra); }
         if !clipx_call(c, 20, 1, &body, &head[0], &extra) {   // data=1 → delete=true
             return false;
         }
-        // **不**去数 n-items / bytes-after：`extra` 里已经装着正好
-        // `reply_length × 4` 字节的属性值（clipx_read_msg 按应答的 length 字段读的），
-        // 那才是权威长度。我第一版按应答里的 n-items × 单位宽度算，而那个字段在实测
-        // 的应答里两个候选偏移（[16] 给 10、[20] 给 0）都对不上 —— 直接信 length 最稳。
-        // format 只用来判断「是不是 INCR 的 4 字节标记」。
+        // 应答字段：type[8] bytes-after[12] n-items[16]。**[16] 才是 n-items**，
+        // [20] 是应答的填充区（永远是 0）—— 我第一版读 [20]，于是以为这个字段不可用。
+        // 精确字节数 = n-items × (format/8)：应答的 length 字段按 4 字节对齐，拿它当
+        // 长度会多出一个填充字节（实测：67 字节的 PNG 被读成 68 字节，那个多出来的
+        // 字节还会跟着文本一起进输入行）。
         const fmt: u32 = head[1] as u32;
+        const typ: u32 = clipx_le32(clipx_at(&head[0], 8)) as u32;
+        const after: usize = clipx_le32(clipx_at(&head[0], 12)) as usize;
+        const items: usize = clipx_le32(clipx_at(&head[0], 16)) as usize;
+        var unit: usize = 1;
+        if fmt == 16 {
+            unit = 2;
+        }
+        if fmt == 32 {
+            unit = 4;
+        }
+        const take: usize = items * unit;
         fmt_out[0] = fmt;
-        const take: usize = extra.len;
-        if take == 0 {
-            return true;    // 空属性 = 没有数据（或增量结束）
+        type_out[0] = typ;
+        if take > extra.len {
+            return false;       // 应答自相矛盾：宁失败也不切一片假数据出去
         }
         if out.len + take > CLIPX_MAX_BYTES {
             return false;
         }
-        if !buf_append(out, extra.ptr as &const byte, take) {
+        if take > 0 && !buf_append(out, extra.ptr as &const byte, take) {
             return false;
         }
-        return true;
+        if after == 0 {
+            return true;
+        }
+        off = off + (((take + 3) / 4) as i64);   // 下一段的 long-offset
     }
     return false;
 }
 
-// ConvertSelection + 等 SelectionNotify；返回属性 atom（0 = 对端拒绝）
+// ConvertSelection + 等**属于本次请求**的 SelectionNotify；返回属性 atom
+// （0 = 对端拒绝 / 超时 / 三元对不上）。
 fn clipx_convert(c: &ClipxConn, win: u32, sel: u32, target: u32, prop: u32) u32 {
     // 每一步重新起算超时：`deadline` 是**每一步**的预算，不是整轮的总预算。
     // 一开始我把它当成「整次读取的总预算」，于是前面几条握手 + 8 次 InternAtom 花掉
@@ -635,96 +771,98 @@ fn clipx_convert(c: &ClipxConn, win: u32, sel: u32, target: u32, prop: u32) u32 
         // 当成「0 = 事件」的老写法，于是去读 head[1] —— 那里永远是 0，SelectionNotify
         // 一辈子匹配不上（实测日志：`ev first=159 type=0`，159 & 0x7f 正是 31）。
         // 注意本函数只在**应答之外的任何 32 字节消息**上走到这里：应答由 clipx_call 消费。
-        if (head[0] & 127 as byte) == 31 as byte {
-            // SelectionNotify 的字段：requestor[4] selection[8] target[12] **property[16]** time[20]。
-            // 我第一版读的是 [12]（那是 target），于是拿着一个非属性 atom 去 GetProperty，
-            // 永远取不到数据。
-            return clipx_le32(clipx_at(&head[0], 16)) as u32;
+        if (head[0] & 127 as byte) != 31 as byte {
+            continue;
         }
+        // SelectionNotify 的字段（32 字节事件）：time[4] requestor[8] selection[12]
+        //   target[16] **property[20]**。property == 0（None）= 对端拒绝这一档。
+        const ev_req: u32 = clipx_le32(clipx_at(&head[0], 8)) as u32;
+        const ev_sel: u32 = clipx_le32(clipx_at(&head[0], 12)) as u32;
+        const ev_tgt: u32 = clipx_le32(clipx_at(&head[0], 16)) as u32;
+        const ev_prop: u32 = clipx_le32(clipx_at(&head[0], 20)) as u32;
+        if !clipx_notify_ok(ev_req, ev_sel, ev_tgt, win, sel, target) {
+            continue;   // 迟到 / 别人的应答：丢掉继续等，绝不跨档收下
+        }
+        return ev_prop;
     }
     return 0;
 }
 
-// 取一个 target 的完整数据（含 INCR 增量）。
-// incr_atom = INCR 的 atom（用来识别「先给 INCR 属性、再分块」那条路）。
-fn clipx_read_target(c: &ClipxConn, win: u32, sel: u32, target: u32, prop: u32, incr: u32, out: &Buf) bool {
-    const got: u32 = clipx_convert(c, win, sel, target, prop);
-    if got == 0 {
-        return false;
-    }
-    var fmt: u32 = 0;
-    var first: Buf = buf_new(1024);
-    defer { buf_free(&first); }
-    if !clipx_getprop(c, win, prop, &first, &fmt) {
-        return false;
-    }
-    buf_reset(out);
-    // 类型在应答的 [8..12)：等于 INCR 说明要走增量
-    // （clipx_getprop 没回传 type，所以这里用「首块是 4 字节整数」这个 INCR 的特征来判：
-    //   INCR 属性是一个 u32 = 总字节数，格式 32。更稳的是比对 atom，但那要多回传一个值，
-    //   而本项目里 format=32 且长度 4 的选区数据只可能是 INCR——选区数据本身都是 8 位。）
-    if fmt == 32 && first.len == 4 {
-        if !buf_append(out, first.ptr as &const byte, first.len) {
+// INCR 增量：owner 先回一个 `INCR` 类型的属性（4 字节总长标记），之后每写一块就发一条
+// PropertyNotify(new value)，我们逐块 GetProperty（delete=true），空块 = 结束。
+fn clipx_read_incr(c: &ClipxConn, win: u32, prop: u32, kind: u8,
+                   target: u32, a: &const ClipxAtoms, out: &Buf) bool {
+    var guard: i32 = 0;
+    while guard < 65536 {
+        guard = guard + 1;
+        clipx_arm(c);
+        var head: [byte: 32] = [0: 32];
+        var extra: Buf = buf_new(64);
+        defer { buf_free(&extra); }
+        if clipx_read_msg(c, &head[0], &extra) < 0 {
+            return out.len > 0;
+        }
+        // PropertyNotify（28）：atom 在 [4]、state 在 [8]（0 = NewValue）。
+        // 不是我们这个属性的通知（别的窗口/别的属性）一律不看。
+        if (head[0] & 127 as byte) != 28 as byte {
+            continue;
+        }
+        const atom: u32 = clipx_le32(clipx_at(&head[0], 4)) as u32;
+        if atom != prop || head[8] != 0 as byte {
+            continue;
+        }
+        var chunk: Buf = buf_new(1024);
+        defer { buf_free(&chunk); }
+        var cf: u32 = 0;
+        var ct: u32 = 0;
+        if !clipx_getprop(c, win, prop, &chunk, &cf, &ct) {
+            return out.len > 0;
+        }
+        if chunk.len == 0 {
+            return true;    // 空块 = 结束
+        }
+        if !clipx_type_ok(kind, target, ct, a) {
+            return out.len > 0;   // 分块里冒出别档类型：到此为止，已收到的算数
+        }
+        if out.len + chunk.len > CLIPX_MAX_BYTES {
             return false;
         }
-        buf_reset(out);
-        var guard: i32 = 0;
-        while guard < 65536 {
-            guard = guard + 1;
-            clipx_arm(c);
-            var head: [byte: 32] = [0: 32];
-            var extra: Buf = buf_new(64);
-            defer { buf_free(&extra); }
-            if clipx_read_msg(c, &head[0], &extra) < 0 {
-                return out.len > 0;
-            }
-            // PropertyNotify（28）：state=0(NewValue) 且 atom 是我们的属性 ⇒ 取一块
-            // PropertyNotify：事件类型同样在 head[0]（抹掉 SendEvent 位）
-            if (head[0] & 127 as byte) == 28 as byte {
-                const atom: u32 = clipx_le32(clipx_at(&head[0], 4)) as u32;
-                if atom != prop || head[8] != 0 as byte {
-                    continue;
-                }
-                var chunk: Buf = buf_new(1024);
-                defer { buf_free(&chunk); }
-                var cf: u32 = 0;
-                if !clipx_getprop(c, win, prop, &chunk, &cf) {
-                    return out.len > 0;
-                }
-                if chunk.len == 0 {
-                    return true;   // 空块 = 结束
-                }
-                if out.len + chunk.len > CLIPX_MAX_BYTES {
-                    return false;
-                }
-                if !buf_append(out, chunk.ptr as &const byte, chunk.len) {
-                    return false;
-                }
-            }
+        if !buf_append(out, chunk.ptr as &const byte, chunk.len) {
+            return false;
         }
-        return out.len > 0;
+    }
+    return out.len > 0;
+}
+
+// 取一个 target 的完整数据（含 INCR 增量）。`kind` 决定「属性类型允许是什么」。
+// `out` 在**入口**就清空：失败时调用方拿到的必须是空 —— 绝不把上一档的字节留在里面。
+fn clipx_read_target(c: &ClipxConn, win: u32, sel: u32, target: u32,
+                     kind: u8, a: &const ClipxAtoms, out: &Buf) bool {
+    buf_reset(out);
+    if !clipx_clear_prop(c, win, a.prop) {
+        return false;
+    }
+    const got: u32 = clipx_convert(c, win, sel, target, a.prop);
+    if got != a.prop {
+        return false;       // 拒绝 / 超时 / 对端给了别的属性
+    }
+    var fmt: u32 = 0;
+    var typ: u32 = 0;
+    var first: Buf = buf_new(1024);
+    defer { buf_free(&first); }
+    if !clipx_getprop(c, win, a.prop, &first, &fmt, &typ) {
+        return false;
+    }
+    if !clipx_type_ok(kind, target, typ, a) {
+        return false;       // 类型不符：跨档数据一律不认
+    }
+    if typ == a.incr {
+        return clipx_read_incr(c, win, a.prop, kind, target, a, out);
     }
     if !buf_append(out, first.ptr as &const byte, first.len) {
         return false;
     }
     return true;
-}
-
-// TARGETS 列表里有没有某个 atom
-fn clipx_targets_has(c: &ClipxConn, win: u32, sel: u32, targets: u32, prop: u32, want: u32) bool {
-    var list: Buf = buf_new(1024);
-    defer { buf_free(&list); }
-    if !clipx_read_target(c, win, sel, targets, prop, 0, &list) {
-        return false;
-    }
-    var i: usize = 0;
-    while i + 4 <= list.len {
-        if (clipx_le32(clipx_at(list.ptr as &const byte, i)) as u32) == want {
-            return true;
-        }
-        i = i + 4;
-    }
-    return false;
 }
 
 // ============================================================
@@ -733,18 +871,66 @@ fn clipx_targets_has(c: &ClipxConn, win: u32, sel: u32, targets: u32, prop: u32,
 // kind_out 里是图片的 MIME（文本时为空）。返回 CLIPX_*。
 // **不**在这里做预算判定：那是 imgx 的事，调用方按同一套规则拒绝并给文案。
 // ============================================================
-export fn clipx_paste(out: &Buf, mime_out: &Buf) i32 {
-    buf_reset(out);
-    buf_reset(mime_out);
-    var c: ClipxConn = ClipxConn{ fd: -1, root: 0, rid: 0, win: 0, deadline: 0, big_endian: false };
-    if !clipx_connect(&c) {
-        return CLIPX_NO_X11;
-    }
-    defer { clipx_close(&c); }
 
+// 第 idx 档图片 target 的 atom（0 = 这一档不存在）。顺序就是优先级。
+fn clipx_img_target(idx: usize, a: &const ClipxAtoms) u32 {
+    if idx == 0 {
+        return a.png;
+    }
+    if idx == 1 {
+        return a.jpg;
+    }
+    if idx == 2 {
+        return a.gif;
+    }
+    if idx == 3 {
+        return a.webp;
+    }
+    return 0;
+}
+
+// 第 idx 档图片的 MIME（与 `clipx_img_target` 的下标一一对应）
+fn clipx_img_mime(idx: usize) &const byte {
+    if idx == 0 {
+        return "image/png" as &const byte;
+    }
+    if idx == 1 {
+        return "image/jpeg" as &const byte;
+    }
+    if idx == 2 {
+        return "image/gif" as &const byte;
+    }
+    return "image/webp" as &const byte;
+}
+
+// 把一次读取要用的 atom 全 intern 出来。CLIPBOARD / TARGETS / UYA_CLIP 是硬依赖，
+// 其余（四档图片、文本的几种别名）拿不到就留 0，后续按「这一档用不了」跳过。
+fn clipx_intern_all(c: &const ClipxConn, a: &ClipxAtoms) bool {
+    a.clip = clipx_intern(c, "CLIPBOARD" as &const byte, 9);
+    a.targets = clipx_intern(c, "TARGETS" as &const byte, 7);
+    a.utf8 = clipx_intern(c, "UTF8_STRING" as &const byte, 11);
+    a.png = clipx_intern(c, "image/png" as &const byte, 9);
+    a.jpg = clipx_intern(c, "image/jpeg" as &const byte, 10);
+    a.gif = clipx_intern(c, "image/gif" as &const byte, 9);
+    a.webp = clipx_intern(c, "image/webp" as &const byte, 10);
+    a.incr = clipx_intern(c, "INCR" as &const byte, 4);
+    a.prop = clipx_intern(c, "UYA_CLIP" as &const byte, 8);
+    // 文本档的另外几个合法属性类型（有的 owner 把 UTF8_STRING 答成 STRING）
+    a.str_a = clipx_intern(c, "STRING" as &const byte, 6);
+    a.text = clipx_intern(c, "TEXT" as &const byte, 4);
+    a.plain = clipx_intern(c, "text/plain" as &const byte, 10);
+    a.atom = clipx_intern(c, "ATOM" as &const byte, 4);
+    return a.clip != 0 && a.targets != 0 && a.prop != 0 && a.incr != 0;
+}
+
+// 建 requestor 窗口 + intern 全部 atom + 查 owner。owner 写进 owner_out
+// （0 = 板子上没有东西，不算错误）。
+fn clipx_setup(c: &ClipxConn, win_out: &u32, a: &ClipxAtoms,
+               owner_out: &u32) bool {
     // 自己的 InputOnly 窗口当 requestor（ConvertSelection 的 requestor 必须是真窗口，
     // 用 root 会被对端拒 —— 实测：拿 root 当 requestor 时永远等不到 SelectionNotify）
     const win: u32 = c.rid + 4096;
+    win_out[0] = win;
     var cw: Buf = buf_new(32);
     defer { buf_free(&cw); }
     _ = clipx_put_u32(&cw, win);
@@ -764,70 +950,88 @@ export fn clipx_paste(out: &Buf, mime_out: &Buf) i32 {
     // CreateWindow 是**无应答**请求（X11 里只有带 reply 的请求才回应答）——
     // 等应答会一直等到超时。发出去即可；真出错的话，下一条有应答的请求会先把
     // 那条 X 错误收上来（clipx_call 见到 head[0]==0 就返回 false）。
-    if !clipx_req(&c, 1, 0, &cw) {
-        return CLIPX_ERR;
+    if !clipx_req(c, 1, 0, &cw) {
+        return false;
     }
     // Sync（GetInputFocus）：CreateWindow 无应答，但它要是被拒了，那条 X 错误会在
     // **下一条有应答的请求之前**到达。不同步的话，后面每条请求都会读到错位的一条消息。
-    {
-        var none: Buf = buf_empty();
-        if !clipx_call(&c, 43, 0, &none, &head[0], &extra) {
-            return CLIPX_ERR;
-        }
+    var none: Buf = buf_empty();
+    if !clipx_call(c, 43, 0, &none, &head[0], &extra) {
+        return false;
     }
-
-    const clip: u32 = clipx_intern(&c, "CLIPBOARD" as &const byte, 9);
-    const targets: u32 = clipx_intern(&c, "TARGETS" as &const byte, 7);
-    const utf8: u32 = clipx_intern(&c, "UTF8_STRING" as &const byte, 11);
-    const png: u32 = clipx_intern(&c, "image/png" as &const byte, 9);
-    const jpg: u32 = clipx_intern(&c, "image/jpeg" as &const byte, 10);
-    const gif: u32 = clipx_intern(&c, "image/gif" as &const byte, 9);
-    const webp: u32 = clipx_intern(&c, "image/webp" as &const byte, 10);
-    const incr: u32 = clipx_intern(&c, "INCR" as &const byte, 4);
-    const prop: u32 = clipx_intern(&c, "UYA_CLIP" as &const byte, 8);
-    if clip == 0 || targets == 0 || utf8 == 0 || prop == 0 {
-        return CLIPX_ERR;
+    if !clipx_intern_all(c, a) {
+        return false;
     }
-    // owner
     var ob: Buf = buf_new(8);
     defer { buf_free(&ob); }
-    _ = clipx_put_u32(&ob, clip);
-    if !clipx_call(&c, 23, 0, &ob, &head[0], &extra) {
+    _ = clipx_put_u32(&ob, a.clip);
+    if !clipx_call(c, 23, 0, &ob, &head[0], &extra) {   // GetSelectionOwner
+        return false;
+    }
+    owner_out[0] = clipx_le32(clipx_at(&head[0], 8)) as u32;
+    return true;
+}
+
+// 试一档图片 target：TARGETS 里有它、属性类型对得上、拿到非空数据，才算命中。
+// 命中时才写 MIME（`out` 与 `mime_out` 由调用方在入口清空）。
+fn clipx_try_image(c: &ClipxConn, win: u32, a: &const ClipxAtoms,
+                   list: &const Buf, idx: usize, out: &Buf,
+                   mime_out: &Buf) bool {
+    const target: u32 = clipx_img_target(idx, a);
+    if !clipx_list_has(list, target) {
+        return false;
+    }
+    if !clipx_read_target(c, win, a.clip, target, CLIPX_K_IMAGE, a, out) {
+        return false;
+    }
+    if out.len == 0 {
+        return false;
+    }
+    _ = buf_append_cstr(mime_out, clipx_img_mime(idx));
+    return true;
+}
+
+// 读一次剪贴板。**一个 target 一份数据**：属性 atom 整轮复用，所以每次转换前清属性、
+// 每次应答按三元认领、每份数据按类型验收（三条缺一条就会跨档）。
+export fn clipx_paste(out: &Buf, mime_out: &Buf) i32 {
+    buf_reset(out);
+    buf_reset(mime_out);
+    var c: ClipxConn = ClipxConn{
+        fd: -1, root: 0, rid: 0, win: 0, deadline: 0, big_endian: false,
+    };
+    if !clipx_connect(&c) {
+        return CLIPX_NO_X11;
+    }
+    defer { clipx_close(&c); }
+    var win: u32 = 0;
+    var owner: u32 = 0;
+    var a: ClipxAtoms = clipx_atoms_empty();
+    if !clipx_setup(&c, &win, &a, &owner) {
         return CLIPX_ERR;
     }
-    const owner: u32 = clipx_le32(clipx_at(&head[0], 8)) as u32;
     if owner == 0 {
         return CLIPX_NONE;
     }
 
+    // TARGETS **只读一次**：旧实现对四档图片各读一遍（4 个往返），既慢又把
+    // 「迟到应答被错认」的窗口放大了四倍。读回来是一列 atom，之后全在本地比对。
+    var list: Buf = buf_new(1024);
+    defer { buf_free(&list); }
+    _ = clipx_read_target(&c, win, a.clip, a.targets, CLIPX_K_LIST, &a, &list);
+
     // 图片优先（多模态场景下截图比它旁边那段文字更有信息量）
-    if png != 0 && clipx_targets_has(&c, win, clip, targets, prop, png) {
-        if clipx_read_target(&c, win, clip, png, prop, incr, out) && out.len > 0 {
-            _ = buf_append_cstr(mime_out, "image/png");
+    var i: usize = 0;
+    while i < 4 {
+        if clipx_try_image(&c, win, &a, &list, i, out, mime_out) {
             return CLIPX_IMAGE;
         }
+        i = i + 1;
     }
-    if jpg != 0 && clipx_targets_has(&c, win, clip, targets, prop, jpg) {
-        if clipx_read_target(&c, win, clip, jpg, prop, incr, out) && out.len > 0 {
-            _ = buf_append_cstr(mime_out, "image/jpeg");
-            return CLIPX_IMAGE;
+    // 文本：问 UTF8_STRING，但属性类型只认文本那一档（PNG 字节在这里必须被拒）
+    if clipx_read_target(&c, win, a.clip, a.utf8, CLIPX_K_TEXT, &a, out) {
+        if out.len > 0 {
+            return CLIPX_TEXT;
         }
-    }
-    if gif != 0 && clipx_targets_has(&c, win, clip, targets, prop, gif) {
-        if clipx_read_target(&c, win, clip, gif, prop, incr, out) && out.len > 0 {
-            _ = buf_append_cstr(mime_out, "image/gif");
-            return CLIPX_IMAGE;
-        }
-    }
-    if webp != 0 && clipx_targets_has(&c, win, clip, targets, prop, webp) {
-        if clipx_read_target(&c, win, clip, webp, prop, incr, out) && out.len > 0 {
-            _ = buf_append_cstr(mime_out, "image/webp");
-            return CLIPX_IMAGE;
-        }
-    }
-    // 文本
-    if clipx_read_target(&c, win, clip, utf8, prop, incr, out) && out.len > 0 {
-        return CLIPX_TEXT;
     }
     return CLIPX_NONE;
 }
