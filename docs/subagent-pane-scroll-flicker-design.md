@@ -92,3 +92,33 @@ const full: bool = viol != 0 || (all > 0 && changed * 10 > all * 6)
 | `src/term/tui/frame.uya` | 帧写出法：去掉「多行变 ⇒ CLEAR」；追尾位移时滚动区 + 只写新行 |
 | `src/selftest/tuis_*.uya` | 新的字节级判据（红前先红） |
 | `src/agent/ag_tabs.uya` | 仅当 B 需要时才动 |
+
+## 7. 落地记录（已实施）
+
+只做了 A1 + A2，**没做 B**：A2 把贴尾推进的一帧压到「一行那么点」之后，一帧
+连一次 16 KiB 的 `pane_read` 分片都填不满，父层的「半帧 blit」不再有机会发生
+（B 留作后续，不是正确性所需）。
+
+| 文件 | 实际改动 |
+|------|----------|
+| `src/term/tui/frame.uya` | 删掉 `changed * 10 > all * 6`（A1）；新增 `tui_row_bytes_eq_at` / `tui_shift_ok` / `tui_tail_shift` / `tui_emit_region_scroll`（A2）；`tui_invalidate` 连上一帧的转录区一起作废 |
+| `src/term/tui/style.uya` | 转录区字段（本帧 / 上一帧各一组）+ `tui_region_set` / `tui_region_get`；`tui_frame_begin` 默认清成「不登记」 |
+| `src/term/tui/screen.uya` | `tui_build_chat` 末尾按「平铺 + 贴尾 + 无浮层/任务块/待发块」登记转录区 |
+| `src/selftest/tuis_pane_scroll.uya` | 新轮 `tui-pane-scroll`（字节级：无 `ESC[2J` / 字节量 / DECSTBM+SU / emu 网格 == 整屏重画 == 快照） |
+
+判据落地成三条**逐字节**比较（`tui_tail_shift`）：① 两帧登记的转录区边界相同；
+② 区内 `new[top+i] == prev[top+k+i]`（k ≤ 8）；③ 区外每一行逐字节不变。任何一条
+不成立 ⇒ 退回逐行差分（手滚、浮层、任务块、待发块、尺寸变化全部走这条）。
+
+200×40（转录区 = 第 0..37 行）实测 `tui_flush` 一帧的字节：
+
+| 场景 | 改动前 | 改动后 | `ESC[2J` |
+|------|--------|--------|----------|
+| 基线帧（整屏重画） | 9004 | 8997 | 1 → 1（进屏本来就该清） |
+| 贴尾推进 1 行 | 9001 | **247** | 1 → **0** |
+| 贴尾推进 2 行 | 8995 | **467** | 1 → **0** |
+| 手滚 3 行 | 8992 | 8243 | 1 → **0**（A1） |
+| 输入框打字 | 8994 | 8487 | 1 → **0**（A1） |
+
+按行宽线性外推：1592 列的终端上，「推进一行」由「40 行 × ~1620 B ≈ 65 KB」
+降到「1 行 ≈ 1.6 KB」—— 40 倍，且**一帧一次 16 KiB 读得完**。

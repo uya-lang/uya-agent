@@ -163,23 +163,29 @@ fn tui_encode_row(r: usize) void {
     g_tui_out_off[r + 1] = g_tui_out.len;
 }
 
-// 本行编码后的字节串是否与上一帧**逐字节相同**（相同就跳过不重画）。
-// 行号超上一帧行数 ⇒ 必然不同；长度先比、再 memcmp，避免无谓的比较。
-fn tui_row_bytes_eq(r: usize) bool {
-    if r >= g_tui_prev_nrows {
+// 本行（r）编码后的字节串是否与上一帧第 pr 行**逐字节相同**（相同就跳过不重画）。
+// pr 可以不等于 r：贴尾位移识别要拿「新的第 r 行」比「旧的第 r+k 行」。
+// 长度先比、再 memcmp，避免无谓的比较。
+fn tui_row_bytes_eq_at(r: usize, pr: usize) bool {
+    if r >= g_tui_nrows || pr >= g_tui_prev_nrows {
         return false;
     }
-    if r + 1 > TUI_MAX_ROWS {
+    if r + 1 > TUI_MAX_ROWS || pr + 1 > TUI_MAX_ROWS {
         return false;
     }
     const a0: usize = g_tui_out_off[r];
     const a1: usize = g_tui_out_off[r + 1];
-    const b0: usize = g_tui_prev_off[r];
-    const b1: usize = g_tui_prev_off[r + 1];
+    const b0: usize = g_tui_prev_off[pr];
+    const b1: usize = g_tui_prev_off[pr + 1];
     if (a1 - a0) != (b1 - b0) {
         return false;
     }
     return bufx_mem_eq(g_tui_out.ptr + a0, g_tui_prev.ptr + b0, a1 - a0);
+}
+
+// 同一行号上的比较（逐行差分的常规判据）。
+fn tui_row_bytes_eq(r: usize) bool {
+    return tui_row_bytes_eq_at(r, r);
 }
 
 // 移动光标到 (r, c)（1 基，c 是**列**不是字节）
@@ -294,6 +300,94 @@ export fn tui_frame_audit() u32 {
     return v;
 }
 
+// ============================================================
+// 贴尾位移（P137）：新帧 = 上一帧在转录区里向上移 k 行 + 底部补 k 行
+//
+// 为什么必须认它：贴尾跟随时新来一行，转录区整体上移一行 ⇒ **每一行内容都变**。
+// 逐行差分只有两条路：整屏 CLEAR 重画（旧行为：>60% 行变就 `ESC[2J`），或者写几百 KB。
+// 两条都会闪 —— 子代理的 TUI 跑在 PTY 上，父层 `pane_read` 一拍最多 64 KiB（还会被
+// 短读切开），完全可能采到「清屏之后、各行还没画回来」的空网格，blit 上屏就是用户
+// 报的「整块闪一下」。认出来之后只需「滚 k 行 + 写 k 行新内容」：一帧几 KB，一次
+// read 就能读完，中间态不存在。
+//
+// 判据**全是逐字节比较**，三条同时成立才动手（任何一条不成立 ⇒ 退回逐行差分）：
+//   ① 两帧登记的转录区边界一模一样（尺寸 / 任务块 / 待发块 / 状态区一动就走不到这里）；
+//   ② 区域内 new[top+i] == prev[top+k+i]（i ∈ [0, H-k)）—— 这就是「整体上移 k 行」；
+//   ③ 区域外每一行逐字节不变（标签条 / 状态区 / 面板 / 脚注）。
+// 三条成立时，「滚屏区 + 上滚 + 写底部 k 行」与「整屏逐行差分」的最终网格**逐字节
+// 相同**（`tui-pane-scroll` 轮把两边的帧喂进 emu 网格逐行比，钉着这一点）。
+// ============================================================
+
+// 一次追尾位移最多认多少行。超过就退回逐行差分：8 行以上本来就是整屏量级，
+// 优化意义不大；同时把这条判据的开销钉成常数（不让它退化成 O(区域行数²)）。
+const TUI_SHIFT_MAX: usize = 8;
+
+// 区域内「整体上移 k 行」成立吗（new[top+i] == prev[top+k+i]，i ∈ [0, H-k)）。
+fn tui_shift_ok(top: usize, bot: usize, k: usize) bool {
+    var i: usize = top;
+    while i +| k < bot {
+        if !tui_row_bytes_eq_at(i, i +| k) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 追尾位移识别：返回 k（1..=TUI_SHIFT_MAX），0 = 不命中。判据见上面那段注释。
+fn tui_tail_shift(top: usize, bot: usize) usize {
+    if !g_tui_tr_valid || !g_tui_tr_prev_valid {
+        return 0;
+    }
+    if g_tui_tr_top != top || g_tui_tr_bot != bot {
+        return 0;
+    }
+    if g_tui_prev_nrows != g_tui_nrows || bot <= top + 1 || bot > g_tui_rows {
+        return 0;
+    }
+    // ③ 区域外每一行逐字节不变（区域内的行由下一步判）
+    var r: usize = 0;
+    while r < g_tui_nrows {
+        if (r < top || r >= bot) && !tui_row_bytes_eq(r) {
+            return 0;
+        }
+        r = r + 1;
+    }
+    // ② 从小到大试 k：最小的那个命中最省字节（任意合法的 k 最终网格都一样）
+    var k: usize = 1;
+    while k <= TUI_SHIFT_MAX && k < bot - top {
+        if tui_shift_ok(top, bot, k) {
+            return k;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// 把「滚屏区 + 上滚」三条序列追加进 dst：DECSTBM 圈住转录区 → SU 滚 k 行 →
+// `ESC[r` 复位。后面逐行写的 `ESC[<r>;<c>H` 打的是**绝对行号**（本 TUI 从不进
+// DECOM），不受滚屏区影响；`ESC[r` 必须在写行**之前**发出去，免得后面那些行写进
+// 还圈着的区域里（那样底部的行会把区域外的内容一起顶掉）。
+fn tui_emit_region_scroll(dst: &Buf, top: usize, bot: usize, k: usize) void {
+    var num: [byte: 24] = [0: 24];
+    _ = buf_append_byte(dst, 27);
+    _ = buf_append_byte(dst, 91);
+    var n: usize = tui_dec_into(&num[0], (top as i64) +| (1 as i64));
+    _ = buf_append(dst, &num[0], n);
+    _ = buf_append_byte(dst, 59);                     // ';'
+    n = tui_dec_into(&num[0], bot as i64);            // bot 是开区间 ⇒ 1 基的末行正好是它
+    _ = buf_append(dst, &num[0], n);
+    _ = buf_append_byte(dst, 114);                    // 'r' DECSTBM
+    _ = buf_append_byte(dst, 27);
+    _ = buf_append_byte(dst, 91);
+    n = tui_dec_into(&num[0], k as i64);
+    _ = buf_append(dst, &num[0], n);
+    _ = buf_append_byte(dst, 83);                     // 'S' SU
+    _ = buf_append_byte(dst, 27);                     // ESC[r 复位滚屏区
+    _ = buf_append_byte(dst, 91);
+    _ = buf_append_byte(dst, 114);
+}
+
 // 把整帧编码好并只把**变化的行**写出去
 export fn tui_flush() void {
     if !g_tui_on || g_tui_out_fd < 0 {
@@ -308,26 +402,29 @@ export fn tui_flush() void {
     }
     g_tui_out_off[g_tui_nrows] = g_tui_out.len;
 
-    var changed: usize = 0;
-    r = 0;
-    while r < g_tui_nrows {
-        if !tui_row_bytes_eq(r) {
-            changed = changed + 1;
-        }
-        r = r + 1;
-    }
-    const all: usize = g_tui_nrows;
     // 帧自检：有违规就整屏重画。为什么不是「只修那一行」：违规意味着屏幕上现在
     // **已经不是**我们以为的那张图（超宽行折到邻行、屏幕外行号被夹到最后一行），
     // 而差分只按「我发过什么」记账 —— 只有全量重画能把它扶回已知状态。
+    //
+    // P137：**不再**因为「变了的行超过 60%」整屏清空（删掉的是 `changed * 10 >
+    // all * 6` 这一条）。贴尾推进一行时转录区每一行内容都变（整区上移一行），旧判据
+    // 每次都命中 ⇒ 每来一行流式输出就一次 `ESC[2J`。主代理的帧一次 write 直给真终端，
+    // 中间态看不见；子代理的帧先落进 PTY 对端的 emu 网格、再由父层另一帧采样，父层
+    // 完全可能采到「清屏之后、各行还没画回来」的空网格 —— 就是用户报的「闪一下」。
+    // 清屏只留给「屏幕上已经不是我们以为的那张图」（帧自检违规）和「帧变矮」两种情形；
+    // 其余一律逐行差分：任何时刻网格都不会整体变空，最坏只剩轻微撕裂。
     const viol: u32 = tui_frame_audit();
-    const full: bool = viol != 0 || (all > 0 && changed * 10 > all * 6)
-        || g_tui_prev_nrows > g_tui_nrows;
+    const full: bool = viol != 0 || g_tui_prev_nrows > g_tui_nrows;
     // 屏幕外的行一个字节都不写：`ESC[<r>H` 超出行数时终端会**夹到最后一行**，
     // 那一行的内容就被挤成两段叠字（自测靠 tui_frame_audit 的 HEIGHT 位钉住）。
     var rows_w: usize = g_tui_nrows;
     if rows_w > g_tui_rows {
         rows_w = g_tui_rows;
+    }
+    // P137：能不能用「滚屏区 + 上滚」写出（识别追尾位移；判据见本文件上方那段注释）。
+    var shift: usize = 0;
+    if !full && g_tui_tr_valid {
+        shift = tui_tail_shift(g_tui_tr_top, g_tui_tr_bot);
     }
 
     var payload: Buf = buf_new(g_tui_out.len + 4096);
@@ -336,10 +433,19 @@ export fn tui_flush() void {
     }
     if full {
         _ = buf_append(&payload, &TUI_SEQ_CLEAR[0], 7);
+    } else if shift > 0 {
+        tui_emit_region_scroll(&payload, g_tui_tr_top, g_tui_tr_bot, shift);
     }
     r = 0;
     while r < rows_w {
-        const skip: bool = !full && tui_row_bytes_eq(r);
+        // 滚过的行已经到位（一个字节都不用写）；滚出来的底部 k 行是空行，**必须**
+        // 重画（哪怕与上一帧逐字节相同）；其余照旧看逐行差分。
+        const nxt: usize = r +| shift;
+        const moved: bool = shift > 0 && r >= g_tui_tr_top
+            && nxt < g_tui_tr_bot;
+        const fresh: bool = shift > 0 && r < g_tui_tr_bot
+            && nxt >= g_tui_tr_bot;
+        const skip: bool = !full && !fresh && (moved || tui_row_bytes_eq(r));
         if !skip {
             tui_cursor_to(&payload, r, 0);
             _ = buf_append(&payload, &TUI_SEQ_EL[0], 4);
@@ -380,6 +486,10 @@ export fn tui_flush() void {
         k = k + 1;
     }
     g_tui_prev_nrows = g_tui_nrows;
+    // P137：转录区边界也一起成为「上一帧」—— 下一帧的追尾位移识别要拿它比。
+    g_tui_tr_prev_top = g_tui_tr_top;
+    g_tui_tr_prev_bot = g_tui_tr_bot;
+    g_tui_tr_prev_valid = g_tui_tr_valid;
     g_tui_dirty = false;
     if !wrote_all {
         // 没写完 = 屏幕上是「半帧 + 上一帧的残片」，而差分已经把这半帧记成画好了。
@@ -392,6 +502,8 @@ export fn tui_flush() void {
 export fn tui_invalidate() void {
     g_tui_prev_nrows = 0;
     g_tui_dirty = true;
+    // P137：旧帧作废时转录区边界一起作废（追尾位移识别绝不许跨过一次作废）
+    g_tui_tr_prev_valid = false;
 }
 
 // ============================================================
