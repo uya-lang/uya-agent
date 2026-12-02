@@ -27,6 +27,14 @@ var g_tui_in_cursor: usize = 0;
 var g_tui_panel_top: usize = 0;
 var g_tui_input_top: usize = 0;
 
+// 本帧要画的可见输入显示行字节区间表：一帧填一次（tui_input_fill_visible），
+// 只被 tui_draw_input_row 查询，**不跨帧信任**。上限 16 ≥ 面板输入行上限
+// （tui_panel_height 封顶 10 行，输入行 ≤ panel_h - 1 ≤ 9），多出来的槽不填。
+const TUI_IN_VIS_MAX: usize = 16;
+var g_tui_in_vis_off: [usize: TUI_IN_VIS_MAX] = [0: TUI_IN_VIS_MAX];
+var g_tui_in_vis_len: [usize: TUI_IN_VIS_MAX] = [0: TUI_IN_VIS_MAX];
+var g_tui_in_vis_n: usize = 0;
+
 // 惰性分配输入缓冲 g_tui_in，幂等。
 fn tui_in_ensure() void {
     if !buf_valid(&g_tui_in) {
@@ -77,21 +85,6 @@ export fn tui_input_set(p: &const byte, n: usize) void {
 }
 
 
-// 输入缓冲里的行数（'\n' 分隔）
-fn tui_input_lines() usize {
-    tui_in_ensure();
-    var lines: usize = 1;
-    var i: usize = 0;
-    while i < g_tui_in.len {
-        if g_tui_in.ptr[i] == 10 as byte {
-            lines = lines + 1;
-        }
-        i = i + 1;
-    }
-    return lines;
-}
-
-// 光标在第几行 / 该行内第几列（显示列）
 // 输入行的**显示**清洗：输入缓冲里可以有任意外来字节（粘进来的 ANSI 彩色文本、
 // TAB、NUL…），但帧里绝不能出现 ESC/TAB —— 前者会改写终端状态、后者让列宽算错
 // （踩坑 83 附带修：粘贴现在真的把 TAB 当字面内容收进来了，这条不变量就有了牙齿）。
@@ -149,6 +142,15 @@ fn tui_in_step(p: &const byte, i: usize, n: usize, w: &usize) usize {
         w[0] = 1;
         return i + 1;
     }
+    // ASCII 快路：走到这里的 c 已排除 TAB / ESC / 控制字节 / 0x7f，即 0x20..0x7e。
+    // 对这段字节 tty_utf8_next/tty_char_cols 恰好给「1 字节、1 列」
+    // （tty_utf8_len(<0x80) == 1，tty_char_cols(0x20..0x7e) 不命中任何 0 宽/宽字
+    // 分支、末尾 return 1），所以直接返回与那两个函数**逐字节等价**。
+    // 大输入每帧要扫几十万字节，省掉的正是 UTF-8 解码 + 宽度查表的主成本。
+    if c < 0x80 as byte {
+        w[0] = 1;
+        return i + 1;
+    }
     const nx: usize = tty_utf8_next(p, i, n);
     w[0] = tty_char_cols(tty_utf8_decode(p, i, n));
     return nx;
@@ -166,40 +168,108 @@ fn tui_in_cols_of(p: &const byte, n: usize) usize {
     return cols;
 }
 
-// 光标落在输入缓冲的第几行 / 该行内第几显示列（导出给自测断言用）
-export fn tui_input_cursor_line_col(line: &usize, col: &usize) void {
-    tui_in_ensure();
-    var l: usize = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-    const cur: usize = if g_tui_in_cursor > g_tui_in.len { g_tui_in.len } else { g_tui_in_cursor };
-    while i < cur {
-        if g_tui_in.ptr[i] == 10 as byte {
-            l = l + 1;
-            start = i + 1;
-        }
-        i = i + 1;
+// 输入行折行宽度（每个显示行最多画几个显示列）。
+// 与 tui_draw_panel_rows 的裁剪同源：面板宽度 = cols - 5、每行画 width - 2 列，
+// 文本起点列是 TUI_BODY_COL + 2 = 6，最后一列留给插入点 ⇒ 折行宽度 = cols - 7。
+fn tui_input_wrap_width() usize {
+    if g_tui_cols > 7 {
+        return g_tui_cols - 7;
     }
-    line[0] = l;
-    // 列按显示口径算（TAB 展开成四空格、ESC 序列折成一个 ␛）—— 用原始字节算的话
-    // 光标会跟屏幕上的字错开，粘贴带 TAB 的代码后尤为明显。
-    col[0] = tui_in_cols_of(g_tui_in.ptr + start, cur - start);
+    return 1;
 }
 
-// 取输入缓冲第 l 行的区间
-fn tui_input_line_range(l: usize, off: &usize, len: &usize) bool {
+// 一个逻辑行 [p, p+n) 在折行宽度 width 下占几个显示行（至少 1）。
+// 口径与 tui_in_line_row 一致：装不下下一个显示单元就换行，恰好 width 列不产生
+// 空尾行；单个宽字比 width 还宽（退化终端）时独占一行。
+fn tui_in_line_rows(p: &const byte, n: usize, width: usize) usize {
+    var rows: usize = 1;
+    var col: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        var w: usize = 0;
+        const nx: usize = tui_in_step(p, i, n, &w);
+        if col > 0 && col + w > width {
+            rows = rows + 1;
+            col = 0;
+        }
+        col = col + w;
+        i = nx;
+    }
+    return rows;
+}
+
+// 逻辑行 [p, p+n) 的第 r 个显示行：找到时 off/len 是该行字节区间（不含 '\n'）。
+// 与 tui_in_line_rows 用同一套贪心换行口径；r 越界返回 false。
+fn tui_in_line_row(p: &const byte, n: usize, width: usize, r: usize,
+    off: &usize, len: &usize) bool {
+    var cur: usize = 0;
+    var start: usize = 0;
+    var col: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        var w: usize = 0;
+        const nx: usize = tui_in_step(p, i, n, &w);
+        if col > 0 && col + w > width {
+            if cur == r {
+                off[0] = start;
+                len[0] = i - start;
+                return true;
+            }
+            cur = cur + 1;
+            start = i;
+            col = 0;
+        }
+        col = col + w;
+        i = nx;
+    }
+    if cur == r {
+        off[0] = start;
+        len[0] = n - start;
+        return true;
+    }
+    return false;
+}
+
+// 输入缓冲的显示行总数：按 '\n' 切逻辑行，每行再按 width 折行。
+// 空输入 = 1 行；尾随 '\n' 仍多一个空逻辑行（"a\n" = 2 行）。
+fn tui_input_rows(width: usize) usize {
     tui_in_ensure();
-    var line: usize = 0;
+    var rows: usize = 0;
     var start: usize = 0;
     var p: usize = 0;
     while p <= g_tui_in.len {
         if p == g_tui_in.len || g_tui_in.ptr[p] == 10 as byte {
-            if line == l {
-                off[0] = start;
-                len[0] = p - start;
-                return true;
+            const n: usize = p - start;
+            const lp: &const byte = g_tui_in.ptr + start;
+            rows = rows + tui_in_line_rows(lp, n, width);
+            start = p + 1;
+        }
+        p = p + 1;
+    }
+    return rows;
+}
+
+// 输入缓冲第 row 个显示行的字节区间（不含 '\n'）；越界返回 false。
+// row 是显示行号（折行之后），与 tui_input_rows 同一个口径。
+fn tui_input_row_range(width: usize, row: usize, off: &usize,
+    len: &usize) bool {
+    tui_in_ensure();
+    var want: usize = row;
+    var start: usize = 0;
+    var p: usize = 0;
+    while p <= g_tui_in.len {
+        if p == g_tui_in.len || g_tui_in.ptr[p] == 10 as byte {
+            const n: usize = p - start;
+            const lp: &const byte = g_tui_in.ptr + start;
+            const rows: usize = tui_in_line_rows(lp, n, width);
+            if want < rows {
+                if tui_in_line_row(lp, n, width, want, off, len) {
+                    off[0] = off[0] + start;
+                    return true;
+                }
+                return false;
             }
-            line = line + 1;
+            want = want - rows;
             start = p + 1;
         }
         p = p + 1;
@@ -207,10 +277,186 @@ fn tui_input_line_range(l: usize, off: &usize, len: &usize) bool {
     return false;
 }
 
+// 把第 grow 个显示行的字节区间记进本帧可见表（只记窗口 [first, first+cnt)）。
+// 返回 true = 表已填满，调用方可以停止扫描。绘制路径专用，不改光标/内容。
+fn tui_in_vis_push(grow: usize, first: usize, cnt: usize, off: usize,
+    len: usize) bool {
+    if grow >= first && grow - first < cnt && grow - first < TUI_IN_VIS_MAX {
+        const k: usize = grow - first;
+        g_tui_in_vis_off[k] = off;
+        g_tui_in_vis_len[k] = len;
+        g_tui_in_vis_n = g_tui_in_vis_n + 1;
+    }
+    return g_tui_in_vis_n >= cnt;
+}
+
+// 一次遍历收集第 first 个显示行起的 cnt 行字节区间，填进可见表，返回实际行数。
+// 复杂度 O(n)（只扫到最后一个要画的显示行）：此前是每个可见行都调一次
+// tui_input_row_range，各自从缓冲头重扫，9 个可见行就是 9 趟全长扫描。
+// 空输入 / 尾随 '\n' 的空逻辑行也占一个显示行（len == 0），口径与
+// tui_input_rows / tui_in_line_rows 完全一致。
+fn tui_input_fill_visible(width: usize, first: usize, cnt: usize) usize {
+    tui_in_ensure();
+    g_tui_in_vis_n = 0;
+    if cnt == 0 {
+        return 0;
+    }
+    var grow: usize = 0;
+    var start: usize = 0;
+    var p: usize = 0;
+    while p <= g_tui_in.len {
+        if p == g_tui_in.len || g_tui_in.ptr[p] == 10 as byte {
+            const n: usize = p - start;
+            const lp: &const byte = g_tui_in.ptr + start;
+            var rstart: usize = 0;
+            var col: usize = 0;
+            var i: usize = 0;
+            while i < n {
+                var w: usize = 0;
+                const nx: usize = tui_in_step(lp, i, n, &w);
+                if col > 0 && col + w > width {
+                    if tui_in_vis_push(grow, first, cnt, start + rstart,
+                        i - rstart) {
+                        return g_tui_in_vis_n;
+                    }
+                    grow = grow + 1;
+                    rstart = i;
+                    col = 0;
+                }
+                col = col + w;
+                i = nx;
+            }
+            if tui_in_vis_push(grow, first, cnt, start + rstart,
+                n - rstart) {
+                return g_tui_in_vis_n;
+            }
+            grow = grow + 1;
+            start = p + 1;
+        }
+        p = p + 1;
+    }
+    return g_tui_in_vis_n;
+}
+
+// 逻辑行 [p, p+n) 里字节偏移 c（0..n）落在哪个显示行、行内第几显示列。
+// c == n（行尾）落最后一个显示行、列 = 该显示行的显示宽（可 == width）；
+// 其余按「第一个 start <= c < end 的显示行」取，折行边界上的光标落到下一行 0 列。
+// 单次扫描 O(n)，不是按显示行逐次重扫（200KB 单行的显示行数 ~2740，逐行重扫会
+// 退化到 O(n × 显示行数)，每帧调两次就会把输入框卡死）。
+fn tui_in_cursor_in_line(p: &const byte, n: usize, width: usize, c: usize,
+    row: &usize, col: &usize) void {
+    var r: usize = 0;
+    var start: usize = 0;
+    var colacc: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        var w: usize = 0;
+        const nx: usize = tui_in_step(p, i, n, &w);
+        if colacc > 0 && colacc + w > width {
+            if c < i {
+                row[0] = r;
+                col[0] = tui_in_cols_of(p + start, c - start);
+                return;
+            }
+            if c == i {
+                // 折行边界上的光标落到下一行第 0 列（换行点 i < n，下一行必存在）
+                row[0] = r + 1;
+                col[0] = 0;
+                return;
+            }
+            r = r + 1;
+            start = i;
+            colacc = 0;
+        }
+        colacc = colacc + w;
+        i = nx;
+    }
+    // 扫完：c == n 时列 = 最后一个显示行的显示宽（可 == width）；空逻辑行给 (0, 0)
+    row[0] = r;
+    col[0] = tui_in_cols_of(p + start, c - start);
+}
+
+// 光标在输入缓冲里的显示坐标：row = 显示行号、col = 行内第几显示列。
+// 光标属于满足 cur <= le 的第一个逻辑行（le = '\n' 或缓冲尾）；它之前的逻辑行
+// 整行折算成显示行数累加。绘制与 ↑/↓ 都走这一份口径。
+fn tui_input_cursor_rowcol(width: usize, row: &usize, col: &usize) void {
+    tui_in_ensure();
+    const cur: usize = if g_tui_in_cursor > g_tui_in.len {
+        g_tui_in.len
+    } else {
+        g_tui_in_cursor
+    };
+    var rows: usize = 0;
+    var start: usize = 0;
+    var p: usize = 0;
+    while p <= g_tui_in.len {
+        if p == g_tui_in.len || g_tui_in.ptr[p] == 10 as byte {
+            const n: usize = p - start;
+            const lp: &const byte = g_tui_in.ptr + start;
+            if cur <= p {
+                var r: usize = 0;
+                var c: usize = 0;
+                tui_in_cursor_in_line(lp, n, width, cur - start, &r, &c);
+                row[0] = rows + r;
+                col[0] = c;
+                return;
+            }
+            rows = rows + tui_in_line_rows(lp, n, width);
+            start = p + 1;
+        }
+        p = p + 1;
+    }
+    row[0] = 0;
+    col[0] = 0;
+}
+
+// 显示坐标 (row, col) 折回字节偏移：目标显示行里第一个「显示宽 >= col」的
+// 字节偏移。col 越过该行内容时：折行边界行回**最后一个显示单元的起点**（行尾
+// 那个字节在正向映射里属于下一行，不能回它，否则 ↑ 只横跳不竖移）；逻辑行
+// 最后一个显示行回行尾。越界 row 返回缓冲长度（调用方已按显示行数夹过）。
+fn tui_input_rowcol_off(width: usize, row: usize, col: usize) usize {
+    tui_in_ensure();
+    var off: usize = 0;
+    var len: usize = 0;
+    if !tui_input_row_range(width, row, &off, &len) {
+        return g_tui_in.len;
+    }
+    const end: usize = off + len;
+    var acc: usize = 0;
+    var i: usize = off;
+    var last_start: usize = off;
+    while i < end {
+        if acc >= col {
+            return i;
+        }
+        last_start = i;
+        var w: usize = 0;
+        i = tui_in_step(g_tui_in.ptr as &const byte, i, end, &w);
+        acc = acc + w;
+    }
+    // 扫到行尾 = 该行里找不到「显示宽 >= col」的偏移，即 col 已越过行宽
+    // （ASCII 下就是 col >= 行宽；宽字还可能落在最后一个宽字内部）。
+    // 此时若 end 是**折行边界**（下一字节还是本逻辑行的内容、不是 '\n'），
+    // 不能直接回 end：正向映射把 end 算成**下一显示行第 0 列**，一次 ↑ 就
+    // 只会同一屏行横跳（len 恰好是 W 的整数倍时必现）。改回该行最后一个
+    // 显示单元的起点，保证一次上下移动一定换到相邻显示行。逻辑行的最后一个
+    // 显示行（end == 缓冲尾 / '\n'）仍回 end —— 行尾插入点是老行为，不变。
+    if len > 0 && end < g_tui_in.len && g_tui_in.ptr[end] != 10 as byte {
+        return last_start;
+    }
+    return end;
+}
+
+// 光标落在输入面板的第几个**显示行** / 该行内第几显示列（导出给自测断言用）。
+// 口径与 tui_input_cursor_rowcol 完全一致；TAB（100 列 → (0, 6)）等用例不变。
+export fn tui_input_cursor_line_col(line: &usize, col: &usize) void {
+    tui_input_cursor_rowcol(tui_input_wrap_width(), line, col);
+}
+
 // 空态：logo + 面板整体垂直居中（面板正上方也挂常驻任务块，见下）
 fn tui_build_home() void {
     tui_in_ensure();
-    const in_lines: usize = tui_input_lines();
+    const in_lines: usize = tui_input_rows(tui_input_wrap_width());
     const panel_h: usize = tui_panel_height(in_lines);
     g_tui_in_lines = in_lines;
     g_tui_panel_h = panel_h;
@@ -293,10 +539,70 @@ fn tui_build_home() void {
     }
 }
 
+// 画面板里的第 li 个输入行（ln = view + li 是显示行号）：前缀 + 折行文本 + 补满。
+// 文本区间查本帧可见表（tui_input_fill_visible 已按显示行分好），不再逐行重扫。
+// 从 tui_draw_panel_rows 抽出（那个函数已有 167 行，别再往里堆新逻辑）：
+// 空输入 / 短输入的首帧与折行之前逐字节相同。
+fn tui_draw_input_row(li: usize, view: usize, content_col: usize) void {
+    tui_in_ensure();
+    tui_pad_to(content_col);
+    const ln: usize = view + li;
+    if ln == 0 {
+        if g_tui_in.len == 0 {
+            tui_puts("↑ " as &const byte, TUI_ST_HINT);
+        } else {
+            tui_puts("❯ " as &const byte, TUI_ST_ACCENT);
+        }
+    } else {
+        tui_pad_to(content_col + 2);
+    }
+    const w: usize = tui_input_wrap_width();
+    if g_tui_in.len == 0 && li == 0 {
+        // 行宽豁免：空输入示例串不可断，首帧断言钉着它（有标题时整条让位）。
+        const ph0: &const byte = "Ask anything... \"把 hello.uya 的问候语改成 Hello, uya!\"" as &const byte;
+        var ph: &const byte = ph0;
+        var phn: usize = bufx_cstr_len(ph0);
+        // 标题只有一份（g_sess.title）：有就整条替换示例串；没有就逐字节
+        // 保留老提示 —— 大量首帧断言与演示快照依赖它。
+        if g_sess.title.len > 0 {
+            ph = g_sess.title.ptr as &const byte;
+            phn = g_sess.title.len;
+        }
+        // 裁剪宽度要按**真实剩余列**算：这一行从 content_col 起画，
+        // 用 width - 2（= cols - 7）会多出 content_col 那一段，把提示画到
+        // 行尾之外 —— 溢出的脏区落到邻行，上一帧的 chip 残影就留在屏幕上了。
+        // 再减 1 是给截断标记的 '…' 留列：tui_put_clipped 在 keep < n 时会
+        // 额外补一列 '…'，不减就会比 max_cols 多画一列（40 列下实测 41）。
+        const ph_w: usize = if g_tui_cols > content_col + 3 {
+            g_tui_cols - content_col - 3
+        } else {
+            1 as usize
+        };
+        tui_put_clipped(ph, phn, ph_w, TUI_ST_HINT);
+    } else {
+        // 本帧可见行的字节区间已由 tui_input_fill_visible 一次收集好，这里只
+        // 查表；li 越界 = 缓冲里没有这个显示行（短输入），与旧 row_range 失败
+        // 同义。len == 0 是空逻辑行，仍是合法显示行（画出来就是空）。
+        if li < TUI_IN_VIS_MAX && li < g_tui_in_vis_n {
+            const off: usize = g_tui_in_vis_off[li];
+            const len: usize = g_tui_in_vis_len[li];
+            // 显示前清洗（踩坑 83）：输入的原始字节保持不动，但帧里不许出现
+            // ESC/TAB/NUL —— 粘进来的彩色文本会改写终端状态、TAB 会让列宽算错。
+            var disp: Buf = buf_new(len + len / 2 + 16);
+            defer { buf_free(&disp); }
+            if buf_valid(&disp) {
+                tui_in_display(g_tui_in.ptr + off, len, &disp);
+                tui_put_clipped(disp.ptr as &const byte, disp.len, w,
+                    TUI_ST_DEFAULT);
+            }
+        }
+    }
+    tui_fill_row(g_tui_cols);
+}
+
 // 面板实体（抽出给 home/chat 共用）：in_lines 行输入 + 1 行信息
 fn tui_draw_panel_rows(panel_h: usize, in_lines: usize) void {
     tui_in_ensure();
-    const width: usize = if g_tui_cols > 5 { g_tui_cols - 5 } else { 1 as usize };
     const content_col: usize = TUI_BODY_COL;
     var cur_line: usize = 0;
     var cur_col: usize = 0;
@@ -309,59 +615,16 @@ fn tui_draw_panel_rows(panel_h: usize, in_lines: usize) void {
             view = cur_line - vis + 1;
         }
     }
+    // 本帧要画的输入显示行区间一次收集好（O(n) 一趟），tui_draw_input_row 逐行
+    // 查表；否则每行都从缓冲头重扫，大输入每帧会多出 9 趟全长扫描。
+    _ = tui_input_fill_visible(tui_input_wrap_width(), view, panel_h - 1);
     var li: usize = 0;
     while li < panel_h {
         tui_row_new();
         tui_pad_to(2);
         tui_puts("▌" as &const byte, TUI_ST_ACCENT);
         if li < panel_h - 1 {
-            tui_pad_to(content_col);
-            const ln: usize = view + li;
-            if ln == 0 {
-                if g_tui_in.len == 0 {
-                    tui_puts("↑ " as &const byte, TUI_ST_HINT);
-                } else {
-                    tui_puts("❯ " as &const byte, TUI_ST_ACCENT);
-                }
-            } else {
-                tui_pad_to(content_col + 2);
-            }
-            var off: usize = 0;
-            var len: usize = 0;
-            const have: bool = tui_input_line_range(ln, &off, &len);
-            if g_tui_in.len == 0 && li == 0 {
-                // 行宽豁免：空输入示例串不可断，首帧断言钉着它（有标题时整条让位）。
-                const ph0: &const byte = "Ask anything... \"把 hello.uya 的问候语改成 Hello, uya!\"" as &const byte;
-                var ph: &const byte = ph0;
-                var phn: usize = bufx_cstr_len(ph0);
-                // 标题只有一份（g_sess.title）：有就整条替换示例串；没有就逐字节
-                // 保留老提示 —— 大量首帧断言与演示快照依赖它。
-                if g_sess.title.len > 0 {
-                    ph = g_sess.title.ptr as &const byte;
-                    phn = g_sess.title.len;
-                }
-                // 裁剪宽度要按**真实剩余列**算：这一行从 content_col 起画，
-                // 用 width - 2（= cols - 7）会多出 content_col 那一段，把提示画到
-                // 行尾之外 —— 溢出的脏区落到邻行，上一帧的 chip 残影就留在屏幕上了。
-                // 再减 1 是给截断标记的 '…' 留列：tui_put_clipped 在 keep < n 时会
-                // 额外补一列 '…'，不减就会比 max_cols 多画一列（40 列下实测 41）。
-                const ph_w: usize = if g_tui_cols > content_col + 3 {
-                    g_tui_cols - content_col - 3
-                } else {
-                    1 as usize
-                };
-                tui_put_clipped(ph, phn, ph_w, TUI_ST_HINT);
-            } else if have {
-                // 显示前清洗（踩坑 83）：输入的原始字节保持不动，但帧里不许出现
-                // ESC/TAB/NUL —— 粘进来的彩色文本会改写终端状态、TAB 会让列宽算错。
-                var disp: Buf = buf_new(len + len / 2 + 16);
-                defer { buf_free(&disp); }
-                if buf_valid(&disp) {
-                    tui_in_display(g_tui_in.ptr + off, len, &disp);
-                    tui_put_clipped(disp.ptr as &const byte, disp.len, width - 2, TUI_ST_DEFAULT);
-                }
-            }
-            tui_fill_row(g_tui_cols);
+            tui_draw_input_row(li, view, content_col);
         } else {
             // P21 信息行：模式 + 访问模式 chip + 模型/provider，右侧键位提示。
             // 三段都按列预算退让：芯片塞不下就整块不画（不发明缩写），提示先试长版再退短版，
@@ -703,7 +966,7 @@ fn tui_draw_top_indicator(dropped: usize) void {
 // 对话态：转录（底对齐）+ 面板贴底
 fn tui_build_chat() void {
     tui_in_ensure();
-    const in_lines: usize = tui_input_lines();
+    const in_lines: usize = tui_input_rows(tui_input_wrap_width());
     const panel_h: usize = tui_panel_height(in_lines);
     g_tui_in_lines = in_lines;
     g_tui_panel_h = panel_h;
