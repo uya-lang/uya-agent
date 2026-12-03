@@ -1316,10 +1316,76 @@ fn wf_parse_args(text: &const Buf, out: &JsonValue) bool {
 // （它是编译期输入）：`rm -rf build && make build`。
 const WF_STUB: &[const byte] = @embed("../../testdata/wf_stub.sh");
 
+// workflow 轮把父进程 fd 1/2 临时接到这个文件，用来断言子进程一个字节都没漏回来
+// （见 `wf_cap_on` / `wf_cap_off`）。两个变体各用一次，每次打开都 O_TRUNC。
+const WF_CAP_PATH: &const byte = "build/selftest_wf_child_stdio.log";
+
 // 写一个「假 runner」：接受 `run <script>` 的参数形态，直接执行脚本
 fn wf_write_stub_runner(path: &const byte) bool {
     const body: &const byte = "#!/bin/sh\n# uya-agent workflow 的测试替身：忽略 run 子命令，直接跑脚本\nshift\nexec /bin/sh \"$1\"\n";
     return write_text_file(path, body);
+}
+
+// 把 fd 1/2 一起接到**同一个**捕获文件上（workflow 子进程泄露断言用）。
+// 两个 fd 共用一份文件描述，写入顺序就是真实发生顺序。任一步失败返回 false，
+// 调用方据此**跳过**断言（不判红：这是测试设施失败，不是产品失败）。
+fn wf_cap_on(path: &const byte, saved1: &i32, saved2: &i32, cfd: &i32) bool {
+    cfd[0] = -1;
+    saved1[0] = sys_dup(1) catch { -1; };
+    saved2[0] = sys_dup(2) catch { -1; };
+    if saved1[0] < 0 || saved2[0] < 0 {
+        if saved1[0] >= 0 {
+            _ = sys_close(saved1[0]) catch {};
+        }
+        if saved2[0] >= 0 {
+            _ = sys_close(saved2[0]) catch {};
+        }
+        return false;
+    }
+    // O_WRONLY | O_CREAT | O_TRUNC（每段捕获都要从空文件开始）
+    const fd: i32 = sys_open(path as *const byte,
+        (1 | 64 | 512) as i32, 420) catch { -1; };
+    if fd < 0 {
+        _ = sys_close(saved1[0]) catch {};
+        _ = sys_close(saved2[0]) catch {};
+        return false;
+    }
+    _ = sys_dup2(fd, 1) catch {};
+    _ = sys_dup2(fd, 2) catch {};
+    cfd[0] = fd;
+    return true;
+}
+
+// 还原 fd 1/2，再把捕获到的字节读进 out。**读之前必须还原**：不还原的话后面所有
+// `out_err`（自测事实流）都会写进捕获文件，读回来的东西就说不清是谁写的了。
+fn wf_cap_off(path: &const byte, saved1: i32, saved2: i32, cfd: i32,
+        out: &Buf) void {
+    buf_reset(out);
+    if saved1 >= 0 {
+        _ = sys_dup2(saved1, 1) catch {};
+        _ = sys_close(saved1) catch {};
+    }
+    if saved2 >= 0 {
+        _ = sys_dup2(saved2, 2) catch {};
+        _ = sys_close(saved2) catch {};
+    }
+    if cfd < 0 {
+        return;
+    }
+    _ = sys_close(cfd) catch {};
+    const fd: i32 = sys_open(path as *const byte, 0 as i32, 0) catch { -1; };
+    if fd < 0 {
+        return;
+    }
+    var tmp: [byte: 4096] = [0: 4096];
+    while true {
+        const n: isize = sys_read(fd, &tmp[0], 4096) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        _ = buf_append(out, &tmp[0], n as usize);
+    }
+    _ = sys_close(fd) catch {};
 }
 
 // A) 假 runner + /bin/sh 脚本（用 /dev/tcp 说钩子协议）
@@ -1379,9 +1445,25 @@ fn wf_variant_stub(cfg: &const Config, tag: &const byte, out: &Buf) bool {
         ty_fail(tag, "参数不是合法 JSON", &badflag);
         return false;
     }
+    // 子进程 stdout/stderr 的断言：假脚本往 fd 1/2 各写了一行 `wf_stub: …`。
+    // 修复前它继承父进程的 fd 1/2 ⇒ 那几行直接盖在用户的终端（TUI 帧）上；
+    // 修复后子进程的 0/1/2 在 exec 前已经全接 /dev/null，捕获文件里必须一条都没有。
+    // 捕获失败（拿不到 fd）时只跳过断言，不判红 —— 那是测试设施的问题。
+    var cs1: i32 = -1;
+    var cs2: i32 = -1;
+    var cf: i32 = -1;
+    const cap_on: bool = wf_cap_on(WF_CAP_PATH, &cs1, &cs2, &cf);
     buf_reset(out);
     wf_tool_workflow(&c, &jv, out);
+    var cap: Buf = buf_empty();
+    defer { buf_free(&cap); }
+    if cap_on {
+        wf_cap_off(WF_CAP_PATH, cs1, cs2, cf, &cap);
+    }
     var ok: bool = true;
+    if cap_on && contains(&cap, "wf_stub:") {
+        ty_fail(tag, "workflow 子进程的 1/2 漏进父进程的终端", &ok);
+    }
     if !contains(out, "WF-AGENT-OK") {
         ty_fail(tag, "子代理结果没有回到 workflow 结果里", &ok);
     }
@@ -1432,8 +1514,10 @@ fn wf_variant_real(cfg: &const Config, tag: &const byte, out: &Buf) bool {
     _ = buf_append_cstr(&c.agent_home, "build/selftest_wf_home");
     c.uya_bin = buf_new(binpath.len + 8);
     _ = buf_append(&c.uya_bin, binpath.ptr, binpath.len);
-    // 脚本只用 phase/log/done（不派生子代理 → 不需要模型）
-    const script: &const byte = "use hooks;\n\nexport fn main() i32 {\n    wf_phase(\"compile\");\n    wf_log(\"编译完成\");\n    wf_phase(\"verify\");\n    wf_done(\"uya run 变体完成\");\n    return 0;\n}\n";
+    // 脚本只用 phase/log/done（不派生子代理 → 不需要模型）。
+    // 开头两行是**故意往 fd 1/2 写字**：它们只该进 /dev/null，绝不许回到父进程的终端。
+    // 行宽豁免：.ush 脚本是一段不可断的字符串字面量（拆开会把 \n 的归属搞乱）
+    const script: &const byte = "use hooks;\nuse libc.syscall;\nuse libc.unistd;\n\nexport fn main() i32 {\n    var o: [byte: 24] = \"WF-CHILD-STDOUT\\n\";\n    _ = sys_write(1, &o[0], 16) catch {};\n    var e: [byte: 24] = \"WF-CHILD-STDERR\\n\";\n    _ = sys_write(2, &e[0], 16) catch {};\n    wf_phase(\"compile\");\n    wf_log(\"编译完成\");\n    wf_phase(\"verify\");\n    wf_done(\"uya run 变体完成\");\n    return 0;\n}\n";
     var args: Buf = buf_new(8192);
     defer { buf_free(&args); }
     var badflag2: bool = false;
@@ -1446,9 +1530,24 @@ fn wf_variant_real(cfg: &const Config, tag: &const byte, out: &Buf) bool {
         ty_fail(tag, "参数不是合法 JSON", &badflag2);
         return false;
     }
+    // 同 stub 变体：父进程的 fd 1/2 接到捕获文件，等 `uya run` 子进程跑完再看里面有没有
+    // 那两行。修复前它们会出现在这里 —— 也就是真实 TUI 里盖在帧上的残字。
+    var rs1: i32 = -1;
+    var rs2: i32 = -1;
+    var rf: i32 = -1;
+    const cap_on2: bool = wf_cap_on(WF_CAP_PATH, &rs1, &rs2, &rf);
     buf_reset(out);
     wf_tool_workflow(&c, &jv, out);
+    var cap2: Buf = buf_empty();
+    defer { buf_free(&cap2); }
+    if cap_on2 {
+        wf_cap_off(WF_CAP_PATH, rs1, rs2, rf, &cap2);
+    }
     var ok: bool = true;
+    if cap_on2 && (contains(&cap2, "WF-CHILD-STDOUT") ||
+            contains(&cap2, "WF-CHILD-STDERR")) {
+        ty_fail(tag, "真 uya run 子进程的 1/2 漏进父进程的终端", &ok);
+    }
     if !contains(out, "uya run 变体完成") {
         ty_fail(tag, "真 uya run 的 wf_done 结果没收到", &ok);
     }

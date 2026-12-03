@@ -388,7 +388,99 @@ fn tui_emit_region_scroll(dst: &Buf, top: usize, bot: usize, k: usize) void {
     _ = buf_append_byte(dst, 114);
 }
 
-// 把整帧编码好并只把**变化的行**写出去
+// ============================================================
+// 自愈上界：差分的前提只能靠全量重画证明
+//
+// `tui_row_bytes_eq` 记的是「我上一次发了什么」，不是「屏幕上现在是什么」。终端
+// 完全可能把我们写过的格子改掉而我们看不见：第三方程序往同一个 tty 写字节、终端
+// 自己在写右下角时折行/滚屏、字体宽度与我们的显示列算法不一致、终端重排。一旦
+// 发生，那一行只要内容不变就**永远**不再重发 —— 用户看到的就是「屏幕上有一两个
+// 残字，一直留着不走」。
+//
+// 所以给这条假设加上界：每 TUI_SELFHEAL_FRAMES 帧无条件把屏幕内每一行重发一遍。
+// 240 帧在「有人在动」时约 8 秒（转轮 33ms 一帧）：够快，用户盯残字超不过十秒；
+// 又足够稀，正常打字/流式输出察觉不到多出来的那点字节。
+//
+// 重发**不发 `ESC[2J`**（P137 的教训：整屏清空会让子代理 pane 采样到空网格，用户
+// 看到「闪一下」）。逐行 `tui_cursor_to` + `ESC[2K` + 行字节，任何时刻网格都是
+// 「旧行 / 新行」，不会整体变空。
+// ============================================================
+
+const TUI_SELFHEAL_FRAMES: usize = 240;
+
+// 距上次全量重画（真正整屏写 / 自愈帧）已经画过多少帧：`tui_flush` 每帧 +1，那一帧
+// 结束后归零；`tui_invalidate()` 引发的全量重画也归零 —— 窗口从头算。
+var g_tui_since_full: usize = 0;
+
+// ============================================================
+// 上滚闸门：DECSTBM（CSI r）+ SU（CSI S）不是所有终端都认
+//
+// Linux 虚拟控制台（`$TERM=linux` / `linux-16color`，terminfo 里根本没有 `indn`）
+// **不实现 CSI S**：屏上一个像素都不滚，而我们以为滚了 —— 模型与屏幕差整整一个
+// 转录区，之后的逐行差分全打在错的行上，残字/叠字永久留在屏上（同属乱码族）。
+// 所以这条优化必须有闸门：不确定就退回逐行差分（逐字节正确，只是多写几行）。
+// ============================================================
+
+// 三态缓存：-1 = 还没问过环境，0 = 不吃 SU，1 = 吃 SU。真终端一进程只问一次
+// （环境不会中途变）；自测要翻它，故留一个 `tui_scroll_gate_reset()`。
+var g_tui_scroll_ok: i32 = -1;
+
+// 让缓存作废、下次重新问环境（自测专用；生产路径一次都不调它）。
+export fn tui_scroll_gate_reset() void {
+    g_tui_scroll_ok = -1;
+}
+
+// 问一次环境：`UYA_TUI_SCROLL` 显式开/关优先（用户的逃生门），否则按 `$TERM` 猜。
+// `dumb` / `cons25` / `linux*` / 空 = 不吃；其余（xterm / screen / tmux / vt100 …）
+// 都吃。不认识的 `$TERM` 一律当「吃」：闸门只挡**已知**不实现 SU 的那几家。
+fn tui_scroll_probe() i32 {
+    const ov: &byte = getenv("UYA_TUI_SCROLL" as &const byte);
+    if (ov as usize) != 0 {
+        const n: usize = bufx_cstr_len(ov);
+        if n == 1 && bufx_eq_cstr(ov, 1, "0" as &const byte) {
+            return 0;
+        }
+        if n == 1 && bufx_eq_cstr(ov, 1, "1" as &const byte) {
+            return 1;
+        }
+        // 其它取值当没设：不替用户猜他的意思（退回 $TERM 判据）
+    }
+    const t: &byte = getenv("TERM" as &const byte);
+    if (t as usize) == 0 {
+        return 0;
+    }
+    const n: usize = bufx_cstr_len(t);
+    if n == 0 {
+        return 0;
+    }
+    if bufx_eq_cstr(t, n, "dumb" as &const byte) {
+        return 0;
+    }
+    if bufx_eq_cstr(t, n, "cons25" as &const byte) {
+        return 0;
+    }
+    // linux / linux-16color / linux-basic …（fbcon 全系都不认 SU）
+    if n >= 5 && bufx_mem_eq(t, "linux" as &const byte, 5) {
+        return 0;
+    }
+    return 1;
+}
+
+// 本终端吃不吃 DECSTBM + SU（缓存，判据见上面那段注释）。为假时贴尾位移一律不认，
+// 退回逐行差分。`tui_flush` 每帧问它一次（命中缓存 = 一次 i32 比较）。
+export fn tui_scroll_supported() bool {
+    if g_tui_scroll_ok < 0 {
+        g_tui_scroll_ok = tui_scroll_probe();
+    }
+    return g_tui_scroll_ok != 0;
+}
+
+// 把整帧编码好并只把**变化的行**写出去。
+//
+// 为什么这个函数 >100 行不拆：它是「这一帧往终端写什么」的**唯一**一处，判据
+// （帧自检 / 贴尾位移 / 自愈 / 逐行差分）必须按同一张行表、同一个顺序求值；拆成
+// 几个 helper 只会把「哪些行跳过」的推理散到几处，而最容易出的 bug（滚错了还
+// 记成画好了）恰恰出在这些判据的交界上。
 export fn tui_flush() void {
     if !g_tui_on || g_tui_out_fd < 0 {
         return;
@@ -415,6 +507,14 @@ export fn tui_flush() void {
     // 其余一律逐行差分：任何时刻网格都不会整体变空，最坏只剩轻微撕裂。
     const viol: u32 = tui_frame_audit();
     const full: bool = viol != 0 || g_tui_prev_nrows > g_tui_nrows;
+    // 自愈上界：本帧是「距上次全量重画」的第几帧，满 TUI_SELFHEAL_FRAMES 帧就把
+    // 屏幕内每一行重发一遍（理由见上面那段注释）。`full` **不因它置真** —— 自愈
+    // 不许清屏，否则子代理 pane 会采到空网格。
+    g_tui_since_full = g_tui_since_full + 1;
+    const heal: bool = g_tui_since_full >= TUI_SELFHEAL_FRAMES;
+    // 本帧开头「上一帧是空的」= 这一帧本来就会把每一行重发（`tui_invalidate` 的
+    // 产物），它也是一次全量重画：自愈窗口从它重新算。
+    const prev0: bool = g_tui_prev_nrows == 0;
     // 屏幕外的行一个字节都不写：`ESC[<r>H` 超出行数时终端会**夹到最后一行**，
     // 那一行的内容就被挤成两段叠字（自测靠 tui_frame_audit 的 HEIGHT 位钉住）。
     var rows_w: usize = g_tui_nrows;
@@ -422,8 +522,9 @@ export fn tui_flush() void {
         rows_w = g_tui_rows;
     }
     // P137：能不能用「滚屏区 + 上滚」写出（识别追尾位移；判据见本文件上方那段注释）。
+    // 自愈帧与「不认 SU 的终端」一律不走这条路：shift 恒 0 ⇒ 退回逐行差分。
     var shift: usize = 0;
-    if !full && g_tui_tr_valid {
+    if !full && !heal && g_tui_tr_valid && tui_scroll_supported() {
         shift = tui_tail_shift(g_tui_tr_top, g_tui_tr_bot);
     }
 
@@ -445,7 +546,8 @@ export fn tui_flush() void {
             && nxt < g_tui_tr_bot;
         const fresh: bool = shift > 0 && r < g_tui_tr_bot
             && nxt >= g_tui_tr_bot;
-        const skip: bool = !full && !fresh && (moved || tui_row_bytes_eq(r));
+        const skip: bool = !full && !heal && !fresh
+            && (moved || tui_row_bytes_eq(r));
         if !skip {
             tui_cursor_to(&payload, r, 0);
             _ = buf_append(&payload, &TUI_SEQ_EL[0], 4);
@@ -491,6 +593,11 @@ export fn tui_flush() void {
     g_tui_tr_prev_bot = g_tui_tr_bot;
     g_tui_tr_prev_valid = g_tui_tr_valid;
     g_tui_dirty = false;
+    // 自愈窗口：本帧真把整屏写满了（full / heal / 上一帧为空）⇒ 从头算；其余帧上面
+    // 那次 +1 就是「又过了一帧」。
+    if full || heal || prev0 {
+        g_tui_since_full = 0;
+    }
     if !wrote_all {
         // 没写完 = 屏幕上是「半帧 + 上一帧的残片」，而差分已经把这半帧记成画好了。
         // 作废旧帧 ⇒ 下一帧整屏重画；否则那半行新字会一直叠在旧字上（偶发乱码）。
@@ -502,6 +609,8 @@ export fn tui_flush() void {
 export fn tui_invalidate() void {
     g_tui_prev_nrows = 0;
     g_tui_dirty = true;
+    // 缩放等引发的全量重画应该重启自愈窗口（下一帧本来就是整屏逐行重发）
+    g_tui_since_full = 0;
     // P137：旧帧作废时转录区边界一起作废（追尾位移识别绝不许跨过一次作废）
     g_tui_tr_prev_valid = false;
 }
