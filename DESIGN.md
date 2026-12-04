@@ -4384,11 +4384,18 @@ shell 退出时 `ag_user` 收口。**关标签 ≠ 杀 worker**：日志/AGENT �
 | `Ctrl+B g` / `w` | 窗口列表：每行「规范名 标题」，`＋ 新建终端` 收尾 |
 | `Ctrl+B x` | 关活动窗口（main 只回一句；AGENT 只关视图，USER 杀进程组） |
 | `Ctrl+B Esc` | 取消前缀 |
+| 裸 `Esc`（工人） | 回 `main`；**不转发**（工人 TUI 把 `Esc` 当「中断本回合」）；叫停用 `/stop sub-N` |
 | `/tty` | 起一个 USER 终端；`/tab`、`/tab tty-1`、`/tab close tty-1` 同一套 id 口径 |
+
+**裸 `Esc` 的口径（P160）**：只拦工人 pane —— 裸 `Esc` 是「离开工人视图」的
+视图键，不是「叫停工人」；USER 终端不受此限，裸 `Esc` 必须到 shell。
+`ESC [` / `ESC O` / `Alt+键` / 鼠标序列照旧逐字节转发；连按两次只回一次
+`main`。设计与验收见
+[docs/agent-pane-esc-design.md](docs/agent-pane-esc-design.md)。
 
 **自测**：`tui-pane`（合成 PTY、blit、resize、EOF）、`tui-user`（真 `$SHELL`、
 关/自动关、resize、坏 shell 原因）、`tui-panein`（转发/前缀/写队列/应答/窗口
-列表/零标签/真 shell 端到端）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
+列表/零标签/真 shell 端到端/工人裸 `Esc` 回 main）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
 AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解释器在浏览器
 侧）、`--tui-demo` 逐字节。验收命令见 §20 / `CODING.md`。
 
@@ -4398,6 +4405,10 @@ pane 活动期间鼠标事件只关上报不转发（`shift+拖选` 走宿主终
 窗口列表按 Esc 取消会留在 main（不自动回原 pane）；USER 终端不设 `TERM`
 以外的兼容包装（`$SHELL` 起不来时回执给原因）。这些都不是「坏掉」，是明确
 的下一批。
+
+> 工人视图的裸 `Esc` **不是**上面这类限制：它是工人视图的**视图键**（P160）
+> —— 父层拿它当「离开工人视图」回 `main`，**不转发**给工人。口径与序列键的
+> 例外见 §11.10.1 的键位表。
 
 ---
 
@@ -7798,6 +7809,30 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     教训：**凡是「app 绝对定位硬件光标」的地方，都要问一句「这一格上有没有别人
     画的字」**——prompt 前缀、占位、行内提示都算。终端光标的形状（块/竖线/下划线）
     不可假设，所以「光标压在字上」这种终端默认行为，在块光标下就是用户眼里的乱码。
+
+175. **「切过去看一眼，按 Esc 想回来，工人当场停了」——原始字节转发把视图键
+    变成了叫停信号**（P160）
+
+    现场：切到子代理（工人）的 TUI 标签按一下 `Esc`，工人当前回合当场被中断。
+    根因链路：pane 活动时键盘字节整批交给 `panein_feed`；`panein_byte` 见到
+    `0x1b` 先攒进「可能是鼠标序列」的 pending（`panein_mouse_put`），40 ms
+    内没有后续字节就由 `panein_mouse_stale` → `panein_mouse_raw` 原样写进
+    写队列（`pane_write`）；`pane_flush` 再把它写进工人的 PTY；工人的 TUI
+    收到 `Esc` 走 `TUI_K_ESC`，运行中置 `g_tui_interrupt` ⇒ **中断本回合**
+    （`hook.uya`）。「看工人」的视图键，被原始字节转发变成了「叫停工人」的信号。
+
+    修法：新增 `panein_agent_active()`（活动 pane 非空且 `kind ==
+    PANE_K_AGENT`）；`panein_mouse_stale` 的超时分支发现 pending 只剩单个
+    `Esc` 且活动 pane 是工人时，清 pending → 回 `main` → 留一条 notice，
+    **不调** `panein_mouse_raw()`。`panein_mouse_put` 让连按两次只回一次
+    `main`、两个字节都不进工人；`ESC [` / `ESC O` / `Alt+键` / 鼠标序列与
+    USER 终端照旧逐字节转发（USER 的 shell 需要裸 `Esc`）。
+
+    判据：`tui-panein` 的 AGENT 裸 `Esc` 管道 **0 字节** + 回 `main`；连按
+    两次只回一次；`Alt+键` 与 USER 的裸 `Esc` 仍原样转发（防一刀切）。
+
+    教训：**转发层必须区分「序列」与「裸单字节」** —— 视图键一旦被当成业务
+    信号转发，用户每一次「回来」都在替自己叫停。
 
 ---
 

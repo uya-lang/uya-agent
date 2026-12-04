@@ -132,6 +132,13 @@ pane 活动时（AGENT 或 USER 一样）：
   tmux / 旧进程 / 终端占用）。
 * 前缀态之外的**所有字节原样转发**（回车、方向键、Ctrl+C、Ctrl+Z、Ctrl+X、
   括号粘贴序列），父输入行一个字符都不收。
+* **唯一例外：工人 pane 的裸 `Esc`**（P160，见
+  [agent-pane-esc-design.md](agent-pane-esc-design.md)）：工人的 TUI 把 `Esc`
+  当「中断本回合」，转发一次就会停掉正在干活的工人。所以活动标签是工人
+  （`PANE_K_AGENT`）时，**40 ms 内没有后续字符、pending 只有一个 `0x1b`** 的
+  那个裸 `Esc` **不转发** —— 父层把它当「离开工人视图」：切回 `main` 并留一
+  条提示（连按两次只回一次）。`ESC [` / `ESC O` / `Alt+键` / 鼠标序列照旧逐
+  字节转发；USER 终端不拦（shell 需要裸 `Esc`）。要叫停工人用 `/stop sub-N`。
 * 实现：`tui_key_feed` 把到达字节原样 tee 进 pane 的待写 Buf（不解析），现有
   解码器只用来识别前缀键；`tui_handle_one` 在 pane 模式下只处理前缀态。粘贴态
   （`g_tui_esc==5/6`）里的 0x02 不当前缀。
@@ -205,6 +212,8 @@ pane 活动时（AGENT 或 USER 一样）：
    * 键盘：前缀态外字节原样到 master（假子进程回显）；前缀键与 `c/n/p/g/x`
      被父层吃掉；前缀跨 read 边界；关标签后子进程收尸、自动消失、活动回
      main/下一 pane。覆盖在 `tui-panein` / `tui-ptytab`。
+   * **裸 `Esc`（P160）**：AGENT pane 不转发 + 回 `main`（含连按两次只回一
+     次）；USER pane 原样到 master。覆盖在 `tui-panein`。
    * 用户终端（真 `/bin/sh`）：`/tty` 出现 `tty-1`；注入 `echo hi\r` 后网格有
      `hi`；`exit\r` 后标签自动关；`x` 关一个正在 sleep 的 shell 后进程组没了。
      覆盖在 `tui-user` / `tui-panein` / `tui-ptytab`。
