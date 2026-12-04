@@ -137,6 +137,8 @@ milliseconds, zero dependencies.
   its log-level tab on the next 1 Hz reconcile** — one tick is kept so the
   ✓/✗/■ and the end marker are visible; use `/watch sub-N` to review a
   finished worker. With zero subagents the tab bar takes no rows at all.
+  A bare `Esc` in a worker's TUI returns to `main` instead of interrupting it;
+  `Esc` sequences still pass through, and user `tty-N` shells keep the raw byte.
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree
   sessions (execute → merge → delete, with leftover reclamation).
 * **Project memory**: remembers across sessions how a project is built, where
