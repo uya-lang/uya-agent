@@ -189,7 +189,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -2534,6 +2534,27 @@ e2e-watch-pick: build
 	UYA_BIN=$(OUT) python3 testdata/pty_drive_watch.py --port $$p1 --workspace $$ws/pick --sleep 10 --mode pick; \
 	UYA_BIN=$(OUT) python3 testdata/pty_drive_watch.py --port $$p2 --workspace $$ws/running --sleep 10 --mode running --parent-hold 12; \
 	echo "e2e-watch-pick: 通过（清单一次回车即跟随 + 回合运行中当场开跟随浮层）"
+
+# P163：工人 Esc 停本回合 + 输入「继续」接着跑（真 TUI + 假网关 + PTY 驱动；离线）
+#   判据（docs/worker-esc-stop-resume-design.md §4.2）：
+#     ① 父代理派工人，工人**真的跑到** `sleep 20`（按 /proc 的子进程树判，不看屏）；
+#     ② Ctrl+B n 切到工人标签 → 发**单独一个** ESC 字节（0x1b，后跟 ≥150ms 静默）
+#        → 工人**还活着**（PTY 里那个父进程的 children 里仍有它、且不是僵尸）、
+#        屏上出现「已中断」、此时还没有 CHILD-DONE-OK；
+#     ③ 敲「继续」+ 回车 → 工人给 CHILD-DONE-OK、网关收到带「继续」的工人请求、
+#        父层出现 `[agents] sub-1 … idle`、TUI ctrl+d 之后退出码 0。
+#   对照老树（一次性工人）：②就红 —— Esc 之后工人直接收摊，进程没了。
+e2e-sub-esc: build
+	@set -e; \
+	ws=build/selftest_p163_subesc; rm -rf $$ws; mkdir -p $$ws; \
+	python3 testdata/mock_gateway_subesc.py 0 > $$ws/gw.log 2>&1 & \
+	gw=$$!; \
+	trap "kill $$gw 2>/dev/null || true" EXIT; \
+	sleep 1.2; \
+	port=$$(awk '/^PORT/{print $$2}' $$ws/gw.log); \
+	[ -n "$$port" ] || { echo "FAIL: 假网关没打印端口"; cat $$ws/gw.log; exit 1; }; \
+	UYA_BIN=$(OUT) python3 testdata/pty_drive_subesc.py --port $$port --workspace $$ws; \
+	echo "e2e-sub-esc: 通过（Esc 停本回合、工人不退出、输入继续接着跑完）"
 
 # P33/P35：/sessions 列表（离线，行式 REPL 走真二进制）：三列 = 标题 / 工作区 / session id，
 # **只列有标题的会话**（空标题的行整条不见），同 id 只留最后一条；
