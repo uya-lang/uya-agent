@@ -2848,6 +2848,19 @@ Home/End 仍按**逻辑行**。
 | 信息行 | `g_tui_plan` / `g_tui_access` / `g_tui_model` / `g_tui_provider` / `g_tui_effort` | 各 setter 逐字节比 |
 | 常驻任务块 | `tasks_latest()`（**只 memcpy**） | `tui_tasks_refresh()`（每帧拉文本） |
 
+**脚注统计行的口径（P162）**：`g_tui_stats` 是 agent 侧算好的**成品文本**，其中
+「输入 … tok · 输出 … tok」是**整个会话树**（父会话 + 按日志路径去重、**递归到
+所有后代**的子代理会话）的合计；每个 agent 进程的脚注都是「它自己 + 它整棵子树」
+（工人进程里同样成立，不是全局数，也不串父进程的数）。末尾的 `子代理 N 个` 只报
+会话数 —— token 已经进了合计，同一行再报一份会出现两个「输入」，小的那个还是子集。
+明细在 `/status`：父行 + 子代理两行 + 与脚注同口径的 `整树合计` 行。`ctx`、
+缓存命中率、tok/s、轮/步与时长仍是**父会话**口径（时钟量不能跨会话相加；命中率的
+分母只收上游给了明细的步，见 P72 踩坑 123）。子代理 token **不进** `st_pressure`：
+worker 是独立上下文（`ae85e88` 的死法，见
+[ctx-statusbar-consistency-design.md](docs/ctx-statusbar-consistency-design.md)）。
+无子代理时 `st_line_tree(out, 0, 0)` 与老的 `st_line` **逐字节相同**，`--tui-demo`
+快照因此不动。
+
 **脚注的退化规则**（`status.uya` 的 `tui_draw_footer`）：整条统计行放得下就**整行**
 显示（一个 `…` 都不加）—— 为此 cwd 窗口从 30 列让到 8 列，只差 1–2 列时允许压到
 `TUI_FOOT_SQUEEZE_WIN`(6) 列。整行放不下才按 `" | "` 拆组、**从尾部**丢组并补 `…`；
