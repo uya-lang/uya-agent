@@ -1,9 +1,11 @@
 // src/agent/deleg_tokens.uya — 整个会话树的 token 用量（父 + 子代理）
 //
 // 本文件：按**日志路径**去重地增量读每个 worker 自己的会话日志，把
-// assistant/message 的四桶 token 累计成「整个会话树的用量」，供脚注与 /status
-// 展示。**不碰父会话的上下文压力**：worker 是独立上下文，并进父窗口会把底部
-// `ctx N%` 夹到 100 并卡死（ae85e88 的做法，已被 d9b2f3b 回退）。
+// assistant/message 的四桶 token 累计成**整棵会话树**（父 + 全部后代）的用量。
+// 脚注把这份合计并进统计行的「输入/输出」，所以脚注里的子代理段只报会话数；
+// 明细（含缓存读/写）在 /status。**不碰父会话的上下文压力**：worker 是独立
+// 上下文，并进父窗口会把底部 `ctx N%` 夹到 100 并卡死（ae85e88 的做法，已被
+// d9b2f3b 回退）。
 // 不变量：① 只读日志，`d.buf` / `d.read_off` 一个字节都不动；
 //   ② 每条日志绝对读偏移 + 半行缓冲，重复调用只计新增；未换行的尾行不计；
 //   ③ 去重键是**日志路径**：槽位复用 / ralph 换轮（`<watch_base>-rN`）/
@@ -12,7 +14,13 @@
 //   ④ 槽位发现与单条日志读取各 1 Hz；没有 worker、`--no-save` 时零 IO；
 //      日志不可达静默跳过，已计量值保留；
 //   ⑤ resume：本进程内首次同步扫一遍父日志的 `subagent/start`，按 sid 定位
-//      已结束 worker 的日志（幂等，`seeded` 只成功扫过之后才置位）。
+//      已结束 worker 的日志（幂等，`seeded` 只成功扫过之后才置位）；
+//   ⑥ 递归：读任意一份日志时顺带发现**它自己的** `subagent/start`
+//      （sid → `sess_find` → 新条目），所以表里装的是整棵子树的日志，不只是直接
+//      工人。发现按 1 Hz 一拍逐层展开，深树要几拍才齐。已知限制：子会话自己日志里
+//      的同名事件只有 parentSession/depth/label（无 sid）、嵌套 ralph 轮只有
+//      watch_base（sid 空）—— 这两种都定位不到日志，不认；直接工人的 ralph 轮
+//      仍由槽位发现覆盖。
 // 依赖：agent/ag_config（g_sess / Config）、agent/deleg（DELEG_MAX /
 //   deleg_watch_path）、session/session（SessReader / sess_find /
 //   sess_json_i64 / sess_json_str）、session/stats（st_fmt_tokens）、
@@ -22,7 +30,9 @@
 const DTOK_WIN: usize = 65536;      // 单次每份日志最多读 64 KB
 const DTOK_CHUNK: usize = 8192;     // 每次 sys_read 的块
 const DTOK_MS: u64 = 1000;          // 1 Hz
-const DTOK_MAX: usize = 64;         // 条目表大小（表满折最老）
+// 条目表大小：递归后表里装的是**整棵子树的日志**（不止直接工人），256 给
+// 「两层 × 20 并发 + 历史轮次」留余量；表满时仍把最老的折进 `archived_*`。
+const DTOK_MAX: usize = 256;
 
 // 一条 assistant/message 的四桶用量（缺字段 / 负值按 0）
 export struct DtokUsage {
@@ -168,6 +178,32 @@ export fn dtok_line_usage(line: &[byte], u: &DtokUsage) bool {
     return true;
 }
 
+// 一行是不是父日志里的 `subagent/start`？是就把它的 sid 追加进 out（换行分隔）。
+// 子会话自己的日志里也有一条同名事件（只有 parentSession/depth/label、**没有 sid**），
+// 那条不认 —— 没有 sid 就没法定位它的日志。
+// ralph 轮的事件 sid 为空、只有 watch_base：同样不认（嵌套 ralph 轮是已知限制，
+// 直接工人的 ralph 轮仍由槽位发现覆盖）。
+fn dtok_line_child(line: &[byte], out: &Buf) bool {
+    const typ: &const byte = "\"type\":\"subagent/start\"";
+    const n: usize = bufx_cstr_len(typ);
+    if find_sub(line, typ[0: n], 0) < 0 {
+        return false;
+    }
+    var sid: Buf = buf_new(128);
+    defer { buf_free(&sid); }
+    if !sess_json_str(line, "sid" as &const byte, &sid) {
+        return false;
+    }
+    if sid.len == 0 {
+        return false;
+    }
+    if !buf_append(out, sid.ptr, sid.len) {
+        return false;
+    }
+    _ = buf_append_byte(out, 10);
+    return true;
+}
+
 // 四桶并进条目（包装加法：日志再大也不许把统计打崩）
 fn dtok_usage_add(e: &DtokEntry, u: &const DtokUsage) void {
     e.in_uncached = e.in_uncached +% u.in_uncached;
@@ -177,7 +213,9 @@ fn dtok_usage_add(e: &DtokEntry, u: &const DtokUsage) void {
 }
 
 // 解析 part 里的完整行；半行留在 part 等下一拍，绝不当事件计入。
-fn dtok_consume(e: &DtokEntry) void {
+// 非用量行去试 `dtok_line_child`：那是递归的下一跳（sid 先攒进 kids，
+// 由调用方在**不再持有本条目**之后才登记）。
+fn dtok_consume(e: &DtokEntry, kids: &Buf) void {
     var one: Buf = buf_empty();
     defer { buf_free(&one); }
     var u: DtokUsage = DtokUsage{
@@ -195,6 +233,8 @@ fn dtok_consume(e: &DtokEntry) void {
         _ = buf_append(&one, e.part.ptr + from, end - from);
         if dtok_line_usage(one.ptr[0: one.len], &u) {
             dtok_usage_add(e, &u);
+        } else {
+            _ = dtok_line_child(one.ptr[0: one.len], kids);
         }
         from = end + 1;
     }
@@ -281,6 +321,8 @@ fn dtok_due(ms: u64, now: u64) bool {
 
 // 把调用方给的新字节喂进条目（无 IO）；测试夹具与文件读取共用这条解析路。
 // 空 chunk 也会建条目（夹具先用它登记路径，再走 dtok_read 读文件）。
+// 子会话登记放在 consume **返回之后**：登记会 dtok_ensure，可能折/复用条目，
+// 不能在还持有 e 的时候改表。
 export fn dtok_ingest(st: &DtokState, key: &const Buf, sid: &const Buf,
         chunk: &[byte]) void {
     if key.len == 0 {
@@ -294,12 +336,16 @@ export fn dtok_ingest(st: &DtokState, key: &const Buf, sid: &const Buf,
     if !buf_append(&e.part, chunk.ptr, chunk.len) {
         return;
     }
-    dtok_consume(e);
+    var kids: Buf = buf_empty();
+    defer { buf_free(&kids); }
+    dtok_consume(e, &kids);
+    dtok_kids_register(st, &kids);
 }
 
 // 从条目自己的日志读一次增量（≤64 KB）：严格从绝对偏移续读，半行留到下一拍。
 // 日志不存在 / 不可读 / 被截断时静默跳过（截断按新文件从头读）。
-export fn dtok_read(e: &DtokEntry) void {
+// kids 收下本份日志里发现的子会话 sid（登记由调用方在循环外做）。
+export fn dtok_read(e: &DtokEntry, kids: &Buf) void {
     if e.path.len == 0 {
         return;
     }
@@ -341,19 +387,63 @@ export fn dtok_read(e: &DtokEntry) void {
         got = got + take;
     }
     e.off = e.off + got;
-    dtok_consume(e);
+    dtok_consume(e, kids);
+}
+
+// 把一份日志里刚发现的子会话 sid 登记成新的读取条目 —— 递归的下一跳。
+// 只按 sid 用 sess_find 定位日志（它会扫 home/sessions/*/），不猜路径；
+// home/ws 还没准备好（自测里还没设）时什么都不做。
+fn dtok_kids_register(st: &DtokState, kids: &const Buf) void {
+    if kids.len == 0 || st.home.len == 0 || st.ws.len == 0 {
+        return;
+    }
+    var homez: Buf = buf_new(st.home.len + 1);
+    defer { buf_free(&homez); }
+    _ = buf_append(&homez, st.home.ptr, st.home.len);
+    _ = buf_append_byte(&homez, 0);
+    var wsz: Buf = buf_new(st.ws.len + 1);
+    defer { buf_free(&wsz); }
+    _ = buf_append(&wsz, st.ws.ptr, st.ws.len);
+    _ = buf_append_byte(&wsz, 0);
+    var sid: Buf = buf_new(128);
+    defer { buf_free(&sid); }
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    var from: usize = 0;
+    while from < kids.len {
+        const nl: isize = bufx_find_byte(
+            kids.ptr[0: kids.len], 10 as byte, from);
+        if nl < 0 {
+            break;
+        }
+        const end: usize = nl as usize;
+        if end > from {
+            buf_reset(&sid);
+            _ = buf_append(&sid, kids.ptr + from, end - from);
+            if sess_find(homez.ptr as &const byte, wsz.ptr as &const byte,
+                    sid.ptr as &const byte, sid.len, &wp) && wp.len > 0 {
+                _ = dtok_ensure(st, &wp, &sid);
+            }
+        }
+        from = end + 1;
+    }
 }
 
 // 读所有到点的条目（1 Hz）：未变化的日志只有 open+lseek 的成本。
+// 子会话登记放在循环**之后**：登记会 dtok_ensure（可能折/复用条目），
+// 不能在还持有某个 entry 引用的时候改表。
 fn dtok_read_due(st: &DtokState, now: u64) void {
+    var kids: Buf = buf_empty();
+    defer { buf_free(&kids); }
     var i: usize = 0;
     while i < DTOK_MAX {
         if st.entries[i].used && dtok_due(st.entries[i].ms, now) {
             st.entries[i].ms = now;
-            dtok_read(&st.entries[i]);
+            dtok_read(&st.entries[i], &kids);
         }
         i = i + 1;
     }
+    dtok_kids_register(st, &kids);
 }
 
 // home/workspace 的进程内副本：resume 定位与跨会话复位都要用
@@ -523,13 +613,16 @@ export fn dtok_out(st: &const DtokState) i64 {
 
 // 展示口径的「输入」= 非缓存 + 缓存读 + 缓存写（与父会话 `st_billed_input` 同口径）。
 // 缓存两桶在 /status 的「子代理缓存」行另列明细（命中诊断用），不是重复收费。
-fn dtok_billed_in(st: &const DtokState) i64 {
+// 脚注的整树合计与 /status 的「整树合计」行都用它 —— 两处必须同口径才能对上。
+export fn dtok_billed_in(st: &const DtokState) i64 {
     const a: i64 = dtok_in(st);
     const b: i64 = a +% dtok_cache_read(st);
     return b +% dtok_cache_write(st);
 }
 
-// 脚注用的一段：`子代理 N 个 · 输入 X tok · 输出 Y tok`。
+// 脚注用的一段：只报会话数 `子代理 N 个`。
+// token 已经并进统计行的「输入/输出」合计，同一行再报一份会出现两个「输入」，
+// 而且小的是大的子集（会被读成重复或漏算）。明细看 /status（`dtok_fmt_detail`）。
 // 没有子代理时返回 false（调用方一个字节都不加 —— 无 worker 时输出逐字节不变）。
 // 不带前导分隔符：调用方自己按需加 " | "。
 export fn dtok_fmt_group(st: &const DtokState, out: &Buf) bool {
@@ -539,12 +632,22 @@ export fn dtok_fmt_group(st: &const DtokState, out: &Buf) bool {
     }
     _ = buf_append_cstr(out, "子代理 ");
     _ = buf_append_i64(out, n);
-    _ = buf_append_cstr(out, " 个 · 输入 ");
-    st_fmt_tokens(out, dtok_billed_in(st));
-    _ = buf_append_cstr(out, " tok · 输出 ");
-    st_fmt_tokens(out, dtok_out(st));
-    _ = buf_append_cstr(out, " tok");
+    _ = buf_append_cstr(out, " 个");
     return true;
+}
+
+// /status 的「整树合计」行：与脚注的输入/输出同一口径（父 + 子代理），
+// 让两处数字能相互对上。没有子代理时不输出（父会话自己就是整棵树）。
+export fn dtok_fmt_total(st: &const DtokState, out: &Buf) void {
+    if dtok_sessions(st) == 0 {
+        return;
+    }
+    _ = buf_append_cstr(out, "整树合计      ");
+    _ = buf_append_cstr(out, "输入 ");
+    st_fmt_tokens(out, st_billed_input() +% dtok_billed_in(st));
+    _ = buf_append_cstr(out, " tok · 输出 ");
+    st_fmt_tokens(out, st_out_tokens() +% dtok_out(st));
+    _ = buf_append_cstr(out, " tok\n");
 }
 
 // /status 用的两行明细（对齐 st_stats_detail 的 14 列版式）；没有子代理时不输出。
