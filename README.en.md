@@ -137,6 +137,9 @@ milliseconds, zero dependencies.
   its log-level tab on the next 1 Hz reconcile** — one tick is kept so the
   ✓/✗/■ and the end marker are visible; use `/watch sub-N` to review a
   finished worker. With zero subagents the tab bar takes no rows at all.
+  Inside the `/watch` overlay the mouse wheel / `↑↓` / `pgup/pgdn` scroll
+  the body (P164): scrolling up pauses follow, and reaching the bottom (or
+  `f` / `End`) resumes tail-following.
   A bare `Esc` in a worker's TUI is passed through verbatim (P163, revoking
   P160's view-key rule): it stops the current turn, and the interrupted
   worker **does not exit** — type a line (e.g. "继续") and it resumes in the
