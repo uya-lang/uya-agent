@@ -1,9 +1,10 @@
-// src/agent/deleg_tui.uya — 子代理**子进程侧**的跑法：headless 主体 + 单次 TUI
+// src/agent/deleg_tui.uya — 子代理**子进程侧**的跑法：headless 主体 + 多回合 TUI
 //
 // 本文件：`deleg_headless_child`（原 `deleg_child_main` 的主体：fd 静音 → 丢掉
 //   继承态 → 一条（ralph 多条）任务 → 写结果）、`deleg_write_result`（终答写
 //   读管道 + `<dir>/result`，两条跑法共用一份）、`deleg_worker_dir_set`、
-//   `deleg_tui_child`（在 PTY slave 上起一套干净 TUI，跑完即退），以及 V2a 加的
+//   `deleg_tui_child`（在 PTY slave 上起一套干净 TUI：正常收口即退，被 esc 中断
+//   则等用户敲一行接着跑，见 P163），以及 V2a 加的
 //   **父层** PTY 记账口（`deleg_pty_pid` / `deleg_pty_close_id` /
 //   `deleg_pty_resize`）—— 子进程侧一行都不调用它们。
 // 不变量：① **headless 的输出逐字节不变**（deleg 的老口径：管道只承载终答 + 空
@@ -14,7 +15,9 @@
 //   必须是 false —— `fsctx_init` 里 `view_init(!cfg.quiet, …)`，quiet 会把显示层
 //   整个关掉，工具行/思考行一个都不进 TUI（子代理默认 quiet=true）；
 //   ④ TUI 只跑**真 TUI 父进程**派生的一层子代理（判据在 `deleg_want_tui`）：
-//   自测 headless / 孙代理 / 滚动模式一律走 headless。
+//   自测 headless / 孙代理 / 滚动模式一律走 headless；⑤ 工人被 esc 中断
+//   （`AGENT_INTERRUPTED`）**不写 result、不退出**：这是「停本回合」而不是
+//   「杀进程」—— 父层的完成通知要等下一回合正常收口才发（P163 用户口径）。
 // 依赖：agent（`Config` / `agent_run` / `agent_history_begin` / `agent_turn_loop` /
 //   `agent_last_answer` / `agent_session_close` / `agent_tui_start` /
 //   `agent_tui_stop` / `agent_tui_turn_done`）、term/tui（`tui_*` / `tty_*`）、
@@ -244,7 +247,8 @@ fn deleg_headless_child(src: &const Config, prompt: &const Buf,
 }
 
 // ============================================================
-// TUI 跑法（V1）：在 PTY slave 上起一套干净 TUI，跑完即退
+// TUI 跑法：在 PTY slave 上起一套干净 TUI，正常收口即退
+// （被 esc 中断则停在原地等用户敲一行接着跑，见 deleg_tui_round）
 // ============================================================
 
 // 子进程里把 1/2 掐到 /dev/null（TUI 起步失败退回 headless 时用）。
@@ -287,48 +291,81 @@ fn deleg_tui_cfg_session(c: &Config, forced_sid: &const Buf,
     }
 }
 
-// 把派发任务当作用户输入种进去：历史 + 会话日志 + 转录 + 附件占位行。顺序与
-// TUI 主循环的「跑一轮」那一段逐条相同（两边看到的界面必须是同一套）。
+// 把一行用户输入种进去：历史 + 会话日志 + 转录 + 附件占位行。顺序与 TUI 主循环
+// 的「跑一轮」那一段逐条相同（两边看到的界面必须是同一套）。
+// 派发任务与中断后敲的「继续」走**同一条路**：前者是这一轮的第一条，后者是同一个
+// 历史里的下一条（不是新会话 —— 工人接着自己刚才的上下文跑）。
 // 返回 false = 历史压不进去（OOM），调用方按 AGENT_PROTO 收场。
-fn deleg_tui_push_task(cfg: &const Config, h: &History) bool {
-    const task: &const Buf = &cfg.task;
+fn deleg_tui_push_user(h: &History, line: &const Buf) bool {
     var att: Buf = buf_new(1024);
     defer { buf_free(&att); }
     var have_att: bool = false;
-    if !agent_push_user_with_imgs(h, task, &att, &have_att) {
+    if !agent_push_user_with_imgs(h, line, &att, &have_att) {
         return false;
     }
-    agent_log_user_att(task.ptr as &const byte, task.len, false, &att,
+    agent_log_user_att(line.ptr as &const byte, line.len, false, &att,
         &have_att);
-    tui_add_user(task.ptr as &const byte, task.len);
+    tui_add_user(line.ptr as &const byte, line.len);
     agent_echo_imgs(&att, &have_att);
     tui_set_run(TUI_RUN_THINK, "" as &const byte, 0);
-    // 新任务 = 新回合：把继承来的中断意图清掉（不清的话流式一开头就会看到它）
+    // 新回合：把上一轮遗留的中断意图清掉（不清的话流式一开头就会看到它，
+    // 表现是「中断一次之后，后面每个回合都秒退」—— §16 踩坑 44）。
     tui_interrupt_clear();
     _ = tui_tick(tui_now_ms());
     return true;
 }
 
-// TUI 的一轮：开历史 → 用户消息 → `agent_turn_loop` → 终答回写。
-// 返回 true = RALPH 收工（SUB 恒返回 true：它只有一轮）。
-fn deleg_tui_round(rcfg: &const Config, kind: u8, round: i32,
-        wdir: &const Buf, wfd: i32) bool {
-    var h: History = hist_init();
-    defer { hist_free(&h); }
-    var no_first: Buf = buf_empty();
-    var rc: i32 = AGENT_OK;
-    var ok: bool = agent_history_begin(rcfg, &h, &no_first);
-    if ok {
-        ok = deleg_tui_push_task(rcfg, &h);
-    }
-    if !ok {
-        rc = AGENT_PROTO;
-    } else {
-        rc = agent_turn_loop(rcfg, &h);
-        agent_tui_turn_done();
+// 被 esc 中断之后留在转录上的那一句（e2e 与自测共用：改它就是改测试）。
+const DELEG_INTERRUPT_NOTICE: &const byte =
+    "(已中断：输入「继续」接着跑 · ctrl+c 两次退出)";
+
+// 等输入时只认这两个词当退出。
+// 为什么只认 /exit：工人这里**没有**主会话那套命令表（/status、/compact 全都没有
+// 上下文与配套状态）；偷偷开一份就会变成两套命令语义互相漂移。别的 `/` 开头一律
+// 当普通输入交给模型 —— 用户敲 `/quit` 之外的斜杠命令是这个意思，不是「没反应」。
+fn deleg_tui_quit_word(line: &const Buf) bool {
+    return bufx_eq_cstr(line.ptr, line.len, "/exit" as &const byte)
+        || bufx_eq_cstr(line.ptr, line.len, "/quit" as &const byte);
+}
+
+// 中断之后等用户敲一行（通常是「继续」）：返回 true = 拿到一行可跑的新输入，
+// 返回 false = 该收工（ctrl+c 两次 / ctrl+d / `/exit` / `/quit`）。
+// 为什么这里自己转圈而不回主循环：工人没有主循环 —— 这套 TUI 是**只为这一个
+// 子代理**起的（见 deleg_tui_child）。它有的就是「跑回合 / 等在输入」两种状态。
+fn deleg_tui_wait_line(line: &Buf) bool {
+    while true {
+        _ = tui_poll_keys(80);
+        _ = tui_tick(tui_now_ms());
         tui_render();
+        // 收工判据先查：ctrl+c 两次 / ctrl+d 已经置了退出位，此时哪怕队列里
+        // 还压着一行也不该再开新回合（人会以为自己已经叫停了）。
+        if tui_quit_wanted() {
+            return false;
+        }
+        if !tui_take_submit(line) {
+            continue;
+        }
+        if line.len == 0 {
+            continue;              // 空行：回车不算「继续」
+        }
+        return !deleg_tui_quit_word(line);
     }
-    // 会话逐轮收尾：RALPH 下一轮要开**新**会话（呆在旧日志里会把两轮写进同一份）
+}
+
+// 跑一个回合并把它收尾的那一帧画出来（`agent_tui_turn_done` 之后必须 render 一次，
+// 否则屏幕停在「思考中」的旧帧上，看起来像还在跑）。
+fn deleg_tui_turn(rcfg: &const Config, h: &History) i32 {
+    const rc: i32 = agent_turn_loop(rcfg, h);
+    agent_tui_turn_done();
+    tui_render();
+    return rc;
+}
+
+// 一轮的收口：关会话 → 按跑法写终答（RALPH 写 `[round N] …`，SUB 写管道 +
+// `<dir>/result`）→ 返回 true = 该退出。**正常收口与等输入收工共用这一份**，
+// 于是「父层看到的完成通知」在两条路上逐字节相同。
+fn deleg_tui_finish(kind: u8, round: i32, wdir: &const Buf, wfd: i32,
+        rc: i32) bool {
     agent_session_close();
     const ans: &[byte] = agent_last_answer();
     if kind == DELEG_KIND_RALPH {
@@ -348,6 +385,45 @@ fn deleg_tui_round(rcfg: &const Config, kind: u8, round: i32,
     _ = write_all_fd(wfd, "\n" as &const byte, 1);
     deleg_write_result(wfd, wdir, &view);
     return true;
+}
+
+// TUI 的一轮：开历史 → 用户消息 → `agent_turn_loop` → 终答回写。
+// 返回 true = 该退出（RALPH 收工；SUB 只有一轮）。
+//
+// 被 esc 中断（`AGENT_INTERRUPTED`）**不是**这一轮的结束：历史与会话都保活，等
+// 用户敲一行再跑一个新回合。为什么历史不能重开：`agent_history_begin` 会把会话
+// 重新铺一遍（`--resume` 那套），中断后接着跑就变成「换了个新工人」—— 用户敲的
+// 「继续」要接的是**刚才那份上下文**，这也正是设计 §3.2「与主 TUI 同一个形状」。
+fn deleg_tui_round(rcfg: &const Config, kind: u8, round: i32,
+        wdir: &const Buf, wfd: i32) bool {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var no_first: Buf = buf_empty();
+    var ok: bool = agent_history_begin(rcfg, &h, &no_first);
+    if ok {
+        ok = deleg_tui_push_user(&h, &rcfg.task);
+    }
+    if !ok {
+        return deleg_tui_finish(kind, round, wdir, wfd, AGENT_PROTO);
+    }
+    var line: Buf = buf_new(8192);
+    defer { buf_free(&line); }
+    var rc: i32 = deleg_tui_turn(rcfg, &h);
+    while rc == AGENT_INTERRUPTED {
+        // 中断的这一刻**不写 result、不退进程**（§5 风险里那条代价，也正是用户
+        // 要的语义）：父层的完成通知要等下一回合正常收口才发。
+        tui_add_notice(DELEG_INTERRUPT_NOTICE,
+            bufx_cstr_len(DELEG_INTERRUPT_NOTICE));
+        if !deleg_tui_wait_line(&line) {
+            break;                  // 用户要收工：走下面那份原样收尾
+        }
+        if !deleg_tui_push_user(&h, &line) {
+            rc = AGENT_PROTO;       // 历史压不进去：与开轮失败同一口径
+            break;
+        }
+        rc = deleg_tui_turn(rcfg, &h);
+    }
+    return deleg_tui_finish(kind, round, wdir, wfd, rc);
 }
 
 // RALPH 第 N 轮的 cfg：**全新**子代理，会话 id = `<base>-rN`。
@@ -375,6 +451,8 @@ fn deleg_tui_ralph_cfg(src: &const Config, c: &const Config, rcfg: &Config,
 }
 
 // 跑完全部轮次（SUB 一轮；RALPH `max_rounds` 夹 1..20）。转录跨轮累积。
+// 中断后的等输入**留在该轮自己的会话/历史里**：RALPH 的下一轮照旧是全新子代理
+// （新会话 id `<base>-rN`），与「继续」那个新回合不是一回事。
 fn deleg_tui_rounds(src: &const Config, c: &const Config, kind: u8,
         max_rounds: i32, label: &const Buf, forced_sid: &const Buf,
         wdir: &const Buf, wfd: i32) void {
@@ -424,7 +502,8 @@ fn deleg_tui_fallback(src: &const Config, prompt: &const Buf,
 }
 
 // 子进程主体（TUI）：父进程已经在 fork 前把 0/1/2 接到 PTY slave 上、尺寸也设好。
-// 这里重新初始化一套干净 TUI，把派发任务跑完就退。**不返回**。
+// 这里重新初始化一套干净 TUI，把派发任务跑完就退（被 esc 中断则等用户敲一行，
+// 接着在同一份历史里跑新回合）。**不返回**。
 //
 // 不进来 / 起不来的每一种情形都**退回 headless**（宁可没有界面，也不能让子代理
 // 跑不起来）：判据在父进程（`deleg_want_tui`），这里是最后一层兜底。
