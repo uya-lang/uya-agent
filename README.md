@@ -330,7 +330,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 **动作选择框**，打开就回车 = `status`；`start` 当场建（模式关着也顺带开回来），`off` 是逃生口；
 `finish`/`discard` 选定后再过一道确认，`reclaim` 只清确定的垃圾、不确认）
 `/sessions [all]`（默认只列当前项目的会话；`all` 或浮层里 `ctrl+s` 看全部工作区）
-`/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径]`
+`/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径|clear]`
+（`clear` 清掉还没发出去的待发图片；只丢引用，盘上内容寻址的字节留着）
 `/watch [sub-N|off]` `/stop [sub-N|all]`（叫停子代理：裸命令开**现役清单**，回车停选中的那个；
 `all` 全停；与模型工具 `interrupt_agent` 共用**同一份状态机**，连它起的 bash 一起收）
 `/tty`（**开一个你自己的交互终端**：独立 PTY + 控制终端 + 真 `$SHELL`，关标签杀整个进程组；
@@ -995,7 +996,8 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   一行占位（格式 + 宽高 + 大小 + 文件名）。收不收图按 §7「图片能力位」那条链（**默认支持**：
   纯 env 路线零配置可挂图；目录写了 `input: [text]` 或 `--no-input-image` 才关）。超预算的
   **JPEG 会自动缩小**（DESIGN §13.1.1），PNG/GIF/WebP 仍只能拒（纯 Uya 没有 zlib，
-  也没有这三种格式的编码器）。
+  也没有这三种格式的编码器）。粘错了想撤：`/image clear` 一次清掉**还没发出去**的
+  待发图（只丢引用，盘上内容寻址的那份字节留着 —— 已发消息与再挂同一张图都不受影响）。
   但**「选中文字复制」TUI 现在自己做了**（P85）：鼠标上报开着时，**直接拖鼠标**就是选中 ——
   选中块反显高亮、松开即复制到 `CLIPBOARD`（`ctrl+v` 贴得到），`esc` 清选区。
   这条路是终端协议逼出来的：终端把鼠标交给我们之后它自己的拖选就没了，而常见终端
