@@ -4397,18 +4397,22 @@ shell 退出时 `ag_user` 收口。**关标签 ≠ 杀 worker**：日志/AGENT �
 | `Ctrl+B g` / `w` | 窗口列表：每行「规范名 标题」，`＋ 新建终端` 收尾 |
 | `Ctrl+B x` | 关活动窗口（main 只回一句；AGENT 只关视图，USER 杀进程组） |
 | `Ctrl+B Esc` | 取消前缀 |
-| 裸 `Esc`（工人） | 回 `main`；**不转发**（工人 TUI 把 `Esc` 当「中断本回合」）；叫停用 `/stop sub-N` |
+| 裸 `Esc`（工人） | **原样转发**给工人（`Esc` = 停本回合；P163）；中断后进程不退出，输入「继续」接着跑 |
 | `/tty` | 起一个 USER 终端；`/tab`、`/tab tty-1`、`/tab close tty-1` 同一套 id 口径 |
 
-**裸 `Esc` 的口径（P160）**：只拦工人 pane —— 裸 `Esc` 是「离开工人视图」的
-视图键，不是「叫停工人」；USER 终端不受此限，裸 `Esc` 必须到 shell。
-`ESC [` / `ESC O` / `Alt+键` / 鼠标序列照旧逐字节转发；连按两次只回一次
-`main`。设计与验收见
-[docs/agent-pane-esc-design.md](docs/agent-pane-esc-design.md)。
+**裸 `Esc` 的口径（P163，撤销 P160）**：工人 pane 的裸 `Esc` **原样转发**给
+工人 —— 它就是「停本回合」，不是视图键；被中断后工人进程**不退出**，转录留
+一句提示，敲一行（例如「继续」）+ Enter 就在同一份历史里开新回合并接着跑。
+USER 终端不受此限（裸 `Esc` 必须到 shell），`ESC [` / `ESC O` / `Alt+键` /
+鼠标序列照旧逐字节转发。离开工人视图用 `Ctrl+B n/p`、点标签条或 `/tab main`。
+口径与验收见
+[docs/worker-esc-stop-resume-design.md](docs/worker-esc-stop-resume-design.md)；
+P160 的原口径（[docs/agent-pane-esc-design.md](docs/agent-pane-esc-design.md)）
+已被 P163 撤销。
 
 **自测**：`tui-pane`（合成 PTY、blit、resize、EOF）、`tui-user`（真 `$SHELL`、
 关/自动关、resize、坏 shell 原因）、`tui-panein`（转发/前缀/写队列/应答/窗口
-列表/零标签/真 shell 端到端/工人裸 `Esc` 回 main）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
+列表/零标签/真 shell 端到端/工人裸 `Esc` 转发与中断续跑）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
 AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解释器在浏览器
 侧）、`--tui-demo` 逐字节。验收命令见 §20 / `CODING.md`。
 
@@ -4419,9 +4423,9 @@ pane 活动期间鼠标事件只关上报不转发（`shift+拖选` 走宿主终
 以外的兼容包装（`$SHELL` 起不来时回执给原因）。这些都不是「坏掉」，是明确
 的下一批。
 
-> 工人视图的裸 `Esc` **不是**上面这类限制：它是工人视图的**视图键**（P160）
-> —— 父层拿它当「离开工人视图」回 `main`，**不转发**给工人。口径与序列键的
-> 例外见 §11.10.1 的键位表。
+> 工人视图的裸 `Esc` **不是**上面这类限制：它就是「停本回合」（P163），父层
+> **原样转发**；被中断后工人不退出，输入「继续」接着跑。P160 的「视图键」原
+> 口径**已被撤销**。口径见 §16 踩坑 176 与 §11.10.1 的键位表。
 
 ---
 
@@ -7836,7 +7840,7 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     不可假设，所以「光标压在字上」这种终端默认行为，在块光标下就是用户眼里的乱码。
 
 175. **「切过去看一眼，按 Esc 想回来，工人当场停了」——原始字节转发把视图键
-    变成了叫停信号**（P160）
+    变成了叫停信号**（P160，口径已被 P163 撤销，见 176）
 
     现场：切到子代理（工人）的 TUI 标签按一下 `Esc`，工人当前回合当场被中断。
     根因链路：pane 活动时键盘字节整批交给 `panein_feed`；`panein_byte` 见到
@@ -7858,6 +7862,44 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 
     教训：**转发层必须区分「序列」与「裸单字节」** —— 视图键一旦被当成业务
     信号转发，用户每一次「回来」都在替自己叫停。
+
+176. **工人 Esc 能停了，但停了就死——一次性进程把「停」变成了「杀」**（P163）
+
+    现场：用户在工人标签页按 `Esc`，执行**停不下来**（P160 把裸 `Esc` 拦成
+    「离开视图」的视图键，一个字节都不进工人）；而即使把 `Esc` 转发回去，
+    工人也只是「回合停了 → 一次性 TUI 写完 result 直接退出」，没有「停了再
+    继续」的余地。
+
+    根因两条：① P160 在 `panein_mouse_stale` 的超时分支把工人 pane 的裸
+    `Esc` 当视图键（不转发 + 回 `main`）；② 工人是**一次性 TUI**
+    （`deleg_tui` 的 `deleg_tui_round`）：跑完一次 `agent_turn_loop` 就
+    `agent_session_close` + 写 result + `sys_exit`，`AGENT_INTERRUPTED` 也走
+    同一条收尾。于是 Esc 既停不了执行，也没有「停下再继续」的余地。
+
+    修法：① `panein` 删掉视图键分支（`panein_agent_active()`、notice、连按
+    去重那套），裸 `Esc` 恢复原样转发；② `deleg_tui` **多回合化**：历史 `h`
+    跨回合保活，`AGENT_INTERRUPTED` 收口后**不写 result、不退出**，打一行
+    `(已中断：输入「继续」接着跑 · ctrl+c 两次退出)` 进等输入循环；收到非空
+    行就把它压进**同一份历史 / 同一个会话**再跑一次 `agent_turn_loop`；
+    `ctrl+c` 两次 / `/exit` / `/quit` 才写 result 退出；正常收口
+    （`AGENT_OK` / 截断 / 其它错误）照旧写 result + 退出；③ headless
+    （`deleg_headless_child`）一个字节都不动。
+
+    判据：`tui-panein` 的 L / L2 段改成「AGENT 裸 `Esc` 管道正好 1 字节、
+    活动标签不动、`panein_want()` 仍真」+「连按两次正好 2 字节」+
+    「`Alt+x` 两字节」；新 `make e2e-sub-esc`（假网关 + 真 TUI + PTY 驱动）：
+    裸 `Esc` 后工人**还活着**、转录出现「已中断」、result 还没写 → 输入
+    「继续」→ 网关收到第 2 条工人请求 → `CHILD-DONE-OK` → 父层完成通知 →
+    退出码 0；回归 `rm -rf build && make build` / `make check` /
+    `make tui-selftest` / `make e2e-sub-esc` / `make e2e-watch` /
+    `make lint-size` / `make doc-audit`。防假绿：老树（P160 + 一次性工人）
+    上 e2e 第 3 步当场红。
+
+    教训：**「视图键」一旦占了工作键的位置，能力就被偷走了**——用户丢掉的
+    不是一次按键，是「停」这个动作本身；转发层的例外要按「序列 vs 裸单字节」
+    划，不能按「这一下好不好用」划。还有：**一次性进程把「停」变成了
+    「杀」**——要支持「停下来再继续」，进程与历史都必须活过中断，写 result
+    退出的时机要挂在「正常收口」上，而不是挂在「主循环退出」上。
 
 ---
 
