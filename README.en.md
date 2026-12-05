@@ -146,7 +146,8 @@ milliseconds, zero dependencies.
   shards keyed by normalised repository root, injected as a single user
   message at session start so the prompt prefix cache survives.
 * **Images and clipboard**: image attachments (`/image`, `ctrl+v`, `/paste`)
-  through a clipboard client written in pure Uya over X11.
+  through a clipboard client written in pure Uya over X11; `/image clear`
+  drops the ones not sent yet (the content-addressed bytes stay on disk).
 * **Screen recording**: `/mp4 <prompt>` runs one real session in a child TUI
   (own PTY, own agent home), replays its byte stream on the session's own
   timeline (`--fps`, 12 by default) as one self-contained SVG per frame, and

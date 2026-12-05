@@ -1102,6 +1102,9 @@ e2e-ctxwindow: build
 #   图是 45 字节的**真 PNG**（IHDR 1×1）：`printf` 八进制写出，不往仓里加二进制夹具。
 #   ②b 另有一张 33 字节的 **2K 文件头**（IHDR 2560×1600，CRC 是 0）：踩坑 167 的端到端
 #      判据 —— 修前像素缺省是 640000，2K 屏截图必然被拒；判定层只读文件头，所以够用。
+#   ②c P161：`/image clear` 清掉**还没发出去**的待发图 —— 判据钉三条腿：清掉之后
+#      裸 `/image` 报 0 张、**同一张图还能再挂上**（只丢引用不删盘）、空表再清要**明说**
+#      没得清（不许静默）。顺带数回执张数：两次「已清掉 1 张」一次都不能漏。
 #   ⚠ 一律 `env -i` 起（宿主导出的 `UYA_AGENT_*` 会把这几条判据搅在一起，同 e2e-ctxwindow）。
 e2e-inputimage: build
 	@set -e; \
@@ -1125,6 +1128,13 @@ e2e-inputimage: build
 	out=$$(printf '/image %s\n/exit\n' "$$home/att/twok.png" | env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent4 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "已挂上：" || { echo "FAIL: 2K 截图被拒了（缺省像素上限还是 640000？）"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "2560×1600" || { echo "FAIL: 2K 图挂上后占位行没有真尺寸"; echo "$$out"; exit 1; }; \
+	: "②c P161：/image clear 清掉**还没发出去**的待发图（只丢引用，盘上字节还在）"; \
+	out=$$(printf '/image %s\n/image\n/image clear\n/image\n/image %s\n/image clear\n/image clear\n/exit\n' "$$home/att/one.png" "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent3 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	echo "$$out" | grep -q "待发图片 1 张" || { echo "FAIL: 挂上一张后裸 /image 应报待发图片 1 张"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -q "待发图片 0 张" || { echo "FAIL: /image clear 之后裸 /image 应报待发图片 0 张"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c "已挂上：")" = "2" ] || { echo "FAIL: 清掉后同一张图应还能再挂上（盘上字节不许删）"; echo "$$out"; exit 1; }; \
+	[ "$$(echo "$$out" | grep -c "已清掉 1 张待发图片")" = "2" ] || { echo "FAIL: /image clear 的回执张数不对或漏报"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -q "没有待发图片可清" || { echo "FAIL: 空表再 /image clear 必须明确说没得清（不许静默）"; echo "$$out"; exit 1; }; \
 	: "③ 钉子：env=0 压过目录的「支持」；cli 压过 env；--no-input-image 压过目录"; \
 	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: env)" || { echo "FAIL: UYA_AGENT_INPUT_IMAGE=0 没压过目录条目里的「支持」"; echo "$$out"; exit 1; }; \
@@ -1145,7 +1155,7 @@ e2e-inputimage: build
 	echo "$$out" | grep -q "要收图：--input-image 或 UYA_AGENT_INPUT_IMAGE=1" || { echo "FAIL: 关掉收图时没给出怎么打开的出口"; echo "$$out"; exit 1; }; \
 	out=$$(printf '/model\n/exit\n' | run --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "^image      on  (source: dsh-settings)" || { echo "FAIL: 目录声明支持时 image 行应当印 on + dsh-settings"; echo "$$out"; exit 1; }; \
-	echo "e2e-inputimage: 通过（默认支持；目录三态；纯 env 零配置可挂图；2K 截图收得下；env/cli 钉住且切模型不动；非法值告警忽略；--print-config 与 /model 两个出口）"
+	echo "e2e-inputimage: 通过（默认支持；目录三态；纯 env 零配置可挂图；2K 截图收得下；/image clear 清得掉待发图且不删盘；env/cli 钉住且切模型不动；非法值告警忽略；--print-config 与 /model 两个出口）"
 
 # P71：**人运行中切模型/强度 ⇒ 这份选择写回 DSH 设置**（离线，真二进制 + 真 settings.yaml）
 #   对齐 DSH 自己的行为：`selectModel` → `agentDefaultModel.saveSelection()` → 同一个
