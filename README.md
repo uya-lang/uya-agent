@@ -258,7 +258,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
 | `--no-sandbox` | 关掉 bash 的内核沙箱（bwrap）：confined 模式不再套壳、也不再 fail closed（启动打一行警告） |
 | `--bwrap PATH` | 指定 bwrap 可执行文件（默认探测 `/usr/bin/bwrap`、`/bin/bwrap`、`/usr/local/bin/bwrap`） |
-| `--proxy URL` | **出站请求走代理**：`host:port` / `http://host:port` / `http://user:pass@host:port`（端口省了按 8080）。只支持 **`http://` 明文代理**：HTTPS 目标打 `CONNECT` 隧道（TLS 仍与目标主机谈，指纹/pin/TOFU 判据一个字不变），HTTP 目标用绝对形式转发。**本机目标一律直连**（`localhost` / `127.0.0.0/8` / `::1`）。值非法**报错退出**（`1`），不静默直连。env 档是 `UYA_AGENT_PROXY`，CLI 压过它 |
+| `--proxy URL` | **出站请求走代理**：`host:port` / `http://host:port` / `http://user:pass@host:port`（端口省了按 8080）。只支持 **`http://` 明文代理**：HTTPS 目标打 `CONNECT` 隧道（TLS 仍与目标主机谈，指纹/pin/TOFU 判据一个字不变），HTTP 目标用绝对形式转发。**本机目标一律直连**（`localhost` / `127.0.0.0/8` / `::1`）。值非法**报错退出**（`1`），不静默直连。env 档是 `UYA_AGENT_PROXY`，CLI 压过它。运行中用 `/proxy on|off` 当场开关（进程内生效，不写会话日志） |
 | `--no-proxy` | 不走代理（**压过** `UYA_AGENT_PROXY`）；`--web` / `--dsh-web` 的会话子进程也会拿到空值，挡住继承来的代理 |
 | `--no-worktree` | **关掉独立工作区执行**（逃生口）。它**默认就是开**：会话开始建 git worktree + `dsh/<slug>` 分支，干完用 `worktree` 工具 `finish` 提交/合并/删除。非 git 目录会自动 fail soft（不建、照常在原工作区干活）；CI / 只想动主检出时用这个开关或 `/worktree off` 关掉（P111 之后没有 `--worktree` —— 打开不再需要参数） |
 | `--skill-dir DIR` | 额外的技能根（冒号分隔，可多次） |
@@ -341,7 +341,10 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `ctrl+b` 是 tmux 前缀：`c` 新终端 · `n`/`p` 切 · `g`/`w` 窗口列表 · `x` 关 · `Esc` 取消）
 `/monitor`（build 与 monitor 之间切换；monitor 下代码文件不可写、文档放行）`/msg [sub-N <text>]`（给 worker 补一句话：运行中排队到
 下一步边界，已经跑完的用同一个会话续跑；裸命令列现役 worker）
-`/paste` `/fullscreen [on|off]` `/mouse on|off` `/exit`（`/quit` 同义）
+`/paste` `/fullscreen [on|off]` `/mouse on|off` `/proxy [on|off]` `/exit`（`/quit` 同义）
+（`/proxy`：`on`/`off` 立即生效 —— `on` 用启动时配的代理值重新走代理、`off` 本会话直连但
+**值留着**（`/proxy on` 开得回来）；裸命令看开/关、生效取值与能不能开回来。参数只认
+`on`/`off`，不做 `/proxy <url>`）
 `/mp4 <提示词>`（**录一段真会话成 mp4**，见 §1.3）。
 
 ### 1.3 `/mp4`：把一次会话录成 mp4
@@ -977,7 +980,8 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   不动历史））在每个泵点当场派发并当场画一帧；`/model` 与
   `/effort`（裸命令开浮层、`/model <名字>` 这类带参形态都算）同样在泵点当场生效 ——
   它们在浮层里选完/敲完就改状态并落一条 `session/model`，**下一个 step 的请求**已经是新模型；
-  `/title <新标题>` 早已同路。`/new`、`/resume`
+  `/title <新标题>` 早已同路，`/proxy`（**含** `/proxy on|off`）也是 —— 它只翻一位 + 重钉
+  传输层，不碰历史也不返回「停」；用户常常**正是**趁请求被代理卡住时想切。`/new`、`/resume`
   立刻回执并先中断当前回合（历史保留），`/compact` 排 step 边界，`/continue`、`/exit` 与其余命令
   等回合结束（steer 仍是「运行中输入的文本在下一个 step 边界被采纳」）。**插不进泵点的只有两段**：
   DNS 解析（≤5 s）与 TLS 握手（≤`timeout_ms`），都在工具链调用内部。
