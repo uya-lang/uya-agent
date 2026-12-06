@@ -169,15 +169,18 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya src/media/clipkind.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya \
-       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_ctxfit.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
+       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_ctxfit.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_tabs.uya src/selftest/tuis_pane.uya src/selftest/tuis_user.uya src/selftest/tuis_panein.uya src/selftest/tuis_ptytab.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya src/selftest/tuis_input_wrap.uya src/selftest/tuis_pane_scroll.uya src/selftest/emu_vt.uya \
        src/selftest/tuis_overlay_wheel.uya \
+       src/selftest/tuis_overlay_budget.uya \
        src/selftest/tuis_hint_caret.uya \
        src/selftest/tuis_selfheal.uya \
-       src/selftest/st_web.uya src/selftest/st_web_childcfg.uya src/selftest/st_web_live.uya src/selftest/st_tls_pin.uya src/selftest/st_tls_ca.uya \
+       src/selftest/st_web.uya src/selftest/st_web_childcfg.uya src/selftest/st_web_live.uya src/selftest/st_web_logpath.uya src/selftest/st_tls_pin.uya src/selftest/st_tls_ca.uya \
        src/selftest/st_dns.uya src/selftest/st_proxy.uya \
        src/selftest/st_clip.uya src/selftest/st_wire.uya src/selftest/tuis_ui_port.uya src/selftest/tuis_events.uya \
        src/selftest/st_version.uya src/selftest/st_mp4.uya \
+       src/selftest/st_web_dshget.uya src/selftest/tuis_ov_utf8.uya \
+       src/selftest/st_web_eventspath.uya \
        src/diff/model.uya src/diff/gitcmd.uya src/diff/rows.uya src/diff/view.uya src/diff/render.uya
 OUT := build/uya-agent
 
@@ -413,14 +416,30 @@ link-audit:
 # 「切片描述符（{ptr,len} 结构体）地址 → char*」的强转 —— sys_write 于是把描述符里
 # 那 8 字节指针的前几字节写到终端，屏幕上就是乱码（实测提示符前挂 `\xb9x\xe0gi`）。
 # 构建产物里再出现这种形状就直接失败，防止再写回去。
+# 扫的是**真生成物**：split-C 逐文件的 `build/uyacache/src/**/*.c`，加上缓存目录顶层
+# 的 `*.c`（单 TU `--no-split-c` 就落在顶层）。扫描根**不存在必须红**——这条审计曾经
+# 扫 `build/uyacache/uya-agent`（该条目根本不存在），grep 恒定 No such file 又被
+# `2>/dev/null || true` 吞掉，于是常年空转（与踩坑 94 同族：全绿只覆盖被断言过的东西）。
+CG_ROOT := $(CURDIR)/build/uyacache
+CG_SLICE := const char \*)(&(struct uya_slice_uint8_t)
+
 codegen-audit: build
-	@bad=$$(grep -rn "const char \*)(&(struct uya_slice_uint8_t)" $(CURDIR)/build/uyacache/uya-agent 2>/dev/null || true); \
+	@files=$$({ [ -d $(CG_ROOT)/src ] && find $(CG_ROOT)/src -name '*.c'; \
+		[ -d $(CG_ROOT) ] && find $(CG_ROOT) -maxdepth 1 -name '*.c'; }); \
+	if [ -z "$$files" ]; then \
+		echo "codegen-audit: 扫描根不存在（$(CG_ROOT)/src 与 $(CG_ROOT)/*.c 均无）"; \
+		echo "codegen-audit: 生成物没落盘或路径漂移，先 make build，不许静默通过"; \
+		exit 1; \
+	fi; \
+	nf=$$(echo "$$files" | wc -l); nl=$$(cat $$files | wc -l); \
+	bad=$$(grep -n "$(CG_SLICE)" $$files); rc=$$?; \
+	if [ $$rc -gt 1 ]; then echo "codegen-audit: grep 失败 rc=$$rc"; exit 1; fi; \
 	if [ -n "$$bad" ]; then \
 		echo "codegen-audit: 发现「切片描述符强转成字节指针」（输出会乱码）："; \
 		echo "$$bad"; \
 		exit 1; \
 	fi; \
-	echo "codegen-audit: 通过（没有切片描述符强转）"
+	echo "codegen-audit: 通过（扫了 $$nf 个生成 .c / $$nl 行，无切片描述符强转）"
 
 # 文档覆盖审计（CODING.md §2 / §3 的可执行版本）：文件头必须有「本文件 / 不变量 / 依赖 /
 # 命名」四行、第 1 行的路径必须与文件实际位置一致，且**每个 fn / export fn 的紧邻上方要有

@@ -3,6 +3,9 @@
 // 本文件：bash 工具的进程侧三个离线轮：命令拿不到终端且自成会话（bash-detach）、命令自己 SIGSTOP
 //   后工具当场收口（bash-stop-recover）、命令留下后台子孙正常退出时工具不挂住且 `sh_kill_tree`
 //   收掉整组（bash-kill-tree），以及对外入口 `shellx_selftest_all`。
+//   另加三段「工具输出 → 模型正文」的字节上限切点轮（B1/B2/B3：bash 前台输出 /
+//   rg 输出 / 后台任务尾部缓冲）—— 它们与上面三轮同一个调用面（工具结果），
+//   所以挂在同一个入口里，`make shell-selftest` 一轮就能跑完全部六段。
 // 不变量：① 这三轮测的是**进程树与终端归属**，不是命令输出 —— 断言看的是退出码/信号与返回时机，
 //   工具必须**当场**返回，绝不允许等超时或等用户；② 判定码只用低 8 位（子进程 `sys_exit` 会截断，
 //   踩坑 89：147 = 128+19 会被折成期望值本身）；③ 轮次自己 fork 的子进程必须由该轮收干净。
@@ -19,6 +22,12 @@
 //                      给出 `[stopped by signal: 19]` 与 `[exit code: 147]`
 //   bash-kill-tree     命令留下两个后台子孙后正常退出：工具必须**立刻**返回（子孙还替我们
 //                      开着管道也不能把工具挂住），`sh_kill_tree(主进程)` 必须把整组收掉
+//   bash-tail-cap      命令刷 > cap 字节的纯中文：工具输出不越 cap、整段合法 UTF-8、
+//                      末字符收全（stdout 标准 cap / stdout 非 8192 倍数 cap / stderr 三臂）
+//   job-tail-drop      任务刷 > 1 MiB 纯中文：`job_drain` 丢旧前缀后，保留段的首字节
+//                      必须是字符起始字节（不是孤立续字节）
+//   rg-tail-cap        管道刷 9 MiB 纯中文直接驱动 `rg_wait_loop`：8 MiB 上限处的切点
+//                      必须落在字符边界（末字节不是半个汉字）
 //
 // 为什么要有这三条（§16 踩坑 60）：工具子进程以前继承父进程的 TTY，命令里的 shell 又给
 // 流水线开自己的进程组（相对 TUI 的前台组 = **后台组**），于是命令树里任何一次碰终端
@@ -316,6 +325,315 @@ fn shs_kill_tree_round(tag: &const byte) bool {
 }
 
 // ============================================================
+// 工具输出 → 模型正文：字节上限的切点必须落在 UTF-8 字符边界
+//
+// 这一族的老症状：固定上限按**字节**截断，切点落在汉字 / emoji 中间 ⇒ 模型收到
+// 非法 UTF-8、屏幕上多一个 U+FFFD。下面三段各钉一处（B1 bash 前台输出、B2 rg
+// 输出、B3 后台任务尾部缓冲），判据都是同一组三条：
+//   ① 长度不越上限；② 整段合法 UTF-8（`bufx_utf8_valid`，严进，与网关同一套
+//   规则）；③ 末字符**收全**（回退到引导字节后，字节数正好等于它的长度）。
+// 为什么**不**用「末字节不是续字节」当判据：合法汉字（E4 B8 AD）的末字节本身
+// 就是续字节 —— 那条判据对任何以中文结尾的正文都会假红，是错的口径。
+// ============================================================
+
+// 把 [0, n) 填成「中」的重复（E4 B8 AD）。n 取 3 的倍数，夹具里不造半字符。
+fn shs_fill_zhong(p: &byte, n: usize) void {
+    var i: usize = 0;
+    while i + 3 <= n {
+        p[i] = 228 as byte;
+        p[i + 1] = 184 as byte;
+        p[i + 2] = 173 as byte;
+        i = i + 3;
+    }
+}
+
+// 尾部是不是一个**收全**的字符：p[0..n) 里最后一个字符的字节数与它引导字节
+// 声明的长度相等。整段都是续字节时返回 false（不可能是合法文本的前缀）。
+fn shs_utf8_tail_complete(p: &const byte, n: usize) bool {
+    if n == 0 {
+        return true;
+    }
+    var at: usize = n;
+    var cont: usize = 0;
+    while at > 0 && cont < 3 && ((p[at - 1] as i32) & 192) == 128 {
+        at = at - 1;
+        cont = cont + 1;
+    }
+    if at == 0 {
+        return false;
+    }
+    const lead: i32 = p[at - 1] as i32;
+    var need: usize = 1;
+    if lead >= 240 && lead <= 244 {
+        need = 4;
+    } else if lead >= 224 && lead <= 239 {
+        need = 3;
+    } else if lead >= 194 && lead <= 223 {
+        need = 2;
+    }
+    return cont + 1 == need;
+}
+
+// 诊断一行：哪一路、长度、上限、末字节（修前现场就靠它读）
+fn shs_tail_detail(which: &const byte, n: usize, cap: usize,
+    b: &const Buf) void {
+    sigw_puts("  " as &const byte);
+    sigw_puts(which);
+    sigw_puts(": len = " as &const byte);
+    sigw_num(n);
+    sigw_puts(" cap = " as &const byte);
+    sigw_num(cap);
+    if n > 0 {
+        sigw_puts(" 末字节 = " as &const byte);
+        sigw_num(b.ptr[n - 1] as usize);
+    }
+    sigw_puts("\n" as &const byte);
+}
+
+// 一条缓冲的三条判据（长度 ≤ cap / 合法 UTF-8 / 末字符收全）；红时按字段报
+fn shs_tail_check(tag: &const byte, which: &const byte, b: &const Buf,
+    cap: usize, ok: &bool) void {
+    if b.len > cap {
+        sigw_fail(tag, "这一路输出越过了字节上限（cap）", ok);
+        shs_tail_detail(which, b.len, cap, b);
+    }
+    if b.len + 3 < cap {
+        sigw_fail(tag, "这一路输出离上限差太多（上限没被用满）", ok);
+        shs_tail_detail(which, b.len, cap, b);
+    }
+    const p: &const byte = b.ptr as &const byte;
+    if !bufx_utf8_valid(p, b.len) {
+        sigw_fail(tag, "输出不是合法 UTF-8（切点落在多字节字符中间）", ok);
+        shs_tail_detail(which, b.len, cap, b);
+    } else if !shs_utf8_tail_complete(p, b.len) {
+        sigw_fail(tag, "末尾的字符没收全（半个字符 → 模型侧非法 UTF-8）", ok);
+        shs_tail_detail(which, b.len, cap, b);
+    }
+}
+
+// bash-tail-cap 的一个 arm：跑一条命令，只检查其中一路缓冲（stdout 或 stderr）
+fn shs_tail_arm(tag: &const byte, which: &const byte, cmd: &const Buf,
+    cap: usize, want_err: bool) bool {
+    var ok: bool = true;
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    c.max_tool_out = cap;
+    var out_s: Buf = buf_new(8192);
+    defer { buf_free(&out_s); }
+    var err_s: Buf = buf_new(8192);
+    defer { buf_free(&err_s); }
+    var timed_out: bool = false;
+    var killed_by: i32 = 0;
+    var aborted: bool = false;
+    var stopped_by: i32 = 0;
+    const code: i32 = shs_run(&c, cmd, 60000, &out_s, &err_s,
+        &timed_out, &killed_by, &aborted, &stopped_by);
+    if code != 0 || timed_out {
+        sigw_fail(tag, "命令没跑成（退出码非 0 或超时）", &ok);
+    }
+    if want_err {
+        shs_tail_check(tag, which, &err_s, cap, &ok);
+    } else {
+        shs_tail_check(tag, which, &out_s, cap, &ok);
+    }
+    return ok;
+}
+
+// B1：`shx_drain`（bash 前台工具的输出缓冲）按 cap 截断
+//
+// 修前：整块 8192 追加、`len[0] < cap` 才追加 —— 截断点落在 8192 的倍数上：
+// 8 块正好 65536（65536 % 3 == 1，尾巴是半个汉字）；cap 不是 8192 的倍数时
+// 还会整块越线（最多超 8191 字节）。三臂：标准 cap（正好切在字符中间）／
+// 非 8192 倍数的 cap（越线）／stderr（收尾那一次也得走同一个口径）。
+fn shs_tail_cap_round(tag: &const byte) bool {
+    var ok: bool = true;
+    // 120000 字节纯中文（40000 × 3），比两个 cap 都大
+    var cmd: Buf = buf_new(64);
+    defer { buf_free(&cmd); }
+    _ = buf_append_cstr(&cmd, "printf '中%.0s' $(seq 1 40000)");
+    _ = buf_append_byte(&cmd, 0);
+    var cmd_err: Buf = buf_new(80);
+    defer { buf_free(&cmd_err); }
+    _ = buf_append_cstr(&cmd_err, "printf '中%.0s' $(seq 1 40000) >&2");
+    _ = buf_append_byte(&cmd_err, 0);
+    if !shs_tail_arm(tag, "stdout/cap=65536" as &const byte, &cmd, 65536,
+        false) {
+        ok = false;
+    }
+    if !shs_tail_arm(tag, "stdout/cap=100000" as &const byte, &cmd, 100000,
+        false) {
+        ok = false;
+    }
+    if !shs_tail_arm(tag, "stderr/cap=65536" as &const byte, &cmd_err, 65536,
+        true) {
+        ok = false;
+    }
+    if ok {
+        sigw_puts("selftest[" as &const byte);
+        sigw_puts(tag);
+        sigw_puts("] ok（> cap 的纯中文输出：不越线 + 合法 UTF-8 + 末字符收全，");
+        sigw_puts("stdout 两档 cap 与 stderr 三臂）\n" as &const byte);
+    }
+    return ok;
+}
+
+// B3：`job_drain` 的**尾部保留**（`j.buf.len > JOB_BUF_MAX` 时丢最老的前缀）
+//
+// 修前：drop = len - JOB_BUF_MAX 按字节算，而 1 MiB 不是 3 的倍数
+// （1048576 % 3 == 1）—— 保留段的首字节正好是某个汉字的续字节，模型从
+// `job_output` 拿到的第一段就是非法 UTF-8（行首一个 U+FFFD）。
+// 夹具不 fork 子进程：自己开一个管道、往写端灌 16383 字节纯中文（3 的倍数，
+// 整段是一条连续的「中」，不留半字符）再 drain。16383 不整除 1 MiB：灌到
+// 64 块是 1048512（还没越线），第 65 块 1064895 越线，drop = 16319，
+// 16319 % 3 == 2 ⇒ 保留段首字节必然是某个汉字的第 3 个字节，与读取节奏无关。
+fn shs_jobs_tail_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        sigw_fail(tag, "pipe2 失败", &ok);
+        return false;
+    }
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    jobs_init(&jt);
+    const jid: i32 = job_register(&jt, -1, fds[0],
+        "tail" as &const byte, 4);
+    if jid < 0 {
+        sigw_fail(tag, "job_register 失败", &ok);
+        _ = sys_close(fds[0]) catch {};
+        _ = sys_close(fds[1]) catch {};
+        return false;
+    }
+    const MAX: usize = 1048576;
+    var blk: [byte: 16383] = [0: 16383];
+    shs_fill_zhong(&blk[0], 16383);
+    var sent: usize = 0;
+    var i: usize = 0;
+    while i < 65 {
+        i = i + 1;
+        if !write_all_fd(fds[1], &blk[0] as &const byte, 16383) {
+            sigw_fail(tag, "往管道写失败", &ok);
+            break;
+        }
+        sent = sent + 16383;
+        job_drain(&jt, 0);
+    }
+    _ = sys_close(fds[1]) catch {};
+    const j: &Job = &jt.items[0];
+    if sent <= MAX {
+        sigw_fail(tag, "夹具没灌过 1 MiB（测不到丢前缀）", &ok);
+    }
+    if j.buf.len > MAX {
+        sigw_fail(tag, "尾部缓冲越过了 JOB_BUF_MAX", &ok);
+        sigw_puts("  len = " as &const byte);
+        sigw_num(j.buf.len);
+        sigw_puts("\n" as &const byte);
+    }
+    const p: &const byte = j.buf.ptr as &const byte;
+    if j.buf.len == 0 || ((p[0] as i32) & 192) == 128 {
+        sigw_fail(tag, "保留段首字节是孤立续字节（第一段就是非法 UTF-8）",
+            &ok);
+        if j.buf.len > 0 {
+            sigw_puts("  首字节 = " as &const byte);
+            sigw_num(p[0] as usize);
+            sigw_puts("\n" as &const byte);
+        }
+    } else if !bufx_utf8_valid(p, j.buf.len) {
+        sigw_fail(tag, "尾部缓冲不是合法 UTF-8", &ok);
+    }
+    if ok {
+        sigw_puts("selftest[" as &const byte);
+        sigw_puts(tag);
+        sigw_puts("] ok（> 1 MiB 纯中文：尾部缓冲 ≤ 上限 + 首字节是字符");
+        sigw_puts("起始字节 + 整段合法 UTF-8）\n" as &const byte);
+    }
+    jobs_free(&jt);
+    return ok;
+}
+
+// rg-tail-cap 的写端块长（32766 = 3 的倍数，夹具里不造半字符）
+const SHS_RG_BLK: usize = 32766;
+// rg 输出上限（tools/search.uya 的 SEARCH_OUT_MAX），这里按文档值钉死
+const SHS_RG_CAP: usize = 8388608;
+
+// B2：`rg_wait_step` 的 32768 整块追加（rg 的输出缓冲，上限 SEARCH_OUT_MAX）
+//
+// 修前：`out.len < SEARCH_OUT_MAX` 才整块追加，到线不截 —— 8 MiB = 8388608
+// （8388608 % 3 == 2）正好是 256 个 32768 块，尾巴是两个字节的半截汉字。
+// 这里不出子 rg（`--json` 输出逐行、这层只拼字节），而是**直接驱动真实的
+// `rg_wait_loop`**：自己开管道 + fork 一个只往管道写「中」的子进程，写满
+// 9 MiB（288 块），读端每轮读 32768 ⇒ 修前停在 8388608 上。
+fn shs_rg_tail_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        sigw_fail(tag, "pipe2 失败", &ok);
+        return false;
+    }
+    const pid64: i64 = sys_fork() catch { -(1 as i64); };
+    if pid64 == 0 {
+        // 子进程：只往写端灌「中」，9 MiB 就退出（写满即 EOF）
+        _ = sys_close(fds[0]) catch {};
+        var blk: [byte: 32766] = [0: 32766];
+        shs_fill_zhong(&blk[0], SHS_RG_BLK);
+        var w: usize = 0;
+        while w < 288 {
+            if !write_all_fd(fds[1], &blk[0] as &const byte, SHS_RG_BLK) {
+                break;
+            }
+            w = w + 1;
+        }
+        _ = sys_close(fds[1]) catch {};
+        sys_exit(0);
+    }
+    if pid64 < 0 {
+        sigw_fail(tag, "fork 失败", &ok);
+        _ = sys_close(fds[0]) catch {};
+        _ = sys_close(fds[1]) catch {};
+        return false;
+    }
+    const pid: i32 = i64_to_i32(pid64);
+    _ = sys_close(fds[1]) catch {};
+    var raw: Buf = buf_new(8192);
+    defer { buf_free(&raw); }
+    var res: RgWaitOut = RgWaitOut{ done: false, aborted: false };
+    rt_set_nonblock(fds[0]);
+    agent_rt_begin();
+    const rc: i32 = rt_run(rg_wait_loop(fds[0], pid, 60000 as u32,
+        ua_now_ms(), &raw, &res));
+    agent_rt_end();
+    _ = rc;
+    _ = sys_close(fds[0]) catch {};
+    // 收子进程（写端已关，正常情况下立刻就 EOF）
+    var st: i32 = 0;
+    var waited: i32 = 0;
+    while waited < 100 {
+        const r: i32 = sys_waitpid(pid, &st, 1) catch { 0; };
+        if r > 0 {
+            break;
+        }
+        var pfds: [PollFd: 1] = [PollFd{ fd: -1, events: 0, revents: 0 }];
+        _ = sys_poll(&pfds[0], 1, 100) catch {};
+        waited = waited + 1;
+    }
+    if waited >= 100 {
+        sh_kill_tree(pid);
+        _ = sys_waitpid(pid, &st, 0) catch {};
+        sigw_fail(tag, "灌数据的子进程没收掉（事件循环没把管道读空）", &ok);
+    }
+    if !res.done {
+        sigw_fail(tag, "rg_wait_loop 没跑到 EOF", &ok);
+    }
+    shs_tail_check(tag, "rg-out" as &const byte, &raw, SHS_RG_CAP, &ok);
+    if ok {
+        sigw_puts("selftest[" as &const byte);
+        sigw_puts(tag);
+        sigw_puts("] ok（> 8 MiB 纯中文：不越 SEARCH_OUT_MAX + 合法 UTF-8 +");
+        sigw_puts(" 末字符收全）\n" as &const byte);
+    }
+    return ok;
+}
+
+// ============================================================
 // 对外入口：selftest_main 里一行调用
 // ============================================================
 
@@ -330,6 +648,16 @@ export fn shellx_selftest_all() bool {
         ok = false;
     }
     if !shs_kill_tree_round("bash-kill-tree" as &const byte) {
+        ok = false;
+    }
+    // 工具输出 → 模型正文：字节上限切点必须落在字符边界（B1 / B2 / B3）
+    if !shs_tail_cap_round("bash-tail-cap" as &const byte) {
+        ok = false;
+    }
+    if !shs_jobs_tail_round("job-tail-drop" as &const byte) {
+        ok = false;
+    }
+    if !shs_rg_tail_round("rg-tail-cap" as &const byte) {
         ok = false;
     }
     return ok;

@@ -1,0 +1,227 @@
+// src/selftest/st_web_logpath.uya — `web_log_path` 不许假设 home 有尾 0
+//
+// 本文件：`web-logpath` 轮 —— `web/web srv` 的 `web_log_path`（把
+//   `<home>/sessions/*/<id>/session.jsonl` 找出来）在**拼候选路径**时必须按
+//   **长度**拼 home，不许走 `buf_append_cstr`。生产者的 `home` 来自
+//   `agent_default_home`：三条 return 全是 `buf_append`，**从不补 0**；而
+//   `buf_append_cstr(b, home.ptr)` 内部是 `bufx_cstr_len` 的**无界扫**（扫到
+//   第一个 0 字节为止）⇒ 会话日志路径的尾部会被拼进 `home.len` 之后那截
+//   **回收堆里的旧文本**，`sess_file_exists` / `sys_open` 拿到的就不是那条路径
+//   （路径里还夹着二进制字节）。本仓踩坑 22/169 同族。
+// 不变量：① 判据读的是 `web_log_path` **真的拼出来的东西**（它的 `out`），不是
+//   「看起来对」；② 哨兵是**造出来的**：先按 home 将要用的尺寸 malloc 一块写满
+//   `Z` 的缓冲、再 `buf_free`，让紧跟着的 `buf_new` 拿到同一块回收堆 —— 于是
+//   `home.len` 之后躺着一段已知旧文本，越界读立刻可见；③ 不依赖具体分配器：
+//   第二条腿用「追加后截回 len」把哨兵**钉死**在同一块内存里（形状与复用旧文本
+//   逐字节相同），分配器不复用时判据仍有牙齿；④ 断言失败只置 ok、不早退。
+// 依赖：foundation/bufx（`Buf` / `buf_append*` / `bufx_cstr_len`）、
+//   session/session（`sess_mkdir_p` / `sess_file_exists`）、web/websrv
+//   （`web_log_path`）、selftest/tuis_core（`tuis_*` 断言助手）。
+// 命名：轮次 `web_logpath_round`，夹具与助手 `wlp_*`。
+
+// 夹具根：**绝对路径**（与 `st_pm` / `st_web_live` 同一条口径：相对路径跟着进程
+// cwd 走，而整轮 selftest 里前面的轮次会 chdir 到临时目录甚至把它删掉）。
+// 目录名只属于这一轮，避免与别的 web 夹具互相踩（`web_log_path` 会扫
+// `sessions/*`，多一个`--*--`目录就可能先命中别人的日志）。
+const WLP_HOME: &const byte = "/tmp/selftest_web_logpath_home" as &const byte;
+// 会话按 cwd 编码分目录，`web_log_path` 只认 `--` 开头的（其余条目跳过）。
+const WLP_NAME: &const byte = "--w--" as &const byte;
+// 会话 id（`sessidx` 的口径是纯文件名，长度由调用方给）。
+const WLP_ID: &const byte = "abc123" as &const byte;
+const WLP_ID_LEN: usize = 6;
+// `out` 相对 `home` 多出的那截：`/sessions/`(10) + `--w--`(5) + `/`(1)
+//   + id(6) + `/session.jsonl`(14) = 36。
+const WLP_TAIL: usize = 36;
+// 哨兵字节 `'Z'`：路径里不会出现（home 是 `/tmp/...`），一眼能认。
+const WLP_MARK: byte = 90;
+// 哨兵的字节数：够长到「拼出来的路径必然错」，又不至于把 cand 撑爆。
+const WLP_MARK_N: usize = 64;
+
+// 把 `a` + `b` + `c` 拼成一条 **C 路径**（结尾补 0）。空串段直接跳过。
+// 为什么要这个助手：`buf_append_cstr` **不补 0**，而 `sess_mkdir_p` /
+// `sys_open` 都按 NUL 认结尾 —— 在 `buf_new` 的未初始化缓冲上手工拼路径，
+// 十次有九次会把后面那截垃圾当路径的一部分（本仓踩坑 22）。
+fn wlp_cpath(out: &Buf, a: &const byte, b: &const byte,
+    c: &const byte) void {
+    buf_reset(out);
+    if bufx_cstr_len(a) > 0 {
+        _ = buf_append_cstr(out, a);
+    }
+    if bufx_cstr_len(b) > 0 {
+        _ = buf_append_cstr(out, b);
+    }
+    if bufx_cstr_len(c) > 0 {
+        _ = buf_append_cstr(out, c);
+    }
+    _ = buf_append_byte(out, 0);
+}
+
+// 造「回收堆里有旧文本」的现场：按 `n` 字节 malloc 一块、写满哨兵 `Z`，
+// **末字节留 0**，再 `buf_free`。
+// 末字节那个 0 是必须的：`buf_append_cstr` 的越界扫本来是「扫到第一个 0」，
+// 不给它一个就在本块里停下的 0，它会一路走进未映射页（判据没红，进程先崩）。
+fn wlp_bait(n: usize) void {
+    var bait: Buf = buf_new(n);
+    if !buf_valid(&bait) {
+        return;
+    }
+    var k: usize = 0;
+    while k + 1 < bait.cap {
+        _ = buf_append_byte(&bait, WLP_MARK);
+        k = k + 1;
+    }
+    _ = buf_append_byte(&bait, 0);
+    buf_free(&bait);
+}
+
+// 造夹具：`<home>/sessions/--w--/abc123/session.jsonl` 全部真建出来。
+// `web_log_path` 靠 `opendir` + `sess_file_exists` 走，**不存在的目录它直接
+// 返回 false**，所以夹具必须落在真文件系统上（本轮的判据不是纯函数）。
+fn wlp_fixture(tag: &const byte, ok: &bool) bool {
+    var p: Buf = buf_new(512);
+    defer { buf_free(&p); }
+    wlp_cpath(&p, WLP_HOME, "", "");
+    if !sess_mkdir_p(p.ptr as &const byte) {
+        tuis_fail(tag, "夹具根建不出来（环境问题）", ok);
+        return false;
+    }
+    wlp_cpath(&p, WLP_HOME, "/sessions", "");
+    if !sess_mkdir_p(p.ptr as &const byte) {
+        tuis_fail(tag, "夹具 sessions/ 建不出来（环境问题）", ok);
+        return false;
+    }
+    wlp_cpath(&p, WLP_HOME, "/sessions/", WLP_NAME);
+    if !sess_mkdir_p(p.ptr as &const byte) {
+        tuis_fail(tag, "夹具 cwd 目录建不出来（环境问题）", ok);
+        return false;
+    }
+    wlp_cpath(&p, WLP_HOME, "/sessions/--w--/", WLP_ID);
+    if !sess_mkdir_p(p.ptr as &const byte) {
+        tuis_fail(tag, "夹具会话目录建不出来（环境问题）", ok);
+        return false;
+    }
+    wlp_cpath(&p, WLP_HOME, "/sessions/--w--/abc123", "/session.jsonl");
+    const fd: i32 = sys_open(p.ptr as *const byte,
+        (O_WRONLY | O_CREAT) as i32, 420) catch {
+        tuis_fail(tag, "夹具日志文件建不出来（环境问题）", ok);
+        return false;
+    };
+    _ = sys_close(fd) catch {};
+    if !sess_file_exists(p.ptr as &const byte) {
+        tuis_fail(tag, "夹具日志文件建完就找不到了（环境问题）", ok);
+        return false;
+    }
+    return true;
+}
+
+// 一条腿的判据：`web_log_path` 必须**找到**夹具日志、`out` 必须正好是
+// 那条路径（长度 == home.len + WLP_TAIL、内容逐字节相等），且**不含哨兵**。
+// `what` 用于把「哪条腿红了」写清（修前两条腿会各自报同一句话）。
+fn wlp_expect(home: &const Buf, out: &Buf, what: &const byte,
+    ok: &bool) void {
+    const got: bool = web_log_path(home, WLP_ID, WLP_ID_LEN, out);
+    if !got || out.len == 0 {
+        // 修前必红的就是这一条：按 cstr 拼出来的是
+        // `<home><回收堆旧文本>/sessions/...`，那个路径根本不存在。
+        tuis_fail(what,
+            "没找到日志（按 cstr 拼路径会拼进回收堆旧文本）" as &const byte,
+            ok);
+        return;
+    }
+    if out.len != home.len + WLP_TAIL {
+        // 长度先红：多出哨兵一定先体现在长度上（内容比较大小时阅读成本更高）。
+        tuis_fail(what, "路径长度 != home.len + 36（尾部多拼了字节？）", ok);
+        tuis_puts("  want " as &const byte);
+        tuis_num(home.len + WLP_TAIL);
+        tuis_puts(" B / got " as &const byte);
+        tuis_num(out.len);
+        tuis_puts(" B\n" as &const byte);
+        return;
+    }
+    var k: usize = 0;
+    while k < out.len {
+        if out.ptr[k] == WLP_MARK {
+            tuis_fail(what, "路径里出现哨兵 'Z'（回收堆旧文本被拼进来了）",
+                ok);
+            return;
+        }
+        k = k + 1;
+    }
+    var want: Buf = buf_new(out.len + 2);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, WLP_HOME);
+    _ = buf_append_cstr(&want, "/sessions/--w--/abc123/session.jsonl");
+    if want.len != out.len || !bufx_mem_eq(want.ptr as &const byte,
+        out.ptr as &const byte, out.len) {
+        tuis_fail(what, "拼出来的路径 != 夹具那条（逐字节不等）", ok);
+        return;
+    }
+}
+
+// leg A：**回收堆**现场。先按 home 将要用的尺寸 malloc + 写满 `Z` + 释放，
+// 紧跟着的 `buf_new` 拿到同一块回收堆 ⇒ `home.len` 之后就是那段旧文本。
+// 分配器若不按尺寸复用，哨兵就不在位 —— 那时这条腿退化成「只查路径对不对」，
+// 牙齿在 leg B（它把哨兵钉死，不靠分配器）。
+fn wlp_leg_recycled(tag: &const byte, ok: &bool) void {
+    const plen: usize = bufx_cstr_len(WLP_HOME);
+    const n: usize = plen + WLP_MARK_N + 1;
+    wlp_bait(n);
+    var home: Buf = buf_new(n);
+    defer { buf_free(&home); }
+    if !buf_valid(&home) {
+        tuis_fail(tag, "home 缓冲没分配出来（环境问题）", ok);
+        return;
+    }
+    // 只压进路径本身：**不补 0**（生产者的 `agent_default_home` 就是这样）。
+    _ = buf_append(&home, WLP_HOME, plen);
+    if home.ptr[home.len] != WLP_MARK {
+        // 复用人品不好：说清这条腿的哨兵没落地（判据仍然跑，只是更弱）。
+        tuis_puts("  note: legA 的回收块没被复用，哨兵不在 home.len 之后\n"
+            as &const byte);
+    }
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    wlp_expect(&home, &out, "web-logpath/recycled" as &const byte, ok);
+}
+
+// leg B：**不依赖分配器**的同一形状。先追加一段哨兵再把 len 截回路径长度 ——
+// 于是同一块内存里 `home.len` 之后一定是 `Z`（与「复用了旧文本」逐字节相同），
+// 谁把 home 当 C 字符串读，谁就必然读到它。
+fn wlp_leg_pinned(tag: &const byte, ok: &bool) void {
+    const plen: usize = bufx_cstr_len(WLP_HOME);
+    const n: usize = plen + WLP_MARK_N + 1;
+    wlp_bait(n);
+    var home: Buf = buf_new(n);
+    defer { buf_free(&home); }
+    if !buf_valid(&home) {
+        tuis_fail(tag, "home 缓冲没分配出来（环境问题）", ok);
+        return;
+    }
+    _ = buf_append(&home, WLP_HOME, plen);
+    var k: usize = 0;
+    while k < WLP_MARK_N {
+        if !buf_append_byte(&home, WLP_MARK) {
+            break;
+        }
+        k = k + 1;
+    }
+    home.len = plen;      // 截回：哨兵留在 [len, cap) 里
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    wlp_expect(&home, &out, "web-logpath/pinned" as &const byte, ok);
+}
+
+// `web-logpath` 轮：`web_log_path` 拼 home 必须按**长度**。
+export fn web_logpath_round(tag: &const byte) bool {
+    var ok: bool = true;
+    if !wlp_fixture(tag, &ok) {
+        return ok;
+    }
+    wlp_leg_recycled(tag, &ok);
+    wlp_leg_pinned(tag, &ok);
+    if ok {
+        tuis_ok(tag, "home 无尾 0 拼接仍对：长度/逐字节都 == 夹具路径、无哨兵"
+            as &const byte);
+    }
+    return ok;
+}
