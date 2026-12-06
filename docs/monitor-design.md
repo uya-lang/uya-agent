@@ -95,7 +95,9 @@ chat、第 2 下 build、第 3 下 plan、第 4 下回到 monitor。chip 放在 
 
 * 新增 `SEC_MONITOR`（order 52，排在 plan 50 / chat 51 之后）。
 * `prompt_runtime_context(cfg, mode, out)` 增加互斥的一支：
-  `Monitor mode is active: ...`。
+  `Monitor mode is active. ...`。这一支只留「模式陈述 + 三颗必须被单独
+  看见的钉子」，规则不在这里重复（system 才是规则的家）；字节预算与
+  闸门见 [monitor-token-cost-design.md](monitor-token-cost-design.md)。
 * 运行时上下文附 worker profiles 清单（按复杂度选择；self 在前；
   外部只在启用时列出）。
 * `SEC_MONITOR` 的硬口径：先写设计与 todo、再派发；不轮询；
