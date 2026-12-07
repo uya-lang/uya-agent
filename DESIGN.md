@@ -8168,6 +8168,53 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     「整屏截图 + `--print-config`（尺寸/模型）」两样才能定案；别再用「又修了一个可能」
     去顶。
 
+182. **`fs_stat` 在 macOS x86_64 上是垃圾：`dlsym` 拿到的是老 `stat`**
+    （P169/P170，`macos-15-intel` 那个 job 常年红的真因）
+
+    症状：`selftest[tui-sessions] FAIL: /sessions 没有开出会话浮层`、`tui-paste`
+    的 `path=(none)`、`tui-user`/`tui-panein`/`tui-ptytab` 时红时绿 —— **同一份
+    代码 arm64 全绿、x86_64 红**。查到 `sessidx_list_rows` 的第一道闸
+    `if !sidx_stat_index(...) || ist.size <= 0 { return false; }`：**`index.jsonl`
+    的 size 是 0**，于是列表恒空、浮层按设计只落一条 notice。
+
+    真因在**上游生成代码**里（`build/uyacache/uya_part1_types.h` 的
+    `uya_macos_stat`）：它用 `dlsym(RTLD_DEFAULT, "stat")` 取符号。macOS
+    **x86_64** 的 libSystem 同时导出老的 `stat`（32 位 inode、120 字节）与
+    `stat$INODE64`（144 字节），头文件把名字改写成后者，而 **`dlsym` 不做宏
+    替换** ⇒ 拿到老符号、按 144 字节布局读 120 字节缓冲 ⇒
+    `st_size` 落在老结构的 `st_gen`（普通文件恒 0）上、`st_mode` 落在老
+    `st_ino`（垃圾）上。arm64 上 `__DARWIN_ONLY_64_BIT_INO_T = 1`，压根没有老
+    符号 ⇒ 只有 x86_64 中招。**所以：x86_64 Darwin 上 `fs_stat()` 的
+    size / mtime / is_dir / exists 一律不可信**（`fstat` 是直连调用、走的是
+    `fstat$INODE64`，没问题；`open`/`read`/`lseek`/`opendir` 也没有变体符号）。
+
+    本仓的绕法（不改上游 RTL，记两条判据）：
+    * 「文件有多大」用 `open` + `lseek(SEEK_END)` + `read(1)`（目录 read 会
+      `EISDIR`，顺带把目录挡掉）——`sessidx.uya` 的 `sidx_probe_size()`；
+    * 「这是不是目录」用 `opendir()`（只有目录能开成功）——`session.uya` 的
+      `sess_is_dir_z()`。**这条别写回 `fs_stat`**：`sess_mkdir_p` 用它核实
+      「这一级真的建出来了」，写成 `fs_stat` 就是「每一级都判失败 ⇒ 会话永远
+      开不起来、TUI 永远说会话不落盘」，把红测变成坏产品。
+
+    同一条病还有两个产品/判据层面的影子，一起修了：
+    * **会话静默丢盘**：`sess_mkdir_p` 全吞 mkdir 错误、`sess_mkdir_for` 恒
+      true、`sess_open` 失败只把 `l.save` 翻 false、`agent_history_begin` 照样
+      return true ⇒ TUI 一切正常而整段对话不落盘，也没人说一句（用户报的
+      「最近丢 sessions」）。现在失败留「路径 + errno」现场、TUI 落一条
+      `(会话不落盘：<路径> · errno=<n>；这次对话不会被保存)`，`--no-save`
+      不多嘴。
+    * **判据的采样纪律**：`tui-marquee-row` 的「非选中行也在变」不是面板抖，
+      是**采样点落在半帧上**（某行刚被 `ESC[2K` 擦掉、新内容还没写）。P166 的
+      1 s 整屏重发不改变行内容，但把「采到半帧」从罕见放大成每秒一次 ——
+      修法是采样前先读到帧边界，不是把判据放宽。
+
+    教训：① **平台间「代码一样、结果不一样」，先怀疑 RTL/SDK 而不是业务逻辑**
+    ——这一条花了五个观察 run 才落到 `dlsym` 那一行；② **一个返回 bool 的
+    「我已经问过内核了」判据，一旦底层 IPC 是脏的，它会把所有上层判据一起
+    带歪**（`is_dir` 恒 false 让 mkdir 全部失败）；③ 红了的平台 job 若把
+    `size` 恒置 0 就能复刻，那说明红的是**取数**而不是**判断** —— 反假绿要做成
+    「复刻缺陷 → 逐字节同一句红」，不是「改个断言看它红不红」。
+
 ---
 
 ## 17. 工具实现要点
@@ -8475,6 +8522,10 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `tui-mouse` | 踩坑 72 鼠标上报开关（`F2` / `/mouse` / `--no-mouse`）：标志位默认开 + `tui_set_mouse` 幂等；`F2` 两种编码（`ESC O Q` / `ESC[12~`）与 `/mouse on·off·非法`；**字节级**进/关/再开/关着进都与开关一致；帮助浮层里有 `F2` 那一条；**真 PTY** 两个方向（默认开必有 `1000h`、`mouse=false` 必无 `1000h`/`1006h`） |
 | `title-cmd` | P48 `/title` 与 `set_title`：清洗（80 B / 码点边界 / 控制序列全丢后为空 ⇒ 报错且标题**不动**）、钉住语义（`user` 置位后自动起标题不跑、`clear` 解锁）、revision 门控、落盘事件逐字节（kind 三档 + clear 的**空标题**事件）、索引同步、`set_title` 工具三支（合法/空串/缺键）、工具目录里有它；**P74**：派生的备用标题**不写** `g_sess.title`、**不落** `session/title`（口径：标题由模型总结）；`g_title_auto_done` 首次闩（起过一次之后连待办都不挂，硬挂上也不发） |
 | `tui-paste` | P50 括起粘贴九段：进/出粘贴态的字节级判据、CR **不许**提交（踩坑 83 的原始症状）、CRLF 折成一个换行、TAB 是字面内容且**帧里**不出现 TAB、粘贴里的 ANSI 序列逐字节保留、收尾标记被切开也认、断流时悬着的 ESC 不吞、上限对齐 200000 且超限有提示、光标列按显示口径（TAB 四个空格）+ **真 PTY** 粘 3 行只提交一次（按会话日志断言；P80 起轮次开头**清空**夹具 home，并加一条「启动屏上不许有用户条目」的绊线 —— 见踩坑 134） |
+| `tui-hint-caret` | **P159**：空输入占位从**插入点后一格**起画（`↑  Ask`），插入点列恒 6 —— 空输入/有标题/非空/40 列四分支逐列核对，外加字节级钉子（`ESC[<行>;7H` 恰好落在那一格、`?25h` 一次） |
+| `tui-inforow` | **P166**：信息行的列预算只有**一份真值**（`tui_info_row_plan`）—— 模型名不被 `ctrl+t tasks` 挤掉（80 列那一档修前是确定复现的整段消失）、每行显示宽 == cols、提示起点 == 预算给的列；72/80/88/100/120 五档 × 有/无任务块，加前缀待决时 40 列的帧自检 0 |
+| `tui-selfheal` | **P158/P166**：整屏重发的两条上界——① 帧数：前 239 帧一个行字节都不发、第 240 帧整屏逐行重发且**不发 `ESC[2J`**（P137：清屏会让子代理 pane 采到空网格）；② 时间：静止屏不 flush 时帧数上界永远轮不到，所以 `TUI_SELFHEAL_MS = 1000` 到点主动来一帧（t<1000 不该、t>=1000 该；时钟可注入，不真睡）；③ 反假绿：把时间判据改回恒 false 当场红 |
+| `sess-compact` | **P179/P169**：索引压实覆盖率（main 侧）+ 腿⑥「会话开不起来必须**说实话**」—— 建不成的 home 上 `sess_open`/`sess_mkdir_for` 都如实报 false 并留下路径 + errno、降级 notice 说原因、`--no-save` 不多嘴、正常 home 不误报且真落盘（`sess_mkdir_p` 用 `opendir` 核实，**不许用 `fs_stat`**，见踩坑 182） |
 | `img-sniff` | P51 图片纯函数层：**真 PNG 字节**（zlib 压出来的 64×48）读尺寸、GIF87a/89a 小端、JPEG 段链（长度段在前，尺寸不在固定偏移）、WebP 三变体（VP8X/VP8L/VP8 ）、纯文本与截断 PNG 一律拒绝、字节/像素两道预算、内容寻址 id 稳定、base64（长度与 PNG 签名）、附件 JSON 往返（**数字字段** + 坏记录只跳那一项）、占位文案与 B/KiB/MiB 三档；**2K 档**（踩坑 167）：2560×1440（16:9）与 2560×1600（16:10）的**文件头夹具**都必须收下、2560×1601 与 4K（3840×2160）必须照拒（上限就是 2K，不是「差不多」）、拒的话术要带「2K 档 … = 2560×1600」这句尺寸翻译、显式预算仍压过缺省；**附件落点**（踩坑 164）：`cfg.agent_home` 空时目录必须绝对且等于 `$HOME/.uya-agent/attachments`、相对 home 被钉成绝对、真落盘后 `chdir` 到别处按记下的路径**还能读回** |
 | `clip-copy` | P85 写方向（见 §13.2.1）：`SetSelectionOwner` / `ChangeProperty` / `SelectionNotify` 的**请求体逐字节**（`items` 是元素个数不是字节数、20 字节头、notify 的四个字段偏移）+ 结果码（空文本 / 超限 / 无 X11 各回各的码，绝不静默清掉用户剪贴板）+ `DISPLAY` 为空时**明确回 NO_X11** |
 | `clip-term` / `clip-pty` / `clip-helper` | P83 剪贴板三源（见 §13.2）：`clip-term` = 纯函数（读请求/探测字节**逐字节**比对规范、分片喂入逐字节还原、**逐块** base64 解码走生产路径、非 5522 字节原样透传、一次 read 多帧的一帧一帧交付、DECRPM 的 Ps 判定与缓存、失败文案两两不同、`--clip` 五个取值 + 非法值不落回 auto）；`clip-helper` = 假 helper 脚本（PATH 前置探测、类型表**按行**比对不许子串命中、取数优先级、卡住的 helper **按进程组收且不许挂住**、无工具时的文案）；`clip-pty` = **真 PTY + 假终端**（父进程扮演支持 5522 的终端）：DISPLAY 为空也能贴上图片、应答字节**一个都没进屏幕**、收应答在读预算内当场完成 |
