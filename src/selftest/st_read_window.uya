@@ -1751,6 +1751,144 @@ fn knobs_round(tag: &const byte) bool {
         out_err("ok");
     }
     out_err("\n");
+    // P159：unzstd 的 stderr 闸门（单独一轮，见下面的 p159_unzstd_round）
+    if !p159_unzstd_round("dshs-unzstd-err" as &const byte) { ok = false; }
+    return ok;
+}
+
+// 把一段脚本写进 path 并给 0755（493）：假 unzstd 必须**可执行**，execve 才过得去。
+fn p159_write_script(path: &const byte, body: &const Buf) bool {
+    // 0x241 = O_WRONLY(1) | O_CREAT(0x40) | O_TRUNC(0x200)
+    const fd: i32 = sys_open(path as *const byte, 0x241, 493) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const n: usize = bufx_cstr_len(body.ptr as &const byte);
+    const w: isize = sys_write(fd, body.ptr as &const byte, n) catch {
+        -1 as isize;
+    };
+    return w == (n as isize);
+}
+
+// 把 fd 读到 EOF（写端全关之后返回；用于收「被抢过来的」那份 stderr）。
+fn p159_drain(fd: i32, out: &Buf) void {
+    var chunk: [byte: 4096] = [0: 4096];
+    while true {
+        const n: isize = sys_read(fd, &chunk[0], 4096) catch { 0 as isize; };
+        if n <= 0 {
+            return;
+        }
+        _ = buf_append(out, &chunk[0], n as usize);
+    }
+}
+
+// ============================================================
+// P159 轮：`unzstd` 的 stderr 不许落到用户的终端
+//
+// 现场：`--tui --resume-dsh <id>` 时 TUI 已经起来（帧在画）之后才读 DSH 会话文件，
+// 解压失败时 `unzstd` 那一行错误直接写进用户的终端 ⇒ 屏上多一行残字；帧写出器只
+// 重发「行模型里变了」的行，差分永远修不掉（同族：workflow 的 P158、DESIGN.md 踩坑 173）。
+//
+// 机器判据（两层，都是内核事实，不只看代码里的标志位）：
+//   ① 假 unzstd 把 `/proc/self/fd/2` 的**真实指向**从 stdout 报回来，必须是 `/dev/null`；
+//      同时 `fd 1` 仍是 `pipe:` —— 解压数据那条正常路径没被改坏；
+//   ② 父进程在调用期间把自己的 fd 2 **临时接进一条管道** —— 假 unzstd 往 fd 2 喊的那句
+//      `P159-UNZSTD-LEAK` 只要落到父进程的 fd 2 上就一定被抓到。把修复回退掉时 ①② 同时红。
+// ============================================================
+fn p159_unzstd_round(tag: &const byte) bool {
+    var ok: bool = true;
+    // 假脚本 + /proc 的 fd 事实：没有 /proc 的平台（macOS / Windows）跳过并说明。
+    var probez: [byte: 16] = "/proc/self/fd/2";
+    const pfd: i32 = sys_open(&probez[0], O_RDONLY as i32, 0) catch { -1; };
+    if pfd < 0 {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（没有 /proc/self/fd：拿不到子进程 fd 的内核事实）\n");
+        return true;
+    }
+    _ = sys_close(pfd) catch {};
+    out_err("selftest[");
+    out_err(tag);
+    out_err("] ");
+    const dir: &const byte = "build/selftest_p159" as &const byte;
+    if !sess_mkdir_p(dir) {
+        ty_fail(tag, "建不出夹具目录（假 unzstd 没地方落盘）", &ok);
+        return false;
+    }
+    // 假 unzstd：往 fd 2 喊一句，再把 0/1/2 的真实指向从 stdout 报回来，最后一行冒充
+    // 解压出来的数据（`printf X=` 不用 echo -n，两个 shell 的口径一致）。
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+    _ = buf_append_cstr(&body, "#!/bin/sh\n");
+    _ = buf_append_cstr(&body, "echo P159-UNZSTD-LEAK >&2\n");
+    _ = buf_append_cstr(&body, "printf FD0=\n");
+    _ = buf_append_cstr(&body, "readlink /proc/self/fd/0\n");
+    _ = buf_append_cstr(&body, "printf FD1=\n");
+    _ = buf_append_cstr(&body, "readlink /proc/self/fd/1\n");
+    _ = buf_append_cstr(&body, "printf FD2=\n");
+    _ = buf_append_cstr(&body, "readlink /proc/self/fd/2\n");
+    _ = buf_append_cstr(&body, "echo SESSION-FAKE-OK\n");
+    _ = buf_append_byte(&body, 0);
+    var scr: Buf = buf_new(256);
+    defer { buf_free(&scr); }
+    _ = buf_append_cstr(&scr, dir);
+    _ = buf_append_cstr(&scr, "/fake_unzstd.sh");
+    _ = buf_append_byte(&scr, 0);
+    if !p159_write_script(scr.ptr as &const byte, &body) {
+        ty_fail(tag, "写不出假 unzstd 脚本", &ok);
+        return false;
+    }
+    // 捕获管道：父进程的 fd 2 临时接到写端（子进程 fork 时一起继承）。
+    var cp: [i32: 2] = [0: 2];
+    if (sys_pipe2(&cp[0], 0) catch { -1; }) != 0 {
+        ty_fail(tag, "建不出捕获管道", &ok);
+        return false;
+    }
+    const saved: i32 = sys_dup(2) catch { -1; };
+    if saved < 0 {
+        _ = sys_close(cp[0]) catch {};
+        _ = sys_close(cp[1]) catch {};
+        ty_fail(tag, "dup(2) 失败（拿不到原来的 stderr）", &ok);
+        return false;
+    }
+    _ = sys_dup2(cp[1], 2) catch {};
+    _ = sys_close(cp[1]) catch {};
+    var got: Buf = buf_new(65536);
+    defer { buf_free(&got); }
+    var zpath: Buf = buf_new(64);
+    defer { buf_free(&zpath); }
+    _ = buf_append_cstr(&zpath, dir);
+    _ = buf_append_cstr(&zpath, "/none.jsonl.zstd");
+    _ = buf_append_byte(&zpath, 0);
+    // 解压器覆盖口（正常路径仍是 /usr/bin/unzstd，行为不变）
+    _ = setenv("UYA_DSHS_UNZSTD" as &const byte, scr.ptr as &const byte, 1);
+    const r: bool = dshs_read_file(zpath.ptr as &const byte, true, &got,
+        65536);
+    // 立刻还原 fd 2：下面的 FAIL 文案必须回到测试输出上
+    _ = sys_dup2(saved, 2) catch {};
+    _ = sys_close(saved) catch {};
+    _ = unsetenv("UYA_DSHS_UNZSTD" as &const byte);
+    var cap: Buf = buf_new(4096);
+    defer { buf_free(&cap); }
+    p159_drain(cp[0], &cap);
+    _ = sys_close(cp[0]) catch {};
+    if contains(&cap, "P159-UNZSTD-LEAK") {
+        ty_fail(tag, "unzstd 的 stderr 落进了父进程的 fd 2（TUI 上就是一行残字）",
+            &ok);
+    }
+    if !r || !contains(&got, "SESSION-FAKE-OK") {
+        ty_fail(tag, "假 unzstd 的 stdout 没进解压缓冲（正常路径被改坏）", &ok);
+    }
+    if !contains(&got, "FD2=/dev/null") {
+        ty_fail(tag, "unzstd 的 fd 2 不是 /dev/null（它还会往用户的终端写）", &ok);
+    }
+    if !contains(&got, "FD1=pipe:") {
+        ty_fail(tag, "unzstd 的 fd 1 不是管道（解压数据没走 stdout）", &ok);
+    }
+    if ok {
+        out_err("ok（fd 2 是 /dev/null、fd 1 还是管道、stderr 没进父进程的 fd 2）");
+    }
+    out_err("\n");
     return ok;
 }
 

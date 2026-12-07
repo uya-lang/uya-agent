@@ -164,20 +164,24 @@ fn atabs_user_attach(p: &Pane, id: i32) bool {
 //   ③ 开从设备**不带 O_NOCTTY** ⇒ 它成为本会话的控制终端；`pty_make_ctty` 只
 //      是兜底（有的平台/时序要显式要一次）；
 //   ④ dup2 到 0/1/2 之后把多出来的 fd 关掉，再 execve。
-// 失败一律写一行再 127 退出：静默退出的话用户只看到一个空白标签（父进程那侧
-// 只会看到 EOF）。这一行落在 PTY 上时父进程读得到；开从设备就失败时 fd 2 还是
-// 父终端的 stderr —— 至少不会吞掉原因。
-fn atabs_user_child(m: i32, s: i32, sp: &const Buf, sh: &const byte) void {
+// 失败一律走**回执管道**（`efw`，父进程读出来渲染成 notice），绝不写 fd 2：fork
+// 之后 fd 2 还是**用户的终端**，而那时父进程正在画帧 —— 子进程往里写一行，屏上就
+// 多一行残字（帧写出器只重发「行模型里变了」的行，差分修不掉；同族见
+// agent/workflow.uya 的 P158 与 DESIGN.md 踩坑 173）。所以进子进程第一件事就是把
+// fd 2 接到 `/dev/null`；等从设备铺进 0/1/2 之后 `dup2(sf, 2)` 会把它覆盖成 PTY
+// —— execve 失败那行仍然落在 pane 里（用户在自己的标签里看得到）。
+fn atabs_user_child(m: i32, s: i32, sp: &const Buf, sh: &const byte,
+        efw: i32) void {
     _ = sys_close(m) catch {};
     _ = sys_close(s) catch {};
     _ = setsid();
     sigx_reset_for_child();
+    atabs_user_quiet_stderr();
     const sf: i32 = sys_open(sp.ptr as *const byte, USER_O_RDWR, 0) catch {
         -1;
     };
     if sf < 0 {
-        const msg: &const byte = "[tty] 打不开 PTY 从设备\n";
-        _ = sys_write(2, msg as *const byte, bufx_cstr_len(msg)) catch {};
+        atabs_user_fail(efw, "[tty] 打不开 PTY 从设备（open 失败）");
         sys_exit(127);
     }
     _ = pty_make_ctty(sf);
@@ -188,21 +192,75 @@ fn atabs_user_child(m: i32, s: i32, sp: &const Buf, sh: &const byte) void {
         _ = sys_close(sf) catch {};
     }
     var av: [&const byte: 2] = [sh, null as &const byte];
+    // 交棒：关掉回执管道的写端 ⇒ 父进程那边立刻读到 EOF（= 子进程起来了）。
+    if efw >= 0 {
+        _ = sys_close(efw) catch {};
+    }
     _ = sys_execve(sh, &av[0], sh_env_array()) catch {};
     const emsg: &const byte = "[tty] 起不来 $SHELL（execve 失败）\n";
     _ = sys_write(2, emsg as *const byte, bufx_cstr_len(emsg)) catch {};
     sys_exit(127);
 }
 
+// 子进程第一件事：把 fd 2 从**用户的终端**上摘掉（P159）。铺好从设备之后
+// `dup2(sf, 2)` 会覆盖它，所以只影响「开从设备之前」那几条失败岔路。
+fn atabs_user_quiet_stderr() void {
+    const nfd: i32 = sys_open("/dev/null" as *const byte, USER_O_RDWR,
+        0) catch { -1; };
+    if nfd < 0 {
+        _ = sys_close(2) catch {};
+        return;
+    }
+    _ = sys_dup2(nfd, 2) catch {};
+    if nfd > 2 {
+        _ = sys_close(nfd) catch {};
+    }
+}
+
+// 起不来的原因写进回执管道（父进程在 `atabs_user_parent` 里读出来，渲染成 notice）。
+// efw < 0 = 连管道都没开出来：那就什么都不说 —— 但绝不写 fd 2（那是用户的终端）。
+fn atabs_user_fail(efw: i32, msg: &const byte) void {
+    if efw < 0 {
+        return;
+    }
+    _ = sys_write(efw, msg as *const byte, bufx_cstr_len(msg)) catch {};
+}
+
 // ============================================================
 // 开 / 关 / 每拍
 // ============================================================
 
+// P159：读子进程的「起不来」回执。返回 true = 它起来了（回执管道写端在 execve
+// 之前关掉 ⇒ 这里读到 EOF）；false = 读到了原因（已追加进 out，由调用方渲染 notice）。
+// efd < 0（管道都没开出来）按「起来了」处理：这条只是收口的兜底，不能反过来把
+// 正常路径拦住。
+fn atabs_user_receipt(efd: i32, out: &Buf) bool {
+    if efd < 0 {
+        return true;
+    }
+    defer { _ = sys_close(efd) catch {}; }
+    var ch: [byte: 512] = [0: 512];
+    const n: isize = sys_read(efd, &ch[0], 512) catch { 0 as isize; };
+    if n <= 0 {
+        return true;
+    }
+    _ = buf_append(out, &ch[0], n as usize);
+    return false;
+}
+
 // 父进程侧：关从设备、master 非阻塞、建 pane、挂标签、切过去。
 // `m`/`s` 由调用方开好；这一支接管 `m` 的所有权（成功 = Pane，失败 = 当场关）。
 fn atabs_user_parent(m: i32, s: i32, id: i32, pid: i32, cols: usize,
-        rows: usize, sh: &const byte, out: &Buf) i32 {
+        rows: usize, sh: &const byte, out: &Buf, efd: i32) i32 {
     _ = sys_close(s) catch {};
+    // P159：子进程要是连从设备都开不出来，原因经回执管道到这里（它的 fd 2 已经
+    // 不是用户的终端了，不能再往屏幕上写）。这时还没有 pane —— 收掉 master 与
+    // 子进程，原因写进 out，由调用方渲染成 notice（绝不静默落空）。
+    if !atabs_user_receipt(efd, out) {
+        atabs_user_kill_pid(pid);
+        pty_close(m);
+        return 1;
+    }
     _ = sys_fcntl(m, F_SETFL, O_NONBLOCK) catch {};
     const p: &Pane = pane_new(PANE_K_USER, id, m, pid, true, cols, rows);
     if (p as usize) == 0 {
@@ -283,16 +341,35 @@ export fn atabs_user_open(out: &Buf) i32 {
     // `SHELL` 落到子进程里（作业控制的 shell 习惯读它）。
     sh_env_prepare_kv("SHELL" as &const byte, sh, "" as &const byte,
         "" as &const byte);
+    // P159：子进程「起不来」的回执管道（P159）。写端交子进程、读端交父进程 ——
+    // 子进程起来（execve 之前关写端）父进程当场读到 EOF；起不来就把原因读出来。
+    // 管道开不出来也不拦路：按「没有回执」走下去（fd 2 已经由子进程掐掉了）。
+    var ep: [i32: 2] = [0: 2];
+    const have_ep: bool = (sys_pipe2(&ep[0], 0) catch { -1; }) == 0;
+    var efd: i32 = -1;
+    var efw: i32 = -1;
+    if have_ep {
+        efd = ep[0];
+        efw = ep[1];
+    }
     const pid64: i64 = sys_fork() catch {
+        if have_ep {
+            _ = sys_close(ep[0]) catch {};
+            _ = sys_close(ep[1]) catch {};
+        }
         pty_close(m);
         pty_close(s);
         _ = buf_append_cstr(out, "fork 失败（进程/内存不够）");
         return 1;
     };
     if pid64 == 0 {
-        atabs_user_child(m, s, &sp, sh);
+        atabs_user_child(m, s, &sp, sh, efw);
     }
-    return atabs_user_parent(m, s, id, i64_to_i32(pid64), cols, rows, sh, out);
+    if have_ep {
+        _ = sys_close(ep[1]) catch {};
+    }
+    return atabs_user_parent(m, s, id, i64_to_i32(pid64), cols, rows, sh, out,
+        efd);
 }
 
 // V3：`Ctrl+B c` 的薄壳 —— 开一个用户终端并落一条回执（成功/失败都说一声）。
