@@ -1697,6 +1697,12 @@ plan 审阅的四条裁决：`PLAN_KEEP=0` / `PLAN_APPROVE=1` / `PLAN_NO_CHANNEL
 滚动模式的 `/sessions`）共用这一份；一条有标题的都没有时给一句空态话术
 （P143 起分两种口径、P144 起按项目归类，见 §19.49）。
 
+**工人（子代理）会话也不进列表**：索引行 `delegationDepth > 0` 的记录在**渲染层**
+（`sess_rows_render` 的两趟都套 `sess_cell_is_subagent`）被整条跳过 —— 与「只列有
+标题的会话」同一条分工：数据层照旧交出全部记录，`--resume <id>` / `sess_find`
+仍能直达；`--continue` 那条路（`sess_find_last`）本来就把它们排除在外，两处口径
+现在一致。
+
 **P143/P144 起默认只看当前项目**：`agent_sess_list_items` 在**去重之后**用
 `sess_rows_filter_cwd` 按索引里的 `cwd` 与 `cfg.workspace` 过滤 —— 两边都先过
 `sess_ws_key` 归类（把 `<主仓>/.git/dsh-worktrees/<slug>` 折回主仓，P144），再逐字节比
@@ -1725,7 +1731,7 @@ plan 审阅的四条裁决：`PLAN_KEEP=0` / `PLAN_APPROVE=1` / `PLAN_NO_CHANNEL
 |---|---|
 | `--continue` | `sess_find_last`：读索引，按 `lastActiveAt` 选最大；**`delegationDepth > 0` 的子代理会话不参与**（否则会接到子代理身上）；可按 cwd 过滤 |
 | `--resume <id>` | `sess_find`：先看当前 cwd 目录，再扫所有 `--*--` 目录 |
-| `/sessions` | 浮层，数据层最新在前、**展示层翻成最新在最后一行**；只列**有标题的**会话（空标题整条不见，`--resume <id>` 仍可直达） |
+| `/sessions` | 浮层，数据层最新在前、**展示层翻成最新在最后一行**；只列**有标题的**会话（空标题整条不见，`--resume <id>` 仍可直达）；工人（`delegationDepth > 0`）会话亦整条不见 |
 | `--resume-dsh <前缀>` | 走 `dshsess` 导入（§8.7） |
 
 解析结果写进 `cfg.resume_id`（**绝对路径**）。恢复过程：
