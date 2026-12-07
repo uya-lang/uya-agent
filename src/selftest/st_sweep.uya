@@ -1,0 +1,613 @@
+// src/selftest/st_sweep.uya — 完工清扫的自测轮（临时文件判据矩阵 + 静默清扫）
+//
+// 本文件：`sweep_round`（自测轮入口，返回 true = 通过）与它的三条腿 ——
+//   `tmp_sweep_scan` 的判据矩阵、`tmp_rm_rf` 的幂等删除、
+//   `ag_sweep_after_verify`（子代理不扫 / 根会话清掉并追加恰好一行摘要），
+//   以及私有的夹具与断言小工具。
+// 不变量：① 夹具一律在 `/tmp/selftest_sweep_<pid>` 下（整轮 selftest 前面的
+//   轮次会真 `chdir`，相对路径会造到别处）；② **不靠 sleep** 造「够旧」：
+//   判据矩阵用合成 `now_ms`，只有 `ag_sweep_after_verify`（它读真实墙钟）
+//   那条腿借 `touch -m -d` 把夹具 mtime 推回 2 h 前；③ `$TMPDIR` 用完必须
+//   还原，清扫只看得见本轮的夹具；④ 夹具开头与收尾都 `tmp_rm_rf`（连跑两次
+//   都必须 PASS）。
+// 依赖：vcs/tmpsweep（被测的 `tmp_rm_rf` / `tmp_sweep_scan` 与两条宽限常量）、
+//   agent/ag_sweep（`ag_sweep_after_verify`）、agent/ag_config（`Config`）、
+//   vcs/worktreex（`wt_set_on` / `wt_reset`：把 worktree 状态钉回初始，免得
+//   清扫顺手扫到真仓库）、tools/fsx（`fs_stat`，mtime 单位是**秒**）、
+//   foundation/bufx（`Buf` / `buf_*` / `ua_now_ms`）、libc（fork / exec /
+//   wait / open / mkdir / kill）。
+// 命名：`sw_*`（私有夹具与断言）、`sweep_round`（本轮唯一入口）。
+
+// 夹具根前缀：后面接 pid（与 worktree 轮同一条纪律，见文件头不变量 ①）。
+const SW_BASE_PREFIX: &const byte = "/tmp/selftest_sweep_" as &const byte;
+
+// 腿 3 要造「够旧」的夹具：推后 2 h 已经远超 1 h 宽限 + 任何时钟抖动。
+const SW_BACKDATE_S: u64 = 7200;
+
+// 本轮的夹具根 `/tmp/selftest_sweep_<pid>` 写进 out（内容口径，尾 NUL 由用
+// 到它的 syscall 各自补）。
+fn sw_base(out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, SW_BASE_PREFIX);
+    const pid: i64 = sys_getpid() catch { 0 as i64; };
+    _ = buf_append_i64(out, pid);
+}
+
+// `<base>/<name>` 拼进 out（内容口径）：清扫与 fs_stat 两条口径都用它。
+fn sw_join(base: &const byte, bn: usize, name: &const byte,
+           out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append(out, base, bn);
+    _ = buf_append_byte(out, 47 as byte);
+    _ = buf_append_cstr(out, name);
+}
+
+// `<base>/uya_out_<pid>` 拼进 out（死 pid / 活 pid 两条腿的夹具名）。
+fn sw_join_out(base: &const byte, bn: usize, pid: i64, out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append(out, base, bn);
+    _ = buf_append_cstr(out, "/uya_out_" as &const byte);
+    _ = buf_append_i64(out, pid);
+}
+
+// 把 `[path, path+n)` 拷进 out 并补尾 NUL（syscall / fs_stat / execve 都要
+// C 串；Buf 本身不带 NUL）。
+fn sw_zpath(path: &const byte, n: usize, out: &Buf) bool {
+    buf_reset(out);
+    if !buf_append(out, path, n) {
+        return false;
+    }
+    return buf_append_byte(out, 0);
+}
+
+// 取 path（内容 + 长度）的元数据写进 out；拿不到时 out.exists = false。
+fn sw_stat(path: &const byte, n: usize, out: &FsStat) void {
+    out.exists = false;
+    out.is_dir = false;
+    out.size = 0;
+    out.mtime = 0;
+    out.mtime_nsec = 0;
+    var z: Buf = buf_new(n + 1);
+    defer { buf_free(&z); }
+    if !sw_zpath(path, n, &z) {
+        return;
+    }
+    _ = fs_stat(z.ptr as &const byte, out);
+}
+
+// path 在不在（只读 `fs_stat`，一个字节都不改文件系统）。
+fn sw_exists(path: &const byte, n: usize) bool {
+    var st: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
+                             mtime: 0, mtime_nsec: 0 };
+    sw_stat(path, n, &st);
+    return st.exists;
+}
+
+// path 的 mtime（**秒**，`fs_stat` 的口径）；拿不到返回 0（调用方要判红：
+// 量不到时间就没法造「够旧」）。
+fn sw_mtime_s(path: &const byte, n: usize) i64 {
+    var st: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
+                             mtime: 0, mtime_nsec: 0 };
+    sw_stat(path, n, &st);
+    if !st.exists {
+        return 0;
+    }
+    return st.mtime;
+}
+
+// 建一个目录（单层；已存在不算错 —— 夹具每轮开头都先删过一遍）。
+fn sw_mkdir(path: &const byte, n: usize) bool {
+    var z: Buf = buf_new(n + 1);
+    defer { buf_free(&z); }
+    if !sw_zpath(path, n, &z) {
+        return false;
+    }
+    _ = sys_mkdir(&z.ptr[0] as *const byte, 493 as u32) catch {};
+    return true;
+}
+
+// 建一个普通文件并写 body（空 body 就是只建出来）。
+fn sw_write(path: &const byte, n: usize, body: &const byte) bool {
+    var z: Buf = buf_new(n + 1);
+    defer { buf_free(&z); }
+    if !sw_zpath(path, n, &z) {
+        return false;
+    }
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(&z.ptr[0] as *const byte, flags,
+                             420 as u32) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const bn: usize = bufx_cstr_len(body);
+    if bn == 0 {
+        return true;
+    }
+    return write_all_fd(fd, body, bn);
+}
+
+// buf 里字节 c 出现几次（摘要行数用它数 `\n`，别只判「包含」）。
+fn sw_count_byte(buf: &const Buf, c: byte) i32 {
+    var n: i32 = 0;
+    var i: usize = 0;
+    while i < buf.len {
+        if buf.ptr[i] == c {
+            n = n +% 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// buf 里**非空**行的条数（`\n` 分隔；首尾空行不算 —— 摘要行前面带一个 `\n`）。
+fn sw_lines(buf: &const Buf) i32 {
+    var n: i32 = 0;
+    var has: bool = false;
+    var i: usize = 0;
+    while i < buf.len {
+        if buf.ptr[i] == 10 as byte {
+            if has {
+                n = n +% 1;
+            }
+            has = false;
+        } else {
+            has = true;
+        }
+        i = i + 1;
+    }
+    if has {
+        n = n +% 1;
+    }
+    return n;
+}
+
+// 把一段报告原样打到 stderr（断言失败时的取证；成功路径一句不写）。
+fn sw_dump(tag: &const byte, what: &const byte, b: &const Buf) void {
+    out_err("selftest[");
+    out_err(tag);
+    out_err("]   ");
+    out_err(what);
+    out_err("=");
+    out_err_bytes(b.ptr as &const byte, b.len);
+    out_err("\n");
+}
+
+// 一条腿过了：打一行 `selftest[<tag>] ok（<what>）`（与 worktree 轮同一个观感）。
+fn sw_ok(tag: &const byte, what: &const byte) void {
+    out_err("selftest[");
+    out_err(tag);
+    out_err("] ok（");
+    out_err(what);
+    out_err("）\n");
+}
+
+// 造一个「确定不存在」的 pid：从 2000000 逐个 `kill(p, 0)`，第一个非 0 就是
+// 它（`tmp_pid_alive` 用的是同一个判据，两边口径一致）。返回 0 = 200 个都还
+// 活着 —— 调用方要把那条腿判红，不许静默跳过。
+fn sw_dead_pid() i64 {
+    var p: i64 = 2000000;
+    var tries: i32 = 0;
+    while tries < 200 {
+        if (sys_kill(p, 0) catch { -1; }) != 0 {
+            return p;
+        }
+        p = p +% 1;
+        tries = tries +% 1;
+    }
+    return 0;
+}
+
+// 把 path 的 mtime 推回 sec 秒之前：fork 一个 `touch -m -d @<epoch>` 再收尸。
+// 为什么借外部命令：libc 这一层没有 utimes/utimensat 包装，而
+// `ag_sweep_after_verify` 读的是真实墙钟（没有 now 注入），夹具只能真够旧。
+fn sw_backdate(path: &const byte, n: usize, sec: u64) bool {
+    var z: Buf = buf_new(n + 1);
+    defer { buf_free(&z); }
+    if !sw_zpath(path, n, &z) {
+        return false;
+    }
+    var when: Buf = buf_new(48);
+    defer { buf_free(&when); }
+    const now_s: u64 = ua_now_ms() / 1000;
+    if now_s <= sec {
+        return false;
+    }
+    _ = buf_append_cstr(&when, "@" as &const byte);
+    _ = buf_append_u64(&when, now_s - sec);
+    _ = buf_append_byte(&when, 0);
+    const pid64: i64 = sys_fork() catch { -1 as i64; };
+    if pid64 == 0 {
+        var av: [&const byte: 6] = [null as &const byte: 6];
+        av[0] = "touch" as &const byte;
+        av[1] = "-m" as &const byte;
+        av[2] = "-d" as &const byte;
+        av[3] = &when.ptr[0];
+        av[4] = &z.ptr[0];
+        av[5] = null as &const byte;
+        _ = sys_execve("/usr/bin/touch" as &const byte, &av[0],
+                       saved_envp) catch {};
+        _ = sys_execve("/bin/touch" as &const byte, &av[0],
+                       saved_envp) catch {};
+        sys_exit(127);
+    }
+    if pid64 < 0 {
+        return false;
+    }
+    const pid: i32 = i64_to_i32(pid64);
+    var status: i32 = 0;
+    const w: i32 = sys_waitpid(pid, &status, 0) catch { -1; };
+    return w == pid && status == 0;
+}
+
+// 腿 1 的夹具：造「该删」与「该留」两类条目（判断留给 `sw_scan_check`）。
+// 返回 false = 造不出来（这条腿判红，不静默跳过）。
+fn sw_scan_make(scan: &const Buf, dead: i64, me: i64) bool {
+    const sp: &const byte = scan.ptr as &const byte;
+    const sn: usize = scan.len;
+    if !sw_mkdir(sp, sn) {
+        return false;
+    }
+    var p: Buf = buf_new(sn + 48);
+    defer { buf_free(&p); }
+    var f: Buf = buf_new(sn + 64);
+    defer { buf_free(&f); }
+    // ① 够旧的 `uya-wf-1000/`：目录里还放一个文件（递归删要真的下去）
+    sw_join(sp, sn, "uya-wf-1000" as &const byte, &p);
+    if !sw_mkdir(p.ptr as &const byte, p.len) {
+        return false;
+    }
+    sw_join(p.ptr as &const byte, p.len, "f.txt" as &const byte, &f);
+    if !sw_write(f.ptr as &const byte, f.len, "x\n" as &const byte) {
+        return false;
+    }
+    // ② 够旧的 `uya-wf-3000`：**普通文件** ⇒ 走 unlink 那条分支
+    sw_join(sp, sn, "uya-wf-3000" as &const byte, &p);
+    if !sw_write(p.ptr as &const byte, p.len, "x" as &const byte) {
+        return false;
+    }
+    // ③ `uya_out_<死 pid>`：pid 不在 + 够旧 ⇒ 删
+    sw_join_out(sp, sn, dead, &p);
+    if !sw_write(p.ptr as &const byte, p.len, "x" as &const byte) {
+        return false;
+    }
+    // ④ `uya_out_<自己的 pid>`：pid 活着 ⇒ 一个字节都不许动
+    sw_join_out(sp, sn, me, &p);
+    if !sw_write(p.ptr as &const byte, p.len, "x" as &const byte) {
+        return false;
+    }
+    // ⑤ 不匹配前缀的 `keepme.txt` 与 `other/`：一个字节都不许动
+    sw_join(sp, sn, "keepme.txt" as &const byte, &p);
+    if !sw_write(p.ptr as &const byte, p.len, "x" as &const byte) {
+        return false;
+    }
+    sw_join(sp, sn, "other" as &const byte, &p);
+    if !sw_mkdir(p.ptr as &const byte, p.len) {
+        return false;
+    }
+    sw_join(p.ptr as &const byte, p.len, "x.txt" as &const byte, &f);
+    return sw_write(f.ptr as &const byte, f.len, "x" as &const byte);
+}
+
+// 腿 1 的「该删」三条 + 报告条数：够旧的 wf 目录、够旧的 wf 普通文件、
+// 死 pid 的产物。`n` 是 `tmp_sweep_scan` 的返回值。
+fn sw_scan_gone(tag: &const byte, scan: &const Buf, dead: i64, n: i32,
+                out: &const Buf, ok: &bool) void {
+    const sp: &const byte = scan.ptr as &const byte;
+    const sn: usize = scan.len;
+    var p: Buf = buf_new(sn + 48);
+    defer { buf_free(&p); }
+    if n != 3 {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("]   （期望删 3 条，实际 ");
+        out_err_dec(n as usize);
+        out_err("）\n");
+        ty_fail(tag, "该删 3 条（wf 目录 / wf 文件 / 死 pid 的产物）", ok);
+        sw_dump(tag, "扫描报告", out);
+    }
+    if sw_lines(out) != 3 {
+        ty_fail(tag, "报告没有逐条一行（应当 3 行）", ok);
+        sw_dump(tag, "扫描报告", out);
+    }
+    sw_join(sp, sn, "uya-wf-1000" as &const byte, &p);
+    if sw_exists(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "够旧的 uya-wf-1000/ 没被整个删掉", ok);
+    }
+    sw_join(sp, sn, "uya-wf-3000" as &const byte, &p);
+    if sw_exists(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "够旧的 uya-wf-3000（普通文件）没被删掉", ok);
+    }
+    sw_join_out(sp, sn, dead, &p);
+    if sw_exists(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "pid 已死且够旧的 uya_out_<pid> 没被删掉", ok);
+    }
+}
+
+// 腿 1 的「该留」三条：活 pid 的产物、keepme.txt、other/（含里面的文件）。
+fn sw_scan_kept(tag: &const byte, scan: &const Buf, me: i64,
+                ok: &bool) void {
+    const sp: &const byte = scan.ptr as &const byte;
+    const sn: usize = scan.len;
+    var p: Buf = buf_new(sn + 48);
+    defer { buf_free(&p); }
+    var f: Buf = buf_new(sn + 64);
+    defer { buf_free(&f); }
+    sw_join_out(sp, sn, me, &p);
+    if !sw_exists(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "活进程（自己）的 uya_out_<pid> 被删了", ok);
+    }
+    sw_join(sp, sn, "keepme.txt" as &const byte, &p);
+    if !sw_exists(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "不匹配前缀的 keepme.txt 被动了", ok);
+    }
+    sw_join(sp, sn, "other" as &const byte, &p);
+    const on: usize = p.len;
+    if !sw_exists(p.ptr as &const byte, on) {
+        ty_fail(tag, "不匹配前缀的 other/ 被动了", ok);
+        return;
+    }
+    sw_join(p.ptr as &const byte, on, "x.txt" as &const byte, &f);
+    if !sw_exists(f.ptr as &const byte, f.len) {
+        ty_fail(tag, "other/ 里的文件被动了（只该碰两类名字）", ok);
+    }
+}
+
+// 腿 1：`tmp_sweep_scan` 判据矩阵。两遍**合成时间**（mtime 只有秒精度，一个
+// now_ms 分不开「刚建」与「够旧」，所以宽限期单独再扫一遍）。
+fn sw_leg_scan(tag: &const byte, scan: &const Buf, dead: i64, me: i64,
+               ok: &bool) void {
+    var leg: bool = true;
+    defer {
+        if leg {
+            sw_ok(tag, "scan：够旧的删 / 新鲜的留 / 活 pid 与陌生名字不碰");
+        } else {
+            ok[0] = false;
+        }
+    }
+    const sp: &const byte = scan.ptr as &const byte;
+    const sn: usize = scan.len;
+    var p: Buf = buf_new(sn + 48);
+    defer { buf_free(&p); }
+    sw_join(sp, sn, "uya-wf-1000" as &const byte, &p);
+    const mt: i64 = sw_mtime_s(p.ptr as &const byte, p.len);
+    if mt <= 0 {
+        ty_fail(tag, "量不到夹具的 mtime（判据矩阵没跑成）", &leg);
+        return;
+    }
+    // 「够旧」的合成时间：夹具都建于这一秒（同秒的差 1 秒也仍在宽限之外）。
+    const old_now: u64 = (mt as u64) * 1000 + TMP_SWEEP_WF_GRACE_MS
+        + (60000 as u64);
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    const n: i32 = tmp_sweep_scan(sp, sn, old_now, &out);
+    sw_scan_gone(tag, scan, dead, n, &out, &leg);
+    sw_scan_kept(tag, scan, me, &leg);
+    // ② 宽限期：新造的 `uya-wf-2000/` 在「不够旧」的 now 下必须留着，
+    //    而且这一遍一张符都不该少。
+    sw_join(sp, sn, "uya-wf-2000" as &const byte, &p);
+    if !sw_mkdir(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "造不出新夹具 uya-wf-2000/", &leg);
+        return;
+    }
+    const mt2: i64 = sw_mtime_s(p.ptr as &const byte, p.len);
+    if mt2 <= 0 {
+        ty_fail(tag, "量不到新夹具的 mtime（宽限期那条腿没跑成）", &leg);
+        return;
+    }
+    buf_reset(&out);
+    const n2: i32 = tmp_sweep_scan(sp, sn, (mt2 as u64) * 1000 + (1000 as u64),
+                                   &out);
+    if n2 != 0 {
+        ty_fail(tag, "宽限期内的 uya-wf-2000/ 被删了（新鲜的东西不该动）",
+                &leg);
+        sw_dump(tag, "扫描报告", &out);
+    }
+    if sw_exists(p.ptr as &const byte, p.len) == false {
+        ty_fail(tag, "刚建的 uya-wf-2000/ 不见了", &leg);
+    }
+}
+
+// 腿 2：`tmp_rm_rf` —— 嵌套目录删干净、再删一次仍返回 true（幂等）、删一个
+// 不存在的路径也返回 true。
+fn sw_leg_rmrf(tag: &const byte, base: &const byte, bn: usize,
+               ok: &bool) void {
+    var leg: bool = true;
+    defer {
+        if leg {
+            sw_ok(tag, "rm_rf：嵌套目录删干净 + 幂等 + 不存在也算成功");
+        } else {
+            ok[0] = false;
+        }
+    }
+    var rm: Buf = buf_new(bn + 16);
+    defer { buf_free(&rm); }
+    sw_join(base, bn, "rm" as &const byte, &rm);
+    const rp: &const byte = rm.ptr as &const byte;
+    var p: Buf = buf_new(rm.len + 16);
+    defer { buf_free(&p); }
+    var q: Buf = buf_new(rm.len + 32);
+    defer { buf_free(&q); }
+    var f: Buf = buf_new(rm.len + 48);
+    defer { buf_free(&f); }
+    // a/b/c.txt：三层，最里面那个文件必须跟着没（`rm/` 本身也要先建出来 ——
+    // 它才是这一腿要删的那个对象）
+    if !sw_mkdir(rp, rm.len) {
+        ty_fail(tag, "造不出测试目录 rm/", &leg);
+        return;
+    }
+    sw_join(rp, rm.len, "a" as &const byte, &p);
+    if !sw_mkdir(p.ptr as &const byte, p.len) {
+        ty_fail(tag, "造不出测试目录 rm/a", &leg);
+        return;
+    }
+    sw_join(p.ptr as &const byte, p.len, "b" as &const byte, &q);
+    if !sw_mkdir(q.ptr as &const byte, q.len) {
+        ty_fail(tag, "造不出测试目录 rm/a/b", &leg);
+        return;
+    }
+    sw_join(q.ptr as &const byte, q.len, "c.txt" as &const byte, &f);
+    if !sw_write(f.ptr as &const byte, f.len, "x\n" as &const byte) {
+        ty_fail(tag, "造不出夹具文件 rm/a/b/c.txt", &leg);
+        return;
+    }
+    if !tmp_rm_rf(rp, rm.len) {
+        ty_fail(tag, "tmp_rm_rf 删嵌套目录返回 false", &leg);
+    }
+    if sw_exists(rp, rm.len) {
+        ty_fail(tag, "tmp_rm_rf 之后 rm/ 还在（没删干净）", &leg);
+    }
+    if !tmp_rm_rf(rp, rm.len) {
+        ty_fail(tag, "重复调 tmp_rm_rf 不再返回 true（不幂等）", &leg);
+    }
+    var ne: Buf = buf_new(bn + 24);
+    defer { buf_free(&ne); }
+    sw_join(base, bn, "rm-never-exist" as &const byte, &ne);
+    if !tmp_rm_rf(ne.ptr as &const byte, ne.len) {
+        ty_fail(tag, "删一个不存在的路径不返回 true", &leg);
+    }
+}
+
+// 腿 3：`ag_sweep_after_verify` —— 子代理直接返回（out 空、夹具不动）；
+// 根会话清掉够旧的垃圾并往 out 追加**恰好一行**摘要。`$TMPDIR` 指到夹具，
+// 退出前（含任何早退）都还原。
+fn sw_leg_agent(tag: &const byte, base: &const byte, bn: usize,
+                ok: &bool) void {
+    var leg: bool = true;
+    defer {
+        if leg {
+            sw_ok(tag, "after_verify：子代理不扫 + 根会话清掉并追加一行摘要");
+        } else {
+            ok[0] = false;
+        }
+    }
+    // 工作区指到一个**不是** git 仓库的夹具目录：worktree 那半自然跳过
+    // （绝不能让它扫到真仓库）。顺手把 wt 状态钉回初始 —— 「会改变全局行为
+    // 的东西，自测必须自己钉住初值」（selftest.uya 里同一条纪律）。
+    wt_set_on(false);
+    wt_reset();
+    var tmpd: Buf = buf_new(bn + 16);
+    defer { buf_free(&tmpd); }
+    var ws: Buf = buf_new(bn + 16);
+    defer { buf_free(&ws); }
+    sw_join(base, bn, "agenttmp" as &const byte, &tmpd);
+    sw_join(base, bn, "agentws" as &const byte, &ws);
+    if !sw_mkdir(tmpd.ptr as &const byte, tmpd.len)
+            || !sw_mkdir(ws.ptr as &const byte, ws.len) {
+        ty_fail(tag, "造不出腿 3 的夹具目录", &leg);
+        return;
+    }
+    const tp: &const byte = tmpd.ptr as &const byte;
+    var junk: Buf = buf_new(tmpd.len + 24);
+    defer { buf_free(&junk); }
+    sw_join(tp, tmpd.len, "uya-wf-9000" as &const byte, &junk);
+    if !sw_mkdir(junk.ptr as &const byte, junk.len) {
+        ty_fail(tag, "造不出夹具 uya-wf-9000/", &leg);
+        return;
+    }
+    var f: Buf = buf_new(junk.len + 16);
+    defer { buf_free(&f); }
+    sw_join(junk.ptr as &const byte, junk.len, "x.txt" as &const byte, &f);
+    if !sw_write(f.ptr as &const byte, f.len, "x" as &const byte) {
+        ty_fail(tag, "造不出夹具 uya-wf-9000/x.txt", &leg);
+        return;
+    }
+    // 子文件先写、目录最后推：touch 会刷新目录 mtime，顺序反了就白推。
+    if !sw_backdate(junk.ptr as &const byte, junk.len, SW_BACKDATE_S) {
+        ty_fail(tag, "起不来 touch（造不出够旧的夹具，这条腿测不了）", &leg);
+        return;
+    }
+    var tz: Buf = buf_new(tmpd.len + 1);
+    defer { buf_free(&tz); }
+    if !sw_zpath(tp, tmpd.len, &tz) {
+        ty_fail(tag, "TMPDIR 的 C 串缓冲分配失败", &leg);
+        return;
+    }
+    var saved: Buf = buf_new(512);
+    defer { buf_free(&saved); }
+    var had: bool = false;
+    const old: &byte = getenv("TMPDIR" as &const byte);
+    if (old as usize) != 0 && bufx_cstr_len(old as &const byte) > 0 {
+        had = true;
+        _ = buf_append_cstr(&saved, old as &const byte);
+        _ = buf_append_byte(&saved, 0);
+    }
+    defer {
+        if had {
+            _ = setenv("TMPDIR" as &const byte, saved.ptr as &const byte, 1);
+        } else {
+            _ = unsetenv("TMPDIR" as &const byte);
+        }
+    }
+    _ = setenv("TMPDIR" as &const byte, &tz.ptr[0] as &const byte, 1);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    _ = buf_append(&c.workspace, ws.ptr as &const byte, ws.len);
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    // ① 子代理：直接返回 —— out 一个字节不写，夹具一个字节不动
+    c.is_subagent = true;
+    ag_sweep_after_verify(&c, &out);
+    if out.len != 0 {
+        ty_fail(tag, "子代理不该清扫（它共享父的现场）", &leg);
+        sw_dump(tag, "清扫报告", &out);
+    }
+    if !sw_exists(junk.ptr as &const byte, junk.len) {
+        ty_fail(tag, "子代理那次调用把夹具清掉了", &leg);
+    }
+    // ② 根会话：够旧的 uya-wf-9000/ 必须被清掉，摘要恰好一行
+    c.is_subagent = false;
+    c.deleg_depth = 0;
+    ag_sweep_after_verify(&c, &out);
+    if sw_exists(junk.ptr as &const byte, junk.len) {
+        ty_fail(tag, "根会话没清掉够旧的 uya-wf-9000/", &leg);
+    }
+    if sw_lines(&out) != 1 || sw_count_byte(&out, 10 as byte) != 2 {
+        ty_fail(tag, "摘要不是恰好一行（期望 `\\ncleanup: …\\n`）", &leg);
+        sw_dump(tag, "清扫报告", &out);
+    } else if !bufx_contains(&out, "cleanup:" as &const byte) {
+        ty_fail(tag, "摘要里没有 `cleanup:`", &leg);
+        sw_dump(tag, "清扫报告", &out);
+    }
+}
+
+// 本轮入口：造夹具 → 三条腿 → 收尾把夹具整个删掉（连跑两次都用同一个可重建
+// 的目录）。返回 true = 全过。
+fn sweep_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var base: Buf = buf_new(256);
+    defer { buf_free(&base); }
+    sw_base(&base);
+    const bp: &const byte = base.ptr as &const byte;
+    const bn: usize = base.len;
+    _ = tmp_rm_rf(bp, bn);      // 上轮残留（同 pid 复用目录时）
+    if !sw_mkdir(bp, bn) {
+        ty_fail(tag, "造不出夹具根 /tmp/selftest_sweep_<pid>", &ok);
+        return ok;
+    }
+    const me: i64 = sys_getpid() catch { -1 as i64; };
+    const dead: i64 = sw_dead_pid();
+    if dead == 0 {
+        ty_fail(tag, "造不出「不存在的 pid」（死 pid 那条腿没法测）", &ok);
+    }
+    var scan: Buf = buf_new(bn + 16);
+    defer { buf_free(&scan); }
+    sw_join(bp, bn, "scan" as &const byte, &scan);
+    if sw_scan_make(&scan, dead, me) {
+        sw_leg_scan(tag, &scan, dead, me, &ok);
+    } else {
+        ty_fail(tag, "腿 1 的夹具造不出来", &ok);
+    }
+    sw_leg_rmrf(tag, bp, bn, &ok);
+    if dead != 0 {
+        sw_leg_agent(tag, bp, bn, &ok);
+    }
+    if !tmp_rm_rf(bp, bn) {
+        ty_fail(tag, "收尾删不掉夹具根（下一轮会撞残留）", &ok);
+    }
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（scan 判据矩阵 / rm_rf 幂等 / after_verify 摘要）\n");
+    }
+    return ok;
+}
