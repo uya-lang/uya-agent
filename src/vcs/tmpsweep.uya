@@ -1,0 +1,327 @@
+// src/vcs/tmpsweep.uya — 临时目录/文件的保守清扫（`uya-wf-*`、`uya_out_*`）
+//
+// 本文件：`tmp_rm_rf`（深度优先递归删，不跟随符号链接）、`tmp_sweep_scan`
+//   （扫一个 base 顶层，按宽限 + pid 判据删）、`tmp_sweep_run`（`$TMPDIR` 入口）、
+//   `TMP_SWEEP_*`（两条宽限常量）。
+// 不变量：① 只碰两类名字 —— `uya-wf-<全数字>` 与 `uya_out_<全数字>`，其它名字
+//   一个字节不碰；② 符号链接只 `unlink` 链接本身，绝不跟进（只有 `d_type == 4`
+//   才递归）；③ 判据是「**够旧**」不是「存在」：宽限期内一律不动；④ 永不
+//   panic/失败：所有 syscall 都 `catch`，删不掉就跳过，返回 0 条也是成功。
+// 依赖：libc（syscall / unistd：getdents64 / unlink / rmdir / kill）、
+//   foundation/bufx（Buf 与 `buf_*` / `ua_now_ms`）、foundation/dirent
+//   （`DIRENT_TYPE_OFF` / `DIRENT_NAME_OFF`）、tools/fsx（`fs_stat`，mtime
+//   单位是**秒**）。
+// 命名：`tmp_*`（本文件）、`TMP_SWEEP_*`（对外常量）、`TMP_*`（私有常量）。
+
+use libc.syscall;
+use libc.unistd;
+
+export const TMP_SWEEP_WF_GRACE_MS: u64 = 3600000;
+export const TMP_SWEEP_OUT_GRACE_MS: u64 = 600000;
+
+// 两类受管名字的前缀（各带至少 1 位数字）；私有常量，改这里就改了清扫面。
+const TMP_WF_PREFIX: &const byte = "uya-wf-" as &const byte;
+const TMP_WF_PREFIX_LEN: usize = 7;
+const TMP_OUT_PREFIX: &const byte = "uya_out_" as &const byte;
+const TMP_OUT_PREFIX_LEN: usize = 8;
+
+// 名字长度上限（Linux NAME_MAX）与一次 getdents64 的读缓冲字节数。
+const TMP_NAME_MAX: usize = 256;
+const TMP_ENT_BUF: usize = 1024;
+
+// 把 `[path, path+n)` 覆盖写成 NUL 结尾的 C 串（FFI 要 C 串，判长度的话别用它）。
+// 返回 false 只表示分配失败。
+fn tmp_zpath(path: &const byte, n: usize, out: &Buf) bool {
+    buf_reset(out);
+    if !buf_append(out, path, n) {
+        return false;
+    }
+    return buf_append_byte(out, 0);
+}
+
+// `nm[from, n)` 是否**全是** ASCII 数字且至少 1 位（空区间返回 false，判据要数字）。
+fn tmp_all_digits(nm: &const byte, from: usize, n: usize) bool {
+    if n <= from {
+        return false;
+    }
+    var i: usize = from;
+    while i < n {
+        if nm[i] < 48 as byte || nm[i] > 57 as byte {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// `nm`（长度 n）是否以 C 串 `pre`（长度 pn）开头；末尾必须还剩至少 1 位数字。
+fn tmp_has_prefix(nm: &const byte, n: usize, pre: &const byte,
+                  pn: usize) bool {
+    if n <= pn {
+        return false;
+    }
+    var i: usize = 0;
+    while i < pn {
+        if nm[i] != pre[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 把 `nm[from, n)` 的全数字读成 pid；超过真实 pid 规模返回 0（当真死 pid 处理，
+// 但宽限那条腿仍然管着，所以不会因此误删新文件）。
+fn tmp_parse_pid(nm: &const byte, from: usize, n: usize) i64 {
+    var v: i64 = 0;
+    var i: usize = from;
+    while i < n {
+        if v > 900719925474099 {
+            return 0;
+        }
+        // 包装运算符：真实 pid 远小于这个量级，越界已经在上一行归零。
+        v = v *% 10 +% ((nm[i] as i64) -% 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// `path` 的 mtime（`fs_stat` 给的是**秒**）是否早于 `now_ms - grace_ms`。
+// 拿不到元数据 = 不够旧（宁可少删）；`now_ms <= grace` 时也不会下溢。
+fn tmp_old_enough(path: &const byte, n: usize, now_ms: u64,
+                  grace_ms: u64) bool {
+    if now_ms <= grace_ms {
+        return false;
+    }
+    var z: Buf = buf_new(n + 1);
+    defer { buf_free(&z); }
+    if !tmp_zpath(path, n, &z) {
+        return false;
+    }
+    var st: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
+                             mtime: 0, mtime_nsec: 0 };
+    if !fs_stat(z.ptr as &const byte, &st) || !st.exists || st.mtime <= 0 {
+        return false;
+    }
+    return (st.mtime as u64) * 1000 < now_ms - grace_ms;
+}
+
+// base 目录下这一条（`cname`，长度 cl）够旧吗；判据只在名字匹配之后才问。
+fn tmp_old_enough_path(base: &const byte, bn: usize, cname: &const byte,
+                       cl: usize, now_ms: u64, grace_ms: u64) bool {
+    var p: Buf = buf_new(bn + cl + 2);
+    defer { buf_free(&p); }
+    if !buf_append(&p, base, bn) || !buf_append_byte(&p, 47 as byte)
+            || !buf_append(&p, cname, cl) {
+        return false;
+    }
+    return tmp_old_enough(p.ptr as &const byte, p.len, now_ms, grace_ms);
+}
+
+// pid 还活着吗（`kill(pid, 0)` == 0 只有一个含义：有权限且进程在）。
+// 非 0（含 EPERM/ESRCH）一律按「已不在」——与设计稿的判据一致。
+fn tmp_pid_alive(pid: i64) bool {
+    if pid <= 0 {
+        return false;
+    }
+    return (sys_kill(pid, 0) catch { -1; }) == 0;
+}
+
+// 真的删这一条：目录走 `tmp_rm_rf`，其余一律 `unlink`（符号链接只删链接本身）。
+// 真删掉了才往 out 追加一行 `removed <路径>`，并返回 true。
+fn tmp_remove_entry(base: &const byte, bn: usize, cname: &const byte,
+                    cl: usize, is_dir: bool, out: &Buf) bool {
+    var p: Buf = buf_new(bn + cl + 2);
+    defer { buf_free(&p); }
+    if !buf_append(&p, base, bn) || !buf_append_byte(&p, 47 as byte)
+            || !buf_append(&p, cname, cl) {
+        return false;
+    }
+    var ok: bool = false;
+    if is_dir {
+        ok = tmp_rm_rf(p.ptr as &const byte, p.len);
+    } else {
+        var z: Buf = buf_new(p.len + 1);
+        defer { buf_free(&z); }
+        if !tmp_zpath(p.ptr as &const byte, p.len, &z) {
+            return false;
+        }
+        const r: i32 = sys_unlink(&z.ptr[0] as *const byte) catch { -1; };
+        ok = r == 0;
+    }
+    if !ok {
+        return false;
+    }
+    _ = buf_append_cstr(out, "removed ");
+    _ = buf_append(out, p.ptr, p.len);
+    _ = buf_append_byte(out, 10);
+    return true;
+}
+
+// 递归删一个目录：深度优先、先子后自己；**不跟随符号链接**（只有 `d_type == 4`
+// 才递归，其余一律 `unlink`，所以链接只删链接本身）。路径不存在或不是目录
+// 返回 true（幂等：重复调用是空操作）。路径是「内容 + 长度」口径，NUL 自己补。
+export fn tmp_rm_rf(path: &const byte, n: usize) bool {
+    if n == 0 {
+        return true;
+    }
+    var pz: Buf = buf_new(n + 1);
+    defer { buf_free(&pz); }
+    if !tmp_zpath(path, n, &pz) {
+        return false;
+    }
+    const flags: i32 = (O_RDONLY | O_DIRECTORY) as i32;
+    const fd: i32 = sys_open(&pz.ptr[0] as *const byte, flags, 0) catch {
+        return true;    // 不存在 / 不是目录 ⇒ 当作已删
+    };
+    var name: [byte: TMP_ENT_BUF] = [0: TMP_ENT_BUF];
+    while true {
+        const rc: isize = sys_getdents64(fd, &name[0], TMP_ENT_BUF) catch {
+            break;
+        };
+        if rc <= 0 {
+            break;
+        }
+        // 记录头布局与偏移见 foundation/dirent.uya（`d_reclen` 在记录内 +16）。
+        var off: usize = 0;
+        const total: usize = rc as usize;
+        while off + DIRENT_NAME_OFF <= total {
+            const reclen: usize =
+                (name[off + 16] as usize) | ((name[off + 17] as usize) << 8);
+            if reclen == 0 || off + reclen > total {
+                break;
+            }
+            const cname: &byte = &name[off + DIRENT_NAME_OFF];
+            const cl: usize = bufx_cstr_len(cname);
+            const is_dot: bool = cl == 1 && cname[0] == 46 as byte;
+            const is_dotdot: bool =
+                cl == 2 && cname[0] == 46 as byte && cname[1] == 46 as byte;
+            if !is_dot && !is_dotdot && cl > 0 && cl <= TMP_NAME_MAX {
+                var child: Buf = buf_new(n + cl + 2);
+                defer { buf_free(&child); }
+                if buf_append(&child, path, n) {
+                    _ = buf_append_byte(&child, 47 as byte);
+                    _ = buf_append(&child, cname, cl);
+                    const dt: byte = name[off + DIRENT_TYPE_OFF];
+                    if dt == 4 as byte {
+                        _ = tmp_rm_rf(child.ptr as &const byte, child.len);
+                    } else if buf_append_byte(&child, 0) {
+                        _ = sys_unlink(&child.ptr[0] as *const byte) catch {};
+                    }
+                }
+            }
+            off = off + reclen;
+        }
+    }
+    _ = sys_close(fd) catch {};
+    _ = sys_rmdir(&pz.ptr[0] as *const byte) catch {
+        return false;
+    };
+    return true;
+}
+
+// 处理一块 getdents64 输出：逐条记录按名字 + 判据决定删/留，返回这块删掉的条数。
+fn tmp_sweep_chunk(base: &const byte, bn: usize, buf: &byte, total: usize,
+                   now_ms: u64, out: &Buf) i32 {
+    var off: usize = 0;
+    var removed: i32 = 0;
+    while off + DIRENT_NAME_OFF <= total {
+        const reclen: usize =
+            (buf[off + 16] as usize) | ((buf[off + 17] as usize) << 8);
+        if reclen == 0 || off + reclen > total {
+            break;
+        }
+        const dt: byte = buf[off + DIRENT_TYPE_OFF];
+        const cname: &byte = &buf[off + DIRENT_NAME_OFF];
+        const cl: usize = bufx_cstr_len(cname);
+        if cl > 0 && cl <= TMP_NAME_MAX {
+            if tmp_sweep_one(base, bn, cname, cl, dt, now_ms, out) {
+                removed = removed + 1;
+            }
+        }
+        off = off + reclen;
+    }
+    return removed;
+}
+
+// 一条目录项要不要删。`uya-wf-<digits>`：够旧才删（目录 `rm_rf`、链接 `unlink`）；
+// `uya_out_<digits>`：pid 已不在**且**够旧才删（只删非目录项）；别的名字不碰。
+fn tmp_sweep_one(base: &const byte, bn: usize, cname: &const byte, cl: usize,
+                 dt: byte, now_ms: u64, out: &Buf) bool {
+    const is_dir: bool = dt == 4 as byte;   // DT_DIR；DT_LNK(10) 等都不是
+    if tmp_has_prefix(cname, cl, TMP_WF_PREFIX, TMP_WF_PREFIX_LEN)
+            && tmp_all_digits(cname, TMP_WF_PREFIX_LEN, cl) {
+        if !tmp_old_enough_path(base, bn, cname, cl, now_ms,
+                                TMP_SWEEP_WF_GRACE_MS) {
+            return false;
+        }
+        return tmp_remove_entry(base, bn, cname, cl, is_dir, out);
+    }
+    if tmp_has_prefix(cname, cl, TMP_OUT_PREFIX, TMP_OUT_PREFIX_LEN)
+            && tmp_all_digits(cname, TMP_OUT_PREFIX_LEN, cl) {
+        if is_dir {
+            return false;   // 同名的目录不是我们的产物，不碰
+        }
+        const pid: i64 = tmp_parse_pid(cname, TMP_OUT_PREFIX_LEN, cl);
+        if tmp_pid_alive(pid) {
+            return false;
+        }
+        if !tmp_old_enough_path(base, bn, cname, cl, now_ms,
+                                TMP_SWEEP_OUT_GRACE_MS) {
+            return false;
+        }
+        return tmp_remove_entry(base, bn, cname, cl, false, out);
+    }
+    return false;
+}
+
+// 扫 base（内容 + 长度口径）的**顶层**：够旧的 `uya-wf-<digits>` 与「pid 已死 +
+// 够旧」的 `uya_out_<digits>` 才删，返回删掉的条目数（一个目录算 1）。
+// `now_ms` 由调用方给（自测用合成时间造「够旧」，不依赖 sleep）。
+export fn tmp_sweep_scan(base: &const byte, n: usize, now_ms: u64,
+                         out: &Buf) i32 {
+    if n == 0 {
+        return 0;
+    }
+    var bz: Buf = buf_new(n + 1);
+    defer { buf_free(&bz); }
+    if !tmp_zpath(base, n, &bz) {
+        return 0;
+    }
+    const flags: i32 = (O_RDONLY | O_DIRECTORY) as i32;
+    const fd: i32 = sys_open(&bz.ptr[0] as *const byte, flags, 0) catch {
+        return 0;       // base 不存在 / 打不开 ⇒ 没东西可扫，也不算失败
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    var ents: [byte: TMP_ENT_BUF] = [0: TMP_ENT_BUF];
+    var removed: i32 = 0;
+    while true {
+        const rc: isize = sys_getdents64(fd, &ents[0], TMP_ENT_BUF) catch {
+            break;
+        };
+        if rc <= 0 {
+            break;
+        }
+        removed = removed +% tmp_sweep_chunk(base, n, &ents[0],
+                                            rc as usize, now_ms, out);
+    }
+    return removed;
+}
+
+// 清扫入口：base 取 `$TMPDIR`（非空且不是超长）否则 `/tmp`，now 取墙钟毫秒。
+// out 收真正删掉的条目（每条一行）；返回删掉的条数，0 = 没东西可清。
+export fn tmp_sweep_run(out: &Buf) i32 {
+    var base: Buf = buf_new(512);
+    defer { buf_free(&base); }
+    const t: &byte = getenv("TMPDIR");
+    if (t as usize) != 0 {
+        const tn: usize = bufx_cstr_len(t as &const byte);
+        if tn > 0 && tn < 512 {
+            _ = buf_append(&base, t as &const byte, tn);
+        }
+    }
+    if base.len == 0 {
+        _ = buf_append_cstr(&base, "/tmp" as &const byte);
+    }
+    return tmp_sweep_scan(base.ptr as &const byte, base.len, ua_now_ms(), out);
+}
