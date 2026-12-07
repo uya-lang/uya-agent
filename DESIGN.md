@@ -2035,7 +2035,7 @@ ralph → `<watch_base>-rN`，N 由管道里已收到的 `[round N]` 行推出
 | 上限 | `TODO_MAX = 32` |
 | **提交落 `todo/write`** | 提交成功的那一版整表写成一条会话事件（`data.todos` 数组，与 DSH 的 `exec.agent.session.append("todo/write", { todos })` 同形）。**只有走到提交那一行的**才写 —— 被任何一档校验拒掉的提交一个字节都不进日志（「日志与实际派发必须一致」，§5.4.1） |
 | **恢复时折最后一次** | `agent_hist_from_log` 认 `todo/write`（后写覆盖先写）。**修过的 bug**：原来清单只在内存里（`g_todos`），日志里一个字节都不写 ⇒ `--resume` / `/resume` / `--continue` 之后恒为空（用户报的「恢复会话后 tasks 没了」）。折回来是**全或无**：任一条不合法就一个字节都不改（半截清单比没有清单更难查） |
-| **回合开始时清空** | DSH 口径（与投影 `apply: turn/start → null` 同序，折叠侧同一个判据）。**修过的 bug**：那句 `todo_clear` 从前**从来没接线**（只写在注释里）⇒ 上一条回合的清单一直挂着；且它排在 `g_sess.save` 判断**之前**（`--no-save` 同样清） |
+| **回合开始时清空** | DSH 口径（与投影 `apply: turn/start → null` 同序，折叠侧同一个判据）。**修过的 bug**：那句 `todo_clear` 从前**从来没接线**（只写在注释里）⇒ 上一条回合的清单一直挂着；且它排在 `g_sess.save` 判断**之前**（`--no-save` 同样清）。**monitor 例外（清单跨轮）**：监工协议 §5 要求每轮开始读清单、结束更新状态，而 monitor 的一轮就是一次 `turn/start`，所以入口是 `todo_turn_begin`：提醒计时照清，清单**只在非 monitor** 才清（live 与折叠两侧同源；踩坑 178） |
 | 换会话时也清 | `agent_session_scoped_reset`。**修过的 bug**：原来没人清 ⇒ `/new` 之后清单还挂着上一条会话的「第几步」 |
 | **列表不再注入回上下文** | 与 DSH 一致 —— 那是 UI/replay 状态，不是模型输入（**落盘 ≠ 注入**：恢复折的是屏幕/报告上的那份，模型那边一个字节都看不到） |
 | **执行中的提醒（P131）** | step 边界（组请求之前）按间隔补一条几十字节的**计数**提醒（`todo_remind_step`）：`1 in_progress, 1 completed, 1 pending` + 一句「刚做完就整表重发」。只在有 `in_progress` 时说话；提交成功 / 回合开始清零计时；历史里**只留一条**（`hist_drop_user_prefix` 按前缀撤旧的，与运行时快照 supersede 同一手法）。**不抄清单正文**：正文就在上一次 `todo_write` 的 `tool_calls` 参数里，模型看得见 —— 缺的是「回头看它一眼」这个动作（§19.43） |
@@ -7984,6 +7984,37 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     分派形态（列表 / reader / ask / input / diff）都要各自表态；
     「认不出的键静默丢掉」会让漏掉的那一种形态看起来像功能坏了，而根因
     只是一行没写的分支。
+
+178. **monitor 的清单被 `turn/start` 每轮清空 —— 协议要跨轮，代码按回合清**
+    （P165）
+
+    现象：监工会话里刚用 `todo_write` 写好的清单，一轮结束 / 人中途敲一句
+    话 / goal 自动续跑之后，常驻任务块与 `/tasks` 里就空了；`--resume`
+    恢复一条 monitor 会话同样空。
+
+    根因：`agent_log_turn_start` 无条件 `todo_clear(&g_todos)`（踩坑 155
+    补上的 DSH 口径 `apply: turn/start → null`），而 monitor 的「一轮」就是
+    一次 `agent_turn_loop` = 一次 `turn/start`。`docs/monitor-design.md`
+    §5 第 2 条要求清单跨轮（每轮开始读、结束更新状态），代码每轮清一次
+    —— 写得越勤，丢得越快。折叠侧 `agent_hist_from_log` 的 `turn/start`
+    支同源，所以恢复会话也是同一症状。连带：目标完成闸门里「todo 还有
+    in_progress」那条在 monitor 下从来没开过火（每轮开头清单已经空了）。
+
+    修法：清单的生命周期跟**会话模式**走，不跟回合。`todo.uya` 新增
+    `todo_turn_begin(s)`：提醒计时清零，非 monitor 才 `todo_free(s)`
+    （`todo_clear` 仍留给换会话那一处）；`agent_log_turn_start` 改调它，
+    折叠侧那一支改成 `if !monitor_on() { todo_clear(&g_todos); }`。两侧
+    必须同源，不一致就会「当时在、恢复后没了」。
+
+    判据：todo-resume 轮补两对正/反对照腿 —— E1 build 回合开始清空（既有
+    语义）/ E2 monitor 回合开始保留且面板仍有「任务 1/3」；C1 build 折日志
+    折出空 / C2 monitor 折同一份日志保留最后一次。去掉那两处判断重编，
+    E2 / C2 当场红（不是假绿）。
+
+    教训：**「会话级」与「回合级」是两个生命周期**——投影口径
+    （`turn/start → null`）只对「这一回合的执行清单」成立；一旦某个模式把
+    同一份状态升格成会话级，清空点就必须按模式分派，而且 live 与折叠两侧
+    要一起改。
 
 ---
 
