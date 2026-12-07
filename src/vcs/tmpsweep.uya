@@ -5,11 +5,17 @@
 //   `TMP_SWEEP_*`（两条宽限常量）。
 // 不变量：① 只碰两类名字 —— `uya-wf-<全数字>` 与 `uya_out_<全数字>`，其它名字
 //   一个字节不碰；② 符号链接只 `unlink` 链接本身，绝不跟进（只有 `d_type == 4`
-//   才递归）；③ 判据是「**够旧**」不是「存在」：宽限期内一律不动；④ 永不
-//   panic/失败：所有 syscall 都 `catch`，删不掉就跳过，返回 0 条也是成功；
-//   ⑤ 删之前**先把名字收全**（`tmp_collect`，遍历期间一个字节都不改文件系统，
-//   Darwin 的目录流不会被打断），再逐条删；收集区有上限 + 有界多遍
-//   （`TMP_COLLECT_MAX` / `TMP_SWEEP_PASSES`）兜住超大目录。
+//   才递归）；③ 判据是「**够旧**」不是「存在」：宽限期内一律不动，而「够旧」的
+//   时间来源**分两类** —— `uya-wf-<ms>` 只看**名字里的毫秒戳**（工作流建它时
+//   就是 `uya-wf-<ua_now_ms()>`），`uya_out_<pid>` 才看 `stat` 的 mtime，且只在
+//   它可信时加宽限、不可信就降级为「仅看 pid 已死」；④ 永不 panic/失败：所有
+//   syscall 都 `catch`，删不掉就跳过，返回 0 条也是成功；⑤ 删之前**先把名字
+//   收全**（`tmp_collect`，遍历期间一个字节都不改文件系统，Darwin 的目录流不会
+//   被打断），再逐条删；收集区有上限 + 有界多遍（`TMP_COLLECT_MAX` /
+//   `TMP_SWEEP_PASSES`）兜住超大目录。
+// 为什么 wf 侧不看 stat：Darwin 的 `fs_stat` 把原生 `st_mtimespec` 翻进 Linux
+//   布局时没填对，mtime 是垃圾值（拿它比「够旧」会漏删，乘 1000 还溢出）；
+//   名字里的时间与 stat 无关，天然跨平台。
 // 依赖：libc（syscall / unistd：getdents64 / unlink / rmdir / kill）、
 //   foundation/bufx（Buf 与 `buf_*` / `ua_now_ms`）、foundation/dirent
 //   （`DIRENT_TYPE_OFF` / `DIRENT_NAME_OFF`）、tools/fsx（`fs_stat`，mtime
@@ -21,6 +27,10 @@ use libc.unistd;
 
 export const TMP_SWEEP_WF_GRACE_MS: u64 = 3600000;
 export const TMP_SWEEP_OUT_GRACE_MS: u64 = 600000;
+
+// 判「未来时间」的容差（1 天）：名字里的戳或 mtime 比现在大出一天 ⇒ 时钟跳变
+// 或伪造，一律不删（留给下一轮，不拿可疑的时间做删的决定）。
+const TMP_CLOCK_SKEW_MS: u64 = 86400000;
 
 // 两类受管名字的前缀（各带至少 1 位数字）；私有常量，改这里就改了清扫面。
 const TMP_WF_PREFIX: &const byte = "uya-wf-" as &const byte;
@@ -100,36 +110,74 @@ fn tmp_parse_pid(nm: &const byte, from: usize, n: usize) i64 {
     return v;
 }
 
-// `path` 的 mtime（`fs_stat` 给的是**秒**）是否早于 `now_ms - grace_ms`。
-// 拿不到元数据 = 不够旧（宁可少删）；`now_ms <= grace` 时也不会下溢。
-fn tmp_old_enough(path: &const byte, n: usize, now_ms: u64,
-                  grace_ms: u64) bool {
-    if now_ms <= grace_ms {
-        return false;
+// `nm[from, n)` 的全数字读成 u64 毫秒戳：最多 19 位。19 位十进制的最大值是
+// 1e19-1，仍在 u64 内（循环中间值 `v*10` 也 ≤ 1e19-10），所以普通 `*` / `+`
+// 数学上不会溢出。**刻意不用** `*%` / `+%`：这里实测它们会被压成 32 位运算，
+// 13 位的时间戳直接被截断成垃圾值（判据就会误删）。超长 / 空区间 / 非数字 /
+// 全 0 一律返回 0（0 不是合法时间戳 ⇒ 调用方按「不够旧」fail-closed）。
+fn tmp_parse_stamp(nm: &const byte, from: usize, n: usize) u64 {
+    if n <= from || n - from > 19 {
+        return 0;
     }
-    var z: Buf = buf_new(n + 1);
-    defer { buf_free(&z); }
-    if !tmp_zpath(path, n, &z) {
-        return false;
+    var v: u64 = 0;
+    var i: usize = from;
+    while i < n {
+        if nm[i] < 48 as byte || nm[i] > 57 as byte {
+            return 0;
+        }
+        v = v * (10 as u64) + ((nm[i] as u64) - (48 as u64));
+        i = i + 1;
     }
-    var st: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
-                             mtime: 0, mtime_nsec: 0 };
-    if !fs_stat(z.ptr as &const byte, &st) || !st.exists || st.mtime <= 0 {
-        return false;
-    }
-    return (st.mtime as u64) * 1000 < now_ms - grace_ms;
+    return v;
 }
 
-// base 目录下这一条（`cname`，长度 cl）够旧吗；判据只在名字匹配之后才问。
-fn tmp_old_enough_path(base: &const byte, bn: usize, cname: &const byte,
-                       cl: usize, now_ms: u64, grace_ms: u64) bool {
+// `uya-wf-<ms>` 够旧吗：**只看名字里的毫秒戳**，一个 stat 都不打（见文件头：
+// Darwin 上 mtime 是垃圾值）。判据是 now 已过宽限、且 stamp 早于
+// `now - 宽限`；stamp 在未来（`> now + 1 天`）或解析不出来（0）一律不删。
+fn tmp_wf_old_enough(cname: &const byte, cl: usize, now_ms: u64) bool {
+    if now_ms <= TMP_SWEEP_WF_GRACE_MS {
+        return false;
+    }
+    const stamp_ms: u64 = tmp_parse_stamp(cname, TMP_WF_PREFIX_LEN, cl);
+    if stamp_ms == 0 {
+        return false;
+    }
+    if stamp_ms > now_ms + TMP_CLOCK_SKEW_MS {
+        return false;       // 未来：时钟跳变或伪造，这一轮先留着
+    }
+    return stamp_ms < now_ms - TMP_SWEEP_WF_GRACE_MS;
+}
+
+// `uya_out_<pid>`（pid 已确认不在）够旧吗：mtime **不可信**（拿不到 / `<= 0` /
+// 在未来 1 天以外）就只凭「pid 已死」删；可信时仍保留 10 min 宽限（刚退出的
+// 进程可能还有人在读它写的产物）。
+fn tmp_out_old_enough(base: &const byte, bn: usize, cname: &const byte,
+                      cl: usize, now_ms: u64) bool {
     var p: Buf = buf_new(bn + cl + 2);
     defer { buf_free(&p); }
     if !buf_append(&p, base, bn) || !buf_append_byte(&p, 47 as byte)
             || !buf_append(&p, cname, cl) {
         return false;
     }
-    return tmp_old_enough(p.ptr as &const byte, p.len, now_ms, grace_ms);
+    var z: Buf = buf_new(p.len + 1);
+    defer { buf_free(&z); }
+    if !tmp_zpath(p.ptr as &const byte, p.len, &z) {
+        return false;
+    }
+    var st: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
+                             mtime: 0, mtime_nsec: 0 };
+    const got: bool = fs_stat(z.ptr as &const byte, &st);
+    // 可信 = 拿得到 + 是正的 + 不在未来（mtime 单位是**秒**，这里换算成毫秒比）
+    const trusted: bool = got && st.exists && st.mtime > 0
+        && (st.mtime as u64) <= now_ms / (1000 as u64) + TMP_CLOCK_SKEW_MS;
+    if !trusted {
+        return true;        // 当它没有 mtime：只凭 pid 已死
+    }
+    if now_ms <= TMP_SWEEP_OUT_GRACE_MS {
+        return false;
+    }
+    const ms: u64 = (st.mtime as u64) * (1000 as u64);
+    return ms < now_ms - TMP_SWEEP_OUT_GRACE_MS;
 }
 
 // pid 还活着吗（`kill(pid, 0)` == 0 只有一个含义：有权限且进程在）。
@@ -332,15 +380,15 @@ fn tmp_sweep_chunk(base: &const byte, bn: usize, coll: &const Buf,
     return removed;
 }
 
-// 一条目录项要不要删。`uya-wf-<digits>`：够旧才删（目录 `rm_rf`、链接 `unlink`）；
-// `uya_out_<digits>`：pid 已不在**且**够旧才删（只删非目录项）；别的名字不碰。
+// 一条目录项要不要删。`uya-wf-<ms>`：名字里的戳够旧才删（目录 `rm_rf`、链接
+// `unlink`）；`uya_out_<pid>`：pid 已不在**且**够旧才删（只删非目录项，mtime
+// 不可信就只凭 pid）；别的名字不碰。
 fn tmp_sweep_one(base: &const byte, bn: usize, cname: &const byte, cl: usize,
                  dt: byte, now_ms: u64, out: &Buf) bool {
     const is_dir: bool = dt == 4 as byte;   // DT_DIR；DT_LNK(10) 等都不是
     if tmp_has_prefix(cname, cl, TMP_WF_PREFIX, TMP_WF_PREFIX_LEN)
             && tmp_all_digits(cname, TMP_WF_PREFIX_LEN, cl) {
-        if !tmp_old_enough_path(base, bn, cname, cl, now_ms,
-                                TMP_SWEEP_WF_GRACE_MS) {
+        if !tmp_wf_old_enough(cname, cl, now_ms) {
             return false;
         }
         return tmp_remove_entry(base, bn, cname, cl, is_dir, out);
@@ -354,8 +402,7 @@ fn tmp_sweep_one(base: &const byte, bn: usize, cname: &const byte, cl: usize,
         if tmp_pid_alive(pid) {
             return false;
         }
-        if !tmp_old_enough_path(base, bn, cname, cl, now_ms,
-                                TMP_SWEEP_OUT_GRACE_MS) {
+        if !tmp_out_old_enough(base, bn, cname, cl, now_ms) {
             return false;
         }
         return tmp_remove_entry(base, bn, cname, cl, false, out);
@@ -376,8 +423,8 @@ fn tmp_sweep_pass(base: &const byte, n: usize, now_ms: u64,
     return tmp_sweep_chunk(base, n, &coll, now_ms, out);
 }
 
-// 扫 base（内容 + 长度口径）的**顶层**：够旧的 `uya-wf-<digits>` 与「pid 已死 +
-// 够旧」的 `uya_out_<digits>` 才删，返回删掉的条目数（一个目录算 1）。
+// 扫 base（内容 + 长度口径）的**顶层**：名字里的戳够旧的 `uya-wf-<digits>` 与
+// 「pid 已死 + 够旧」的 `uya_out_<digits>` 才删，返回删掉的条目数（一个目录算 1）。
 // `now_ms` 由调用方给（自测用合成时间造「够旧」，不依赖 sleep）。
 // 为什么还要有界多遍（`TMP_SWEEP_PASSES`）：每一遍先把名字**收全**再动手删
 // （见 `tmp_collect`：Darwin 边遍历边删会让目录流提前走不动），而收集区有上限
