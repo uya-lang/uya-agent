@@ -940,22 +940,33 @@ fn tui_paste_first_dir(dir: &const Buf, out: &Buf) bool {
 // 断言只说「没有那条三行合一的消息」，可原因有好几种（找不到文件 / 有多条 / 正文被
 // 转义成别的样子），而客机上没有 `python3`，也没法把屏幕上的字认准 —— 于是把
 // 条数、正文命中与否、文件长度、路径都落盘，回传一次日志就能定性。
-fn tui_paste_diag(nmsg: usize, body: bool, len: usize, logp: &const Buf) void {
-    var b: Buf = buf_new(1400);
+// 只报结论（`nmsg=0 body=0 len=0 path=(none)`）时，macOS CI 上分不清「会话没开成」
+// 「开了没落盘」「落盘了但正文对不上」—— 三种病长一个样。所以每一级的证据都打出来：
+// `sessions=` 存不存在、`depth=` 查到第几级、`load=` 日志读出来没有（与 `len=` 分开）、
+// `path=` 期望/实际停在哪一级。`why` 是这一轮走到的分支（哪一段超时/失败）。
+fn tui_paste_diag(why: &const byte, depth: i32, sc: &const TuisPasteScan,
+    home: &const byte, logp: &const Buf) void {
+    var b: Buf = buf_new(1600);
     defer { buf_free(&b); }
-    _ = buf_append_cstr(&b, "paste-log: nmsg=");
-    _ = buf_append_u64(&b, nmsg as u64);
-    _ = buf_append_cstr(&b, " body=");
-    if body {
-        _ = buf_append_cstr(&b, "1");
-    } else {
-        _ = buf_append_cstr(&b, "0");
-    }
+    _ = buf_append_cstr(&b, "paste-log: why=");
+    _ = buf_append_cstr(&b, why);
+    _ = buf_append_cstr(&b, " home=");
+    _ = buf_append_cstr(&b, home);
+    _ = buf_append_cstr(&b, " sessions=");
+    tui_paste_bit(&b, depth > 0);
+    _ = buf_append_cstr(&b, " depth=");
+    _ = buf_append_i64(&b, depth as i64);
+    _ = buf_append_cstr(&b, " load=");
+    tui_paste_bit(&b, sc.load);
     _ = buf_append_cstr(&b, " len=");
-    _ = buf_append_u64(&b, len as u64);
+    _ = buf_append_u64(&b, sc.len as u64);
+    _ = buf_append_cstr(&b, " nmsg=");
+    _ = buf_append_u64(&b, sc.nmsg as u64);
+    _ = buf_append_cstr(&b, " body=");
+    tui_paste_bit(&b, sc.body);
     _ = buf_append_cstr(&b, " path=");
-    if logp.len > 0 {
-        _ = buf_append(&b, logp.ptr as &const byte, logp.len);
+    if logp.len > 1 {
+        _ = buf_append_cstr(&b, logp.ptr as &const byte);
     } else {
         _ = buf_append_cstr(&b, "(none)");
     }
@@ -973,37 +984,141 @@ fn tui_paste_diag(nmsg: usize, body: bool, len: usize, logp: &const Buf) void {
     _ = sys_write(2, b.ptr as *const byte, b.len) catch {};
 }
 
-// 会话日志是否已经落盘（只认文件，不认屏幕）。等它出现再收尸：
-// x86_64 macOS 上「▎ 你」先上屏，立刻 SIGKILL 会把日志掐在写之前。
-fn tui_paste_log_ready(home: &const byte) bool {
-    var sessions: Buf = buf_new(512);
-    defer { buf_free(&sessions); }
-    _ = buf_append_cstr(&sessions, home);
-    _ = buf_append_cstr(&sessions, "/sessions");
-    var l2: Buf = buf_new(1024);
-    defer { buf_free(&l2); }
-    if !tui_paste_first_dir(&sessions, &l2) {
+// 等「会话开成 + 那条消息落盘」的上限（毫秒）。macOS 慢机上 3 s 见过擦边，放宽到
+// 10 s：这条腿本来就在真 PTY 里跑，慢一点不影响别的轮。
+const TUIS_PASTE_WAIT_MS: u64 = 10000;
+
+// 超时判据用的毫秒数，**按时间算**而不是按拍数估算：`tuis_drain(m, 2)` 一拍未必
+// 就是 100 ms（poll 说可读时提前返回），拿次数推时间正是上一版 3 s 名不副实的根因。
+// `tui_now_ms` 是全仓现成的取时口（panein 的半截鼠标序列也拿它当超时判据）；
+// 它取时失败返回 0 —— 那样 elapsed 永远是 0、会死等，所以退回墙上时间 `ua_now_ms`。
+// 两个都失败还返回 0，调用方把它当「已经超时」处理。
+fn tui_paste_ms() u64 {
+    const t: u64 = tui_now_ms();
+    if t != 0 {
+        return t;
+    }
+    return ua_now_ms();
+}
+
+// 目录在不在。不走 `sess_file_exists`：那个是 `open`，对目录按平台行为不一样。
+fn tui_paste_dir_ok(dir: &const Buf) bool {
+    var dz: Buf = buf_new(dir.len + 2);
+    defer { buf_free(&dz); }
+    _ = buf_append(&dz, dir.ptr as &const byte, dir.len);
+    _ = buf_append_byte(&dz, 0);
+    const dp: &DIR = opendir(&dz.ptr[0] as *const byte);
+    if dp == null {
         return false;
     }
-    var l3: Buf = buf_new(1024);
+    _ = closedir(dp);
+    return true;
+}
+
+// `src`（无 NUL）拷进 `out` 并补 NUL：`sess_reader_load` / `sess_file_exists` 要 C 串。
+fn tui_paste_set_z(out: &Buf, src: &const Buf) void {
+    buf_reset(out);
+    _ = buf_append(out, src.ptr as &const byte, src.len);
+    _ = buf_append_byte(out, 0);
+}
+
+// 会话日志路径查到第几级（**等待与诊断共用这一份，别写两遍**）：
+//   0 = `<home>/sessions` 都不在 —— 会话根本没开成（最早的一步就没走）；
+//   1 = sessions 在，底下还没有 cwd 目录 —— 建会话目录那一步没走到；
+//   2 = cwd 目录在，还没有会话目录 —— open 走到一半；
+//   3 = 会话目录在 —— `out` 是 `<...>/session.jsonl` 的完整路径。
+// `out` **一律以 NUL 结尾**（0 级时是空串），调用方可以直接当 C 串用。
+fn tui_paste_log_depth(home: &const byte, out: &Buf) i32 {
+    buf_reset(out);
+    var l1: Buf = buf_new(512);
+    defer { buf_free(&l1); }
+    _ = buf_append_cstr(&l1, home);
+    _ = buf_append_cstr(&l1, "/sessions");
+    if !tui_paste_dir_ok(&l1) {
+        _ = buf_append_byte(out, 0);
+        return 0;
+    }
+    var l2: Buf = buf_new(1200);
+    defer { buf_free(&l2); }
+    if !tui_paste_first_dir(&l1, &l2) {
+        tui_paste_set_z(out, &l1);
+        return 1;
+    }
+    var l3: Buf = buf_new(1200);
     defer { buf_free(&l3); }
     if !tui_paste_first_dir(&l2, &l3) {
-        return false;
+        tui_paste_set_z(out, &l2);
+        return 2;
     }
-    var p: Buf = buf_new(1200);
-    defer { buf_free(&p); }
-    _ = buf_append(&p, l3.ptr as &const byte, l3.len);
-    _ = buf_append_cstr(&p, "/session.jsonl");
-    _ = buf_append_byte(&p, 0);
-    return sess_file_exists(p.ptr as &const byte);
+    var lp: Buf = buf_new(1400);
+    defer { buf_free(&lp); }
+    _ = buf_append(&lp, l3.ptr as &const byte, l3.len);
+    _ = buf_append_cstr(&lp, "/session.jsonl");
+    tui_paste_set_z(out, &lp);
+    return 3;
+}
+
+// 会话日志里「那条三行合一的 user 消息」的判定结果。
+// `load=false`（文件在但**读不出来**：open 失败 / 分配失败）与「读出来了但 0 字节」
+// 必须分开报：光看 `len=0` 分不清这两种，而它们指向完全不同的病。
+struct TuisPasteScan {
+    load: bool,
+    nmsg: usize,
+    body: bool,
+    len: usize,
+}
+
+// 扫一遍会话日志（`path` 必须是 C 串）。**判据只有这一份**：等待循环与失败诊断
+// 都调它，别在别处再数一遍 `"type":"user/message"`。
+fn tui_paste_scan(path: &const byte) TuisPasteScan {
+    // 三行合一（CR 分隔）在日志里的样子：`PASTE-L1\nPASTE-L2\nPASTE-L3` 转义之后
+    // （CR = `\` + `n` 两个字符，共 28 字节）。**必须是函数内 const**：提到模块级
+    // 会让 `&TBL[0: 28]` 推断成 int32 切片的描述符，编译直接报类型不符。
+    const body: [byte: 28] = [
+        80, 65, 83, 84, 69, 45, 76, 49,
+        92, 110, 80, 65, 83, 84, 69, 45, 76, 50,
+        92, 110, 80, 65, 83, 84, 69, 45, 76, 51
+    ];
+    var r: TuisPasteScan = TuisPasteScan{
+        load: false, nmsg: 0, body: false, len: 0
+    };
+    var rd: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&rd); }
+    if !sess_reader_load(path, &rd) {
+        return r;
+    }
+    r.load = true;
+    r.len = rd.data.len;
+    if rd.data.len == 0 {
+        return r;
+    }
+    const lit: &const byte = "\"type\":\"user/message\"" as &const byte;
+    const lit_n: usize = bufx_cstr_len(lit);
+    var scan: usize = 0;
+    while scan + lit_n <= rd.data.len {
+        if bufx_mem_eq(rd.data.ptr + scan, lit, lit_n) {
+            r.nmsg = r.nmsg + 1;
+        }
+        scan = scan + 1;
+    }
+    r.body = find_sub(rd.data.ptr[0: rd.data.len], &body[0: 28], 0) >= 0;
+    return r;
+}
+
+// 诊断行里的 0/1。
+fn tui_paste_bit(b: &Buf, v: bool) void {
+    if v {
+        _ = buf_append_cstr(b, "1");
+    } else {
+        _ = buf_append_cstr(b, "0");
+    }
 }
 
 // 真 PTY：粘贴 3 行必须合成**一条**消息（走会话日志断言，不看屏幕）。
 fn tui_paste_pty_case(tag: &const byte, ok: &bool) bool {
     var good: bool = true;
-    const paste_body: [byte: 28] = [
-        80, 65, 83, 84, 69, 45, 76, 49, 92, 110, 80, 65, 83, 84, 69, 45, 76, 50, 92, 110, 80, 65, 83, 84, 69, 45, 76, 51
-    ];
+    // 正文的字节表与「数 user 消息」那段逻辑都收进了 `tui_paste_scan`
+    // （等待判据与失败诊断共用一份，别在这里再写一遍）。
     const wsdir: &const byte = "build/selftest_ws_paste" as &const byte;
     if !ws_prepare(wsdir) {
         tuis_fail(tag, "工作目录准备失败", ok);
@@ -1085,12 +1200,42 @@ fn tui_paste_pty_case(tag: &const byte, ok: &bool) bool {
         tuis_dump_tail(&cap, 700);
         good = false;
     }
-    // 等日志落盘再收尸（最多 3 s）：屏幕先于日志出现时直接 SIGKILL，
-    // 会让下面的判据读到一个不存在的会话目录（CI 实测 path=(none)）。
-    var log_wait: i32 = 0;
-    while log_wait < 3000 && !tui_paste_log_ready(phome) {
+    // 等**结果**落盘再收尸，不是等文件出现：`session.jsonl` 是会话 open 成功那一刻
+    // 就建好的（启动期就建），拿「文件在不在」当判据等于空转 —— 既没等那条 user
+    // 消息真的写进去，也把「会话根本没开成」粉饰成「等够了」。分两段等、各有上限
+    // （都是单调时间，不按拍数估算）：
+    //   ① 会话目录（open 成没成）；② 那条三行合一的消息（落盘落没落）。
+    var depth: i32 = 0;
+    var logp: Buf = buf_new(1400);
+    defer { buf_free(&logp); }
+    const t_dirs: u64 = tui_paste_ms();
+    while true {
+        depth = tui_paste_log_depth(phome, &logp);
+        if depth >= 3 {
+            break;
+        }
         tuis_drain(m, &cap, 2);
-        log_wait = log_wait + 100;
+        const td: u64 = tui_paste_ms();
+        if td == 0 || td -% t_dirs >= TUIS_PASTE_WAIT_MS {
+            break;
+        }
+    }
+    var sc: TuisPasteScan = TuisPasteScan{
+        load: false, nmsg: 0, body: false, len: 0
+    };
+    var msg_wait: bool = false;
+    const t_msg: u64 = tui_paste_ms();
+    while depth >= 3 {
+        sc = tui_paste_scan(logp.ptr as &const byte);
+        if (sc.nmsg == 1 && sc.body) || sc.nmsg > 1 {
+            break;      // 终态：成了，或者已经多条（再等也不会变回去）
+        }
+        tuis_drain(m, &cap, 2);
+        const tm: u64 = tui_paste_ms();
+        if tm == 0 || tm -% t_msg >= TUIS_PASTE_WAIT_MS {
+            msg_wait = true;
+            break;
+        }
     }
     _ = sys_kill(cpid as i64, SIGKILL) catch {};
     var stt: i32 = 0;
@@ -1109,71 +1254,35 @@ fn tui_paste_pty_case(tag: &const byte, ok: &bool) bool {
     //
     // 不走 `sess_find_last`：它读 `index.jsonl`，而索引是 `sess_close` 才写的 ——
     // 这一轮对子进程发的是 SIGKILL，索引根本不存在。所以直接按
-    // `<home>/sessions/<cwd-dir>/<session-dir>/session.jsonl` 三级目录找。
+    // `<home>/sessions/<cwd-dir>/<session-dir>/session.jsonl` 三级目录找
+    // （`tui_paste_log_depth` 就干这个，判据与诊断共用）。
     //
-    // 两处长度都不许手写（本轮实测两次踩同一个坑，见 §16 踩坑 77）：
-    //   * `"type":"user/message"` 是 21 字节（写成 23 就整段匹配不上）；
-    //   * 正文在日志里是**转义后**的形式（换行 = `\` + `n` 两个字符，共 28 字节）。
-    var found: bool = false;
-    var extra: bool = false;
-    // 失败时的证据（macOS 上没有 python3 也没有 `file`，屏幕 OCR 又不可靠 —— 只能自己写盘）
-    var dbg_nmsg: usize = 0;
-    var dbg_body: bool = false;
-    var dbg_len: usize = 0;
-    var dbg_log: Buf = buf_new(1200);
-    defer { buf_free(&dbg_log); }
-    var sessions_dir: Buf = buf_new(512);
-    defer { buf_free(&sessions_dir); }
-    _ = buf_append_cstr(&sessions_dir, phome);
-    _ = buf_append_cstr(&sessions_dir, "/sessions");
-    var level2: Buf = buf_new(1024);
-    defer { buf_free(&level2); }
-    if tui_paste_first_dir(&sessions_dir, &level2) {
-        var level3: Buf = buf_new(1024);
-        defer { buf_free(&level3); }
-        if tui_paste_first_dir(&level2, &level3) {
-            var logp: Buf = buf_new(1200);
-            defer { buf_free(&logp); }
-            _ = buf_append(&logp, level3.ptr as &const byte, level3.len);
-            _ = buf_append_cstr(&logp, "/session.jsonl");
-            _ = buf_append_byte(&logp, 0);
-            buf_reset(&dbg_log);
-            _ = buf_append(&dbg_log, logp.ptr as &const byte, logp.len - 1);
-            if sess_file_exists(logp.ptr as &const byte) {
-                var rd: SessReader = sess_reader_empty();
-                defer { sess_reader_free(&rd); }
-                if sess_reader_load(logp.ptr as &const byte, &rd) && rd.data.len > 0 {
-                    var nmsg: usize = 0;
-                    const lit: &const byte = "\"type\":\"user/message\"" as &const byte;
-                    const lit_n: usize = bufx_cstr_len(lit);
-                    var scan: usize = 0;
-                    while scan + lit_n <= rd.data.len {
-                        if bufx_mem_eq(rd.data.ptr + scan, lit, lit_n) {
-                            nmsg = nmsg + 1;
-                        }
-                        scan = scan + 1;
-                    }
-                    const has_body: bool = find_sub(rd.data.ptr[0: rd.data.len], &paste_body[0: 28], 0) >= 0;
-                    if nmsg == 1 && has_body {
-                        found = true;
-                    }
-                    dbg_nmsg = nmsg;
-                    dbg_body = has_body;
-                    dbg_len = rd.data.len;
-                    if nmsg > 1 {
-                        extra = true;
-                    }
-                }
-            }
-        }
+    // 收尸之后再认一次：落盘可能就发生在最后一次 scan 与 SIGKILL 之间。
+    depth = tui_paste_log_depth(phome, &logp);
+    if depth < 3 || !sess_file_exists(logp.ptr as &const byte) {
+        sc = TuisPasteScan{ load: false, nmsg: 0, body: false, len: 0 };
+    } else {
+        sc = tui_paste_scan(logp.ptr as &const byte);
     }
-    if extra {
+    // 失败文案按**走到的分支**选：只报「没有那条消息」时，macOS 红一眼分不出是
+    // 「没开会话」「开了没落盘」还是「落盘了但正文对不上」—— 下面把 level 与
+    // 读盘结果一起打进 paste-log（fd 2 + 盘上的文件，两路都留）。
+    var why: &const byte = "真 PTY：会话日志里没有那条三行合一的 user 消息" as &const byte;
+    if depth < 3 {
+        why = "真 PTY：会话没开成（sessions 下没有三级目录，见 paste-log）" as &const byte;
+    } else if !sc.load || sc.len == 0 {
+        why = "真 PTY：会话开了，但日志里一个字节都没有（见 paste-log）" as &const byte;
+    } else if msg_wait {
+        why = "真 PTY：日志在，但那三行合一的 user 消息等不到（超时）" as &const byte;
+    }
+    if sc.nmsg > 1 {
         tuis_fail(tag, "真 PTY：粘贴 3 行变成了多条 user 消息（CR 提交没被按住）", ok);
         good = false;
-    } else if !found {
-        tuis_fail(tag, "真 PTY：会话日志里没有那条三行合一的 user 消息", ok);
+        tui_paste_diag(why, depth, &sc, phome, &logp);
+    } else if !(sc.nmsg == 1 && sc.body) {
+        tuis_fail(tag, why, ok);
         good = false;
-        tui_paste_diag(dbg_nmsg, dbg_body, dbg_len, &dbg_log);
+        tui_paste_diag(why, depth, &sc, phome, &logp);
     }
     return good;
 }
