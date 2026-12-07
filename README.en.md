@@ -138,6 +138,9 @@ milliseconds, zero dependencies.
   its log-level tab on the next 1 Hz reconcile** — one tick is kept so the
   ✓/✗/■ and the end marker are visible; use `/watch sub-N` to review a
   finished worker. With zero subagents the tab bar takes no rows at all.
+  A subagent tab shows `sub-N: <title>` (P168; bare `sub-N` when there is no
+  title), while the window list and `/tab` list keep the two-part
+  `canonical-name title` form.
   Inside the `/watch` overlay the mouse wheel / `↑↓` / `pgup/pgdn` scroll
   the body (P164): scrolling up pauses follow, and reaching the bottom (or
   `f` / `End`) resumes tail-following.
@@ -146,6 +149,10 @@ milliseconds, zero dependencies.
   worker **does not exit** — type a line (e.g. "继续") and it resumes in the
   same history. Leave the worker view with `Ctrl+B n/p`, the tab bar, or
   `/tab main`; `Esc` sequences and user `tty-N` shells still keep the raw byte.
+  Inside a worker's pane the mouse wheel is passed through verbatim too
+  (P167), so the worker's own TUI scrolls its own transcript (5 lines per
+  notch, all the way to the first line); user `tty-N` shells do not get it
+  (they never enabled mouse reporting, so it would be garbage input).
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree
   sessions (execute → merge → delete, with leftover reclamation).
 * **Project memory**: remembers across sessions how a project is built, where

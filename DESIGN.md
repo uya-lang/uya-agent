@@ -2811,7 +2811,7 @@ Home/End 仍按**逻辑行**。
 | `alt+enter` / `ctrl+j` | 输入框内换行 |
 | `ctrl+↑/↓` | 转录滚动（普通 ↑/↓ 是历史/光标） |
 | `ctrl+z` | **撤回最后一条待发**（P137：连按逐条撤；撤的是待发块里最后画出来的那条 —— 收件箱箱尾优先于提交槽末格；队列空时什么都不做） |
-| 滚轮 | 转录区滚 5 行（**不进历史**）；reader 型浮层（`/watch` / plan）滚 3 行（P164） |
+| 滚轮 | 转录区滚 5 行（**不进历史**）；reader 型浮层（`/watch` / plan）滚 3 行（P164）；工人 pane（AGENT）里把**整条序列原样转发**给工人自己那套 TUI，由它滚自己的转录（P167；USER pane 不转发，见 §11.10.1） |
 | **拖选**（按住左键拖） | **选中并复制到剪贴板**（P85，不用按 shift）：选中块反显高亮、松开即写 `CLIPBOARD`；`esc` 清选区 |
 
 ### 11.5 内容层：转录条目与 markdown
@@ -4428,9 +4428,11 @@ shell 退出时 `ag_user` 收口。**关标签 ≠ 杀 worker**：日志/AGENT �
   `sub-N`）。清洗成单行（C0 `<0x20`、DEL `0x7F`、C1 `0x80..0x9F`、非法 UTF-8
   一律换成一个空格，**这一档按 1 列计宽** —— 用 `tty_char_cols` 的 0 列会让
   40 个换行折成 40 个空格却绕过 32 列封顶）、32 列封顶（超了
-  `tty_clip_bytes` 截到 31 列再补 `…`）。标签条 / 窗口列表 / `/tab` 清单共用
+  `tty_clip_bytes` 截到 31 列再补 `…`）。窗口列表 / `/tab` 清单共用
   `atabs_display_name`；窗口列表一行是「规范名 标题」，标题与规范名逐字节相同就
   不重复追加，`atabs_ov_pick` 仍然只认第一段（**不许按标题认窗口**）。
+  标签条这一处（P168）子代理显示 `sub-N: <显示名>`（没有标题时只留 `sub-N`，
+  绝不拼 `sub-3: sub-3`），拼法只在 `atabs_bar_label_into`；`tty-N` 不变。
   `main` 那一格恒为 `"main"`。
 * **鼠标坐标每个事件只消费一次（P155）**：`tui_handle_one` 在入口把
   `TUI_K_MOUSE_{PRESS,DRAG,RELEASE}` 的坐标取进局部量，之后浮层、标签条 `×`
@@ -4465,14 +4467,27 @@ USER 终端不受此限（裸 `Esc` 必须到 shell），`ESC [` / `ESC O` / `Al
 P160 的原口径（[docs/agent-pane-esc-design.md](docs/agent-pane-esc-design.md)）
 已被 P163 撤销。
 
+**滚轮的口径（P167）**：工人 pane（`kind == PANE_K_AGENT`）里滚轮**整条序列
+原样转发**进工人的 PTY（`panein` 的 `panein_wheel_to_pane` → `pane_write`），由
+工人自己那套 TUI 把 `b=64/65` 折成 `WHEEL_UP/DOWN` 滚它自己的转录（一格 5 行，
+与 main 同一种手感）—— 父层**不**新增 pane 的滚动状态（两份记账必然漂）。
+判据与分流：只认 SGR / X10 形态里参数正好 **64/65** 的滚轮；点 / 拖 / 抬、
+水平滚轮 66/67、带修饰的 68/69 照旧交父层（标签条点选与拖选断言都在那上面）；
+**USER pane 不转发**（`$SHELL` 没开鼠标上报，灌序列就是往它输入行插垃圾字节），
+`hook.uya` 的 WHEEL 早退保留作防御。设计 / 复现探针 / 验收记录见
+[docs/subagent-transcript-scroll-design.md](docs/subagent-transcript-scroll-design.md)；
+踩坑 179 记的是「为什么先以为键盘也坏了」。
+
 **自测**：`tui-pane`（合成 PTY、blit、resize、EOF）、`tui-user`（真 `$SHELL`、
 关/自动关、resize、坏 shell 原因）、`tui-panein`（转发/前缀/写队列/应答/窗口
-列表/零标签/真 shell 端到端/工人裸 `Esc` 转发与中断续跑）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
+列表/零标签/真 shell 端到端/工人裸 `Esc` 转发与中断续跑/工人 pane 的滚轮转发
+与 USER pane 的滚轮 noop）、`tui-ptytab`（真 `/bin/sh` 往返 + 前缀多窗口 +
 AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解释器在浏览器
 侧）、`--tui-demo` 逐字节。验收命令见 §20 / `CODING.md`。
 
-**已知限制（E3 及以后，不假装有）**：没有滚动回看/复制模式（`Ctrl+B [` 未做）、
-pane 活动期间鼠标事件只关上报不转发（`shift+拖选` 走宿主终端原生选择）、
+**已知限制（E3 及以后，不假装有）**：没有滚动回看/复制模式（`Ctrl+B [` 未做；
+工人自己的转录靠工人那套 TUI 滚，父层不另存历史）、pane 活动期间鼠标**只**转发
+滚轮（点 / 拖 / 抬不转发，`shift+拖选` 走宿主终端原生选择）、
 标题不转发到外层终端（只在本层标签上显示）、没有括号粘贴与 OSC 52；
 窗口列表按 Esc 取消会留在 main（不自动回原 pane）；USER 终端不设 `TERM`
 以外的兼容包装（`$SHELL` 起不来时回执给原因）。这些都不是「坏掉」，是明确
@@ -8015,6 +8030,40 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     （`turn/start → null`）只对「这一回合的执行清单」成立；一旦某个模式把
     同一份状态升格成会话级，清空点就必须按模式分派，而且 live 与折叠两侧
     要一起改。
+
+179. **工人标签里滚轮「没反应」——键盘那条路是好的，坏的只有被父层吞掉那一半**
+    （P167）
+
+    现场：用户报「子代理的转录区不能滚动」。真 PTY 分开量（假网关让工人产出
+    400 行、父层 110×30）：`pgup` / `ctrl+↑` / `ctrl+home` / `ctrl+end` **全都
+    真滚**（可见行 378–400 → 354–377，`ctrl+home` 到 `LINE-001`），切走再切回
+    位置还在；只有滚轮一格都不动（正文区 diff = 0）。所以「不能滚动」这条
+    描述里有一半早就是好的。
+
+    根因：滚轮走的是 SGR 鼠标序列（`ESC[<64;…M`），`panein_mouse_state` 把它
+    判成「完整鼠标序列」→ `tui_key_feed`（父层）→ `keys.uya` 折成
+    `WHEEL_UP/DOWN` → `hook.uya` 在 `tabsbar_pane_active()` 时 `return`
+    （V5 的「pane 活动时不许滚看不见的父层转录」）。于是父层不滚、工人的 PTY
+    一个字节也收不到，而 pane 的 emu 没有 scrollback —— **两层次都没人滚**。
+    交叉证据：同一条 panein→父层的路上的 SGR 左键点标签条能成功切回 main
+    （序列确实到了父层并被处理），只有 WHEEL 两支被丢。
+
+    修法：`panein` 里把「参数正好 64/65 的完整滚轮序列」**原样** `pane_write`
+    进 `kind == PANE_K_AGENT` 的 pane，由工人自己那套 TUI（它默认开鼠标上报、
+    认 `b=64/65`）滚它自己的转录；点 / 拖 / 抬、水平滚轮 66/67、带修饰 68/69
+    照旧交父层；USER pane 的 `$SHELL` 没开上报（灌进去就是垃圾字节），保持
+    noop；`hook` 的早退保留作防御。父层不另造 pane 的滚动状态 —— 两份记账
+    必然漂。
+
+    判据：`tui-panein` 的 L3 段（AGENT 的滚轮**逐字节**进管道、父层键队列里
+    没有事件、`tui_scroll_pos()` 不动；左键 / 水平滚轮 / USER pane 三路都
+    **0 字节**）+ `/tmp/scrollprobe` 真 PTY 探针（滚轮前后正文区 diff 25 行、
+    USER pane 仍 0 行）。
+
+    教训：**「不能滚动」要分开量** —— 同一屏里键盘与滚轮是两条不同路由
+    （原始字节 vs 鼠标序列），别把「滚轮死了」写成「都不行」。另外，被吞掉的
+    那一半往往有一句合理的历史注释（V5 的「别滚看不见的转录」）：修法是**补
+    一条转发**，不是删掉那个早退。
 
 ---
 
