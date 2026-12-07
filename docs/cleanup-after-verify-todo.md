@@ -58,7 +58,7 @@ T1 只要求编译通过 + 判据代码可读。
 - [x] `worktree action=reclaim`：`wt_reclaim_scan` 之后清临时文件，报告接在同一份 out
 - [x] `make build`、`make lint-size`
 
-## T5 文档与总验收（提交即本条与 DESIGN/README/monitor-design 的那次）
+## T5 文档与总验收（提交 d923db2）
 
 - [x] `DESIGN.md` §10 补「完工清扫」小节（§10.7）
 - [x] `docs/monitor-design.md` 监工协议补一条（第 8 条「清扫」）
@@ -91,3 +91,11 @@ T1 只要求编译通过 + 判据代码可读。
 * 现场：30 个残留 dsh worktree（1.2 GiB，16 个已可清）、26 个 `/tmp/uya-wf-*`、
   16 个 `/tmp/uya_out_*`。
 * 基线：`make build` 通过（29 s，rc=0）。
+## 收工清扫（按用户的「验完就清」要求，本轮自己也照做了一遍）
+
+* worktree：`reclaim` 清掉 16 个（干净 + 零提交 + 没人用），另清 440 个「worktree
+  已没了、分支还在」的残留分支；15 个「有未提交改动 / 有未合并提交」的一个没动。
+* 临时文件：本次的构建日志、对照探针、`/tmp/selftest_*` 夹具全部删掉。
+* 已知遗留（**不在本次范围**，与 P164 同族但属于自测轮自己的卫生）：NOTIFY 轮的
+  `selftest_claimstale_<ms>-<n>` 与 `selftest_p5/p6*` 夹具每次跑完不解自删，
+  长期积在 `/tmp`；要治的话照 `tmp_rm_rf` 在对应轮次收尾加一行即可。
