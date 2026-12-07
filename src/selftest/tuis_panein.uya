@@ -35,6 +35,17 @@
 // 并加注释，改的时候两边一起改 —— 断言只看行为，不看实现里的符号）。
 const TUIS_PI_OUT_MAX: usize = 262144;
 
+// 真 shell 段的等待上限（毫秒）。判据**没变**（网格里必须真出现结果 / 标签
+// 必须真消失），只是把「数拍数」换成「等到判据成立或单调时间超时」——慢机
+// （macOS CI）上 spawn + 回显 + 进网格要好几秒，10 s 不嫌多。
+const TUIS_PI_SHELL_WAIT_MS: u64 = 10000;
+
+// 命令行重发间隔（毫秒）。macOS 的 pty 在**从设备还没 open** 时写进 master 的
+// 字节会丢（testdata/macos/README.md §4.2）；`atabs_user_open` 的起不来回执只
+// 等 200 ms，慢机上它先超时返回、子进程还在 setsid 那一侧，第一次写正好落进
+// 那个窗口。隔一段重发一遍 = 用户再敲一遍，判据一个字都不改。
+const TUIS_PI_RESEND_MS: u64 = 1000;
+
 // 复位夹具：TUI 复位 + 「逻辑上在跑」+ 标签表清空 + 前缀态清零。
 // 顺序不能反：tuis_reset 让显示层先放掉 TabView，atabs_clear_all 才释放 agent 侧
 // （那里持有 pane / 真 shell），最后才清前缀。
@@ -53,6 +64,112 @@ fn tuis_pi_msleep(ms: u32) void {
     };
     var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
     _ = sys_nanosleep(&req, &rem) catch {};
+}
+
+// 单调毫秒：`tui_now_ms()` 取时失败返回 0 ⇒ 退回 `ua_now_ms()`。两个都取不到
+// （还是 0）由调用方当「已超时」收口 —— 宁可报红，也不许挂死。
+fn tuis_pi_now_ms() u64 {
+    const a: u64 = tui_now_ms();
+    if a != 0 as u64 {
+        return a;
+    }
+    return ua_now_ms();
+}
+
+// 从 t0 起过了多少毫秒（时钟回拨 / 取不到时给 0，只用于诊断与重发节流）。
+fn tuis_pi_elapsed(t0: u64) u64 {
+    const now: u64 = tuis_pi_now_ms();
+    if now <= t0 {
+        return 0 as u64;
+    }
+    return now - t0;
+}
+
+// 还没到 deadline？deadline == 0（开头就没取到时间）或现在又取不到 = 已超时。
+fn tuis_pi_before(deadline: u64) bool {
+    const now: u64 = tuis_pi_now_ms();
+    if now == 0 as u64 || deadline == 0 as u64 {
+        return false;
+    }
+    return now < deadline;
+}
+
+// 按 id 取 pane（诊断用；标签已经被收口了就是 null）。
+fn tuis_pi_live_pane(id: i32) &const Pane {
+    const i: usize = atabs_find(id);
+    if i >= TABS_MAX {
+        return null as &const Pane;
+    }
+    return g_atabs[i].pane;
+}
+
+// 网格里非空行的条数（诊断用：>0 = 字节真的进过网格）。
+fn tuis_pi_grid_live_rows(g: &const EmuGrid) usize {
+    var row: Buf = buf_new(256);
+    defer { buf_free(&row); }
+    var n: usize = 0;
+    var y: usize = 0;
+    while y < g.rows {
+        buf_reset(&row);
+        emu_row_text(g, y, &row);
+        var k: usize = row.len;
+        while k > 0 && row.ptr[k - 1] == 32 as byte {
+            k = k - 1;
+        }
+        if k > 0 {
+            n = n + 1;
+        }
+        y = y + 1;
+    }
+    return n;
+}
+
+// 网格文本的字节数（诊断用：>0 = PTY 的字节真的落到了网格里）。
+fn tuis_pi_grid_bytes(g: &const EmuGrid) usize {
+    var t: Buf = buf_new(4096);
+    defer { buf_free(&t); }
+    emu_text(g, &t);
+    return t.len;
+}
+
+// 超时诊断（fd 2，一行）：等的是什么、等了多久、重发了几次、当场 pane 的
+// pid / eof、网格非空行数与网格文本字节数。macOS 上凭这一行分清「子进程没
+// 起来」（pid<=0 / pane 没了）、「起来了没回显」（非空行 0）、「回显了没进
+// 网格」（文本有字节但没有那一行）。
+fn tuis_pi_diag(what: &const byte, t0: u64, retries: usize,
+        p: &const Pane) void {
+    var b: Buf = buf_new(384);
+    defer { buf_free(&b); }
+    _ = buf_append_cstr(&b, "[tui-panein] 超时：");
+    _ = buf_append_cstr(&b, what);
+    _ = buf_append_cstr(&b, "；等了 ");
+    _ = buf_append_u64(&b, tuis_pi_elapsed(t0));
+    _ = buf_append_cstr(&b, " ms；重发 ");
+    _ = buf_append_u64(&b, retries as u64);
+    _ = buf_append_cstr(&b, " 次；");
+    if (p as usize) == 0 {
+        _ = buf_append_cstr(&b, "pane 已经没了（标签被收口）\n");
+        _ = sys_write(2, b.ptr as *const byte, b.len) catch {};
+        return;
+    }
+    _ = buf_append_cstr(&b, "pid=");
+    _ = buf_append_i64(&b, p.pid as i64);
+    _ = buf_append_cstr(&b, " eof=");
+    if p.eof {
+        _ = buf_append_cstr(&b, "1");
+    } else {
+        _ = buf_append_cstr(&b, "0");
+    }
+    const live: usize = tuis_pi_grid_live_rows(&p.grid);
+    const bytes: usize = tuis_pi_grid_bytes(&p.grid);
+    _ = buf_append_cstr(&b, " 网格非空行=");
+    _ = buf_append_u64(&b, live as u64);
+    _ = buf_append_cstr(&b, "/");
+    _ = buf_append_u64(&b, p.grid.rows as u64);
+    _ = buf_append_cstr(&b, " 网格文本=");
+    _ = buf_append_u64(&b, bytes as u64);
+    _ = buf_append_cstr(&b, " 字节\n");
+    _ = sys_write(2, b.ptr as *const byte, b.len) catch {};
 }
 
 // 建一对**两端都非阻塞**的管道：写端模拟 PTY master（pane_flush 的 EAGAIN 判定），
@@ -547,6 +664,46 @@ fn tuis_pi_zero_case(tag: &const byte, ok: &bool) void {
     }
 }
 
+// G 段后半：`exit` 之后等标签自动收口 —— 等到判据成立或单调时间超时，并按
+// 间隔重发（丢字节的窗口见 TUIS_PI_RESEND_MS 的注释）。判据仍是「用户终端
+// 计数归零」，一个字都没放松。
+fn tuis_pi_shell_exit(tag: &const byte, ok: &bool) void {
+    panein_feed("exit\r" as &const byte, 5);
+    const t0: u64 = tuis_pi_now_ms();
+    var deadline: u64 = 0 as u64;
+    if t0 != 0 as u64 {
+        deadline = t0 + TUIS_PI_SHELL_WAIT_MS;
+    }
+    var resends: usize = 0;
+    var last_send: u64 = t0;
+    var gone: bool = false;
+    while true {
+        atabs_drain_pty();
+        if atabs_user_count() == 0 {
+            gone = true;
+            break;
+        }
+        if !tuis_pi_before(deadline) {
+            break;
+        }
+        if tuis_pi_elapsed(last_send) >= TUIS_PI_RESEND_MS {
+            panein_feed("exit\r" as &const byte, 5);
+            resends = resends + 1;
+            const ts: u64 = tuis_pi_now_ms();
+            if ts != 0 as u64 {
+                last_send = ts;
+            }
+        }
+        tuis_pi_msleep(10);
+    }
+    if !gone {
+        tuis_pi_diag("shell exit 之后标签没有自动收口", t0, resends,
+            tuis_pi_live_pane(-1));
+        tuis_fail(tag, "shell exit 之后标签没有自动收口", ok);
+        _ = atabs_user_close(-1);
+    }
+}
+
 // G 段（V3 的加菜）：真 `$SHELL` 端到端 —— 键盘经 panein 转发到 PTY、网格出
 // 命令输出、`exit` 之后标签自动收口。环境没有 PTY / shell 时把失败路径断言掉。
 fn tuis_pi_shell_case(tag: &const byte, ok: &bool) void {
@@ -571,38 +728,49 @@ fn tuis_pi_shell_case(tag: &const byte, ok: &bool) void {
         tuis_fail(tag, "真终端标签找不到", ok);
         return;
     }
-    const p: &Pane = g_atabs[idx].pane;
-    var waited: i32 = 0;
+    // 等「echo hi」的结果进网格：**等到判据成立或单调时间超时**（不数拍数）。
+    // 每拍按 id 重取 pane（标签一被收口旧指针就悬空）；每隔 TUIS_PI_RESEND_MS
+    // 把命令行重发一遍（见该常量的注释）。判据仍是「网格里有一行逐字节是 hi」。
+    const t0: u64 = tuis_pi_now_ms();
+    var deadline: u64 = 0 as u64;
+    if t0 != 0 as u64 {
+        deadline = t0 + TUIS_PI_SHELL_WAIT_MS;
+    }
+    var retries: usize = 0;
+    var last_send: u64 = t0;
     var seen: bool = false;
-    while waited < 2000 && !seen {
+    while true {
         atabs_drain_pty();
-        if (p as usize) != 0 && tuis_pi_grid_row_is(&p.grid,
-            "hi" as &const byte) {
-            seen = true;
+        const now_idx: usize = atabs_find(-1);
+        if now_idx < TABS_MAX {
+            const p: &Pane = g_atabs[now_idx].pane;
+            if (p as usize) != 0 && tuis_pi_grid_row_is(&p.grid,
+                "hi" as &const byte) {
+                seen = true;
+                break;
+            }
+        }
+        if !tuis_pi_before(deadline) {
             break;
         }
+        if tuis_pi_elapsed(last_send) >= TUIS_PI_RESEND_MS {
+            panein_feed("echo hi\r" as &const byte, 8);
+            retries = retries + 1;
+            const ts: u64 = tuis_pi_now_ms();
+            if ts != 0 as u64 {
+                last_send = ts;
+            }
+        }
         tuis_pi_msleep(20);
-        waited = waited + 20;
     }
     if !seen {
+        tuis_pi_diag("转发进真 shell 的 echo hi 没在网格里出结果", t0,
+            retries, tuis_pi_live_pane(-1));
         tuis_fail(tag, "转发进真 shell 的 echo hi 没在网格里出结果", ok);
         _ = atabs_user_close(-1);
         return;
     }
-    panein_feed("exit\r" as &const byte, 5);
-    waited = 0;
-    while waited < 2000 && atabs_user_count() != 0 {
-        atabs_drain_pty();
-        if atabs_user_count() == 0 {
-            break;
-        }
-        tuis_pi_msleep(10);
-        waited = waited + 10;
-    }
-    if atabs_user_count() != 0 {
-        tuis_fail(tag, "shell exit 之后标签没有自动收口", ok);
-        _ = atabs_user_close(-1);
-    }
+    tuis_pi_shell_exit(tag, ok);
 }
 
 // H 段（V5）：前缀的**可见反馈** —— 按 Ctrl+B 后脚注换键位提示，消化完就收。
