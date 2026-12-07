@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <io.h>
 #include <fcntl.h>
 
@@ -724,6 +725,29 @@ int setenv(const char *name, const char *value, int overwrite) {
         }
     }
     return _putenv_s(name, value);
+}
+
+/* unsetenv：删除一个环境变量（POSIX 语义）。Windows 的 CRT 没有这个函数，
+ * 用 `_putenv_s(name, "")` 实现删除（空串 = 删掉该变量）。
+ *
+ * 为什么不用 `putenv`：msvcrt 的 `putenv` **不拷贝**调用方传进来的那块内存，
+ * 而是把指针直接挂进环境表 —— 调用点（uya 的 stdlib）传的是栈上 / 临时
+ * buffer，函数一返回环境表就指向已失效的内存，后续 getenv 读到野指针。
+ * `_putenv_s` 自己拷贝，且是 CRT 的安全版（空串语义明确）。unsetenv 没有
+ * overwrite 参数，也就不像上面的 setenv 那样要先 getenv。
+ *
+ * 语义按 POSIX：name == NULL / 空串 / 含 '=' 都是 EINVAL + -1；其余把
+ * `_putenv_s` 的成败透传（0 成功、非 0 折成 -1，errno 由 CRT 置好）。
+ */
+int unsetenv(const char *name) {
+    if (name == NULL || name[0] == '\0' || strchr(name, '=') != NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (_putenv_s(name, "") != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 /* sigaction：Windows 没有信号。装处理器是 no-op，返回 0（成功）让调用方继续。 */

@@ -12,8 +12,9 @@
  *   3) **环境变量表**。Uya 运行时按 POSIX 的 `argv + argc + 1` 取 envp，Windows 的
  *      CRT 不保证这个邻接布局 —— 实测取到空指针，于是 getenv 对任何变量都返回 null
  *      （HOME / PATH / DEEPSEEK_API_KEY 全部取不到）。这里从 Win32 环境块重建一份。
- *   4) **POSIX-only 符号**。共享源码里有 setsid / setenv / sigaction（Linux 上是
- *      glibc 符号），Windows 上既没有声明也没有实现，链接期就是 undefined。
+ *   4) **POSIX-only 符号**。共享源码里有 setsid / setenv / unsetenv / sigaction
+ *      （Linux 上是 glibc 符号），Windows 上既没有声明也没有实现，链接期就是
+ *      undefined。
  *
  * 硬约束（别踩）：
  *   * 所有函数在**非 Windows 目标下不声明**（整块被 `#if defined(_WIN32)` 关掉），
@@ -79,6 +80,10 @@ int32_t uya_win_clip_dib(char *buf, int32_t cap);
  * 上那条路本来就走不通（没有 fork），能编过、能链接、不崩就够了。 */
 int setsid(void);
 int setenv(const char *name, const char *value, int overwrite);
+
+/* unsetenv：Windows 的 CRT 只有 `_putenv` / `_putenv_s`，没有这个 POSIX 符号
+ * （uya 的 stdlib 是 `extern "libc"` 裸调用），由 win32_agent.c 供实现。 */
+int unsetenv(const char *name);
 
 /* sigx 绑的是宿主 glibc 的 sigaction；Windows 上没有信号，装处理器是 no-op。
  * 结构体由 uya 侧定义（struct SigxAction），这里只用指针，不碰布局。 */

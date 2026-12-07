@@ -282,6 +282,7 @@ windows:
 	@python3 testdata/win_fix_nanosleep.py build/win/single/agent.c
 	@python3 testdata/win_fix_gettimeofday.py build/win/single/agent.c
 	@python3 testdata/win_fix_nonblock.py build/win/single/agent.c
+	@python3 testdata/win_fix_winsock_macro.py build/win/single/agent.c
 	@echo "== windows 3/3：zig cc 交叉编译（$(WIN_CC)）"
 	@$(WIN_CC) $(WIN_CFLAGS) -include $(WIN_INC) \
 		build/win/single/agent.c src/cshim/win32_agent.c \
