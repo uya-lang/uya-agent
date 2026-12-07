@@ -10921,6 +10921,19 @@ steer 收件箱有货 → 队列空。任何一条命中都**一次都不投**�
 `interrupt_agent`、前台 `subagent`（自己阻塞等着）、人按 esc 杀掉的 —— 都先把
 对应槽位的通知**销掉**。否则同一次完成模型会收到两条（一条工具结果 + 一条通知）。
 
+**唤醒丢失比重复通知更糟**：上面那句「先销」只对**这次调用真把终态交出去**成立。
+旧实现在入口无条件销号，`[status: running]` 也销 —— 任务 / 子代理随后真结算时
+`job_note_terminal` / `deleg_settled` 见资格已销直接返回，队列永远是空的，空闲等
+事件的监工就**睡死**（`7f7bae9` 修 job 侧；deleg 侧同批收口）。
+
+* job 侧（`jobs_tool_output`）：先记 `noted` 原值，跨 drain / check / wait 期间照旧
+  先销（工具结果已给终态时不重复报），出门时**还 RUNNING** 就把原值还回去。
+* deleg 侧（`deleg_tool_output`）：只在入口**已经结算**
+  （`deleg_status_at != DELEG_RUNNING`）时销号；`wait=true` 期间才结算的通知
+  宁可重复告知，不可睡死。
+* 判据：`make notify-selftest` 里的 `subagent-peek-notify` 轮（腿 E-1）钉两件事
+  —— 瞄一眼之后 `noted` 仍是假；真结算时完成通知照常入队。
+
 **明确不做**：
 
 * 不动 `job_output(wait=true)` 的阻塞语义与上限（仍是 30 s 默认 / 600 s 上限）——
