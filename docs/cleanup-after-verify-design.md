@@ -52,10 +52,21 @@ export const TMP_SWEEP_OUT_GRACE_MS: u64 = 600000   // 10 min
 
 | 条目 | 删的条件 |
 |---|---|
-| `uya-wf-<digits>/`（目录） | mtime 早于 `now - 1h`；名字不匹配的一律不碰 |
-| `uya_out_<pid>`（文件） | pid 已不在 + mtime 早于 `now - 10min` |
+| `uya-wf-<digits>/`（目录） | 名字里的 `<digits>` 就是 `ua_now_ms()`，解析成 `stamp_ms` 后 `stamp_ms` 早于 `now - 1h`；解析不出 / 位数为 0 / 超过 19 位 / 在未来一天以上 ⇒ 不删 |
+| `uya_out_<pid>`（文件） | pid 已不在 **且**（mtime 不可信，或 mtime 早于 `now - 10min`） |
 | 其它任何名字 | 不碰 |
 | 符号链接 | 只 `unlink` 链接本身，绝不跟进 |
+
+**为什么不看 `uya-wf-*` 的 mtime**（2025-12-07 真机踩到，改判据的直接原因）：
+这个仓的 `fs_stat()` 在 Darwin 上返回的 **mtime 是垃圾值** —— `uya_macos_stat`
+把原生 `struct stat` 翻译进 Linux 布局的 `Stat` 时没填对 `st_mtimespec`
+（这是 stdlib/生成器侧的既有缺陷，不在本设计范围内）。后果有两个：
+① 判据在 macOS 上基本随机（`(mtime as u64) * 1000` 溢出后谁被删取决于垃圾值）；
+② 更危险的是它可能**误删正在跑的 workflow 的 `uya-wf-<ms>/`**。
+`uya-wf-<ms>` 这个名字本来就自带创建时刻，用它判旧既准确又不需要 `stat`。
+`uya_out_<pid>` 名字里没有时间，只能看 mtime，于是对不可信值降级为
+「只看 pid 已死」——pid 死了就等于写它的进程没了，宽限只是给「刚退出」留的
+安全带，丢了也不至于误删别人的活文件（活进程的 pid 判据挡在前面）。
 
 ```uya
 // src/agent/ag_sweep.uya（新文件，agent 层）

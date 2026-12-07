@@ -2568,14 +2568,35 @@ sid 认回后 finish 成功；认不回来时 note 是人话）+ `make e2e-workt
 
 **判据一个字不改**：worktree 侧仍是 §10.5 的四条（干净 + 零提交 + 没人在用，
 只碰 `dsh/` 前缀），删除仍交给 `git worktree remove` / `branch -d`。
-临时文件侧（`src/vcs/tmpsweep.uya`）只认两类名字：`uya-wf-<digits>/` 够旧
-（1 h）才删；`uya_out_<pid>` 要求 **pid 已死 + 够旧**（10 min）；别的名字一个
-字节不碰，符号链接只删链接不进目标。
+临时文件侧（`src/vcs/tmpsweep.uya`）只认两类名字：`uya-wf-<digits>/` 的
+`<digits>` 就是创建时刻的毫秒，解析出来早于 1 h 才删（**不看 mtime**，理由见下面
+那条踩坑）；`uya_out_<pid>` 要求 **pid 已死**，mtime 只在「看起来可信」时才用来
+加 10 min 宽限；别的名字一个字节不碰，符号链接只删链接不进目标。
 
 **口径**：best-effort —— 清扫失败不影响 `goal complete` / 退出；
 **仍不自动 finish**（没验完的活不合并）；不删工人会话日志与 `workers/sub-N/`
 （`/msg` 续跑、`/watch` 回放、`--resume` 都要用）。设计稿：
 [cleanup-after-verify-design.md](docs/cleanup-after-verify-design.md)。
+
+**踩坑（这轮被 macOS CI 抓了三轮才对）**：
+
+1. **判据别信 `fs_stat` 的 mtime**：第一版用 `fs_stat().mtime` 判「够旧」，本机
+   Linux 全绿，macOS 上却是「一次扫描只删 1 条、下一次删 3 条」这种随机形状，
+   连 `touch` 推到 1970 的夹具也照样被判「不够旧」。真因是 Darwin 的
+   `uya_macos_stat` 没把 `st_mtimespec` 填进 Linux 布局的 `Stat`
+   （stdlib/生成器侧的既有缺陷，不在本节范围），`fs_stat().mtime` 是垃圾值，
+   `(mtime as u64) * 1000` 溢出之后判据等于掷骰子 —— 更危险的是它可能误删
+   **正在跑**的 workflow 的 `uya-wf-<ms>/`。改法：`uya-wf-<ms>` 的名字本来就
+   自带创建时刻，直接解析名字判旧（一个 stat 都不做）；`uya_out_<pid>` 名字里
+   没有时间，pid 已死就足以认定孤儿，mtime 只在「可信」时才用来加宽限。
+2. **清目录坚持「先收全名字、再动手删」**（`tmp_collect`）：BSD 的
+   `getdirentries64` 按目录文件的字节偏移推进，边遍历边删会把后面的项往前挤，
+   这一遍的目录流提前走不动（`pm_rm_rf` 以前吃过同一个亏，见 `dirent.uya` 头）。
+3. **造「够旧」夹具别用 GNU 专有写法**：`touch -d @<epoch>` 在 BSD 上直接
+   `out of range`；改成名字里带旧时间戳之后，连 `touch` 都不需要了。
+
+总教训：清扫这类「在别人的机器上跑、还带文件系统副作用」的代码，本地绿不算
+绿 —— `macos.yml` 那两个 observe 档才是判据。
 
 ---
 

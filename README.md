@@ -1302,8 +1302,9 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   与「工人全停 + 验收已发生」时各跑一次，后者 5 min 节流；**没有后台定时器**）。
   工作区侧**回收「确定垃圾」四条判据缺一不动**（干净 + 零提交 + 没人在用 +
   只碰 `dsh/` 前缀），详见 [DESIGN.md §10.5](DESIGN.md)；同一时刻还清临时文件
-  （`$TMPDIR/uya-wf-<ms>/` 够旧 1 h 才删、`uya_out_<pid>` 要求 pid 已死且够旧
-  10 min，别的名字一个字节不碰），详见 [DESIGN.md §10.7](DESIGN.md)。
+  （`$TMPDIR/uya-wf-<ms>/` 按**名字里的毫秒**判旧、超过 1 h 才删；`uya_out_<pid>`
+  要求 pid 已死、mtime 可信时再加 10 min 宽限；别的名字一个字节不碰），
+  详见 [DESIGN.md §10.7](DESIGN.md)。
 
 **协议与模型**
 
