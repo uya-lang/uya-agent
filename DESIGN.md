@@ -2549,6 +2549,34 @@ sid 认回后 finish 成功；认不回来时 note 是人话）+ `make e2e-workt
 （P114 的结论不变，回执可执行化见 §19.54 的后续）；不做「同一 worktree 被两个进程
 同时 finish」的锁。
 
+### 10.7 完工清扫：工人完成 + 验收通过之后（P164）
+
+**为什么**：worktree 回收原来只有两条路 —— 会话**优雅退出**
+（`wt_reclaim_own`，只清自己那一个）与显式 `worktree action=reclaim`。
+进程被杀 / 终端被关就什么都不跑，于是残留只增不减：真机 2025-12-07 实测
+**30 个** dsh worktree、1.2 GiB，其中 16 个「干净 + 零提交 + 无人用」= 本来
+就该清。临时文件同理：`workflow` 每跑一次建 `$TMPDIR/uya-wf-<ms>/` 却从不删
+（积了 26 个），构建器留下 `$TMPDIR/uya_out_<pid>`（16 个、约 5 MiB）。
+
+**接在哪三处**（「工人完成 + 验证完」在本仓唯一可编程的时刻）：
+
+| 触发点 | 谁调 | 做什么 |
+|---|---|---|
+| `goal_tool_update action=complete` 成功之后 | `agent/goal.uya` → `ag_sweep_after_verify` | 回收确定垃圾的 worktree + 清临时文件，回执附**一行** `cleanup: ...` |
+| worker 全停 + 台账「最后一次改动之后跑过命令」 | `deleg_settled` → `ag_sweep_on_worker_settle` | 同一套，静默，5 min 节流 |
+| 会话退出 / `worktree action=reclaim` | `ag_title_prompt.uya` / `ag_workspace_model.uya` → `tmp_sweep_run` | 只清临时文件（worktree 那半已有自己的路） |
+
+**判据一个字不改**：worktree 侧仍是 §10.5 的四条（干净 + 零提交 + 没人在用，
+只碰 `dsh/` 前缀），删除仍交给 `git worktree remove` / `branch -d`。
+临时文件侧（`src/vcs/tmpsweep.uya`）只认两类名字：`uya-wf-<digits>/` 够旧
+（1 h）才删；`uya_out_<pid>` 要求 **pid 已死 + 够旧**（10 min）；别的名字一个
+字节不碰，符号链接只删链接不进目标。
+
+**口径**：best-effort —— 清扫失败不影响 `goal complete` / 退出；
+**仍不自动 finish**（没验完的活不合并）；不删工人会话日志与 `workers/sub-N/`
+（`/msg` 续跑、`/watch` 回放、`--resume` 都要用）。设计稿：
+[cleanup-after-verify-design.md](docs/cleanup-after-verify-design.md)。
+
 ---
 
 ## 11. 显示层与全屏 TUI

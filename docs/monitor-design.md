@@ -129,6 +129,11 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 7. 提交：**每完成一项任务提交一次**。验收通过 → 审阅
    `git status` → 只暂存本任务的路径 → commit → 把 hash
    记回 todo / 台账。失败或部分完成不提交。
+8. 清扫：工人全部停下且验收通过后**自动**清扫（`goal complete` 成功
+   与 `deleg_settled` 都会触发）—— 回收本仓确定垃圾的 worktree、删
+   `$TMPDIR/uya-wf-*` 与死 pid 的 `uya_out_*`。监工不需要手工清，但
+   收工前看一眼 `cleanup:` 那一行（设计见
+   [cleanup-after-verify-design.md](cleanup-after-verify-design.md)）。
 
 这条协议同时写进 `SEC_MONITOR` 与仓库级 todo：监工优先做
 文档与清单。
