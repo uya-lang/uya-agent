@@ -1061,6 +1061,38 @@ fn hc_dns_query_a(
     }
 }
 
+// 装配一个 DNS 客户端：解析器（显式优先，否则交给标准库默认）+ 超时
+// （`min(5000, timeout_ms)`）。同步 `hc_resolve_sockaddr` 与 async 版共用这
+// 一份 —— 「解析器从哪来、超时怎么定」不许在两条路上漂，判据只有一处。
+fn hc_dns_ctx_new(
+    resolver: &const Buf,
+    explicit: bool,
+    timeout_ms: u32
+) DnsClient {
+    var ctx: DnsClient = DnsClient{
+        nameserver: [0: 16],
+        nameserver_len: 0,
+        nameserver_port: 53,
+        timeout_ms: 5000,
+        query_id: 0,
+        prefer_family: 0,
+    };
+    // 没找到解析器时喂一个**空切片**：`dns_client_init` 于是不动 nameserver，
+    // 查询时走它自己的默认路径（与没有本节时的行为一致）。
+    var empty_resolver: [byte: 0] = [];
+    if explicit {
+        dns_client_init(&ctx, resolver.ptr[0: resolver.len]);
+    } else {
+        dns_client_init(&ctx, &empty_resolver[0: 0]);
+    }
+    var timeout_for_dns: u32 = 5000;
+    if timeout_ms > 0 && timeout_ms < timeout_for_dns {
+        timeout_for_dns = timeout_ms;
+    }
+    dns_client_set_timeout_ms(&ctx, timeout_for_dns);
+    return ctx;
+}
+
 // 名字 → sockaddr：先向 `hc_dns_resolve` 要一个解析器，再让 std.net.dns 发一下查询。
 // 失败**一律** `HcDnsFailed`，原因记进 hc_dns_err_v（诊断那句话的依据）。
 fn hc_resolve_sockaddr(
@@ -1073,27 +1105,7 @@ fn hc_resolve_sockaddr(
     var resolver: Buf = buf_new(HC_DNS_SERVER_MAX);
     defer { buf_free(&resolver); }
     const explicit: bool = hc_dns_resolve(&resolver);
-    var dns_ctx: DnsClient = DnsClient{
-        nameserver: [0: 16],
-        nameserver_len: 0,
-        nameserver_port: 53,
-        timeout_ms: 5000,
-        query_id: 0,
-        prefer_family: 0,
-    };
-    // 没找到解析器时喂一个**空切片**：`dns_client_init` 于是不动 nameserver，
-    // 查询时走它自己的默认路径（与没有本节时的行为一致）。
-    var empty_resolver: [byte: 0] = [];
-    if explicit {
-        dns_client_init(&dns_ctx, resolver.ptr[0: resolver.len]);
-    } else {
-        dns_client_init(&dns_ctx, &empty_resolver[0: 0]);
-    }
-    var timeout_for_dns: u32 = 5000;
-    if timeout_ms > 0 && timeout_ms < timeout_for_dns {
-        timeout_for_dns = timeout_ms;
-    }
-    dns_client_set_timeout_ms(&dns_ctx, timeout_for_dns);
+    var dns_ctx: DnsClient = hc_dns_ctx_new(&resolver, explicit, timeout_ms);
     dns_set_wait_pump(g_hc_dns_wait_pump_i);
     defer { dns_clear_wait_pump(); }
     var ipv4: [byte: 4] = [0: 4];
@@ -1132,6 +1144,90 @@ export fn hc_addr_into(
         return;
     }
     try hc_resolve_sockaddr(host, host_len, port, timeout_ms, out);
+}
+
+// async 版的 `hc_addr_into`（P143）：判据一模一样（localhost / 点分四段 / 解析器），
+// 只是「等 DNS 回包」改由事件循环负责（std.net.dns 的 async 查询走 rt 的
+// 非阻塞 connect / recv），于是解析期间帧回调照常跑、esc 当场认、超时按
+// `timeout_ms` 收口。**别再回落同步 `hc_addr_into`**：那一段会把 P140/P141 从连接
+// 阶段赶走的阻塞又请回来（解析最坏 5 s，交互模式下 spinner 整段停住）。
+//
+// 收口口径与同步路一致：解析失败 `HcDnsFailed`（原因仍记 hc_dns_err_v）；
+// 用户取消 `error.Cancelled` 原样上抛（上层记 interrupted，不当网络故障重试）。
+export fn hc_addr_into_async(
+    host: &const byte,
+    host_len: usize,
+    port: u16,
+    timeout_ms: u32,
+    out: &byte,
+    out_len: &u32
+) Future<!usize> {
+    return hc_addr_into_async_run(
+        host, host_len, port, timeout_ms, out, out_len);
+}
+
+@async_fn fn hc_addr_into_async_run(
+    host: &const byte,
+    host_len: usize,
+    port: u16,
+    timeout_ms: u32,
+    out: &byte,
+    out_len: &u32
+) Future<!usize> {
+    out_len[0] = 16;
+    var ip: [byte: 4] = [0: 4];
+    hc_target_record(host, host_len, port);
+    if host_len == 9 && eq_ignore_case(host[0: 9], &"localhost"[0: 9]) {
+        fill_sockaddr_ipv4(127, 0, 0, 1, port, out);
+        return 0 as usize;
+    }
+    if scan_ipv4(host, host_len, &ip[0]) {
+        fill_sockaddr_ipv4(ip[0], ip[1], ip[2], ip[3], port, out);
+        return 0 as usize;
+    }
+    const r: !usize = @await hc_resolve_sockaddr_async(
+        host, host_len, port, timeout_ms, out);
+    _ = try r;
+    return 0 as usize;
+}
+
+// 异步解析器查询：解析器选择 / 超时口径 / 失败原因都复用同步路那一份，
+// 唯一的差别是「问一下」走 `dns_client_query_a_async`（非阻塞 UDP + rt deadline）。
+// 那条路自己的收口：`AsyncDeadlineExceeded` ⇒ `DnsTimeout`、`Cancelled` 原样，
+// 于是这里只需要把 Cancelled 单独挑出来，其余按同步路的翻译表记原因。
+//
+// 取消为什么能进来：std 的异步等待只看 `waker.is_cancelled()`，而 rt 的取消意图
+// 由 `RtRunFut.poll` 标在 waker 上（见那里）。所以 esc 会让这条查询当场返回
+// `error.Cancelled`（defers 照跑、socket 不泄漏），不必等满 3–5 s 的解析预算。
+@async_fn fn hc_resolve_sockaddr_async(
+    host: &const byte,
+    host_len: usize,
+    port: u16,
+    timeout_ms: u32,
+    addr: &byte
+) Future<!usize> {
+    var resolver: Buf = buf_new(HC_DNS_SERVER_MAX);
+    defer { buf_free(&resolver); }
+    const explicit: bool = hc_dns_resolve(&resolver);
+    var dns_ctx: DnsClient = hc_dns_ctx_new(&resolver, explicit, timeout_ms);
+    var ipv4: [byte: 4] = [0: 4];
+    var ipv4_len: usize = 0;
+    const q: !usize = @await dns_client_query_a_async(
+        &dns_ctx, host, host_len, &ipv4[0], 4, &ipv4_len);
+    const n: usize = q catch |err| {
+        const eid: i32 = (@error_id(err) as! i32).value;
+        if eid == (@error_id(error.Cancelled) as! i32).value {
+            return error.Cancelled;   // 人按的 esc：不折成 DNS 故障
+        }
+        hc_dns_err_from_query(eid);
+        return error.HcDnsFailed;
+    };
+    if n != 4 || ipv4_len != 4 {
+        hc_dns_err_set(HC_DNS_ERR_NXDOMAIN);
+        return error.HcDnsFailed;
+    }
+    fill_sockaddr_ipv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3], port, addr);
+    return 0 as usize;
 }
 
 // ============================================================
@@ -1883,10 +1979,13 @@ export fn tls_tofu_learn(
         return TP_VERDICT_LEARNED;
     }
     if store.n >= TP_MAX_ENTRIES {
-        // 整库满：只有本主机已有条目时才能轮换（总条数不变）；否则不动别的主机
-        // （淘汰别人的 pin = 把别人的信任重置成「首次」，那是另一种伤害）。
+        // 整库满：本主机已有条目 ⇒ 淘汰**本主机**最旧的那条（不碰别人）；
+        // 一条都没有 ⇒ 走全局轮换（与「首次见到」的收尾同一条路）。不轮换的话
+        // 这条指纹永远记不回去，这台站点每次连接都要整条链重验。
         if have > 0 {
             _ = tls_tofu_rotate(host, host_len, &norm[0]);
+        } else {
+            _ = tls_tofu_rotate_oldest(host, host_len, &norm[0]);
         }
         return TP_VERDICT_LEARNED;
     }
@@ -1923,10 +2022,35 @@ fn tls_tofu_verdict(
         }
         return TP_VERDICT_MISMATCH;
     }
-    // 首次见到：记录。写失败不算连接失败 —— 判据是「能不能连上」，不是「能不能记账」；
-    // 但结论是 FRESH，调用方据此把 `verified` 留成 false，如实反映「本次没有先验可比对」。
-    _ = tls_tofu_append(host, host_len, hex);
+    // 首次见到：记录（库满时先腾位置，见 tls_tofu_learn_fresh）。写失败不算连接
+    // 失败 —— 判据是「能不能连上」，不是「能不能记账」；但结论是 FRESH，调用方
+    // 据此把 `verified` 留成 false，如实反映「本次没有先验可比对」。
+    tls_tofu_learn_fresh(&store, host, host_len, hex, hex_len);
     return TP_VERDICT_FRESH;
+}
+
+// 首次见到一台主机时把指纹记进库（`tls_tofu_verdict` 的收尾一步）。
+//
+// 库满（TP_MAX_ENTRIES）时**不能**直接追加：解析器只读前 TP_MAX_ENTRIES 条，
+// 追加在文件尾的那一行永远读不回来 —— 这台主机于是永远停在「首次见到」
+// （TOFU 对它形同没开），文件还每连一次长一行。满了就淘汰库里最旧的一条，
+// 把位置让给它；被淘汰的主机下次重新走「首次见到」，取舍见 DESIGN §19.49。
+fn tls_tofu_learn_fresh(
+    store: &const TpStore,
+    host: &const byte,
+    host_len: usize,
+    hex: &const byte,
+    hex_len: usize
+) void {
+    var norm: [byte: TP_HEX_LEN] = [0: TP_HEX_LEN];
+    if !tp_norm_hex(hex, hex_len, &norm[0]) {
+        return;      // 非 64 位 hex：写进去也会被解析器整行跳过
+    }
+    if store.n >= TP_MAX_ENTRIES {
+        _ = tls_tofu_rotate_oldest(host, host_len, &norm[0]);
+        return;
+    }
+    _ = tls_tofu_append(host, host_len, &norm[0]);
 }
 
 // 读指纹库全文（最多 HC_PIN_FILE_MAX 字节）。返回 false = 打不开 / 空文件。
@@ -2049,6 +2173,27 @@ fn tls_tofu_rotate(host: &const byte, host_len: usize, hex: &const byte) bool {
     var out: Buf = buf_new(text.len + 256);
     defer { buf_free(&out); }
     if !tp_rotate_text(text.ptr, text.len, host, host_len, hex, &out) {
+        return false;
+    }
+    return tls_tofu_write_all(&out);
+}
+
+// 整库满时的**全局**轮换（与 tls_tofu_rotate 的按主机轮换配对）：删掉库里最旧的
+// 一条（任何主机）+ 追加新的，然后整份重写。
+//
+// 落盘口径与 tls_tofu_rotate 逐字相同（读全文 → 纯函数重写 → 临时文件 rename），
+// 「什么算最旧」「超额的尾巴怎么办」都在 tlspin 的 tp_rotate_oldest_text 里，
+// 本函数只负责 I/O —— 判据只有一份，离线可测。
+fn tls_tofu_rotate_oldest(host: &const byte, host_len: usize,
+    hex: &const byte) bool {
+    var text: Buf = buf_new(HC_PIN_FILE_MAX);
+    defer { buf_free(&text); }
+    if !tls_tofu_read_all(&text) {
+        return tls_tofu_append(host, host_len, hex);   // 读不到：退化成追加
+    }
+    var out: Buf = buf_new(text.len + 256);
+    defer { buf_free(&out); }
+    if !tp_rotate_oldest_text(text.ptr, text.len, host, host_len, hex, &out) {
         return false;
     }
     return tls_tofu_write_all(&out);

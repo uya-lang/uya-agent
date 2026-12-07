@@ -12568,3 +12568,137 @@ finish）。
 ② 不写「日志改写工具」（见上：旧账不动）。
 
 
+
+### 19.56 P143：指纹库整库满轮换 / DNS 进事件循环 / 删死代码
+
+**起点（用户点的）**：§19.48 末尾「没动的边界」里躺着三条 —— 整库满不记账、
+DNS 还在同步解析、连接复用没做；用户说「修复几个坑」，四项全勾（第四项是
+stdlib 里那具死代码）。落地：①②④ 修掉，③ 只做**前置缺陷修复 + 评估**，
+不建池（理由在最后一节，上一轮 DESIGN 自己记的也是「单独一轮再做」）。
+
+**根因（逐项）**：
+
+1. **整库满 ⇒ 永久重验**。`tls_tofu_verdict` 只在库没满时学新指纹；满库且
+   该主机一条都没有时，`tls_tofu_learn` 走「全库轮换」分支，而那个分支的
+   前提是 `have > 0`（要删该主机的旧行）。于是一个新主机在满库时**永远进不了
+   库** ⇒ 每次连接都 MISMATCH ⇒ 每次跑整条链校验（Gate 那条 P-384 的账，
+   §19.48 量过）。
+2. **DNS 挡在事件循环外**。`hc_addr_into` 是同步的：`dns_client_query_a`
+   阻塞在 socket 上，只靠 `dns_set_wait_pump` 每片 ≤50ms 泵一次帧。TCP
+   （P140）与 TLS 握手（P141）都搬进 rt 之后，域名解析成了整条链上**唯一**
+   还在同步等的地方 —— 解析器不答时 esc 要等满 `min(5000, timeout_ms)`。
+3. **死代码**：`ec_p256.uya` 里 `P256_R_LE`、`mul64_hi_lo`、`Fe256Wide`
+   （含 `fe256_wide_zero` / `fe256_mul_wide` / `fe256_reduce_fold`）共 126
+   行，是蒙哥马利改造（§19.48）之后没人引用的残骸（`grep` 全仓零命中）。
+
+**改动**：
+
+- **① 满库轮换（全局 FIFO）**：`src/net/tlspin.uya` 新增三个小件 ——
+  `tp_line_span`（「什么算一条有效条目」的**唯一**定义，`tp_line_is_entry`
+  改成它的调用方）、`tp_ensure_eol`（追加前先保证文件以换行收尾，否则新条目
+  会跟最后一行并成一行）、`tp_rotate_oldest_text`（**丢掉全局最旧的一行**，
+  其余有效行最多留 `TP_MAX_ENTRIES-1` 条，注释 / 空行 / 坏行逐字节照抄）。
+  `src/net/httpc.uya` 把「新主机」的记账收成一个入口 `tls_tofu_learn_fresh`：
+  没满就 `tls_tofu_append`，满了就 `tls_tofu_rotate_oldest`（读全量 → 轮换 →
+  tmp + rename 落盘）；`tls_tofu_verdict` 的 FRESH 分支现在**一定**记账。
+  `tls_tofu_learn` 的满库分支按 `have > 0` 分流到「删该主机最旧」或「删全库
+  最旧」。
+
+  > 语义变化（如实记）：§19.48 的边界 3 是「满库时不动别人的 pin」，那条让
+  > 「库里没有的新主机」永久重验。本轮改成**全局 FIFO**：库是有界的（256
+  > 条），新主机要进来就必须挤掉最旧的一行，而最旧那行可能是别的主机的。
+  > 代价只是那个主机下次连接重走一次「首次信任」（TOFU 的语义本来如此，
+  > 攻击面不增大）；换来的是「满库不再等于永久重验」。
+
+- **② 异步解析**：`httpc` 新增 `hc_dns_ctx_new`（解析器选择 + 超时口径，
+  同步 / 异步共用一份）、`hc_addr_into_async`（与 `hc_addr_into` 同形同判据：
+  localhost ⇒ 127.0.0.1、IPv4 字面量 ⇒ 直填、其余走解析；`out_len = 16`）、
+  `hc_resolve_sockaddr_async`（`dns_client_query_a_async`；`Cancelled` 原样
+  上抛，其余一律折 `HcDnsFailed` 并记 `hc_dns_err_v`）。`ahttp` 两处换线：
+  `ahc_proxy_dial`（代理主机名那条）与 `ahc_connect_run` 的直连腿。
+  慢应答期间帧回调照常跑（spinner 不冻住）、esc 当场认；同步入口
+  `hc_addr_into` / `hc_resolve_sockaddr` 原样保留（非流式请求与工具路径用）。
+- **② 的第二个坑（自测逼出来的）**：std 的异步等待只看
+  `waker.is_cancelled()`，而 rt 的取消意图在 `g_rt_abort` 里 —— 两条线原来
+  **不相交**。所以只把 DNS 换成 async 还不够：esc 之后那条查询会一直等到
+  自己的 deadline（实测 30 s 预算就等满 30 s）。修法在 `src/rt/rtloop.uya`
+  的 `RtRunFut.poll`：poll 前若 `rt_should_stop()` 就 `waker.cancel()`，
+  poll 完再 `clear_cancelled()` —— **只借这一拍**。于是 std 里任何等待
+  （DNS 的 `async_wait_readable`、将来别的 std 原语）都当场返回
+  `error.Cancelled`，整条 await 链按错误正常收口（defers 照跑、socket 不
+  泄漏），而不是从外围强行 return（那样子 future 的 defer 永远不跑，每按
+  一次 esc 漏一个 fd）。
+  为什么是「借一拍」而不是「标到底」：同一轮里「置意图 → 收口 → 清意图 →
+  继续跑」是真实存在的形状（`st_async_io` 的 C/D/E/F 就是），标到底会把
+  后三个等待全误杀 —— 第一版就是那样，`async-io` 当场红。
+
+- **③ 连接复用**：见最后一节，本轮**不建池**。
+- **③ 的前置缺陷（本轮修了）**：`ahc_open_run` 原来每个失败分支都自己
+  `sys_close(fd)`，而 fd 已经交进 `st.fd`（调用方 `defer hc_stream_free(&st)`
+  会再关一次）。今天只是 EBADF，池化之后就是「关掉别人正在用的那条」。收尾
+  统一归 `st.fd` + 调用方那一个 defer（与同步路 `hc_open` 同一条所有权），
+  失败分支一个 close 都不留。
+- **④ 死代码**：`ec_p256.uya` 删除上述 6 个符号、126 行；`mpi.uya` 的
+  `mpi_mod` 保留（RSA 那条路还在用，且不在热路径上）。**说明：不是整文件
+  删除** —— 做判据的是 `fe256_reduce_fold` 一族「全仓无调用者」，删的是这
+  126 行残骸；`ec_p256_ecdsa_*` 等导出仍被 `tls.crypto.ec` / `x509.verify`
+  引用，文件本身必须留着（删了构建就断）。
+
+**判据**：
+
+1. `tls-pin` 新增两段（`tpf_full_round`，有 / 无末尾换行各跑一遍）：造
+   `TP_MAX_ENTRIES` 条 + 40 条 `tail.test` 溢出、外加一条注释行；断言
+   ① 首见 FRESH、② 再连 TRUSTED、③ 新指纹在盘上、④ 最旧的 `g000.test`
+   被淘汰、⑤ 次旧的 `g001.test` 还在、⑥ 有效条目数仍等于
+   `TP_MAX_ENTRIES`、⑦ 注释行逐字节保留。
+2. `async-net` 新增 G 段（假 DNS，UDP，只打 127.0.0.1）：① 慢应答（睡
+   300 ms）期间帧回调 ≥3 次；② 异步路解出的 sockaddr 与写死的
+   `127.0.0.1:80` 逐字节相同、且与同步路逐字节相同；③ 黑孔 + esc ⇒
+   `error.Cancelled` 且 ≤600 ms；④ 黑孔 + `timeout_ms = 300` ⇒
+   `HcDnsFailed` 且 ≤2 s。
+
+**防假绿**：
+
+- 「条数守住」这条判据**真的红过**：第一版在 `eol=false` 变体上少一条 ——
+  夹具把**第一行**的换行剥了，末尾追加时新条目和最后一行并成了一行。这暴露
+  的是真缺陷，产品代码因此补了 `tp_ensure_eol`（现在两种写法都绿）。
+- 夹具自己的假红：`tpf_file_lacks` 第一版用 8 KiB 缓冲读 ~19 KiB 的满库，
+  于是「新指纹没落盘」连报两轮 —— 那是窗口太小，不是产品问题；换成 40 KiB。
+- DNS 的取消判据**先红后绿**：红的时候取消要等满整个预算；修法是在 waker
+  上标取消（产品修复），不是放宽判据。
+- 黑孔假 DNS **不许答完就退**：子进程收到查询后要活到 2 s 再关 socket，
+  否则内核对关闭的端口回 ICMP 不可达，客户端当场拿到 `ECONNREFUSED` ——
+  「很快收口」照样绿，可测的根本不是超时 / 取消。
+- 慢应答那段若只断言「解析成功」，那 300 ms 里帧到底跑没跑就没人看；所以
+  判据是 `rt_frame_count() >= 3`（与 P141 同一条纪律）。
+
+**没动的边界**：
+
+1. **连接池没做**（③）。评估数字：收益上限 35 ms/步（§19.48 已量，占原来
+   5 s 卡顿的 0.8%）；改动面约 600–950 行（新池文件 + `httpstream` /
+   `httpc` / `ahttp` / `llm` / `allm` + 自测）；失效模式全是**静默**的那一类
+   （stale 连接、写出去之后重发 = 重复计费、fd 串号、TLS ctx 重入、fork
+   继承没 CLOEXEC）。现行约定是「一响应一连接 + 体按 EOF 收尾」，keep-alive
+   还要补 204/304 无体、1xx、`Connection: close` 粘性、`rx` 残留字节这些判据
+   —— 单独一轮做，判据应当是「同一条连接上两次请求的 body 边界逐字节正确 +
+   服务端提前关闭时能退回新连接」。
+2. **另一个更值钱的发现（只记录，没动）**：std 的 TLS 会话复用写着、接着，
+   但**构造上不可能命中** —— `https_client_store_session` 用 `client_random`
+   自造 session id，服务器在 ServerHello 里发的那个只留着回显；即便某天服务器
+   认了，客户端的精简 flight 解析也要求 `saw_certificate`
+   （`handshake.uya` 1470–1478），会当场判死。所以「每步 30–40 ms 握手」这笔
+   账**一次都没省下来过**。要做先决定「修会话复用（改 std，需支持精简
+   flight）」还是「做 TCP 池（改本仓 5 个文件）」，两条不要同时做，否则回归
+   无法归因。
+3. 同步路（`hc_addr_into` / `hc_open`）原样保留：它是非流式请求与工具路径的
+   入口，不在事件循环里跑；本轮只把**流式那条**（`ahc_*`）的解析搬上 rt。
+4. 满库淘汰是「删一行」，不是「删一个主机」：某主机若一次刷进 4 条
+   （`TP_MAX_PER_HOST`），它们各自按年龄排队被挤掉。
+
+**验证**（P143 落进 main 这一轮实跑）：`make build`（`link-audit` 真静态）
+通过；`UYA_SELFTEST_TLS_ONLY=1` / `UYA_SELFTEST_ASYNC_ONLY=1` /
+`UYA_SELFTEST_DNS_ONLY=1 ./build/uya-agent --selftest` 全绿（`async-rt` /
+`async-io` / `async-keys` / `async-sse` / `async-conc` 都在 ASYNC 那一轮里，
+waker 那一改是全局的，必须看它们）；本次新增行逐行 ≤80 码点自查通过。
+
+
