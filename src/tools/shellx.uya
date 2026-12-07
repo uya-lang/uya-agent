@@ -14,13 +14,25 @@
 //   沙箱起不来**必须拒绝**执行（`SH_EXEC_REFUSED`），绝不静默降级成不沙箱；
 //   ⑤ read-only 下 bash 要逐条人工批准：拒绝回 `SH_DENIED`、没有渠道回 `SH_NO_CHANNEL`
 //   （两者都是测试逐字断言的文案，不许改措辞）；⑥ 给子进程注入的 DSH_* 由本文件负责，
-//   且继承环境时**先剔除已有的 DSH_*** 再注入，避免同名两份。
+//   且继承环境时**先剔除已有的 DSH_*** 再注入，避免同名两份；
+//   ⑦ **让路**（monitor 专用）：等待里 `ShWaitOut.yielded` 为真时，这条命令**不杀**，
+//   连同 stdout/stderr 两路读端交给 `job_adopt` 收养成后台任务（`job_output` 读后续
+//   输出）；此时**不** waitpid、**不** close、**不**再 drain、**不**打 `[exit code: N]`。
+//   收养失败（表满且没有可回收的已结算槽位）就按原语义继续等 —— 让路是加分项，
+//   不许变成丢进程。腾位置回收了旧任务时，`[yielded: …]` 那一行补一句「回收了
+//   job-M 的槽位」（`job_adopt_last_reclaimed`）：那个 id 已经作废，不说模型会去读它。
+//   非 monitor 模式与子代理进程一个字节都不变（判据在 `shx_should_yield`）；
+//   ⑧ 已知代价：`sh_yield_seed` 把让路**之前**已经收进工具结果的那段输出又灌进任务
+//   缓冲 —— 同一段字节在工具结果与 `job_output` 里各出现一次（不灌的话，模型后来只
+//   读 `job_output` 就永远看不到那几行，权衡后选了重复）。
 // 依赖：libc.syscall/unistd/fcntl/signal、std.runtime.saved_envp（继承环境）、宿主 glibc
 //   的 `setsid`（extern 绑定，工具链没有 sys_setsid 包装）；本仓 session/sigx（子进程复位信号
 //   处置）、tools/sandboxx（bwrap profile argv）、tools/perm（访问模式）、tools/askuser
-//   （read-only 下的逐条批准）、tools/jobs（后台任务注册）、tools/fsx（`FS_PATH_MAX`、
-//   `g_fsctx`、workdir 解析）、vcs/worktreex（bash 侧的 worktree 写闸门）、
-//   agent（泵点、`agent_dsh_home`、`agent_bash_timeout_knob`）。
+//   （read-only 下的逐条批准）、tools/jobs（后台任务注册、`job_adopt` 收养、
+//   `job_adopt_last_reclaimed` 回收上报）、tools/fsx
+//   （`FS_PATH_MAX`、`g_fsctx`、workdir 解析）、vcs/worktreex（bash 侧的 worktree 写闸门）、
+//   tools/shxwait（`shx_wait_run` / `ShWaitOut` / `shx_utf8_trim_tail`：事件循环版等待）、
+//   agent（泵点、`agent_dsh_home`、`agent_bash_timeout_knob`、`g_jobs`）。
 // 命名：对外 `sh_*`（`sh_tool_bash`、`sh_env_*`、`sh_child_detach_stdio`、`sh_kill_tree`），
 //   私有同样 `sh_*` 前缀；常量/文案 `SH_*`（`SH_DENIED`、`SH_NO_CHANNEL`、`SH_EXEC_*`）。
 //
@@ -36,6 +48,8 @@
 //     当场把整棵子树收掉并给出 `[stopped by signal: N]`（见 §16 踩坑 60）；
 //   * 命令退出就立刻返回：收尾那次读管道是非阻塞的 —— 子孙还替我们开着管道（`sleep 300 &` 之类）
 //     也不会把工具挂住（P38，同一条「别一直显示运行中」的承诺）；
+//   * monitor 模式里，前台命令跑着的时候若这一步有完成通知在等（已等 >1 s），命令**不杀**：
+//     转成后台任务，结果末尾是 `[yielded: …job-N…]`，**没有** `[exit code: N]`；
 //   * 给子进程注入 DSH_* 环境（DSH_HOME / DSH_SHELL=1 / DSH_SESSION_ID / DSH_SESSION_JSONL）。
 
 use libc.syscall;
@@ -321,6 +335,32 @@ export fn sh_kill_tree(pid: i32) void {
     _ = sys_kill(pid as i64, SIGKILL) catch {};
 }
 
+// 把**已经收进工具结果**的那点输出也灌进收养来的任务缓冲：`job_output` 从这条命令
+// 的第一字节起都读得到（stderr 段带 `[stderr]` 抬头，与 `job_drain_fd` 同一套文案）。
+// 不灌的话，「让路之前」的那几行只活在工具结果里 —— 模型后来只读 `job_output` 就看不到。
+// 已知代价（不变量 ⑧）：同一段字节在工具结果与 `job_output` 里各出现一次。
+fn sh_yield_seed(jid: i32, o: &const Buf, e: &const Buf) void {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        const j: &Job = &g_jobs.items[i];
+        if j.used && j.id == jid {
+            if o.len > 0 {
+                _ = buf_append(&j.buf, o.ptr, o.len);
+            }
+            if e.len > 0 {
+                j.err_marked = true;
+                if j.buf.len > 0 && j.buf.ptr[j.buf.len - 1] != 10 as byte {
+                    _ = buf_append_byte(&j.buf, 10);
+                }
+                _ = buf_append_cstr(&j.buf, "[stderr]\n");
+                _ = buf_append(&j.buf, e.ptr, e.len);
+            }
+            return;
+        }
+        i = i + 1;
+    }
+}
+
 // 前台执行；把 stdout/stderr 收进两个缓冲
 //
 // aborted：用户在这条命令跑着的时候按了 esc / ctrl+c / ctrl+d —— 我们**当场**把子进程
@@ -329,11 +369,33 @@ export fn sh_kill_tree(pid: i32) void {
 //
 // P38：`waitpid` 带 WUNTRACED —— 子进程被 job control 停住（WIFSTOPPED）时当场收口，
 // 按 128+停止信号 返回并填 stopped_by（见 §16 踩坑 60）。
-fn sh_run_foreground(cfg: &const Config, cmd_z: &const byte, workdir_z: &const byte, timeout_ms: u32, out_s: &Buf, err_s: &Buf, timed_out: &bool, killed_by: &i32, aborted: &bool, stopped_by: &i32) i32 {
+//
+// 这是**老入口**（自测夹具 `shs_run` 用，签名与 P101 逐字一致）：没有 description、
+// 也不认让路 —— 转给下面那个本体，`label_len == 0` 让让路判据对它关着（它的调用方
+// 手里没有 job id，真让了路也没人报得出来）。真产品路径（bash 工具）走本体。
+fn sh_run_foreground(cfg: &const Config, cmd_z: &const byte,
+    workdir_z: &const byte, timeout_ms: u32, out_s: &Buf, err_s: &Buf,
+    timed_out: &bool, killed_by: &i32, aborted: &bool,
+    stopped_by: &i32) i32 {
+    var yld: i32 = 0;
+    return sh_run_foreground_ex(cfg, cmd_z, workdir_z, timeout_ms,
+        "" as &const byte, 0, out_s, err_s, timed_out, killed_by, aborted,
+        stopped_by, &yld);
+}
+
+// 本体（多一个 description 与一个让路出参）。
+//
+// 让路（monitor）：`yld[0] > 0` 表示这条命令**没跑完**，已被收养成后台任务 job-N ——
+// 进程与两路读端都归任务表了，这里一个 fd 都不能关、一次 waitpid 都不能做。
+fn sh_run_foreground_ex(cfg: &const Config, cmd_z: &const byte,
+    workdir_z: &const byte, timeout_ms: u32, label: &const byte,
+    label_len: usize, out_s: &Buf, err_s: &Buf, timed_out: &bool,
+    killed_by: &i32, aborted: &bool, stopped_by: &i32, yld: &i32) i32 {
     timed_out[0] = false;
     killed_by[0] = 0;
     aborted[0] = false;
     stopped_by[0] = 0;
+    yld[0] = 0;
     var op: [i32: 2] = [0: 2];
     var ep: [i32: 2] = [0: 2];
     if (sys_pipe2(&op[0], 0) catch { -1; }) != 0 {
@@ -387,8 +449,34 @@ fn sh_run_foreground(cfg: &const Config, cmd_z: &const byte, workdir_z: &const b
         aborted: false,
         stopped_by: 0,
         done: false,
+        yielded: false,
+        start_ms: 0,
+        // 没有 description 的调用点（老入口 / 自测夹具）不参与让路：它们手里没有
+        // job id，真让了路也没人报得出来。
+        no_yield: label_len == 0,
     };
     shx_wait_run(cfg, pid, op[0], ep[0], timeout_ms, out_s, err_s, cap, &res);
+    if res.yielded {
+        // 让路：命令还在跑，但这一步有完成通知在等 —— 把它连同两路读端收养成
+        // 后台任务。**不** waitpid、**不** close、**不**再 drain（fd 所有权转移了）。
+        const jid: i32 = job_adopt(&g_jobs, pid, op[0], ep[0], label,
+            label_len, res.start_ms);
+        if jid >= 0 {
+            sh_yield_seed(jid, out_s, err_s);
+            // 展示用的那半截字符收口（不变量 ④；任务缓冲里那份是完整的）
+            shx_utf8_trim_tail(out_s);
+            shx_utf8_trim_tail(err_s);
+            yld[0] = jid;
+            return 0;
+        }
+        // 收养失败（表里 8 条都在跑、没有可回收的已结算槽位）⇒ 当作没让路：
+        // 把让路关掉重跑等待，语义与改动之前逐字节一致。
+        res.no_yield = true;
+        res.yielded = false;
+        res.done = false;
+        shx_wait_run(cfg, pid, op[0], ep[0], timeout_ms, out_s, err_s, cap,
+            &res);
+    }
     timed_out[0] = res.timed_out;
     killed_by[0] = res.killed_by;
     aborted[0] = res.aborted;
@@ -581,7 +669,11 @@ export fn sh_tool_bash(cfg: &const Config, args: &const JsonValue, out: &Buf) vo
     var killed_by: i32 = 0;
     var aborted: bool = false;
     var stopped_by: i32 = 0;
-    const code: i32 = sh_run_foreground(cfg, &cmd.ptr[0] as &const byte, &wd_z.ptr[0] as &const byte, timeout_ms, &out_s, &err_s, &timed_out, &killed_by, &aborted, &stopped_by);
+    var yld: i32 = 0;
+    const code: i32 = sh_run_foreground_ex(cfg, &cmd.ptr[0] as &const byte,
+        &wd_z.ptr[0] as &const byte, timeout_ms, desc.ptr as &const byte,
+        desc.len, &out_s, &err_s, &timed_out, &killed_by, &aborted,
+        &stopped_by, &yld);
     if code < 0 {
         _ = buf_append_cstr(out, "Error: cannot spawn bash");
         return;
@@ -604,6 +696,21 @@ export fn sh_tool_bash(cfg: &const Config, args: &const JsonValue, out: &Buf) vo
     }
     if out.len > 0 && out.ptr[out.len - 1] != 10 as byte {
         _ = buf_append_byte(out, 10);
+    }
+    if yld > 0 {
+        // 让路：命令没跑完，已经转成后台任务。这里**不许**再打 `[exit code: N]`
+        // —— 没有退出码可给（进程还活着），给了模型会当成「命令结束了」。
+        _ = buf_append_cstr(out, "[yielded: 有完成通知在等；命令已转后台 job-");
+        _ = buf_append_u64(out, yld as u64);
+        // 表满时收养顺手回收了最老的一条已结算任务：那个 id 已经作废，得说一声
+        const old: i32 = job_adopt_last_reclaimed();
+        if old > 0 {
+            _ = buf_append_cstr(out, "；回收了 job-");
+            _ = buf_append_u64(out, old as u64);
+            _ = buf_append_cstr(out, " 的槽位");
+        }
+        _ = buf_append_cstr(out, "（用 job_output 读后续输出）]\n");
+        return;
     }
     if timed_out {
         _ = buf_append_cstr(out, "[timed out after ");

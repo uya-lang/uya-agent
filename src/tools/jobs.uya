@@ -2,19 +2,31 @@
 //
 // 本文件：后台任务注册表 `JobTable`/`Job`（`JOB_MAX`=8 个槽位）与 `jobs_init`/`jobs_free`、
 //   增量读输出 `job_drain`、收尸 `job_check`、批量轮询 `jobs_poll_all`、注册 `job_register`
-//   （fork 已在调用方完成），以及三个工具入口 `jobs_tool_list`/`jobs_tool_output`/
-//   `jobs_tool_kill`。
+//   （fork 已在调用方完成）、**收养** `job_adopt`（进程已经在跑，只接手它的两路读端，
+//   给 monitor 的「让路」用）、腾位置的 `job_reclaim_oldest`、收养判据
+//   `jobs_can_adopt` 与 `job_adopt_last_reclaimed`（上一次回收了哪条旧任务），
+//   以及三个工具入口 `jobs_tool_list`/`jobs_tool_output`/`jobs_tool_kill`。
 // 不变量：① 输出只保留**内存尾部**（`JOB_BUF_MAX`=1 MiB）：超出丢弃旧字节并在结果里标
 //   `[output truncated]`（DSH 会落盘 spill，本项目记为偏离）；丢弃的前缀必须切在
 //   **UTF-8 字符边界**（1 MiB 不是 3 的倍数，按字节切会留下孤立续字节）；② 状态三态 `JOB_RUNNING`/
 //   `JOB_DONE`/`JOB_KILLED` —— 被信号杀 → `JOB_KILLED` 且 `exit_code = 128 + sig`，
 //   否则一律 `JOB_DONE`（成功/失败靠 exit_code 区分；文件头提到的 `failed` 词其实**未实现**）；
 //   ③ 输出是**增量语义**：`read_off` 记「已经交给模型的位置」，`job_output` 默认只回新字节；
-//   ④ 每个任务一个管道（stdout+stderr 合并），收尾必须**非阻塞**地把它读空；
+//   ④ 每个任务一到两路管道：后台任务把 stdout+stderr 合并进 `rfd`（`efd` = -1，
+//   与 P7 起的形状逐字节一致）；被**收养**的前台进程（monitor 让路，`job_adopt`）两路
+//   分开（`efd` 是 stderr），第二路第一次读到字节时先补一行 `[stderr]` 抬头。收尾必须
+//   **非阻塞**地把两路都读空（只收养 stdout 会让子进程后续写 stderr 吃 SIGPIPE 或被
+//   64 KB 管道塞死，那是设计里的硬约束）；
 //   ⑤ 杀任务按**整棵子树**收（`sh_kill_tree`：先 SIGCONT 再 SIGKILL），`jobs_free` 对还没回收的
 //   任务也要连子树一起收，否则子孙活过本进程；⑥ 表满（8 个）时 `job_register` 返回 -1；
+//   `job_adopt` 是例外：没有空槽就回收**最老的一条已结算**槽位（`reaped` 且不是
+//   RUNNING，见 `job_reclaim_oldest`）再收养，全表都在跑才返回 -1 —— 槽位不回收的话
+//   第 8 个任务之后 monitor 的让路会**静默**停摆；回收了谁由 `job_adopt_last_reclaimed`
+//   上报（`sh_tool_bash` 把它写进 `[yielded: …]` 那一行，模型才知道那个 id 作废了）；
 //   ⑦ `job_id` 接受 `"job-3"` 或 `"3"`；`wait=true` 默认 30000 ms、`timeout_ms` 上限 600000，
-//   用户按中断就立刻收工（后台任务本身不动，要 `job_kill` 才杀）。
+//   用户按中断就立刻收工（后台任务本身不动，要 `job_kill` 才杀）；
+//   ⑧ 已知代价：被收养的进程两路管道各读各的，「stdout 与 stderr 的真实交错顺序」
+//   丢失 —— 只保留「先 stdout 后 stderr」的分段（后台任务两路并进一路，没有这个问题）。
 // 依赖：libc.syscall/unistd/fcntl/signal（poll/read/waitpid/kill）、foundation/bufx、
 //   foundation/jsonx；本仓 tools/shellx（`sh_kill_tree`）、agent（泵点 `agent_pump_light`/
 //   `agent_pump_block`）。
@@ -43,12 +55,18 @@ export const JOB_RUNNING: u8 = 0;
 export const JOB_DONE: u8 = 1;
 export const JOB_KILLED: u8 = 2;
 
+// 上一次 `job_adopt` 为了腾位置回收了哪条旧任务（0 = 没回收）。工具结果要报给模型：
+// 「job-3 的槽位被回收了」这件事不说，模型会以为 job-3 还能 `job_output`。
+var g_job_adopt_reclaimed: i32 = 0;
+
 export struct Job {
     used: bool,
     id: i32,             // job-1、job-2…
     kind: u8,            // 0 = bash
     pid: i32,
-    rfd: i32,            // stdout+stderr 管道读端
+    rfd: i32,            // stdout 读端（后台任务里 stderr 早已并进这一路）
+    efd: i32,            // 第二路（stderr）读端；-1 = 没有（后台任务）/ 已经并掉
+    err_marked: bool,    // 第二路第一次读到字节时补过 `[stderr]` 抬头（每 Job 一次）
     status: u8,
     exit_code: i32,
     truncated: bool,
@@ -65,7 +83,7 @@ export struct JobTable {
     next_id: i32,
 }
 
-// 一条空槽位（used = false、pid/rfd = -1、空 Buf）；表初始化与槽位回收都用它
+// 一条空槽位（used = false、pid/rfd/efd = -1、空 Buf）；表初始化与槽位回收都用它
 fn job_empty() Job {
     return Job{
         used: false,
@@ -73,6 +91,8 @@ fn job_empty() Job {
         kind: 0,
         pid: -1,
         rfd: -1,
+        efd: -1,
+        err_marked: false,
         status: JOB_RUNNING,
         exit_code: 0,
         truncated: false,
@@ -105,6 +125,9 @@ export fn jobs_free(t: &JobTable) void {
             buf_free(&t.items[i].buf);
             if t.items[i].rfd >= 0 {
                 _ = sys_close(t.items[i].rfd) catch {};
+            }
+            if t.items[i].efd >= 0 {
+                _ = sys_close(t.items[i].efd) catch {};
             }
             if !t.items[i].reaped && t.items[i].pid > 0 {
                 // P38：后台任务整棵子树一起收（任务自己 fork 出来的子孙不能留）
@@ -142,22 +165,18 @@ fn job_find(t: &const JobTable, id: i32) isize {
     return -1;
 }
 
-// 把管道里现有的字节读干净（非阻塞）
-// 把管道里**现有**的字节读干净（非阻塞，最多 64 轮防死循环），追加进 j.buf 的尾部；
-// 超过 JOB_BUF_MAX 就丢最老的部分并置 truncated（模型侧会看到 `[output truncated]`）。
-export fn job_drain(t: &JobTable, idx: usize) void {
-    if idx >= JOB_MAX {
-        return;
-    }
-    const j: &Job = &t.items[idx];
-    if !j.used || j.rfd < 0 {
-        return;
-    }
-    var tmp: [byte: JOB_OUT_READ] = [0: JOB_OUT_READ];
+// 把**一路**管道里现有的字节读干净（非阻塞，最多 64 轮防死循环），追加进 j.buf 的
+// 尾部；超过 JOB_BUF_MAX 就丢最老的部分并置 truncated（模型侧会看到
+// `[output truncated]`）。
+//
+// is_err = 第二路（stderr）：这一路**第一次**读到字节时先补一行 `[stderr]` 抬头，
+// 与被收养之前 `sh_tool_bash` 打的那段同一种文案（模型分得清哪几行是 stderr）。
+// 抬头每 Job 只补一次（`err_marked`），否则 stderr 每读一块就多一行。
+fn job_drain_fd(j: &Job, fd: i32, is_err: bool, tmp: &byte) void {
     var guard: usize = 0;
     while guard < 64 {
         guard = guard + 1;
-        var pfds: [PollFd: 1] = [PollFd{ fd: j.rfd, events: POLLIN, revents: 0 }];
+        var pfds: [PollFd: 1] = [PollFd{ fd: fd, events: POLLIN, revents: 0 }];
         agent_pump_light();
         const pr: i32 = sys_poll(&pfds[0], 1, 0) catch { 0; };
         if pr <= 0 {
@@ -166,12 +185,19 @@ export fn job_drain(t: &JobTable, idx: usize) void {
         if (pfds[0].revents & POLLIN) == 0 && (pfds[0].revents & POLLHUP) == 0 && (pfds[0].revents & POLLERR) == 0 {
             break;
         }
-        const n: isize = sys_read(j.rfd, &tmp[0], JOB_OUT_READ) catch { 0 as isize; };
+        const n: isize = sys_read(fd, tmp, JOB_OUT_READ) catch { 0 as isize; };
         if n <= 0 {
             break;
         }
         const un: usize = n as usize;
-        if !buf_append(&j.buf, &tmp[0], un) {
+        if is_err && !j.err_marked {
+            j.err_marked = true;
+            if j.buf.len > 0 && j.buf.ptr[j.buf.len - 1] != 10 as byte {
+                _ = buf_append_byte(&j.buf, 10);
+            }
+            _ = buf_append_cstr(&j.buf, "[stderr]\n");
+        }
+        if !buf_append(&j.buf, tmp, un) {
             break;
         }
         if j.buf.len > JOB_BUF_MAX {
@@ -196,6 +222,25 @@ export fn job_drain(t: &JobTable, idx: usize) void {
             }
             j.truncated = true;
         }
+    }
+}
+
+// 把两路管道里**现有**的字节都读干净（非阻塞）。顺序固定：先 stdout 再 stderr ——
+// 两路各读各的，合并进同一条 `buf`；哪一路关了就跳过（`efd` = -1 是后台任务的常态）。
+export fn job_drain(t: &JobTable, idx: usize) void {
+    if idx >= JOB_MAX {
+        return;
+    }
+    const j: &Job = &t.items[idx];
+    if !j.used {
+        return;
+    }
+    var tmp: [byte: JOB_OUT_READ] = [0: JOB_OUT_READ];
+    if j.rfd >= 0 {
+        job_drain_fd(j, j.rfd, false, &tmp[0]);
+    }
+    if j.efd >= 0 {
+        job_drain_fd(j, j.efd, true, &tmp[0]);
     }
 }
 
@@ -231,6 +276,10 @@ export fn job_check(t: &JobTable, idx: usize) void {
     if j.rfd >= 0 {
         _ = sys_close(j.rfd) catch {};
         j.rfd = -1;
+    }
+    if j.efd >= 0 {
+        _ = sys_close(j.efd) catch {};
+        j.efd = -1;
     }
     // P104：终态通知。**必须放在 drain 之后** —— 通知里要带输出尾部。
     job_note_terminal(t, idx);
@@ -289,10 +338,128 @@ export fn job_register(t: &JobTable, pid: i32, rfd: i32, label: &const byte, lab
     j.kind = 0;
     j.pid = pid;
     j.rfd = rfd;
+    j.efd = -1;              // 后台任务：stderr 早已并进 rfd（形状与 P7 逐字节一致）
+    j.err_marked = false;
     j.status = JOB_RUNNING;
     j.exit_code = 0;
     j.truncated = false;
     j.start_ms = ua_now_ms();
+    j.read_off = 0;
+    j.reaped = false;
+    j.noted = false;
+    j.label = buf_new(label_len + 8);
+    if buf_valid(&j.label) && label_len > 0 {
+        _ = buf_append(&j.label, label, label_len);
+    }
+    j.buf = buf_new(4096);
+    return j.id;
+}
+
+// 表还能不能收养一条（monitor 的让路判据用：收养不了就不许把前台命令转成后台
+// 任务 —— 否则「让路」会变成「丢进程」）。只读，不动表。
+//
+// 两个来源：① 有空槽位；② 有**已结算**的槽位可以回收（见 `job_reclaim_oldest`）。
+// 只数空槽是不够的：槽位除了 `jobs_init`/`jobs_free` 谁都不重置（`job_check` /
+// `jobs_tool_kill` 只改状态），第 8 个任务之后「没有空槽」就变成永久状态 ——
+// 让路会**静默**停摆（不报错、不提示，只是再也不会发生）。
+export fn jobs_can_adopt(t: &const JobTable) bool {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        const j: &const Job = &t.items[i];
+        if !j.used {
+            return true;
+        }
+        if j.reaped && j.status != JOB_RUNNING {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 回收**最老的一条已结算**槽位（`reaped` 且不是 RUNNING）：放掉它的 label/buf、
+// 槽位重置成空，返回下标；一条都回收不了（全表还在跑）返回 -1。旧 id 从 old_id 回传。
+//
+// 「最老」按 `start_ms`，同毫秒时按 id（先起的先回收）。只被 `job_adopt` 调用 ——
+// `job_register` 的「表满返回 -1」语义一个字不改（后台任务那边宁可报错，也不替
+// 模型丢它还想读的任务）。已结算的槽位一定 `noted` 为真（`job_check` 收尸时
+// `job_note_terminal` 已经发过终态通知），所以回收它不会吞掉一条还没投递的完成。
+fn job_reclaim_oldest(t: &JobTable, old_id: &i32) isize {
+    var best: isize = -1;
+    var best_ms: u64 = 0;
+    var best_id: i32 = 0;
+    var i: usize = 0;
+    while i < JOB_MAX {
+        const j: &Job = &t.items[i];
+        if j.used && j.reaped && j.status != JOB_RUNNING {
+            if best < 0 || j.start_ms < best_ms
+                || (j.start_ms == best_ms && j.id < best_id) {
+                best = i as isize;
+                best_ms = j.start_ms;
+                best_id = j.id;
+            }
+        }
+        i = i + 1;
+    }
+    if best < 0 {
+        return -1;
+    }
+    const si: usize = best as usize;
+    const j: &Job = &t.items[si];
+    old_id[0] = j.id;
+    buf_free(&j.label);
+    buf_free(&j.buf);
+    t.items[si] = job_empty();
+    return best;
+}
+
+// 上一次 `job_adopt` 回收了哪条旧任务（0 = 没回收）。`sh_tool_bash` 用它给
+// `[yielded: …]` 那一行补一句「回收了 job-M 的槽位」。
+export fn job_adopt_last_reclaimed() i32 {
+    return g_job_adopt_reclaimed;
+}
+
+// 收养一个**还在跑**的前台进程（monitor 让路用：进程、两路读端、开工时刻都是
+// 调用方的，这里只填槽位，所有权当场转移给这张表）。
+//
+// **不 fork、不 waitpid、不 close、不 drain**：进程还在跑，读端里积压的字节由
+// `jobs_poll_all` 之后的 `job_drain` 接手（`sh_run_foreground` 会先把已经收进
+// 工具结果的那点输出灌进来，见 `sh_yield_seed`）。`start_ms` 用调用方那条命令的
+// 真实开工时刻 —— 完成通知里的「用时」才不是从让路那一刻重新计时。
+// 没有空槽就回收最老的一条已结算槽位（`job_reclaim_oldest`）；全表都在跑返回 -1，
+// 调用方必须按「没让路」继续等。
+export fn job_adopt(t: &JobTable, pid: i32, rfd: i32, efd: i32,
+                    label: &const byte, label_len: usize,
+                    start_ms: u64) i32 {
+    g_job_adopt_reclaimed = 0;
+    var slot: isize = job_slot(t);
+    if slot < 0 {
+        var old: i32 = 0;
+        slot = job_reclaim_oldest(t, &old);
+        if slot >= 0 {
+            g_job_adopt_reclaimed = old;
+        }
+    }
+    if slot < 0 {
+        return -1;
+    }
+    const si: usize = slot as usize;
+    if si >= JOB_MAX {
+        return -1;
+    }
+    const j: &Job = &t.items[si];
+    j.used = true;
+    j.id = t.next_id;
+    t.next_id = t.next_id +% 1;
+    j.kind = 0;
+    j.pid = pid;
+    j.rfd = rfd;
+    j.efd = efd;
+    j.err_marked = false;
+    j.status = JOB_RUNNING;
+    j.exit_code = 0;
+    j.truncated = false;
+    j.start_ms = start_ms;
     j.read_off = 0;
     j.reaped = false;
     j.noted = false;

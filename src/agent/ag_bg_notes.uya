@@ -1,24 +1,33 @@
 // src/agent/ag_bg_notes.uya — 后台任务 / 子代理的**异步完成通知**（P104）
 //
-// 本文件：进程级通知队列 `BgNotes`（`BGN_MAX`=8 条）+ 三个投递口
+// 本文件：进程级通知队列 `BgNotes`（`BGN_MAX`=32 条）+ 三个投递口
 //   `bg_notes_collect`（先把 job/deleg 的终态收出来）、`bg_notes_deliver`
 //   （把队列批量压成**一条** user 消息进历史）、`bg_notes_drive`
 //   （投递之后**再开一回合**，给空闲检查点用），以及通知开关
 //   （`bg_notify_set` / `bgn_enabled`）。
 //   P108 另加两条**只读**文案口：`bg_notes_wait_text` / `bg_notes_wait_text_counts`
 //   （状态行说「还在等谁」，不碰队列、不投递、不分配队列槽位）。
+//   另有 `bg_notes_has_pending`：只读「队列里有没有货」（纯读，不看开关）；
+//   以及它的开关版 `bg_notes_wake_wanted`：队列有货**且**通知真的开着 ——
+//   monitor 前台命令的让路判据用的是后者（`shx_should_yield`）。
 //   产生端在 `tools/jobs.uya`（`job_note_terminal`）与 `agent/deleg.uya`
 //   （`deleg_settled`），两边只调 `bg_notes_push_job` / `bg_notes_push_agent`。
 // 不变量：① **只通知模型没看过的那一次完成**（`Job.noted` / `Deleg.notify_bg`）——
 //   已经通过 `job_output` / `subagent_output` / `job_kill` 交给模型的终态不再通知，
 //   否则同一次完成模型会收到两条消息（一条工具结果 + 一条通知）；
-//   ② 队列满（8 条）丢**最旧**的一条并计数，投递时补一句「另有 N 条被丢弃」；
+//   ② 队列满（`BGN_MAX`=32 条）丢**最旧**的一条并计数，投递时补一句
+//   「另有 N 条被丢弃」；
 //   ③ 通知里带的输出尾部是**拷贝**：绝不动 `Job.read_off` / `Deleg.read_off`，
 //   `job_output` 的增量语义逐字节不变；
 //   ④ 投递只走**已有**的两条路 —— step 边界（回合运行中，零额外请求）与空闲检查点
 //   （回合之间，起一回合）。不新建线程、不装信号、不在流式中间插请求；
 //   ⑤ 空闲检查点的让路判据与 `agent_goal_drive` 同源（要退出 / 人按了 esc /
-//   键盘上还有字节 / 输入行里有字或浮层开着 / steer 收件箱有货 ⇒ 一次都不投递）。
+//   键盘上还有字节 / 输入行里有字或浮层开着 / steer 收件箱有货 ⇒ 一次都不投递）；
+//   ⑥ `bg_notes_has_pending` / `bg_notes_wake_wanted` 是给**工具调用中途**用的两个
+//   **只读**口，分工：前者只看队列（不看清队、不动队列、不看开关），后者连开关一起
+//   看（`bgn_enabled(cfg) && 队列非空`）。**让路判据必须用后者**：通知开关关着
+//   （`--no-bg-notify` / 子代理 / 非交互）时 `bg_notes_push_*` **照样入队**（push 不看
+//   开关），只看队列会把命令白转后台、还把这一步该给模型的结果换成一句 job-N。
 // 依赖：foundation/bufx（Buf 一族）、session/session（`sess_begin`/`sess_end`/
 //   `jw_str_into`）、tools/jobs（`jobs_poll_all`/`job_status_name`）、agent/deleg
 //   （`deleg_poll_all`/`deleg_status_name`）、term/tui（`tui_abort_state` 一族）、
@@ -33,8 +42,24 @@
 // 任务一结束就返回），而是**没有任何东西告诉模型「它跑完了」**：完成状态只在面板上
 // 变，模型只能自己盯。于是 P104 补上「结算即通知」。
 
-// 队列条数与单条上限。8 条与 `JOB_MAX` 同量级：同一拍里最多也就这么多次结算。
-const BGN_MAX: usize = 8;
+// 队列条数与单条上限。
+//
+// BGN_MAX 的来由（**不是**随手取的整值）：监工模式一拍里最多可能有
+// `DELEG_MAX`(20) 个平行工人 + `JOB_MAX`(8) 个后台任务 = 28 次结算 ——
+// 20 个工人几乎同时完工是常态，它们会在同一个 step 边界之前全部结算完。
+// 队列满时的策略是**丢最旧**（`bgn_enqueue` 只把 `dropped` +1，投递时补
+// 一句「另有 N 条…被丢弃」），而丢掉的每一条都是一次**唤醒**：工人干完了、
+// 监工却永远不知道它完工，于是它就「睡死」在那儿等。所以容量必须盖得住
+// 28，取 32 = 28 + 4 条余量。P1-4 之前这里是 8（当时的注释按「与 `JOB_MAX`
+// 同量级」估，漏掉了 worker 那一半）：28 条结算里有 20 条被静默丢掉，
+// 正是本修复要消灭的睡死形状。
+//
+// 内存代价：`BgNotes.items` 是 `[Buf: BGN_MAX]`，Buf 是描述符（ptr/len/cap
+// 三个机器字，24 B），数组本身 32 × 24 B = 768 B；正文按需分配，单条上限
+// `BGN_ITEM_MAX`(6144) ⇒ 最坏 32 × 6 KiB ≈ 192 KiB/进程，而且只有真的积压
+// 到满才到得了（正常一拍结算完就投递清队）。为此**不**动 `BGN_ITEM_MAX`，
+// 也**不**改成动态数组：定长数组让「槽位与 len 一一对应」这条不变式免费成立。
+const BGN_MAX: usize = 32;
 const BGN_ITEM_MAX: usize = 6144;
 // 一条通知里带多少输出尾部（字节）。只够「看一眼结果对不对」，全文仍走 job_output。
 const BGN_TAIL_MAX: usize = 2048;
@@ -131,6 +156,32 @@ export fn bg_notes_len() usize {
     return g_bg_notes.len;
 }
 
+// 队列里有没有通知在等（**纯读**：不看开关、不分配、不动队列、不投递）。
+//
+// 不变式：一步开始时队列必空（step 边界必投递，见 `bg_notes_deliver`），所以
+// 「等待期间队列非空」⇔「这一步里刚有完成事件」。这条路上**不许**顺手清队或
+// 销通知，否则完成事件又只能等到下一步才被看见。
+// 谁该用哪个：让路判据用 `bg_notes_wake_wanted`（连开关一起看），这个只回答
+// 「队列里有没有货」（`bg_notes_watch` / 自测 / 诊断用）。
+export fn bg_notes_has_pending() bool {
+    return g_bg_notes.len > 0;
+}
+
+// 现在**该不该**为完成通知让路（前台命令的让路判据，见 `shx_should_yield`）：
+// 队列里有货 **且** 通知真的开着。
+//
+// 为什么必须看开关：`bg_notes_push_job` / `bg_notes_push_agent` 不看开关（入队是
+// 产生端的事，投不投由两条投递路自己判），而 `g_plan` 出厂就是 `MODE_MONITOR` ——
+// 只看队列的话，`--no-bg-notify` / 子代理 / 非交互会话里前台命令照样会被转后台，
+// 模型拿到的是「转后台了」而不是它要的结果，还顺手改掉了那些场景里
+// `[stopped by signal: N]` / `[timed out after Nms]` 这些逐字断言的文案。
+export fn bg_notes_wake_wanted(cfg: &const Config) bool {
+    if g_bg_notes.len == 0 {
+        return false;
+    }
+    return bgn_enabled(cfg);
+}
+
 // 因队列满被丢弃的条数
 export fn bg_notes_dropped() usize {
     return g_bg_notes.dropped;
@@ -163,7 +214,8 @@ fn bgn_drop_front(k: usize) void {
     g_bg_notes.len = keep;
 }
 
-// 入队一条（内容**拷贝**进队列）。满 8 条时丢**最旧**的一条并 +1 计数。
+// 入队一条（内容**拷贝**进队列）。满 `BGN_MAX` 条时丢**最旧**的一条并
+// +1 计数（丢的是一次唤醒，所以容量要盖得住一拍里的最多结算数）。
 fn bgn_enqueue(p: &const byte, n: usize) bool {
     if n == 0 {
         return false;

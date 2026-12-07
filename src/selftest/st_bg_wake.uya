@@ -1,0 +1,443 @@
+// src/selftest/st_bg_wake.uya — monitor 的「让路」自测（P108）
+//
+// 本文件：`bg_wake_rounds()` 是这一族的入口，五条腿各钉一件事：
+//   腿 1（`bgw_yield_green`）—— monitor 的一步卡在前台 bash 里时，完成通知必须让它
+//     **让路**：命令不杀、1 s 出头就返回、转成后台 job-N（stdout/stderr 两段都在
+//     `job_output` 里、队列里那条通知还在、`[exit code: N]` 一个字节都不许有）。
+//   腿 2/3/4（`bgw_yield_reds`）—— 同一轮里的三条红对照：队列空（monitor）/
+//     非 monitor（队列有货）/ **通知开关关着**（队列有货），一条都不许让路。
+//   腿 5（`bgw_reclaim_round`）—— 8 个槽位全被已结算任务占满时仍要能收养：回收最老
+//     的一条已结算槽位（旧 id 上报、旧 id 从表里消失、表仍 ≤ `JOB_MAX`、新槽 RUNNING）。
+//     槽位不回收的话，第 8 个后台任务之后让路会**静默**停摆（不报错，只是不再发生）。
+// 不变量：① 判据只落在可观测的字节上（工具结果的文案、任务表里的 id 与状态）；
+//   ② 每条腿自己把全局状态摆好再断言（模式 / 权限 / 通知开关 / 任务表都是进程级的），
+//   ③ 跑完一律恢复：`g_plan.mode`、`perm_set`、`bg_notify_set(false)`、
+//   `bg_notes_init()`，以及 `jobs_free` + `jobs_init`（后者把 `next_id` 也还给 1 ——
+//   别的轮次假定「第一个后台任务叫 job-1」）。
+// 依赖：`st_bg_notify.uya`（`bgn_push_dummy_job` / `bgn_item_has` /
+//   `bgn_job_args_into` / `bgn_job_parse`：造通知与 job 工具参数的夹具）、
+//   `st_tty_sse.uya`（`ty_fail`）、`tools/shellx.uya`（`sh_tool_bash`：真跑前台路径）、
+//   `tools/jobs.uya`（`g_jobs` / `jobs_can_adopt` / `job_adopt_last_reclaimed`）、
+//   `agent/ag_bg_notes.uya`（`bg_notes_*`）、`agent/plan.uya`（`MODE_MONITOR` /
+//   `MODE_BUILD`）、`agent/ag_config.uya`（`g_plan`）、`tools/perm.uya`（`perm_*`）。
+// 命名：对外 `bg_wake_rounds`；私有 `bgw_*`。
+
+// 拼一条 bash 工具的参数 JSON（命令都是本文件写死的 ASCII，直接内嵌不转义）。
+fn bgw_yield_args(out: &Buf, cmd: &const byte, tmo: i64) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, "{\"command\":\"");
+    _ = buf_append_cstr(out, cmd);
+    _ = buf_append_cstr(out, "\",\"description\":\"selftest yield\",");
+    _ = buf_append_cstr(out, "\"timeoutMs\":");
+    _ = buf_append_i64(out, tmo);
+    _ = buf_append_byte(out, 125);           // '}'
+}
+
+// 跑一次**真**的 bash 工具（前台路径），结果追加进 out；返回耗时毫秒
+// （<0 = fixture 失败）。让路的判据就是「多久返回」。
+fn bgw_run_bash(cfg: &const Config, args: &const Buf, out: &Buf) i64 {
+    var raw: &void = malloc(65536);
+    if ((raw as &byte) as usize) == 0 {
+        return -1;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 65536);
+    var av: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, args.ptr as &const byte, args.len, &av) {
+        return -1;
+    }
+    const t0: u64 = ua_now_ms();
+    sh_tool_bash(cfg, &av, out);
+    return (ua_now_ms() - t0) as i64;
+}
+
+// 从工具结果里取 `job-N` 的 N（第一个 `job-` 之后的那串数字）；没有返回 -1。
+fn bgw_parse_id(out: &const Buf) i32 {
+    const at: isize = find_from(out.ptr as &const byte, out.len,
+        "job-" as &const byte, 4, 0);
+    if at < 0 {
+        return -1;
+    }
+    var p: usize = (at as usize) + 4;
+    var v: i32 = 0;
+    var digits: i32 = 0;
+    while p < out.len && is_digit(out.ptr[p]) {
+        v = v *% 10 +% ((out.ptr[p] as i32) -% 48);
+        digits = digits + 1;
+        p = p + 1;
+    }
+    return if digits > 0 { v } else { -1 };
+}
+
+// 队列里有没有含 lit 的那一条（只读；按**内容**找，别的轮次留下的通知搅不红它）。
+fn bgw_queue_has(lit: &const byte) bool {
+    var i: usize = 0;
+    while i < bg_notes_len() {
+        if bgn_item_has(i, lit) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 调一次 job 工具（kill = 真叫停，否则读增量输出）；返回调用是否成功。
+fn bgw_job_tool(jid: i32, kill: bool, out: &Buf) bool {
+    var args: Buf = buf_empty();
+    defer { buf_free(&args); }
+    bgn_job_args_into(&args, jid, -1);
+    var raw: &void = malloc(4096);
+    if ((raw as &byte) as usize) == 0 {
+        return false;
+    }
+    defer { free(raw); }
+    var av: JsonValue = JsonValue.json_null();
+    if !bgn_job_parse(&args, raw, &av) {
+        return false;
+    }
+    if kill {
+        jobs_tool_kill(&g_jobs, &av, out);
+    } else {
+        jobs_tool_output(&g_jobs, &av, out);
+    }
+    return true;
+}
+
+// 表里还有没有 id 这条（只读；找不到给 false）。
+fn bgw_has_id(jid: i32) bool {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        if g_jobs.items[i].used && g_jobs.items[i].id == jid {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 表里 id == jid 的那条是不是 RUNNING（只读；找不到给 false）。
+fn bgw_is_running(jid: i32) bool {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        if g_jobs.items[i].used && g_jobs.items[i].id == jid {
+            return g_jobs.items[i].status == JOB_RUNNING;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 表里占了几条槽位（含已结算的；回收腿要断言「仍是 JOB_MAX」）。
+fn bgw_used_count() usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < JOB_MAX {
+        if g_jobs.items[i].used {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 表里一条 RUNNING 都没有了（收尾断言用）。
+fn bgw_no_running() bool {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        if g_jobs.items[i].used && g_jobs.items[i].status == JOB_RUNNING {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 清空任务表：先收（放 Buf / 连子树杀），再 init（把 next_id 还给 1）。
+fn bgw_reset_jobs() void {
+    jobs_free(&g_jobs);
+    jobs_init(&g_jobs);
+}
+
+// 把 8 个槽位全摆成「已结算」的占位任务（id 100..107、pid/rfd 全 -1）。
+// `start_ms` 递增 ⇒ 最老的那条是 job-100，回收腿按它断言。
+fn bgw_fill_settled() void {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        const j: &Job = &g_jobs.items[i];
+        j.used = true;
+        j.id = 100 + (i as i32);
+        j.pid = -1;
+        j.rfd = -1;
+        j.efd = -1;
+        j.status = JOB_DONE;
+        j.exit_code = 0;
+        j.reaped = true;
+        j.noted = true;
+        j.start_ms = 1000 + (i as u64);
+        j.label = buf_new(32);
+        j.buf = buf_new(64);
+        i = i + 1;
+    }
+    g_jobs.next_id = 200;      // 新收养的 id 从 200 起：与占位 id 一眼分得开
+}
+
+// 绿：monitor + 队列里有通知 ⇒ 1 s 出头让路，命令**不杀**、转成后台 job-N，
+// 两段输出（stdout / stderr 抬头）都能从 `job_output` 读到，队列里那条通知还在。
+fn bgw_yield_green(tag: &const byte, c: &const Config, args: &Buf,
+                   out: &Buf, ok: &bool) void {
+    g_plan.mode = MODE_MONITOR;
+    bg_notify_set(true);
+    bg_notes_init();
+    bgn_push_dummy_job(70, "YIELD-MARKER" as &const byte);
+    buf_reset(out);
+    bgw_yield_args(args,
+        "printf OUT-A; printf ERR-B >&2; sleep 30" as &const byte, 20000);
+    const el: i64 = bgw_run_bash(c, args, out);
+    if el < 0 {
+        ty_fail(tag, "让路那一轮的 bash 工具跑不起来", ok);
+    } else if el > 2000 {
+        ty_fail(tag, "让路不够快（超过 2 s）", ok);
+        out_err("[yield] 实际 ");
+        out_err_dec(el as usize);
+        out_err("ms\n");
+    }
+    if !contains(out, "[yielded:" as &const byte) {
+        ty_fail(tag, "有通知在等却没有让路（结果里没有 `[yielded:`）", ok);
+        out_err("[yield] ");
+        out_err_bytes(out.ptr as &const byte, out.len);
+        out_err("\n");
+    }
+    if contains(out, "[exit code:" as &const byte) {
+        ty_fail(tag, "让路的结果里还打了 `[exit code: N]`", ok);
+    }
+    const jid: i32 = bgw_parse_id(out);
+    if jid <= 0 {
+        ty_fail(tag, "让路的结果里没有 job-N", ok);
+    }
+    // 队列里那条通知**还在**：让路不许把它吃掉，它要靠 step 边界 / 空闲检查点投递
+    if !bgw_queue_has("YIELD-MARKER" as &const byte) {
+        ty_fail(tag, "让路把队列里的通知吃掉了", ok);
+    }
+    if jid <= 0 {
+        return;
+    }
+    // stderr 不丢：收养之前收进工具结果的那几行也在任务缓冲里（两段都能读到）；
+    // `[status: running` 同时钉住「它真进了任务表、而且没被杀掉」。
+    var jout: Buf = buf_new(1024);
+    defer { buf_free(&jout); }
+    if !bgw_job_tool(jid, false, &jout) {
+        ty_fail(tag, "job_output 的 fixture 跑不起来", ok);
+    } else if !contains(&jout, "OUT-A" as &const byte)
+        || !contains(&jout, "ERR-B" as &const byte)
+        || !contains(&jout, "[stderr]" as &const byte)
+        || !contains(&jout, "[status: running" as &const byte) {
+        ty_fail(tag, "收养后 job_output 不对（两段输出 / 抬头 / RUNNING）", ok);
+    }
+    // 收掉它：不留僵尸、不留 RUNNING 槽位（`jout` 复用，省一份缓冲）
+    buf_reset(&jout);
+    if !bgw_job_tool(jid, true, &jout) {
+        ty_fail(tag, "job_kill 的 fixture 跑不起来", ok);
+    } else if !contains(&jout, "requested cancellation" as &const byte) {
+        ty_fail(tag, "job_kill 没有回「已请求取消」", ok);
+    }
+    jobs_poll_all(&g_jobs);
+    if !bgw_no_running() {
+        ty_fail(tag, "收尾之后还留着 RUNNING 槽位", ok);
+    }
+}
+
+// 红对照三条（每一条都必须是「不让路」）：
+//   ① 队列空 + monitor ⇒ 5 s 的命令被 timeoutMs 收掉；
+//   ② build 模式 + 队列有货 ⇒ 闸门是模式级的，不许让路；
+//   ③ monitor + 队列有货 + **通知开关关着** ⇒ 也不许让路。
+// ③ 为什么必须红：产生端不看开关（`bg_notes_push_*` 照样入队），判据若不看开关，
+// `--no-bg-notify` / 子代理 / 非交互会话里命令会被白转后台，那些场景里
+// `[stopped by signal: N]` / `[timed out after Nms]` 的逐字断言全被换成一句 job-N。
+fn bgw_yield_reds(tag: &const byte, c: &const Config, args: &Buf,
+                  out: &Buf, ok: &bool) void {
+    g_plan.mode = MODE_MONITOR;
+    bg_notify_set(true);
+    bg_notes_init();
+    buf_reset(out);
+    bgw_yield_args(args, "sleep 5" as &const byte, 1200);
+    if bgw_run_bash(c, args, out) < 0 {
+        ty_fail(tag, "红 1 的 bash 工具跑不起来", ok);
+    }
+    if contains(out, "[yielded:" as &const byte) {
+        ty_fail(tag, "队列空却让路了（红 1 失效）", ok);
+    }
+    if !contains(out, "[timed out after 1200ms]" as &const byte) {
+        ty_fail(tag, "红 1 没有被 timeoutMs 收掉（对照不成立）", ok);
+    }
+    g_plan.mode = MODE_BUILD;
+    bg_notes_init();
+    bgn_push_dummy_job(71, "YIELD-MARKER" as &const byte);
+    buf_reset(out);
+    bgw_yield_args(args, "sleep 5" as &const byte, 1200);
+    if bgw_run_bash(c, args, out) < 0 {
+        ty_fail(tag, "红 2 的 bash 工具跑不起来", ok);
+    }
+    if contains(out, "[yielded:" as &const byte) {
+        ty_fail(tag, "非 monitor 模式却让路了（闸门不是模式级的）", ok);
+    }
+    g_plan.mode = MODE_MONITOR;
+    bg_notes_init();
+    bg_notify_set(false);
+    bgn_push_dummy_job(72, "YIELD-MARKER" as &const byte);
+    if bg_notes_len() == 0 {
+        ty_fail(tag, "红 3 摆不出「队列有货 + 通知关着」", ok);
+    }
+    buf_reset(out);
+    bgw_yield_args(args, "sleep 5" as &const byte, 1200);
+    if bgw_run_bash(c, args, out) < 0 {
+        ty_fail(tag, "红 3 的 bash 工具跑不起来", ok);
+    }
+    if contains(out, "[yielded:" as &const byte) {
+        ty_fail(tag, "通知关着却让路了（判据没看开关）", ok);
+    }
+    if !contains(out, "[timed out after 1200ms]" as &const byte) {
+        ty_fail(tag, "红 3 没有被 timeoutMs 收掉（对照不成立）", ok);
+    }
+}
+
+// 腿 1–4：绿 + 三条红对照（摆现场 → 断言 → 恢复）。
+fn bgw_yield_round(tag: &const byte) bool {
+    var ok: bool = true;
+    if wincon_target() {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（Windows 没有 fork：这一轮要起真的前台子进程）\n");
+        return true;
+    }
+    const saved_mode: u8 = g_plan.mode;
+    const saved_perm: u8 = perm_get();
+    perm_set(PERM_FULL_ACCESS);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    // 先把别的轮次留下的任务结算掉、再清队：「队列里有几条」只由本腿决定。
+    jobs_poll_all(&g_jobs);
+    bgw_reset_jobs();
+    bg_notes_init();
+    var args: Buf = buf_new(256);
+    defer { buf_free(&args); }
+    var out: Buf = buf_new(8192);
+    defer { buf_free(&out); }
+    bgw_yield_green(tag, &c, &args, &out, &ok);
+    bgw_yield_reds(tag, &c, &args, &out, &ok);
+    // 恢复现场：模式 / 权限 / 队列 / 通知开关 / 任务表（照现有腿的纪律）
+    g_plan.mode = saved_mode;
+    perm_set(saved_perm);
+    bg_notes_init();
+    bg_notify_set(false);
+    bgw_reset_jobs();
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（monitor 让路转后台 job-N、两段输出都在、通知还在；");
+        out_err("队列空 / 非 monitor / 通知关着三条对照都不让路）\n");
+    }
+    return ok;
+}
+
+// 腿 5：满表回收。8 条槽位全是已结算任务时，让路仍要收养成功 —— 回收最老的那条
+// （job-100）腾位置：旧 id 上报、旧 id 从表里消失、表仍是 JOB_MAX 条、新槽 RUNNING。
+// 不拆：摆满表 → 跑一条前台命令 → 一串断言 → 收尾，是一条直线。
+fn bgw_reclaim_round(tag: &const byte) bool {
+    var ok: bool = true;
+    if wincon_target() {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（Windows 没有 fork：这一轮要起真的前台子进程）\n");
+        return true;
+    }
+    const saved_mode: u8 = g_plan.mode;
+    const saved_perm: u8 = perm_get();
+    perm_set(PERM_FULL_ACCESS);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    bgw_reset_jobs();
+    bg_notes_init();
+    bg_notify_set(true);
+    bgw_fill_settled();
+    if !jobs_can_adopt(&g_jobs) {
+        ty_fail(tag, "8 条已结算却没有可收养的位置（判据只看空槽？）", &ok);
+    }
+    g_plan.mode = MODE_MONITOR;
+    bgn_push_dummy_job(73, "RECLAIM-MARKER" as &const byte);
+    var args: Buf = buf_new(256);
+    defer { buf_free(&args); }
+    var out: Buf = buf_new(8192);
+    defer { buf_free(&out); }
+    bgw_yield_args(&args, "printf RC-A; sleep 30" as &const byte, 20000);
+    const el: i64 = bgw_run_bash(&c, &args, &out);
+    if el < 0 {
+        ty_fail(tag, "回收那一轮的 bash 工具跑不起来", &ok);
+    } else if el > 2000 {
+        ty_fail(tag, "满表时让路不够快（超过 2 s）", &ok);
+        out_err("[reclaim] 实际 ");
+        out_err_dec(el as usize);
+        out_err("ms\n");
+    }
+    if !contains(&out, "[yielded:" as &const byte) {
+        ty_fail(tag, "满表时没有让路（槽位没回收）", &ok);
+        out_err("[reclaim] ");
+        out_err_bytes(out.ptr as &const byte, out.len);
+        out_err("\n");
+    }
+    const old: i32 = job_adopt_last_reclaimed();
+    if old != 100 {
+        ty_fail(tag, "回收上报的不是最老的那条（应为 job-100）", &ok);
+        out_err("[reclaim] 上报 ");
+        out_err_dec(old as usize);
+        out_err("\n");
+    }
+    if bgw_has_id(100) {
+        ty_fail(tag, "旧 id job-100 还留在表里（槽位没真回收）", &ok);
+    }
+    if !contains(&out, "回收了 job-100 的槽位" as &const byte) {
+        ty_fail(tag, "工具结果里没有「回收了 job-100 的槽位」", &ok);
+    }
+    const jid: i32 = bgw_parse_id(&out);
+    if jid <= 0 {
+        ty_fail(tag, "满表让路的结果里没有 job-N", &ok);
+    } else {
+        if !bgw_has_id(jid) || !bgw_is_running(jid) {
+            ty_fail(tag, "收养来的新槽不在表里 / 不是 RUNNING", &ok);
+        }
+        if bgw_used_count() != JOB_MAX {
+            ty_fail(tag, "回收后表里的条数不对（应仍是 JOB_MAX）", &ok);
+        }
+        var jout: Buf = buf_new(1024);
+        defer { buf_free(&jout); }
+        if !bgw_job_tool(jid, true, &jout) {
+            ty_fail(tag, "job_kill 的 fixture 跑不起来", &ok);
+        } else if !contains(&jout, "requested cancellation" as &const byte) {
+            ty_fail(tag, "job_kill 没有回「已请求取消」", &ok);
+        }
+        jobs_poll_all(&g_jobs);
+        if !bgw_no_running() {
+            ty_fail(tag, "收尾之后还留着 RUNNING 槽位", &ok);
+        }
+    }
+    // 恢复现场（任务表也要还原：`jobs_init` 把 next_id 还给 1）
+    g_plan.mode = saved_mode;
+    perm_set(saved_perm);
+    bg_notes_init();
+    bg_notify_set(false);
+    bgw_reset_jobs();
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（8 槽已结算仍收养成功：回收 job-100、旧 id 消失、");
+        out_err("表仍 JOB_MAX 条、新槽 RUNNING）\n");
+    }
+    return ok;
+}
+
+// 入口：让路的两条腿（绿 + 三条红对照 / 满表回收）一起跑。
+export fn bg_wake_rounds(tag: &const byte) bool {
+    const a: bool = bgw_yield_round(tag);
+    const b: bool = bgw_reclaim_round("job-reclaim" as &const byte);
+    return a && b;
+}
