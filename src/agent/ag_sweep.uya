@@ -1,0 +1,118 @@
+// src/agent/ag_sweep.uya — 验收后的保守清扫（worktree 回收 + 临时文件）
+//
+// 本文件：两个入口 `ag_sweep_after_verify`（`goal complete` 成功之后）与
+//   `ag_sweep_on_worker_settle`（工人全停 + 台账说验收过，节流 5 min），
+//   以及私有的仓库定位与一次清扫的内核。
+// 不变量：① 只由**根会话**清扫（`is_subagent` / `deleg_depth > 0` 一律直接
+//   返回）—— 子代理共享父的现场，不许它来清；② 全过程 best-effort：失败只是
+//   少清几条，绝不往调用方的 `out` 写 error、不改任何全局状态；③ 只真清了东西
+//   才往 out 追加**恰好一行**摘要，`wt_reclaim_scan` 的明细不进 out（明细走
+//   显式的 `worktree reclaim` 动作）；④ 给 `wt_reclaim_scan` 的仓库路径必须是
+//   NUL 结尾的 C 串（它当 `git -C` 的 argv 用，见踩坑 57）。
+// 依赖：agent/ag_config（`Config` / `g_sess` / `g_deleg`）、agent/goal
+//   （`GoalLedger` / `goal_ledger_scan`）、agent/deleg（`DELEG_MAX` /
+//   `DELEG_RUNNING`）、vcs/worktreex（`wt_ready` / `wt_state` / `wt_repo_of`）、
+//   vcs/wtreclaim（`wt_reclaim_scan`）、vcs/tmpsweep（`tmp_sweep_run`）、
+//   foundation/bufx（`Buf` / `buf_*` / `ua_now_ms`）。
+// 命名：`ag_sweep_*`、`AG_SWEEP_*`、`g_ag_sweep_*`。
+
+// 静默清扫的节流窗口：同一次验收后 5 分钟内不重复扫（git 扫描不便宜）。
+const AG_SWEEP_MIN_MS: u64 = 300000;
+
+// 上次静默清扫的墙钟毫秒（0 = 本进程还没扫过），只在工人结算那条路上动。
+var g_ag_sweep_ms: u64 = 0;
+
+// 取清扫用的仓库根（内容口径；尾 NUL 补在 ptr[len] 但不计入 len）：READY 的
+// worktree 状态优先，否则拿 `ws` 现问一次 `git rev-parse --show-toplevel`。
+// 返回 false = 这个工作区不在仓库里（调用方跳过 worktree 那半，只做临时文件）。
+fn ag_sweep_repo(ws: &const byte, wsn: usize, repo: &Buf) bool {
+    buf_reset(repo);
+    if wt_ready() {
+        const st: &const WtState = wt_state();
+        if st.repo_root.len > 0 {
+            _ = buf_append(repo, st.repo_root.ptr as &const byte,
+                           st.repo_root.len);
+        }
+    }
+    if repo.len == 0 {
+        const rc: i32 = wt_repo_of(ws, wsn, repo);
+        if rc != 0 || repo.len == 0 {
+            return false;
+        }
+    }
+    // 补尾 NUL（不计入 len）：见文件头不变量 ④（踩坑 57）。
+    if !buf_append_byte(repo, 0) {
+        return false;
+    }
+    repo.len = repo.len - 1;
+    return true;
+}
+
+// 跑一套清扫（worktree 回收 + 临时文件），返回真清掉的条目总数。
+// 两半的明细都进一次性 Buf 丢掉；只有总数 > 0 才往 out 追加一行摘要。
+fn ag_sweep_core(ws: &const byte, wsn: usize, out: &Buf) i32 {
+    var n_wt: i32 = 0;
+    var repo: Buf = buf_empty();
+    defer { buf_free(&repo); }
+    if ag_sweep_repo(ws, wsn, &repo) {
+        var rep: Buf = buf_empty();
+        defer { buf_free(&rep); }
+        n_wt = wt_reclaim_scan(repo.ptr as &const byte, &rep);
+    }
+    var trep: Buf = buf_empty();
+    defer { buf_free(&trep); }
+    const n_tmp: i32 = tmp_sweep_run(&trep);
+    if n_wt <= 0 && n_tmp <= 0 {
+        return 0;
+    }
+    _ = buf_append_cstr(out, "\ncleanup: reclaimed ");
+    _ = buf_append_i64(out, n_wt as i64);
+    _ = buf_append_cstr(out, " worktree(s)/branch(es), removed ");
+    _ = buf_append_i64(out, n_tmp as i64);
+    _ = buf_append_cstr(out, " temp item(s)\n");
+    return n_wt +% n_tmp;
+}
+
+// 验收通过后的清扫入口（`goal complete` 落盘成功之后调）：worktree 回收 +
+// 临时文件清扫，真清了东西才往 out 追加恰好一行摘要。子代理一律不扫。
+export fn ag_sweep_after_verify(cfg: &const Config, out: &Buf) void {
+    if cfg.is_subagent || cfg.deleg_depth > 0 {
+        return;             // 子代理绝不清扫父的现场
+    }
+    _ = ag_sweep_core(cfg.workspace.ptr as &const byte, cfg.workspace.len,
+                      out);
+}
+
+// 工人全部停下 + 台账说「最后一次改动之后跑过命令」时的静默清扫（由
+// `deleg_settled` 末尾调用）：与上面的动作同一套，报告写进一次性 Buf 丢掉；
+// 5 分钟节流，重复调用是空操作。
+export fn ag_sweep_on_worker_settle() void {
+    if g_sess.deleg_depth > 0 {
+        return;             // worker 进程自己不清扫（父的现场归父管）
+    }
+    var si: usize = 0;
+    while si < DELEG_MAX {
+        if g_deleg.items[si].used
+            && g_deleg.items[si].status == DELEG_RUNNING {
+            return;         // 还有工人在跑：等它结算
+        }
+        si = si + 1;
+    }
+    var lg: GoalLedger = GoalLedger{ writes: 0, bashes: 0,
+        last_write_seq: 0, last_bash_seq: 0, worker_events: 0,
+        todo_events: 0, progress: 0 };
+    goal_ledger_scan(&lg);
+    if lg.last_bash_seq <= lg.last_write_seq {
+        return;             // 最后一次改动之后还没跑过命令：不算验收过
+    }
+    const now: u64 = ua_now_ms();
+    if g_ag_sweep_ms > 0 && now >= g_ag_sweep_ms
+        && now - g_ag_sweep_ms < AG_SWEEP_MIN_MS {
+        return;             // 节流：同一次验收后 5 分钟内不重复扫
+    }
+    g_ag_sweep_ms = now;
+    // 报告进一次性 Buf 再丢掉：这条路径静默，不往任何输出写。
+    var rpt: Buf = buf_empty();
+    defer { buf_free(&rpt); }
+    _ = ag_sweep_core(g_sess.cwd.ptr as &const byte, g_sess.cwd.len, &rpt);
+}
