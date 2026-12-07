@@ -190,7 +190,13 @@ def _unsupported(model):
     }
 
 
-def run(instruction, workdir, model, timeout_s):
+def run(instruction, workdir, model, timeout_s, extra_args=None):
+    """Run the agent; `extra_args` are appended just before the instruction.
+
+    Optional extra flags let a sibling adapter (e.g. `uyaagent_monitor`) share
+    this exact baseline while adding one switch. Default `None` keeps the
+    original command byte-for-byte identical.
+    """
     if model not in MODELS:
         return _unsupported(model)
 
@@ -230,6 +236,8 @@ def run(instruction, workdir, model, timeout_s):
         api = os.environ.get("OPENBENCH_UYAAGENT_API")
         if api:
             cmd.append("--api=" + api)
+        if extra_args:
+            cmd.extend(str(arg) for arg in extra_args)
         cmd.append(instruction)
         env = _clean_env(key, agent_home)
         try:
