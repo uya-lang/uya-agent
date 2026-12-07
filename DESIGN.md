@@ -8244,6 +8244,40 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     时多问一句：这个非空**是谁维护的**、换一种运行模式还**在不在**。② 自测文件
     也是有上界的资源（`st_bg_notify.uya` 顶到 1997 行、限额 2000），新腿加不进去
     时**分片**（新文件 + `Makefile` 的 `SRC` 一行），别把断言删薄。
+184. **`readdir` 在 macOS x86_64 上拿到的是老结构体：目录项名字整体错位**
+    （P184，`macos-15-intel` 上 `tui-paste` 最后一条红的真因；与踩坑 182 同一族）
+
+    症状：`selftest[tui-paste] FAIL: 真 PTY：会话没开成`，而同一轮里子进程的
+    自报是**成功**的 —— `sessdiag=sess-open: path=…/sessions/--build-selftest_ws_paste--/
+    session-…/session.jsonl save=1 mkdir=1 fd=7 errno=0 ok=1`。父进程在同一条路径
+    上做有界递归（`opendir` + `readdir`，≤4 层）却收到 `logs=0`，把 `<home>` 列出来
+    是 `tree=f:emory,f:?4,f:?4` —— **名字是垃圾**（`memory` 少了首字母、还有非
+    ASCII 字节），连 `sessions` 这个真目录都没出现。arm64 同代码全绿。
+
+    真因还是**上游生成代码**（`build/…/uya_part1_types.h` 的
+    `uya_macos_host_readdir_fill`）：它用 `dlsym(RTLD_DEFAULT, "readdir")` 取符号，
+    然后按 **INODE64 布局**读（`src[20]` = `d_type`、`src[21+i]` = `d_name`）。
+    Darwin SDK 里 `readdir` 是 `#define readdir readdir$INODE64`，而 **`dlsym`
+    不做宏替换** ⇒ x86_64 上拿到老的 32 位 inode 变体（`struct dirent` 的
+    `d_name` 偏移不是 21）⇒ 每个名字都从错位的字节开始读。arm64 上
+    `__DARWIN_ONLY_64_BIT_INO_T = 1`，只有 64 位那份 ⇒ 只有 intel 中招。
+
+    本仓的修法（不改上游 RTL、也不改预编译的编译器）：`make macos` 的
+    `CC_DRIVER`（`testdata/macos/zig-darwin-cc.sh`）本来就在**编译前**改写生成物
+    （① Mach-O 下划线前缀 ② 常量拆半左移 ③ Darwin 同名 tag 避让），加第 ④ 步
+    `testdata/macos/fix_readdir_inode64.py`：把那两行改成**先取
+    `readdir$INODE64`、取不到再退回 `readdir`**（幂等；与前三步同一把
+    `flock`，且在 `exec 9>&-` 之前）。这样两种 arch 都走 64 位布局。
+
+    教训：① 踩坑 182 的结论要**推广到所有 `dlsym` 桥**：凡是 Darwin SDK 用
+    `#define` 改写过名字的符号（`stat`/`fstat`/`readdir`/`opendir` 里带
+    `$INODE64` 的那几个），`dlsym` 拿到的都是**老 ABI**，x86_64 才有、arm64
+    没有；② 「目录里没有那个文件」这种结论，在**列举**本身可能是脏的时候一句
+    都不能信 —— 判据要能区分「真的没有」与「我读不出来」（这次的
+    `tree=`/`logs=` 就是为此加的，一眼看出名字是垃圾而不是文件不存在）；
+    ③ 平台相关的「代码一样、结果不一样」，先把**取数层**（syscall 桥）与
+    **判断层**分开验：子进程 `sess_open` 的成功自报 + 父进程列举失败，
+    两条同时成立时，病一定在取数层。
 
 ---
 

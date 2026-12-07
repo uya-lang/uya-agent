@@ -1,7 +1,7 @@
 #!/bin/sh
 # 用途：作为 Uya 的 CC_DRIVER 使用，包装 zig cc 以便交叉编译 macOS 目标。
 #
-# 三件事，都在**生成物**上做，源码与编译器一字不动，然后把参数原样交给 zig cc：
+# 四件事，都在**生成物**上做，源码与编译器一字不动，然后把参数原样交给 zig cc：
 #
 # ① Mach-O 的下划线前缀。uya 生成的头文件 uya_part1_types.h 里，libc 桥接符号写成
 #    __asm__("write")，这会绕过 Mach-O 的自动下划线前缀，链接时找不到 _write。
@@ -18,6 +18,14 @@
 #
 # ③ Darwin SDK 与生成物自带的同名 tag 撞车（timeval / sigaction / stat …）。
 #    见 testdata/macos/fix_darwin_headers.py 的说明；那里按「整份生成物」一次处理。
+#
+# ④ readdir 的 INODE64 符号（踩坑 184）。Darwin SDK 里是
+#    `#define readdir readdir$INODE64`，而生成物用 dlsym 查 "readdir" —— dlsym 走
+#    链接名、不做宏替换，于是 x86_64 上拿到 **legacy 32 位 inode** 的 struct dirent，
+#    可生成物按 64 位布局读 d_type / d_name（src[20] / src[21+i]）⇒ 目录项名字整体
+#    错位（CI 上 <home> 列出来是 `f:emory` / `f:?4`，sessions/ 直接不出现）。
+#    arm64 上两种符号都是 64 位布局，所以只有 intel 中招。见
+#    testdata/macos/fix_readdir_inode64.py（先取 INODE64，取不到再退回老符号）。
 #
 # 用法：CC_DRIVER="$PWD/testdata/macos/zig-darwin-cc.sh" TARGET_TRIPLE=x86_64-macos …
 set -e
@@ -59,6 +67,9 @@ if [ -n "$CACHE" ]; then
     sed -i -E \
         '/uya_host_|uya_macos_real_/ s/__asm__\("([a-z][a-z_0-9]*)"\)/__asm__("_\1")/' \
         "$CACHE/uya_part1_types.h"
+    # ④ readdir 取 INODE64 符号（踩坑 184；脚本自身幂等，已经在锁里就不怕重入）。
+    # 放在 ① 之后：两条改的是不同的行，谁先都行，挨着写是因为都属于「符号名」类。
+    python3 "$ROOT/testdata/macos/fix_readdir_inode64.py" "$CACHE" >/dev/null
     # ③ 同名 tag 避让（整份生成物一次）。
     # 用头文件里的标记判断「这次生成的产物是否已经补过」——每次 uya build 都会重新
     # 生成整份产物，所以不能靠哨兵文件，否则第二次构建会跳过修补。
