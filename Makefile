@@ -2598,12 +2598,14 @@ e2e-sessions: build
 	idb=session-cccc3333-3333-4333-8333-333333333333; \
 	idc=session-dddd4444-4444-4444-8444-444444444444; \
 	idw=session-eeee5555-5555-4555-8555-555555555555; \
+	idk=session-ffff6666-6666-4666-8666-666666666666; \
 	{ \
 	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"$$ws_b\",\"lastActiveAt\":1000,\"title\":\"OLDTITLE-旧会话第一次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idb\",\"cwd\":\"$$ws_b\",\"lastActiveAt\":7000,\"title\":\"CTITLE-中间会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$ida\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":9000,\"title\":\"NEWTITLE-最新会话第二次记录\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idc\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":11000,\"title\":\"\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idw\",\"cwd\":\"$$ws_w/.git/dsh-worktrees/session-eeee5555-5555-4555-8555-555555555555\",\"lastActiveAt\":8000,\"title\":\"WTTITLE-工作树里的会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
+	  printf '%s\n' "{\"id\":\"$$idk\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":10000,\"title\":\"WORKERTITLE-工人会话\",\"model\":\"m\",\"delegationDepth\":1,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	} > $$home/index.jsonl; \
 	run() { printf '%s\n' "$$1" '/exit' | $(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$2" 2>&1; }; \
 	out=$$(run /sessions "$$ws_a"); \
@@ -2619,11 +2621,17 @@ e2e-sessions: build
 		&& { echo "FAIL: 空标题的会话还在列表里"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "(无标题)" \
 		&& { echo "FAIL: 空标题的会话还在列表里（占位串又出现了）"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "WORKERTITLE" \
+		&& { echo "FAIL: 工人（子代理）会话进了默认列表"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -q "$$idk" \
+		&& { echo "FAIL: 工人会话的 id 进了默认列表"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qE "ws-a +session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$$" \
 		|| { echo "FAIL: 工作区列与完整 session id 没有排成「工作区在前、id 在行尾」"; echo "$$out"; exit 1; }; \
 	out=$$(run '/sessions all' "$$ws_a"); \
 	echo "$$out" | grep -qF "CTITLE-中间会话" \
 		|| { echo "FAIL: all 口径里没有别的工作区的会话"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "WORKERTITLE" \
+		&& { echo "FAIL: all 口径里混进了工人（子代理）会话"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c 'session-')" -eq 3 ] \
 		|| { echo "FAIL: all 口径不是 3 行（一侧漏了？）"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c "$$ida")" -eq 1 ] \
@@ -2660,12 +2668,16 @@ e2e-sessions: build
 		|| { echo "FAIL: --list-sessions 没列出当前工作区的会话"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "CTITLE" \
 		&& { echo "FAIL: --list-sessions 混进了别的工作区的会话"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "WORKERTITLE" \
+		&& { echo "FAIL: --list-sessions 里混进了工人（子代理）会话"; echo "$$out"; exit 1; }; \
 	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_e" --list-sessions-all 2>&1); \
 	echo "$$out" | grep -qF "NEWTITLE" \
 		|| { echo "FAIL: --list-sessions-all 没列出全部工作区"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "CTITLE" \
 		|| { echo "FAIL: --list-sessions-all 里没有别的工作区的会话"; echo "$$out"; exit 1; }; \
-	echo "e2e-sessions: 通过（默认只看当前项目 / 工作树里的会话折回主仓 / all 看全部 / 搬家会话只属于新目录 / 只列有标题的 / 三列 / 最新在最后一行 / 同 id 取最后一条 / id 完整）"
+	echo "$$out" | grep -qF "WORKERTITLE" \
+		&& { echo "FAIL: --list-sessions-all 里混进了工人（子代理）会话"; echo "$$out"; exit 1; }; \
+	echo "e2e-sessions: 通过（默认只看当前项目 / 工作树里的会话折回主仓 / all 看全部 / 搬家会话只属于新目录 / 只列有标题的 / 工人（子代理）会话不进列表 / 三列 / 最新在最后一行 / 同 id 取最后一条 / id 完整）"
 
 # P35：恢复会话段错误回归（离线，真二进制）：造一份 ~3 MiB 的会话日志，末尾再补一条
 # **没有换行**的残行，然后 --resume --dry-run。未修版本在这里稳定 SIGSEGV（退出码 139），

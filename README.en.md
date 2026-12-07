@@ -122,7 +122,8 @@ milliseconds, zero dependencies.
   repository); `ctrl+s` in the picker (or `/sessions all`) widens it to every
   workspace (`--list-sessions-all` on the CLI). The picker only lists titled
   sessions; a never-named monitor session (the default mode) still gets one
-  automatic title, so it cannot stay invisible.
+  automatic title, so it cannot stay invisible. Worker (subagent) sessions
+  (`delegationDepth > 0`) are never listed; `--resume <id>` still opens them.
 * **Delegation**: subagents, `ralph` loops, `/watch` live following, and
   `workflow` (orchestration from a `.ush` script). Up to 20 workers may run
   in parallel; monitor asks for independent tasks to be dispatched in

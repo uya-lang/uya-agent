@@ -88,8 +88,8 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
   页面零外部依赖（不引 xterm.js、不走 CDN，终端解释器在服务端，见 §1.4）。
 * **能力**：会话落盘可恢复（`--continue` / `--resume` / `/sessions` —— 列表只列**有标题的**会话，
   默认只列**当前项目**的（会话 worktree 折回主仓；浮层里 `ctrl+s` 或 `/sessions all`
-  看全部工作区），
-  无标题的仍可 `--resume <id>` 直达；恢复后屏幕按日志重放到退出前那一屏，P119；
+  看全部工作区），**工人（子代理）会话也不进列表**，
+  无标题的与工人会话仍可 `--resume <id>` 直达；恢复后屏幕按日志重放到退出前那一屏，P119；
   **会话模式也一起回来**（build / plan / chat / monitor，P146））；上下文管理（剪枝 +
   自动压缩）；技能发现 + `skill`；`web_search`；子代理一族（含 `ralph`、`/watch` 实时跟随、
   `/stop` 人叫停）；
@@ -273,8 +273,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--no-save` | 不写会话日志（只跑不记） |
 | `--continue` | 接着当前目录（找不到再退到仓库根）最近一条会话继续 |
 | `--resume ID` | 恢复指定会话（`ID` 或 `last`）。**会话模式跟着会话记录回来**（P146）：上次退出时是 build / plan / chat / monitor，回来就是那一态；显式 `--build` / `--plan` / `--chat` / `--monitor` 仍然优先 |
-| `--list-sessions` | 列出**当前项目**里**有标题的**会话后退出（无标题的不进列表，`--resume <id>` 仍可直达；P143 起不再默认列全部工作区，P144 起会话 worktree 折回主仓） |
-| `--list-sessions-all` | 同上，但列**全部工作区**的会话（浮层里对应 `ctrl+s` 切换） |
+| `--list-sessions` | 列出**当前项目**里**有标题的**会话后退出（无标题的与工人（子代理）会话都不进列表，`--resume <id>` 仍可直达；P143 起不再默认列全部工作区，P144 起会话 worktree 折回主仓） |
+| `--list-sessions-all` | 同上，但列**全部工作区**的会话（工人会话同样不列；浮层里对应 `ctrl+s` 切换） |
 | `--dsh-home DIR` | DSH 用户目录（默认 `$DSH_HOME` 或 `~/.dsh`） |
 | `--no-dsh-config` | 完全不读 DSH 设置（也因此**不写回**） |
 | `--no-dsh-writeback` | `/model`、`/effort` 切完**不写回** `settings.yaml`（`UYA_AGENT_DSH_WRITEBACK=0` 同口径）。注意这与 `--no-dsh-config` 不同：那个连模型路线与权限预设都不读 |
@@ -329,7 +329,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `/worktree [start|status|finish|discard|list|reclaim|off]`（**默认开着**；TUI 里裸命令开
 **动作选择框**，打开就回车 = `status`；`start` 当场建（模式关着也顺带开回来），`off` 是逃生口；
 `finish`/`discard` 选定后再过一道确认，`reclaim` 只清确定的垃圾、不确认）
-`/sessions [all]`（默认只列当前项目的会话；`all` 或浮层里 `ctrl+s` 看全部工作区）
+`/sessions [all]`（默认只列当前项目的会话；`all` 或浮层里 `ctrl+s` 看全部工作区；
+工人（子代理）会话不列）
 `/resume <id>` `/new` `/continue` `/diff` `/title [新标题]` `/image [路径|clear]`
 （`clear` 清掉还没发出去的待发图片；只丢引用，盘上内容寻址的字节留着）
 `/watch [sub-N|off]` `/stop [sub-N|all]`（叫停子代理：裸命令开**现役清单**，回车停选中的那个；
