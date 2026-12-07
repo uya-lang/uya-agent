@@ -412,6 +412,58 @@ const TUI_SELFHEAL_FRAMES: usize = 240;
 // 结束后归零；`tui_invalidate()` 引发的全量重画也归零 —— 窗口从头算。
 var g_tui_since_full: usize = 0;
 
+// 时间兜底（P160）：帧数上界在**静止屏**上等于没有 —— 屏幕不动时 `tui_tick` 在
+// `!need && !dirty` 处早退，一帧都不 flush，`g_tui_since_full` 冻在那儿，残字就能
+// 一直留着（真 PTY 实测：静止 3 s 一个字节都没发）。所以再加一条**时间**上界：距
+// 上一次「整屏逐行重发」超过 TUI_SELFHEAL_MS 毫秒，下一帧就按自愈帧走。
+//
+// 两条是**或**的关系，不是替换：屏在动时 240 帧那条上界原样保留（帧密时时间兜底
+// 根本轮不到，用户盯残字超不过十秒那条性质不变）；静止屏由时间兜底收口 —— 最坏的
+// 残字寿命从「无穷」变成 **≤ 1 s + 一帧的渲染时间**。自愈帧的形状与帧数那条逐字
+// 相同：不清屏、强制 shift = 0、逐行 `ESC[<r>H` + `ESC[2K` + 整行重发、窗口归零。
+//
+// 「现在」由 `tui_selfheal_tick(now_ms)` 注入（生产是 `tui_tick` 的 now_ms，自测直接
+// 给数）：`tui_flush` 里**不许**自己问时钟，否则这条判据在自测里没法钉。
+const TUI_SELFHEAL_MS: u64 = 1000;
+
+// 时间窗的基线（毫秒）。0 = 没有基线：上一次整屏重发刚发生（或刚复位），下一拍重新
+// 记 —— 窗口因此从「那一帧之后的下一拍」起算，最多差一拍（33~120 ms）。
+var g_tui_selfheal_ms: u64 = 0;
+
+// 「时间窗到了」的标志：`tui_selfheal_tick` 置真，`tui_flush` 读它、并在真做过全量
+// 重画之后清掉。用标志位而不是让 tick 直接画：帧可能被 `tui_tick` 的 120 ms 节流
+// 丢掉，置了标志就等下一拍，不会白丢一次自愈。
+var g_tui_selfheal_due: bool = false;
+
+// 时间兜底的心跳：记下「现在」，返回「该自愈了吗」。**可注入**（自测直接给数，不用
+// 真睡 1 s）。语义：
+//   * now_ms == 0 = 没有时钟（画布 / 静态帧）⇒ 不参与，恒 false；
+//   * 没有基线（0）时只记基线、返回 false —— 刚整屏重发过，窗口从头算；
+//   * 距基线满 TUI_SELFHEAL_MS ⇒ 置标志并返回 true。窗口由 `tui_flush` 在自愈帧
+//     之后重新起算（那里 `full || heal || prev0` 三条都算整屏重发）。
+export fn tui_selfheal_tick(now_ms: u64) bool {
+    if now_ms == 0 {
+        return false;
+    }
+    if g_tui_selfheal_ms == 0 || now_ms < g_tui_selfheal_ms {
+        // 没有基线，或时钟往回跳（NTP 校时）：重新记基线、这一拍不催自愈。
+        // 往回跳时照算的话，窗口会「一直没到」（等追上旧基线）或立刻触发，都不对。
+        g_tui_selfheal_ms = now_ms;
+        return false;
+    }
+    if now_ms < g_tui_selfheal_ms + TUI_SELFHEAL_MS {
+        return false;
+    }
+    g_tui_selfheal_due = true;
+    return true;
+}
+
+// 时间窗复位（`tui_reset_all` / `tui_invalidate` 用）：下一拍重新记基线。
+export fn tui_selfheal_reset() void {
+    g_tui_selfheal_ms = 0;
+    g_tui_selfheal_due = false;
+}
+
 // ============================================================
 // 上滚闸门：DECSTBM（CSI r）+ SU（CSI S）不是所有终端都认
 //
@@ -510,8 +562,12 @@ export fn tui_flush() void {
     // 自愈上界：本帧是「距上次全量重画」的第几帧，满 TUI_SELFHEAL_FRAMES 帧就把
     // 屏幕内每一行重发一遍（理由见上面那段注释）。`full` **不因它置真** —— 自愈
     // 不许清屏，否则子代理 pane 会采到空网格。
+    // P160：两条上界是**或** —— 帧数窗口到了，**或**时间窗口到了（静止屏一帧都不
+    // flush，帧数那条永远轮不到；见上面 TUI_SELFHEAL_MS）。两条产出的自愈帧形状
+    // 完全一样，所以后面所有判据（skip / shift / 窗口归零）都不用分叉。
     g_tui_since_full = g_tui_since_full + 1;
-    const heal: bool = g_tui_since_full >= TUI_SELFHEAL_FRAMES;
+    const heal: bool = g_tui_since_full >= TUI_SELFHEAL_FRAMES
+        || g_tui_selfheal_due;
     // 本帧开头「上一帧是空的」= 这一帧本来就会把每一行重发（`tui_invalidate` 的
     // 产物），它也是一次全量重画：自愈窗口从它重新算。
     const prev0: bool = g_tui_prev_nrows == 0;
@@ -597,6 +653,10 @@ export fn tui_flush() void {
     // 那次 +1 就是「又过了一帧」。
     if full || heal || prev0 {
         g_tui_since_full = 0;
+        // P160：时间窗同步从头算 —— 这一帧已经把整屏逐行重发过了（三条都算），
+        // 下一次 `tui_selfheal_tick` 重新记基线。
+        g_tui_selfheal_ms = 0;
+        g_tui_selfheal_due = false;
     }
     if !wrote_all {
         // 没写完 = 屏幕上是「半帧 + 上一帧的残片」，而差分已经把这半帧记成画好了。
@@ -611,6 +671,8 @@ export fn tui_invalidate() void {
     g_tui_dirty = true;
     // 缩放等引发的全量重画应该重启自愈窗口（下一帧本来就是整屏逐行重发）
     g_tui_since_full = 0;
+    // P160：时间窗同理 —— 下一帧会把整屏逐行重发一遍，那次重发就是新的基线。
+    tui_selfheal_reset();
     // P137：旧帧作废时转录区边界一起作废（追尾位移识别绝不许跨过一次作废）
     g_tui_tr_prev_valid = false;
 }
