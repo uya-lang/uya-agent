@@ -187,14 +187,59 @@ fn sidx_home_path(home: &const byte, suffix: &const byte, out: &Buf) bool {
     return buf_append_byte(out, 0);
 }
 
-// `<home>/index.jsonl` 的元数据；不存在/读不到返回 false
+// 一个普通文件的**真实字节数**（绕开 fs_stat，见下面这段为什么非绕不可）。
+// macOS x86_64 的 libSystem 同时导出 `_stat`（32 位 inode 的老 120 字节结构）
+// 和 `_stat$INODE64`（144 字节）；头文件把 `stat` 改写成后者，而生成器里的
+// `uya_macos_stat` 走的是 `dlsym(RTLD_DEFAULT, "stat")` —— 拿到的是**老的**
+// 那个，于是按 144 字节布局去读 120 字节的缓冲：`st_size` 正好落在老结构的
+// `st_gen`（普通文件恒 0）上、`st_mode` 落在老的 `st_ino` 上是垃圾。arm64 上
+// `__DARWIN_ONLY_64_BIT_INO_T = 1`，压根没有老符号 ⇒ 只有 x86_64 中招。
+// 症状：index.jsonl「大小 = 0」⇒ sessidx_list_rows 当场 return false ⇒ 列表
+// 恒空 ⇒ `/sessions` 开不出浮层（intel CI 常年红、arm64 全绿）。
+// open + lseek(SEEK_END) 这条路不受影响（lseek/read 没有 $INODE64 变体）；
+// 顺带读一个字节把目录挡掉（目录也能 open+lseek，只有 read 会 EISDIR），
+// 口径与旧的「exists && !is_dir」一致。
+fn sidx_probe_size(zpath: &const byte, size: &i64) bool {
+    size[0] = 0;
+    const fd: i32 = sys_open(&zpath[0] as *const byte, O_RDONLY as i32,
+        0) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const sz: i64 = sys_lseek(fd, 0, SEEK_END) catch { -1 as i64; };
+    if sz <= 0 {
+        return false;
+    }
+    var one: [byte: 1] = [0: 1];
+    const n: isize = sys_read(fd, &one[0], 1) catch { -1 as isize; };
+    if n < 0 {
+        return false;
+    }
+    size[0] = sz;
+    return true;
+}
+
+// `<home>/index.jsonl` 的元数据；不存在/空文件/不是普通文件返回 false。
+// size 取探针的真实字节数（见上）；mtime 仍走 fs_stat —— x86_64 Darwin 上它是
+// 垃圾值，但在这里只当**缓存键**的保守项（最坏是多算一次失配，不会读错内容）。
 fn sidx_stat_index(home: &const byte, st: &FsStat) bool {
     var p: Buf = buf_new(1600);
     defer { buf_free(&p); }
     if !sidx_home_path(home, "/index.jsonl" as &const byte, &p) {
         return false;
     }
-    return fs_stat(p.ptr as &const byte, st) && st.exists && !st.is_dir;
+    var sz: i64 = 0;
+    if !sidx_probe_size(p.ptr as &const byte, &sz) {
+        return false;
+    }
+    var raw: FsStat = sidx_fsstat_empty();
+    _ = fs_stat(p.ptr as &const byte, &raw);
+    st.exists = true;
+    st.is_dir = false;
+    st.size = sz;
+    st.mtime = raw.mtime;
+    st.mtime_nsec = raw.mtime_nsec;
+    return true;
 }
 
 // 指针可信性：index.jsonl 只追加、每条记录整行写入 ⇒ 任何诚实的覆盖率
@@ -941,8 +986,10 @@ fn sidx_snap_ready(home: &const byte, gen: &Buf, off: &i64) bool {
     if !sidx_snap_path(home, gen, &sp) {
         return false;
     }
-    var st: FsStat = sidx_fsstat_empty();
-    return fs_stat(sp.ptr as &const byte, &st) && st.exists && !st.is_dir;
+    // 判据同 index.jsonl：走探针，不看 fs_stat 的 is_dir/size（x86_64 Darwin 上
+    // 它们是垃圾，会把「快照在」错判成「不在」，于是一次次白压）。
+    var sz: i64 = 0;
+    return sidx_probe_size(sp.ptr as &const byte, &sz);
 }
 
 // 写一条快照行（ws hex \t off \t at \t 记录原文 \n）
@@ -1358,6 +1405,13 @@ var g_sidx_cache_imt: i64 = 0;
 var g_sidx_cache_imtns: i64 = 0;
 var g_sidx_cache_off: i64 = 0;
 
+// 丢掉进程内列表缓存。正常读路径不用它：夹具（或任何调用方）在读者背后删/换
+// 索引时必须显式作废 —— x86_64 Darwin 上的缓存键只剩 size（mtime 是垃圾值），
+// 「同大小重写」这种换法光靠键判不出来。
+export fn sessidx_cache_drop() void {
+    g_sidx_cache_valid = false;
+}
+
 // 缓存是否命中（判据见文件头不变量 ⑤）
 fn sidx_cache_hit(home: &const byte, want: &const byte, want_len: usize,
     titled: bool, ist: &const FsStat, gen: &const Buf, off: i64,
@@ -1571,6 +1625,90 @@ export fn sessidx_list_rows(home: &const byte, want: &const byte,
             ready, out);
     }
     return ok;
+}
+
+// ============================================================
+// 空列表现场（一行 k=v）：只在「列表空到浮层都开不出来」这种说不清的时候打给
+// stderr。目标是**只读这一行就能定位**：索引读没读到、读到多少行、快照指针可
+// 不可信、期望的工作区键是什么。macOS x86_64 那次常年红就是靠它能一句话定性
+// （isz=0 而文件其实有内容 = 平台 stat 桥坏了，见 sidx_probe_size）。
+// ============================================================
+fn sidx_diag_key(out: &Buf, key: &const byte, v: i64) bool {
+    return buf_append_cstr(out, key) && buf_append_i64(out, v);
+}
+
+export fn sessidx_diag(home: &const byte, want: &const byte,
+    want_len: usize, titled: bool, out: &Buf) bool {
+    buf_reset(out);
+    if home == null || bufx_cstr_len(home) == 0 {
+        return false;
+    }
+    if !buf_append_cstr(out, "sessidx diag: home=" as &const byte)
+        || !buf_append_cstr(out, home) {
+        return false;
+    }
+    var st: FsStat = sidx_fsstat_empty();
+    const found: bool = sidx_stat_index(home, &st);
+    const isz: i64 = if found {
+        st.size
+    } else {
+        -1 as i64
+    };
+    if !sidx_diag_key(out, " isz=" as &const byte, isz) {
+        return false;
+    }
+    var gen: Buf = buf_new(96);
+    defer { buf_free(&gen); }
+    var off: i64 = 0;
+    const ready: bool = sidx_snap_ready(home, &gen, &off);
+    const bnd: bool = ready && sidx_ptr_boundary_ok(home, off, isz);
+    if !buf_append_cstr(out, " gen=" as &const byte) {
+        return false;
+    }
+    if gen.len > 0 && !buf_append(out, gen.ptr as &const byte, gen.len) {
+        return false;
+    }
+    if !sidx_diag_key(out, " off=" as &const byte, off) {
+        return false;
+    }
+    if !sidx_diag_key(out, " bnd=" as &const byte,
+        if bnd { 1 as i64 } else { 0 as i64 }) {
+        return false;
+    }
+    var rows: Buf = buf_new(4096);
+    defer { buf_free(&rows); }
+    const listed: bool = sessidx_list_rows(home, want, want_len, titled,
+        &rows);
+    var lines: i64 = 0;
+    var i: usize = 0;
+    while i < rows.len {
+        if rows.ptr[i] == 10 as byte {
+            lines = lines + 1;
+        }
+        i = i + 1;
+    }
+    if !sidx_diag_key(out, " list=" as &const byte,
+        if listed { 1 as i64 } else { 0 as i64 })
+        || !sidx_diag_key(out, " lines=" as &const byte, lines) {
+        return false;
+    }
+    var whex: Buf = buf_new(256);
+    defer { buf_free(&whex); }
+    if !sidx_want_hex(want, want_len, &whex) {
+        return false;
+    }
+    if !buf_append_cstr(out, " want=" as &const byte) {
+        return false;
+    }
+    if whex.len > 0 && !buf_append(out, whex.ptr as &const byte, whex.len) {
+        return false;
+    }
+    if !sidx_diag_key(out, " titled=" as &const byte,
+        if titled { 1 as i64 } else { 0 as i64 })
+        || !buf_append_byte(out, 10) {
+        return false;
+    }
+    return true;
 }
 
 // ============================================================
