@@ -174,6 +174,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/selftest/tuis_overlay_wheel.uya \
        src/selftest/tuis_overlay_budget.uya \
        src/selftest/tuis_hint_caret.uya \
+       src/selftest/tuis_inforow.uya \
        src/selftest/tuis_selfheal.uya \
        src/selftest/st_web.uya src/selftest/st_web_childcfg.uya src/selftest/st_web_live.uya src/selftest/st_web_logpath.uya src/selftest/st_tls_pin.uya src/selftest/st_tls_ca.uya \
        src/selftest/st_dns.uya src/selftest/st_proxy.uya \
