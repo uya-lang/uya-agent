@@ -93,7 +93,73 @@ export fn sess_norm_cwd(cwd: &const byte, n: usize, out: &Buf) bool {
     return buf_append_cstr(out, "--");
 }
 
-// 逐级 mkdir（已存在不算错）
+// ============================================================
+// 「上一次会话为什么没落盘」的现场（P169）
+//
+// 旧实现把 mkdir 的错误 `catch {}` 全吞了（EEXIST 与「父级是个普通文件 / 只读
+// 挂载 / 没权限」一律当成功），上层于是看到「目录建好了」——会话开不起来时
+// TUI 一切正常、整段对话一个字节都不落盘、也没有任何提示，用户最后看到的是
+// 「这个会话不见了」（macOS CI 的 tui-paste 真 PTY 腿现场：`<home>/sessions/`
+// 一个条目都没有）。这里留一份**可查询**的现场：失败的那一级路径 + errno。
+// ============================================================
+const SESS_ERR_PATH_MAX: usize = 1200;     // 与 sess_mkdir_for 的缓冲同量级
+const SESS_ENOMEM: i32 = 12;               // ENOMEM（与 libc.errno 同值）
+const SESS_ENOTDIR: i32 = 20;              // ENOTDIR
+const SESS_EIO: i32 = 5;                   // EIO（header 写不进去）
+
+var g_sess_err_path: [byte: SESS_ERR_PATH_MAX] = [0: SESS_ERR_PATH_MAX];
+var g_sess_err_len: usize = 0;             // 0 = 没有失败（或已清空）
+var g_sess_err_errno: i32 = 0;
+
+// 记一次失败：路径按「长度口径」拷进模块级缓冲（**不补 NUL**），errno 原样存
+fn sess_err_set(p: &const byte, n: usize, e: i32) void {
+    var take: usize = n;
+    if take > SESS_ERR_PATH_MAX {
+        take = SESS_ERR_PATH_MAX;
+    }
+    var i: usize = 0;
+    while i < take {
+        g_sess_err_path[i] = p[i];
+        i = i + 1;
+    }
+    g_sess_err_len = take;
+    g_sess_err_errno = e;
+}
+
+// 清空现场（`sess_open` 开头调一次，别让上一轮的失败冒充这一轮的）
+export fn sess_last_err_clear() void {
+    g_sess_err_len = 0;
+    g_sess_err_errno = 0;
+}
+
+// 上一次会话失败的 errno（0 = 没有失败）
+export fn sess_last_err_errno() i32 {
+    return g_sess_err_errno;
+}
+
+// 上一次会话失败的路径（拷进 out，不带 NUL）；返回拷了几个字节（0 = 没有失败）
+export fn sess_last_err_path(out: &Buf) usize {
+    buf_reset(out);
+    if g_sess_err_len == 0 {
+        return 0;
+    }
+    _ = buf_append(out, &g_sess_err_path[0], g_sess_err_len);
+    return out.len;
+}
+
+// 这一级**真的**是目录吗（收 NUL 结尾路径）。
+// mkdir 的返回值靠不住：EEXIST 与真失败在「建没建出来」上分不清 —— 所以建完
+// 必须问内核一次（`fs_stat` 的 is_dir），别拿 errno 猜。
+fn sess_is_dir_z(pz: &const byte) bool {
+    var st: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
+        mtime: 0, mtime_nsec: 0 };
+    if !fs_stat(pz, &st) {
+        return false;
+    }
+    return st.exists && st.is_dir;
+}
+
+// 逐级 mkdir（已存在且**真是目录**才算成功）
 export fn sess_mkdir_p(path: &const byte) bool {
     var i: usize = 1;
     const n: usize = bufx_cstr_len(path);
@@ -101,12 +167,27 @@ export fn sess_mkdir_p(path: &const byte) bool {
         if i == n || path[i] == 47 as byte {
             var part: Buf = buf_new(i + 2);
             if !buf_valid(&part) {
+                sess_err_set(path, i, SESS_ENOMEM);
                 return false;
             }
             _ = buf_append(&part, path, i);
             _ = buf_append_byte(&part, 0);
-            _ = sys_mkdir(&part.ptr[0] as *const byte, 493 as u32) catch {};
+            // errno 只有 `catch |err|` 拿得到；`catch {}` 会把原因直接丢掉
+            var eid: i32 = 0;
+            _ = sys_mkdir(&part.ptr[0] as *const byte,
+                493 as u32) catch |err| {
+                eid = (@error_id(err) as! i32).value;
+                -1 as i32;
+            };
+            const isdir: bool = sess_is_dir_z(&part.ptr[0] as &const byte);
             buf_free(&part);
+            if !isdir {
+                if eid == 0 {
+                    eid = SESS_ENOTDIR;
+                }
+                sess_err_set(path, i, eid);
+                return false;
+            }
         }
         i = i + 1;
     }
@@ -256,7 +337,10 @@ fn sess_write_line(l: &SessionLog, line: &const Buf) bool {
 // <home>/sessions/--cwd--/<id> 逐级建目录
 // 注意**不要**在中间补 NUL：buf_append_cstr_z 会把 \0 也写进缓冲，
 // 之后追加的内容就落在 NUL 之后，系统调用只看到前半截（踩过）。
-fn sess_mkdir_for(home: &const byte, cwd: &const byte, id: &const byte, id_len: usize) bool {
+// 返回值**如实转达** sess_mkdir_p 的结果（旧实现恒 true —— 建不出来也报成功，
+// 于是会话静默变成内存态，见上面的 P169 说明）。
+export fn sess_mkdir_for(home: &const byte, cwd: &const byte,
+    id: &const byte, id_len: usize) bool {
     var dir: Buf = buf_new(1600);
     defer { buf_free(&dir); }
     var norm: Buf = buf_new(1024);
@@ -270,8 +354,7 @@ fn sess_mkdir_for(home: &const byte, cwd: &const byte, id: &const byte, id_len: 
     _ = buf_append_byte(&dir, 47);
     _ = buf_append(&dir, id, id_len);
     _ = buf_append_byte(&dir, 0);
-    _ = sess_mkdir_p(dir.ptr as &const byte);
-    return true;
+    return sess_mkdir_p(dir.ptr as &const byte);
 }
 
 // 新建 / 续写（日志路径按 cwd 算）—— 绝大多数调用方走的入口
@@ -332,6 +415,7 @@ fn sess_open_full(
     l.save = save;
     l.turns = 0;
     l.idx_ms = 0;   // 新开（或恢复）一条会话 ⇒ 节流从这里重新起算
+    sess_last_err_clear();   // 诊断只报**这一次**的失败
     l.id = buf_new(64);
     l.cwd = buf_new(bufx_cstr_len(cwd) + 8);
     l.model = buf_new(bufx_cstr_len(model) + 8);
@@ -372,11 +456,15 @@ fn sess_open_full(
     defer { buf_free(&pz); }
     _ = buf_append(&pz, l.path.ptr, l.path.len);
     _ = buf_append_byte(&pz, 0);
-    l.fd = sys_open(&pz.ptr[0] as *const byte, flags, 420) catch {
+    var eid: i32 = 0;
+    l.fd = sys_open(&pz.ptr[0] as *const byte, flags, 420) catch |err| {
+        eid = (@error_id(err) as! i32).value;
         -1;
     };
     if l.fd < 0 {
         l.save = false;
+        // 打不开也是一种「会话不落盘」：路径 + errno 留给上层报出来
+        sess_err_set(l.path.ptr as &const byte, l.path.len, eid);
         return false;
     }
     if !write_header {
@@ -407,6 +495,7 @@ fn sess_open_full(
     }
     _ = buf_append_cstr(&line, "}\n");
     if !sess_write_line(l, &line) {
+        sess_err_set(l.path.ptr as &const byte, l.path.len, SESS_EIO);
         return false;
     }
     return true;
