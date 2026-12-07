@@ -197,6 +197,41 @@ fn sidx_stat_index(home: &const byte, st: &FsStat) bool {
     return fs_stat(p.ptr as &const byte, st) && st.exists && !st.is_dir;
 }
 
+// 指针可信性：index.jsonl 只追加、每条记录整行写入 ⇒ 任何诚实的覆盖率
+// off 都满足「off == 0 或 index.jsonl[off-1] == '\n'」。坏指针（把 ws hex
+// 也算进了覆盖率）落在文件中间时几乎必然落在行中间 —— ws hex 字节数不是
+// 行长度的整数倍 —— 所以「off-1 必须是换行」就是一条逐字节可判、极便宜
+// 的判据（一次 lseek + read 1 字节）。系统调用出错一律当不可信：调用方
+// 会退回整份兜底，这里不外抛、也不猜。
+fn sidx_ptr_boundary_ok(home: &const byte, off: i64, size: i64) bool {
+    if off <= 0 || off > size {
+        return false;
+    }
+    if off == size {
+        return true;
+    }
+    var p: Buf = buf_new(1600);
+    defer { buf_free(&p); }
+    if !sidx_home_path(home, "/index.jsonl" as &const byte, &p) {
+        return false;
+    }
+    const fd: i32 = sys_open(&p.ptr[0] as *const byte, O_RDONLY as i32,
+        0) catch {
+        return false;
+    };
+    defer { _ = sys_close(fd) catch {}; }
+    const rc: i64 = sys_lseek(fd, off -% 1, SEEK_SET) catch { -1 as i64; };
+    if rc < 0 {
+        return false;
+    }
+    var one: [byte: 1] = [0: 1];
+    const n: isize = sys_read(fd, &one[0], 1) catch { 0 as isize; };
+    if n != 1 as isize {
+        return false;
+    }
+    return one[0] == 10 as byte;
+}
+
 // 读整个文件到 out：先 stat 预分配（拿不到大小就退回 8 KiB 递增）
 fn sidx_read_file(zpath: &const byte, out: &Buf) bool {
     const fd: i32 = sys_open(&zpath[0] as *const byte, O_RDONLY as i32,
@@ -1126,6 +1161,18 @@ fn sidx_load_snap(home: &const byte, l: &SidxLoad, need_ws: bool,
     if !sidx_read_pointer(home, &gen, &off0) {
         return false;
     }
+    // 不信任指针。F2 只认 off > size 一种坏法，真机副本上还有 off 仍
+    // **小于** 文件大小 的坏指针（文件后来长过了虚高点，或虚高点正好落在
+    // 文件中间）：sidx_read_tail 从 off 起读，(快照真实覆盖点, off] 那段
+    // 记录谁都看不到 —— 静默丢会话。边界判据一次 lseek+read 就能判，
+    // 判不过就整份兜底（调用方本来就有这条路）。
+    var ist0: FsStat = sidx_fsstat_empty();
+    if !sidx_stat_index(home, &ist0) {
+        return false;
+    }
+    if !sidx_ptr_boundary_ok(home, off0, ist0.size) {
+        return false;
+    }
     var sp: Buf = buf_new(1600);
     defer { buf_free(&sp); }
     if !sidx_snap_path(home, &gen, &sp) {
@@ -1144,6 +1191,11 @@ fn sidx_load_snap(home: &const byte, l: &SidxLoad, need_ws: bool,
     if !sidx_read_tail(p.ptr as &const byte, off0, &l.idx) {
         return false;
     }
+    // 尾部字节的终点必须在此刻钉住：下面逐行解析时 need_ws 会经
+    // sidx_row_ws_hex 往 l.idx 尾巴上继续追加归一键 hex，l.idx.len 会
+    // 一路变大。覆盖率只能锁在「读进来的索引字节」上，否则多算的
+    // ws hex（≈ 尾部记录数 × 2×len(cwd)）会把指针顶到文件大小之外。
+    const tail_end: usize = l.idx.len;
     const n2: usize = sidx_count_lines_from(&l.idx, tail_start);
     if !sidx_load_alloc(l, n1 + n2) {
         return n1 == 0 && n2 == 0;
@@ -1155,9 +1207,9 @@ fn sidx_load_snap(home: &const byte, l: &SidxLoad, need_ws: bool,
     var start: usize = tail_start;
     const ts: i64 = tail_start as i64;
     const abs_base: i64 = off0 -% ts;
-    while start < l.idx.len {
+    while start < tail_end {
         var e: usize = start;
-        while e < l.idx.len && l.idx.ptr[e] != 10 as byte {
+        while e < tail_end && l.idx.ptr[e] != 10 as byte {
             e = e + 1;
         }
         const st0: i64 = start as i64;
@@ -1168,7 +1220,9 @@ fn sidx_load_snap(home: &const byte, l: &SidxLoad, need_ws: bool,
         }
         start = e + 1;
     }
-    const tailb: i64 = (l.idx.len - tail_start) as i64;
+    // 覆盖率只认 tail_end：l.idx 现在已经被 ws hex 撑大，用 l.idx.len
+    // 会再次把 ws hex 算进去（F3 的自检会拦下，但快照就永远建不成）。
+    const tailb: i64 = (tail_end - tail_start) as i64;
     const cov: i64 = off0 +% tailb;
     upto[0] = cov;
     return true;
@@ -1231,6 +1285,18 @@ fn sidx_compact(home: &const byte) bool {
         return false;
     }
     sidx_sort(&l);
+    // 提交前自检：upto 必须落在 index.jsonl 真实存在的字节里。这是防御性
+    // 兜底 —— 上游覆盖率算错时宁可不建快照（下次列表走整份兜底），也绝不
+    // 把越界指针写进 index.snap（那会让快照路整段作废，并静默丢记录）。
+    // 也挡住压实期间 index.jsonl 被外部换掉/变短的窗口：那次 stat 拿到的
+    // size 就是当前真相，越过它一律不提交。
+    var ist: FsStat = sidx_fsstat_empty();
+    if !sidx_stat_index(home, &ist) || ist.size <= 0 {
+        return false;
+    }
+    if upto <= 0 || upto > ist.size {
+        return false;
+    }
     return sidx_write_snapshot(home, &l, upto);
 }
 
@@ -1250,7 +1316,10 @@ export fn sessidx_maybe_compact(home: &const byte) bool {
     const ready: bool = sidx_snap_ready(home, &gen, &off);
     var need: bool = false;
     if ready {
-        if off > ist.size {
+        // 指针不可信（越界，或 off-1 不是换行）一律当需要压实：坏了只靠
+        // 读侧整份兜底能看见记录，但不压实就永远是慢路，文件长过虚高点后
+        // 还会静默丢记录。压实会顺手写回诚实指针。
+        if !sidx_ptr_boundary_ok(home, off, ist.size) {
             need = true;
         } else if ist.size - off >= SIDX_TAIL_COMPACT {
             need = true;
@@ -1465,10 +1534,20 @@ export fn sessidx_list_rows(home: &const byte, want: &const byte,
         }
         return out.len > 0;
     }
-    // 没有快照（或尾部太大）就先压一次，再重取判据
+    // 没有快照（或尾部太大、或指针越界）就先压一次，再重取判据
     var want_compact: bool = !ready;
-    if ready && off <= ist.size && ist.size - off >= SIDX_TAIL_COMPACT {
-        want_compact = true;
+    if ready {
+        // 指针不可信 = 越界（off > ist.size）或 off-1 不是换行（历史 bug
+        // 把 ws hex 也算进 index.jsonl 字节；文件长过虚高点后这种 off 仍
+        // 小于文件大小，尾部重放会整段跳过 (快照真实覆盖点, off] 的记录，
+        // 列表静默丢会话）。坏指针靠下面的整份兜底还能看见记录，但不压实
+        // 就永远走慢路，而且不会自己修好。
+        // 压实 → load_snap 判据不过 → 整份兜底 → 写回诚实指针 = 自愈路。
+        if !sidx_ptr_boundary_ok(home, off, ist.size) {
+            want_compact = true;
+        } else if ist.size - off >= SIDX_TAIL_COMPACT {
+            want_compact = true;
+        }
     }
     if want_compact {
         _ = sessidx_maybe_compact(home);

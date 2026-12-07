@@ -125,7 +125,7 @@ bash /tmp/scrollprobe/run.sh 60 90   # 工人 sleep 秒数 / 总预算；约 24s
 | `src/term/tui/panein.uya` | 新增 `panein_wheel_of` / `panein_wheel_dir` / `panein_wheel_to_pane`；`panein_mouse_put` 的「收全了」分支先问一句是不是 AGENT pane 的滚轮：是就 `pane_write` 原样转发（坐标不重编码，滚轮链不读 x/y），否则照旧交父层。不变量 ⑥ 重写成「完整鼠标序列里只有 AGENT pane 的滚轮进 pane」 |
 | `src/term/tui/hook.uya` | 只改注释：WHEEL 早退保留（USER pane / 防御），逻辑零改动 |
 | `src/selftest/tuis_panein.uya` | 新增 L3 段（`tuis_pi_wheel_case` + `tuis_pi_wheel_user`）与 `tuis_pi_feed_flush` 夹具：AGENT 滚轮逐字节进管道、父层键队列无事件、`tui_scroll_pos()` 不动；左键 / 水平滚轮 66 / USER pane 三路都是 0 字节 |
-| `DESIGN.md` / `README.md` / `README.en.md` | 交互表滚轮一行、§11.10.1 的「滚轮的口径」、已知限制、自测清单、踩坑 179 |
+| `DESIGN.md` / `README.md` / `README.en.md` | 交互表滚轮一行、§11.10.1 的「滚轮的口径」、已知限制、自测清单、踩坑 180 |
 
 不动的东西：`hook` 的早退、点 / 拖 / 抬与标签条命中的路由、`--tui-demo` 的
 字节（新分支只在 `panein_want()` 为真且滚轮 + AGENT pane 时成立）。
