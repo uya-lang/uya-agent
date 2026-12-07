@@ -7,8 +7,9 @@
 //   一个字节不碰；② 符号链接只 `unlink` 链接本身，绝不跟进（只有 `d_type == 4`
 //   才递归）；③ 判据是「**够旧**」不是「存在」：宽限期内一律不动；④ 永不
 //   panic/失败：所有 syscall 都 `catch`，删不掉就跳过，返回 0 条也是成功；
-//   ⑤ 一个目录要扫/删到「某一遍一条都没动」为止（有界多遍，见
-//   `TMP_SWEEP_PASSES`）：Darwin 边遍历边删会漏项。
+//   ⑤ 删之前**先把名字收全**（`tmp_collect`，遍历期间一个字节都不改文件系统，
+//   Darwin 的目录流不会被打断），再逐条删；收集区有上限 + 有界多遍
+//   （`TMP_COLLECT_MAX` / `TMP_SWEEP_PASSES`）兜住超大目录。
 // 依赖：libc（syscall / unistd：getdents64 / unlink / rmdir / kill）、
 //   foundation/bufx（Buf 与 `buf_*` / `ua_now_ms`）、foundation/dirent
 //   （`DIRENT_TYPE_OFF` / `DIRENT_NAME_OFF`）、tools/fsx（`fs_stat`，mtime
@@ -31,10 +32,14 @@ const TMP_OUT_PREFIX_LEN: usize = 8;
 const TMP_NAME_MAX: usize = 256;
 const TMP_ENT_BUF: usize = 1024;
 
-// 一个目录最多扫几遍。为什么是**多遍**：Darwin 的 `getdirentries64` 是按目录
-// 文件的字节偏移推进的，边遍历边删会把后面的项往前挤 ⇒ 后面的项这一遍读不到
-// （Linux 把 d_off 存在缓冲区里，所以同一条代码在 Linux 上不暴露）。因此一遍
-// 删完要重开目录再来一遍，直到某一遍一条都没动；8 遍是 best-effort 的兜底，
+// 一遍里最多收集多少字节的目录项名字（编码见 `tmp_collect`）。64 KiB 够 600 多个
+// 名字；超过就只收前一批、删完再靠「有界多遍」（`TMP_SWEEP_PASSES`）收下一批，
+// 所以巨大目录也能分几遍收敛，不会一次把内存吃掉。
+const TMP_COLLECT_MAX: usize = 65536;
+
+// 一个目录最多扫几遍。为什么还要**多遍**：① 收集区上限 `TMP_COLLECT_MAX` 之外的
+// 名字要下一遍才收得到；② `tmp_rm_rf` 的 `rmdir` 可能还有别的进程塞东西进来。
+// 每一遍都重新 open、从头读，直到某一遍一条都没动；8 遍是 best-effort 的兜底，
 // 到上限就收手（没删掉的留着，绝不报错、绝不 panic）。
 const TMP_SWEEP_PASSES: i32 = 8;
 
@@ -167,68 +172,105 @@ fn tmp_remove_entry(base: &const byte, bn: usize, cname: &const byte,
     return true;
 }
 
-// 删一个目录里的**所有**项（目录自己不动），返回这一遍真删掉的条数。
-// 深度优先、**不跟随符号链接**（只有 `d_type == 4` 才递归，其余一律 `unlink`，
-// 所以链接只删链接本身）。目录打不开返回 0（当作没东西可删）。
-// 为什么要单独成函数：`tmp_rm_rf` 要「有界多遍」地调它（Darwin 边遍历边删会
-// 漏项），每遍重新 open 才把目录偏移归零。
-fn tmp_rm_children(path: &const byte, n: usize) i32 {
+// 把 path 目录里的**所有**条目收进 coll，返回收到的条数（-1 = 打不开/不是目录）。
+// 为什么分两段：Darwin 的 `getdirentries64` 按目录文件字节偏移推进，**遍历期间
+// 删条目**会把后面的项往前挤 ⇒ 这一遍的目录流提前走不动（复开 fd 也救不回来，
+// 因为调用内已越过 EOF）。所以先只读、一个字节都不改文件系统，读完关 fd 再删。
+// 编码：每条 `[dt: 1 字节][名字字节][NUL]`，遍历时按 `o += 名字长度 + 2` 走。
+// 收集区到 `TMP_COLLECT_MAX` 就收手（剩下的靠调用方的有界多遍下一批收）。
+fn tmp_collect(path: &const byte, n: usize, coll: &Buf) i32 {
     var pz: Buf = buf_new(n + 1);
     defer { buf_free(&pz); }
     if !tmp_zpath(path, n, &pz) {
-        return 0;
+        return -1;
     }
     const flags: i32 = (O_RDONLY | O_DIRECTORY) as i32;
     const fd: i32 = sys_open(&pz.ptr[0] as *const byte, flags, 0) catch {
-        return 0;
+        return -1;
     };
     defer { _ = sys_close(fd) catch {}; }
-    var name: [byte: TMP_ENT_BUF] = [0: TMP_ENT_BUF];
-    var removed: i32 = 0;
+    var ents: [byte: TMP_ENT_BUF] = [0: TMP_ENT_BUF];
+    var got: i32 = 0;
     while true {
-        const rc: isize = sys_getdents64(fd, &name[0], TMP_ENT_BUF) catch {
+        const rc: isize = sys_getdents64(fd, &ents[0], TMP_ENT_BUF) catch {
             break;
         };
         if rc <= 0 {
             break;
         }
-        // 记录头布局与偏移见 foundation/dirent.uya（`d_reclen` 在记录内 +16）。
-        var off: usize = 0;
+        // 逐条按 `reclen` 走（不拿 rc 当条目数）；残记录就停，下一次 getdents64
+        // 继续读后面的记录，别跳条。
         const total: usize = rc as usize;
+        var off: usize = 0;
         while off + DIRENT_NAME_OFF <= total {
             const reclen: usize =
-                (name[off + 16] as usize) | ((name[off + 17] as usize) << 8);
+                (ents[off + 16] as usize) | ((ents[off + 17] as usize) << 8);
             if reclen == 0 || off + reclen > total {
                 break;
             }
-            const cname: &byte = &name[off + DIRENT_NAME_OFF];
+            const cname: &byte = &ents[off + DIRENT_NAME_OFF];
             const cl: usize = bufx_cstr_len(cname);
             const is_dot: bool = cl == 1 && cname[0] == 46 as byte;
             const is_dotdot: bool =
                 cl == 2 && cname[0] == 46 as byte && cname[1] == 46 as byte;
             if !is_dot && !is_dotdot && cl > 0 && cl <= TMP_NAME_MAX {
-                var child: Buf = buf_new(n + cl + 2);
-                defer { buf_free(&child); }
-                if buf_append(&child, path, n) {
-                    _ = buf_append_byte(&child, 47 as byte);
-                    _ = buf_append(&child, cname, cl);
-                    const dt: byte = name[off + DIRENT_TYPE_OFF];
-                    if dt == 4 as byte {
-                        if tmp_rm_rf(child.ptr as &const byte, child.len) {
-                            removed = removed +% 1;
-                        }
-                    } else if buf_append_byte(&child, 0) {
-                        const r: i32 =
-                            sys_unlink(&child.ptr[0] as *const byte) catch {
-                                -1;
-                            };
-                        if r == 0 {
-                            removed = removed +% 1;
-                        }
-                    }
+                if coll.len + cl + 2 > TMP_COLLECT_MAX {
+                    return got;     // 收满了：剩下的下一遍再来
                 }
+                const mark: usize = coll.len;
+                if !buf_append_byte(coll, ents[off + DIRENT_TYPE_OFF])
+                        || !buf_append(coll, cname, cl)
+                        || !buf_append_byte(coll, 0) {
+                    buf_truncate(coll, mark);   // 半条记录不许留在收集区
+                    return got;
+                }
+                got = got + 1;
             }
             off = off + reclen;
+        }
+    }
+    return got;
+}
+
+// 删一个目录里的**所有**项（目录自己不动），返回这一遍真删掉的条数。
+// 分两段：`tmp_collect` 先把名字收全（遍历期间不改文件系统），收完再逐条删 ——
+// 深度优先、**不跟随符号链接**（只有 `d_type == 4` 才递归，其余一律 `unlink`，
+// 所以链接只删链接本身）。目录打不开返回 0（当作没东西可删）。
+fn tmp_rm_children(path: &const byte, n: usize) i32 {
+    var coll: Buf = buf_new(TMP_ENT_BUF);
+    defer { buf_free(&coll); }
+    if tmp_collect(path, n, &coll) <= 0 {
+        return 0;
+    }
+    var child: Buf = buf_new(n + TMP_NAME_MAX + 2);
+    defer { buf_free(&child); }
+    var removed: i32 = 0;
+    var o: usize = 0;
+    while o < coll.len {
+        const dt: byte = coll.ptr[o];
+        const cname: &const byte = &coll.ptr[o + 1];
+        const cl: usize = bufx_cstr_len(cname);
+        o = o + cl + 2;
+        if cl == 0 || cl > TMP_NAME_MAX {
+            continue;
+        }
+        buf_reset(&child);
+        if !buf_append(&child, path, n) || !buf_append_byte(&child, 47 as byte)
+                || !buf_append(&child, cname, cl) {
+            continue;
+        }
+        if dt == 4 as byte {
+            if tmp_rm_rf(child.ptr as &const byte, child.len) {
+                removed = removed + 1;
+            }
+            continue;
+        }
+        if !buf_append_byte(&child, 0) {
+            continue;
+        }
+        const r: i32 = sys_unlink(&child.ptr[0] as *const byte) catch { -1; };
+        if r == 0 {
+            removed = removed + 1;
         }
     }
     return removed;
@@ -236,11 +278,11 @@ fn tmp_rm_children(path: &const byte, n: usize) i32 {
 
 // 递归删一个目录：深度优先、先子后自己；**不跟随符号链接**。路径不存在或不是
 // 目录返回 true（幂等：重复调用是空操作）。路径是「内容 + 长度」口径，NUL 自己补。
-// 为什么是**有界多遍**（`TMP_SWEEP_PASSES`）：Darwin 的 `getdirentries64` 按目录
-// 文件字节偏移推进，边遍历边删会把后面的项往前挤，一遍下来 `rmdir` 往往还剩
-// 东西（`pm_rm_rf` 以前就吃过这个亏，见 foundation/dirent.uya 文件头）。所以
-// 「清扫一遍 → `rmdir`」失败就重开目录再来一遍；某一遍一条都没删掉且 `rmdir`
-// 仍失败 ⇒ 真删不动，返回 false。
+// 每一遍分两段（`tmp_rm_children` 先收名字再删，遍历期间不改文件系统）；还要
+// 有界多遍（`TMP_SWEEP_PASSES`）是因为：收集区上限 `TMP_COLLECT_MAX` 之外的名字
+// 得下一遍才收得到，`rmdir` 也可能被别的进程塞进新东西（`pm_rm_rf` 以前就吃过
+// Darwin 边遍历边删的亏，见 foundation/dirent.uya 文件头）。某一遍一条都没删掉
+// 且 `rmdir` 仍失败 ⇒ 真删不动，返回 false。
 export fn tmp_rm_rf(path: &const byte, n: usize) bool {
     if n == 0 {
         return true;
@@ -270,26 +312,22 @@ export fn tmp_rm_rf(path: &const byte, n: usize) bool {
     return false;           // 到上限还有残留：best-effort 收手
 }
 
-// 处理一块 getdents64 输出：逐条记录按名字 + 判据决定删/留，返回这块删掉的条数。
-fn tmp_sweep_chunk(base: &const byte, bn: usize, buf: &byte, total: usize,
+// 处理收集区 coll 里的一批名字：逐条按判据决定删/留，返回这批删掉的条数。
+// 编码与 `tmp_collect` 一致（`[dt][名字][NUL]`）；判据本身在 `tmp_sweep_one`。
+fn tmp_sweep_chunk(base: &const byte, bn: usize, coll: &const Buf,
                    now_ms: u64, out: &Buf) i32 {
-    var off: usize = 0;
     var removed: i32 = 0;
-    while off + DIRENT_NAME_OFF <= total {
-        const reclen: usize =
-            (buf[off + 16] as usize) | ((buf[off + 17] as usize) << 8);
-        if reclen == 0 || off + reclen > total {
-            break;
-        }
-        const dt: byte = buf[off + DIRENT_TYPE_OFF];
-        const cname: &byte = &buf[off + DIRENT_NAME_OFF];
+    var o: usize = 0;
+    while o < coll.len {
+        const dt: byte = coll.ptr[o];
+        const cname: &const byte = &coll.ptr[o + 1];
         const cl: usize = bufx_cstr_len(cname);
+        o = o + cl + 2;
         if cl > 0 && cl <= TMP_NAME_MAX {
             if tmp_sweep_one(base, bn, cname, cl, dt, now_ms, out) {
                 removed = removed + 1;
             }
         }
-        off = off + reclen;
     }
     return removed;
 }
@@ -325,51 +363,34 @@ fn tmp_sweep_one(base: &const byte, bn: usize, cname: &const byte, cl: usize,
     return false;
 }
 
-// 扫 base 顶层的**一遍**：重新 open（目录偏移归零）、读到底、逐条按判据删，
-// 返回这一遍删掉的条数。返回 -1 表示 base 打不开 / 不是目录（调用方收手）。
-fn tmp_sweep_pass(base: &const byte, bz: &const Buf, n: usize, now_ms: u64,
+// 扫 base 顶层的**一遍**：先 `tmp_collect` 把名字收全（遍历期间一个字节都不改
+// 文件系统），收完再逐条按判据删；返回这一遍删掉的条数。-1 表示 base 打不开 /
+// 不是目录（调用方收手）。
+fn tmp_sweep_pass(base: &const byte, n: usize, now_ms: u64,
                   out: &Buf) i32 {
-    const flags: i32 = (O_RDONLY | O_DIRECTORY) as i32;
-    const fd: i32 = sys_open(&bz.ptr[0] as *const byte, flags, 0) catch {
-        return -1;      // base 不存在 / 打不开 ⇒ 没东西可扫，也不算失败
-    };
-    defer { _ = sys_close(fd) catch {}; }
-    var ents: [byte: TMP_ENT_BUF] = [0: TMP_ENT_BUF];
-    var removed: i32 = 0;
-    while true {
-        const rc: isize = sys_getdents64(fd, &ents[0], TMP_ENT_BUF) catch {
-            break;
-        };
-        if rc <= 0 {
-            break;
-        }
-        removed = removed +% tmp_sweep_chunk(base, n, &ents[0], rc as usize,
-                                            now_ms, out);
+    var coll: Buf = buf_new(TMP_ENT_BUF);
+    defer { buf_free(&coll); }
+    if tmp_collect(base, n, &coll) < 0 {
+        return -1;
     }
-    return removed;
+    return tmp_sweep_chunk(base, n, &coll, now_ms, out);
 }
 
 // 扫 base（内容 + 长度口径）的**顶层**：够旧的 `uya-wf-<digits>` 与「pid 已死 +
 // 够旧」的 `uya_out_<digits>` 才删，返回删掉的条目数（一个目录算 1）。
 // `now_ms` 由调用方给（自测用合成时间造「够旧」，不依赖 sleep）。
-// 为什么是有界多遍：Darwin 的 `getdirentries64` 按目录文件字节偏移推进，边遍历
-// 边删会把后面的项往前挤 ⇒ 后面的项这一遍读不到（Linux 把 d_off 存在缓冲区里，
-// 同一遍就能扫完）。所以每一遍都**重新 open、从头读**，直到某一遍一条都没删；
-// 上限 `TMP_SWEEP_PASSES` 到顶就直接返回（best-effort，不报错）。
+// 为什么还要有界多遍（`TMP_SWEEP_PASSES`）：每一遍先把名字**收全**再动手删
+// （见 `tmp_collect`：Darwin 边遍历边删会让目录流提前走不动），而收集区有上限
+// `TMP_COLLECT_MAX` ⇒ 超大的目录要分几遍收；某一遍一条都没删就停。
 export fn tmp_sweep_scan(base: &const byte, n: usize, now_ms: u64,
                          out: &Buf) i32 {
     if n == 0 {
         return 0;
     }
-    var bz: Buf = buf_new(n + 1);
-    defer { buf_free(&bz); }
-    if !tmp_zpath(base, n, &bz) {
-        return 0;
-    }
     var removed: i32 = 0;
     var pass: i32 = 0;
     while pass < TMP_SWEEP_PASSES {
-        const got: i32 = tmp_sweep_pass(base, &bz, n, now_ms, out);
+        const got: i32 = tmp_sweep_pass(base, n, now_ms, out);
         if got < 0 {
             break;      // base 打不开：第一遍就打不开 ⇒ 返回 0（语义不变）
         }
