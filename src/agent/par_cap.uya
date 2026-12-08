@@ -1,0 +1,217 @@
+// src/agent/par_cap.uya — worker 并行上限（纯函数 + 滞回）
+//
+// 本文件：监工按本机实时资源决定「当前最多同时跑几个 worker」。公式与滞回
+// 见 docs/monitor-adaptive-parallel-design.md §5，接口见 §9。
+// 不变量：
+//   ① `par_cap` 不读文件、不读时钟、不分配内存；同样的 (in, st) 给同样的结果；
+//   ② 全部整数运算（×100 定点），不用浮点；乘加减一律用饱和运算 (`*|` `+|`
+//      `-|`)，所以任意输入都不会触发溢出；
+//   ③ 只改 `st`；只影响新派发，不杀运行中的 worker（那是调用方的事）；
+//   ④ 资源字段与 session/resprobe 的 ResSnap 一一对应，`known_mask` 标出哪几
+//      项读到了：没读到的约束放开；四项全没读到则退回 PAR_DEFAULT_CAP。
+// 依赖：无（不依赖本仓任何其它文件）。
+// 命名：`par_*`、`Par*`、`PAR_*`。
+
+// ---- 公式常量（自测里逐个钉值，改动要同步改 st_par_cap.uya）----
+const PAR_W_LOAD_X100: i64 = 50;       // 每个 worker 平均占 0.5 核（×100）
+const PAR_C_PER_X100: i64 = 100;       // 新增一个 worker 预估占 1 核（×100）
+const PAR_UTIL_X100: i64 = 85;         // 目标利用率 0.85（×100）
+const PAR_MEM_RESERVE_KIB: i64 = 2097152;  // 给系统留 2 GiB
+const PAR_MEM_PER_KIB: i64 = 1048576;      // 每个 worker 预估 1 GiB
+const PAR_PIDS_PER: i64 = 64;          // 每个 worker 预估 64 个进程/线程
+const PAR_MIN_CAP: i64 = 2;            // 保底并行数
+const PAR_DEFAULT_CAP: i64 = 20;       // 全部未知时的上限（等同改造前）
+
+// ---- 滞回常量 ----
+const PAR_UP_NEED: i32 = 2;            // 连续几次采样更高才升
+const PAR_UP_DIV: i64 = 4;             // 每次最多升 cap / 4 ……
+const PAR_UP_MIN_STEP: i64 = 2;        // ……但至少升 2
+
+// ---- known_mask 位：哪几项资源读到了 ----
+const PAR_K_CPU: i32 = 1;              // ncpu_eff
+const PAR_K_LOAD: i32 = 2;             // load1_x100
+const PAR_K_MEM: i32 = 4;              // mem_avail_kib
+const PAR_K_PIDS: i32 = 8;             // pids_room
+const PAR_K_ALL: i32 = 15;
+
+// ---- reason：本次上限由哪一项决定 ----
+const PAR_R_CPU: i32 = 0;
+const PAR_R_MEM: i32 = 1;
+const PAR_R_PIDS: i32 = 2;
+const PAR_R_OVERRIDE: i32 = 3;
+const PAR_R_DEFAULT: i32 = 4;
+const PAR_R_HARD: i32 = 5;
+
+// 一次计算的输入。`load1_x100` 是 /proc/loadavg 第 1 项 ×100；`running` 是
+// 当前非终态 worker 数；`override` > 0 表示用户钉死的上限。
+export struct ParIn {
+    ncpu_eff: i64,
+    load1_x100: i64,
+    mem_avail_kib: i64,
+    pids_room: i64,
+    known_mask: i32,
+    running: i64,
+    hard_max: i64,
+    override: i64,
+}
+
+export struct ParOut {
+    cap: i64,
+    reason: i32,
+}
+
+// 滞回状态：上一次给出的 cap（0 = 还没算过）与「连续更高」的计数。
+export struct ParState {
+    last_cap: i64,
+    up_streak: i32,
+}
+
+export fn par_state_new() ParState {
+    return ParState{ last_cap: 0, up_streak: 0 };
+}
+
+// reason 的可读名（给派发被拒文案与 /status 用）。
+export fn par_reason_name(r: i32) &const byte {
+    if r == PAR_R_CPU { return "cpu" as &const byte; }
+    if r == PAR_R_MEM { return "mem" as &const byte; }
+    if r == PAR_R_PIDS { return "pids" as &const byte; }
+    if r == PAR_R_OVERRIDE { return "override" as &const byte; }
+    if r == PAR_R_DEFAULT { return "default" as &const byte; }
+    return "hard" as &const byte;
+}
+
+fn par_has(m: i32, bit: i32) bool {
+    return (m & bit) != 0;
+}
+
+// 向下取整的整数除法（b <= 0 返回 0）。不依赖 `%` 对负数的语义：负数按
+// -ceil(-a / b) 算，所以 -1/100 得 -1，而不是截断出来的 0。
+export fn par_fdiv(a: i64, b: i64) i64 {
+    if b <= 0 { return 0; }
+    if a >= 0 { return a / b; }
+    const zero: i64 = 0;
+    const one: i64 = 1;
+    const n: i64 = zero -| a;
+    const m: i64 = ((n -| one) / b) +| one;
+    return zero -| m;
+}
+
+// cpu_cap = running + floor((ncpu*0.85 - other - running*W_LOAD) / C_PER)，
+// other = max(0, load1 - running*W_LOAD)；load 没读到时 other 取 0。
+fn par_cpu_cap(inp: &const ParIn, run: i64) i64 {
+    var load: i64 = 0;
+    if par_has(inp.known_mask, PAR_K_LOAD) { load = inp.load1_x100; }
+    const own: i64 = run *| PAR_W_LOAD_X100;
+    var other: i64 = load -| own;
+    if other < 0 { other = 0; }
+    const full: i64 = inp.ncpu_eff *| PAR_UTIL_X100;
+    var num: i64 = full -| other;
+    num = num -| own;
+    return run +| par_fdiv(num, PAR_C_PER_X100);
+}
+
+// mem_cap = running + floor((mem_avail - MEM_RESERVE) / MEM_PER)
+fn par_mem_cap(inp: &const ParIn, run: i64) i64 {
+    const room: i64 = inp.mem_avail_kib -| PAR_MEM_RESERVE_KIB;
+    return run +| par_fdiv(room, PAR_MEM_PER_KIB);
+}
+
+// pids_cap = running + floor(pids_room / PIDS_PER)
+fn par_pids_cap(inp: &const ParIn, run: i64) i64 {
+    return run +| par_fdiv(inp.pids_room, PAR_PIDS_PER);
+}
+
+// 各约束取小，reason 取最小的那一项（并列时 cpu > mem > pids）；
+// 四项全未知退回 PAR_DEFAULT_CAP。返回的 cap 还没夹取。
+fn par_raw(inp: &const ParIn, run: i64) ParOut {
+    var best: i64 = PAR_DEFAULT_CAP;
+    var why: i32 = PAR_R_DEFAULT;
+    var have: bool = false;
+    if par_has(inp.known_mask, PAR_K_CPU) {
+        best = par_cpu_cap(inp, run);
+        why = PAR_R_CPU;
+        have = true;
+    }
+    if par_has(inp.known_mask, PAR_K_MEM) {
+        const c: i64 = par_mem_cap(inp, run);
+        if !have || c < best {
+            best = c;
+            why = PAR_R_MEM;
+            have = true;
+        }
+    }
+    if par_has(inp.known_mask, PAR_K_PIDS) {
+        const c: i64 = par_pids_cap(inp, run);
+        if !have || c < best {
+            best = c;
+            why = PAR_R_PIDS;
+            have = true;
+        }
+    }
+    return ParOut{ cap: best, reason: why };
+}
+
+// hard_max 小于保底值时按保底值算（区间至少含 MIN_CAP 一个点）。
+fn par_hi(hard_max: i64) i64 {
+    if hard_max < PAR_MIN_CAP { return PAR_MIN_CAP; }
+    return hard_max;
+}
+
+// 夹取到 [MIN_CAP, hard_max]。被 hard_max 压下来时 reason 改成 hard；
+// 被保底抬上来时保留原来的 reason（那一项就是瓶颈）。
+fn par_clamp(raw: ParOut, hard_max: i64) ParOut {
+    const hi: i64 = par_hi(hard_max);
+    var cap: i64 = raw.cap;
+    var why: i32 = raw.reason;
+    if cap > hi {
+        cap = hi;
+        why = PAR_R_HARD;
+    }
+    if cap < PAR_MIN_CAP { cap = PAR_MIN_CAP; }
+    return ParOut{ cap: cap, reason: why };
+}
+
+// 滞回：降得快、升得慢。
+//   * 还没算过 / 目标 <= 上次：立刻取目标，连续计数清零；
+//   * 目标 > 上次：连续 PAR_UP_NEED 次才升，每次最多升 max(2, last/4)，
+//     升完计数清零（下一档又要连续 2 次）；没凑够就保持上次的 cap。
+fn par_smooth(tgt: i64, st: &ParState) i64 {
+    const last: i64 = st.last_cap;
+    if last <= 0 || tgt <= last {
+        st.last_cap = tgt;
+        st.up_streak = 0;
+        return tgt;
+    }
+    var streak: i32 = st.up_streak;
+    if streak < PAR_UP_NEED { streak = streak + 1; }
+    if streak < PAR_UP_NEED {
+        st.up_streak = streak;
+        return last;
+    }
+    var step: i64 = last / PAR_UP_DIV;
+    if step < PAR_UP_MIN_STEP { step = PAR_UP_MIN_STEP; }
+    var nxt: i64 = last +| step;
+    if nxt > tgt { nxt = tgt; }
+    st.last_cap = nxt;
+    st.up_streak = 0;
+    return nxt;
+}
+
+// 入口。步骤：override 直取 → 各约束取小 → 夹取 → 滞回。
+// override 钉死时不走滞回（用户要多少就是多少），但会把 st 同步成该值，
+// 这样取消 override 后从钉死的值起步缓升/急降，而不是从旧值起步。
+export fn par_cap(inp: ParIn, st: &ParState) ParOut {
+    var run: i64 = inp.running;
+    if run < 0 { run = 0; }
+    if inp.override > 0 {
+        var oc: i64 = inp.override;
+        const hi: i64 = par_hi(inp.hard_max);
+        if oc > hi { oc = hi; }
+        st.last_cap = oc;
+        st.up_streak = 0;
+        return ParOut{ cap: oc, reason: PAR_R_OVERRIDE };
+    }
+    const tgt: ParOut = par_clamp(par_raw(&inp, run), inp.hard_max);
+    const cap: i64 = par_smooth(tgt.cap, st);
+    return ParOut{ cap: cap, reason: tgt.reason };
+}
