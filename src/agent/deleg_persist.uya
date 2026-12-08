@@ -4,6 +4,7 @@
 //   pid + starttime 探活（`deleg_pid_start_ticks`/`deleg_claimed_alive`）、
 //   优雅退出 detach（`deleg_detach`）、`--resume` 重放认领（`deleg_resume_scan`）、
 //   worker 终答读取（`deleg_result_into`/`deleg_answer_from_log`）、
+//   F2 自动续跑（`deleg_resume_verdict`/`deleg_resume_autospawn`）、
 //   worker 目录写（`deleg_inbox_push`/`deleg_inbox_unescape`）。
 // 不变量：① 只有**进程退出**路径 detach（`/new`、`/resume` 换会话仍由
 //   `deleg_free` 收树）；没有会话日志（`--no-save`）就没有 detach 事件，此时
@@ -17,6 +18,9 @@
 //   ⑤ 终答出这个文件之前一律过 `redact_buf`（出口A 脱敏，见 tools/redact.uya）：
 //   `deleg_result_into` 与 `deleg_answer_from_log` 是终答进 `d.buf` 的**仅有的**
 //   两条路，脱敏放在这两处 = 认领、resume 结算、兜底三条出口都覆盖。
+//   ⑥ F2 自动续跑只在 monitor + 顶层进程、探活确认已死、同 sid 无活写者时做；
+//   一条链只续一次（`subagent/handoff` + 老 id `subagent/end` 双保险），老槽位
+//   收口但**不发**完成通知（半截输出不是完成）。
 // 依赖：session/session（日志读写、`jw_str_into` 转义）、agent/deleg（槽位表）、
 //   agent/ag_config（`g_sess`）、agent/plan（模式）、tools/redact（`redact_buf`）。
 // 命名：函数沿用 `deleg_*`（本文件是 deleg 的持久化分片）；事件类型 `subagent/*`；
@@ -446,6 +450,9 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
     var ended: Buf = buf_new(256);       // 空格分隔的已 end id
     defer { buf_free(&ended); }
     var maxid: i32 = t.next_id -% 1;
+    var handed: Buf = buf_new(64);       // 空格分隔的「已被 handoff 的旧 id」
+    defer { buf_free(&handed); }
+    var auto_done: i32 = 0;              // 本轮已经自动续跑几条（F2 额度）
     // 第一遍：收「已 end」集合与所有事件里的最大 id（next_id 不能倒退）
     while sess_next(&r, &line) {
         if line.len == 0 {
@@ -453,7 +460,9 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
         }
         const lv: &[byte] = line.ptr[0:line.len];
         const is_end: bool = sess_has_cstr(lv, "\"type\":\"subagent/end\"");
-        const is_other: bool = is_end
+        const is_handoff: bool = sess_has_cstr(lv,
+            "\"type\":\"subagent/handoff\"");
+        const is_other: bool = is_end || is_handoff
             || sess_has_cstr(lv, "\"type\":\"subagent/start\"")
             || sess_has_cstr(lv, "\"type\":\"subagent/detach\"");
         if !is_other {
@@ -466,11 +475,22 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
         if wid0 > maxid {
             maxid = wid0;
         }
+        if is_handoff {
+            const from: i32 = sess_json_i64(lv, "from") as i32;
+            if from > 0 {
+                _ = buf_append_byte(&handed, 32);
+                _ = buf_append_i64(&handed, from as i64);
+            }
+            continue;
+        }
         if is_end {
             _ = buf_append_byte(&ended, 32);
             _ = buf_append_i64(&ended, wid0 as i64);
         }
     }
+    // F2：第二遍可能 spawn（deleg_spawn 读 `t.next_id` 定编号）。原来只在函数
+    // 末尾赋一次，边扫边 spawn 时会退回 1，把 `workers/sub-N` 目录撞掉。
+    t.next_id = maxid +% 1;
     r.pos = 0;                           // 第二遍：只重放 detach
     while sess_next(&r, &line) {
         if line.len == 0 {
@@ -487,6 +507,9 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
         }
         if deleg_ended_has(&ended, wid) {
             continue;       // 已经 end 过：旧 detach 不再重复登记 / 通知
+        }
+        if deleg_ended_has(&handed, wid) {
+            continue;       // 已经被自动续跑过：同一条链不再多造一个工人
         }
         if deleg_find(t, wid) >= 0 {
             continue;       // 同 id 只登记一次
@@ -616,14 +639,280 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
                 "；/watch 看日志，/msg 可插话）\n");
             _ = bgn_enqueue(note.ptr as &const byte, note.len);
         } else {
-            // 已退出：result 没有就回退读会话日志最后一条 assistant
-            if !deleg_result_into(d) {
+            // 已退出：先把终答读进来（结算与 F2 判定共用这一份）。
+            const have_res: bool = deleg_result_into(d);
+            if !have_res {
                 deleg_answer_from_log(cfg, t, si, d);
+            }
+            const rv: u8 = deleg_resume_verdict(
+                false,                      // 已 end 的 id 上面就 continue 了
+                d.kind,
+                d.sid.len,
+                deleg_result_state(&d.buf, have_res),
+                deleg_sid_live(t, &d.sid),
+                deleg_resume_budget(t, auto_done),
+                g_plan.mode == MODE_MONITOR,
+                cfg.deleg_depth == 0);
+            if rv == DELEG_RSM_YES {
+                if deleg_resume_autospawn(cfg, t, d, si) {
+                    auto_done = auto_done +% 1;   // 只有真起来了才吃额度
+                    continue;           // 老槽位已收口 + handoff 已写
+                }
             }
             d.notify_bg = true;
             d.ended_noted = false;
             deleg_settled(t, si);
         }
     }
-    t.next_id = maxid +% 1;
+    // F2：第二遍可能已经 spawn（`deleg_spawn` 会把 `next_id` 推过 maxid）。
+    // 这里只许往上抬，绝不许把 spawn 之后的编号改小 —— 否则下一次派发会
+    // 撞上自动续跑出来的那个 `workers/sub-N`（同一份 result / `/watch` 歧义）。
+    const floor: i32 = maxid +% 1;
+    if t.next_id < floor {
+        t.next_id = floor;
+    }
+}
+
+// ============================================================
+// F2：恢复会话自动续跑（docs/monitor-worker-detach-resume-design.md §3.2）
+//
+// 触发面只有一处：`deleg_resume_scan` 的「已死」分支。判据全在这里做成
+// **纯函数**（只吃参数），于是自测可以摆真值表、不 fork 真 worker。
+// 不变量：① 一条链只续一次（`subagent/handoff` + 老 id 的 `subagent/end`
+//   双保险）；② 续跑走 `deleg_spawn`（与 `send_message` / `/msg` 同一条路，
+//   同 sid 新槽位）；③ 老槽位照常收口成终态（否则监工的空闲判据会一直让
+//   路），但**不发**完成通知。
+// ============================================================
+
+// 每次 `--resume` 最多自动续跑几个（别把 DELEG_MAX 槽位一次打满）。
+export const DELEG_RESUME_AUTO_MAX: i32 = 3;
+
+// `<dir>/result` 分类
+export const DELEG_RES_MISSING: u8 = 0;   // 没有文件（或读不出来）
+export const DELEG_RES_EMPTY: u8 = 1;     // 文件在、0 字节
+export const DELEG_RES_NODONE: u8 = 2;    // 有正文、全文没有 `STATUS: DONE`
+export const DELEG_RES_DONE: u8 = 3;      // 报告契约说这单收口了
+
+// 判定结果（0 = 续，其余都是「不续」的原因）
+export const DELEG_RSM_YES: u8 = 0;
+export const DELEG_RSM_MODE: u8 = 1;      // 会话不是 monitor
+export const DELEG_RSM_DEPTH: u8 = 2;     // 本进程是子代理
+export const DELEG_RSM_ENDED: u8 = 3;     // 已经 end
+export const DELEG_RSM_RALPH: u8 = 4;     // ralph 每轮全新
+export const DELEG_RSM_NOSID: u8 = 5;     // 没有可续的会话 id
+export const DELEG_RSM_BUSY: u8 = 6;      // 同 sid 已有活着的写者
+export const DELEG_RSM_BUDGET: u8 = 7;    // 本轮额度用完 / 留不出空槽
+export const DELEG_RSM_DONE: u8 = 8;      // result 里有 STATUS: DONE
+
+// `<dir>/result` 的分类（DELEG_RES_*）。`have` 来自 `deleg_result_into` 的
+// 返回值：false = 文件缺失或 0 字节（此时 `buf` 里可能是会话日志兜底，
+// **不许**拿来判）。为什么只认 result：`deleg_answer_from_log` 读的是 worker
+// 会话日志的最后一条 assistant 正文，多轮续跑过的 worker 那上面可能是
+// **上一轮**的 `STATUS: DONE`。
+fn deleg_result_state(buf: &const Buf, have: bool) u8 {
+    if !have {
+        return DELEG_RES_MISSING;
+    }
+    if buf.len == 0 {
+        return DELEG_RES_EMPTY;
+    }
+    if bufx_contains(buf, "STATUS: DONE" as &const byte) {
+        return DELEG_RES_DONE;
+    }
+    return DELEG_RES_NODONE;
+}
+
+// 同一 sid 单写者：表里还有**活着**的槽位占着这个 sid 吗？只看 RUNNING ——
+// 终态槽位不再写日志，不构成双写者（续跑就是要顶着一条 DONE 槽位的 sid
+// 再开）。
+fn deleg_sid_live(t: &const DelegTable, sid: &const Buf) bool {
+    if sid.len == 0 {
+        return false;
+    }
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        const e: &const Deleg = &t.items[i];
+        if e.used && e.status == DELEG_RUNNING && e.sid.len == sid.len
+            && bufx_mem_eq(e.sid.ptr as &const byte,
+                sid.ptr as &const byte, sid.len) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 本轮自动续跑额度：① 硬上限 `DELEG_RESUME_AUTO_MAX`；② 表里至少留 1 个
+// 空槽（不然监工回来派新任务会直接 `too many running`）。
+fn deleg_resume_budget(t: &const DelegTable, done_auto: i32) i32 {
+    var free: i32 = 0;
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        if !t.items[i].used {
+            free = free +% 1;
+        }
+        i = i + 1;
+    }
+    free = free -% 1;                       // 留一个空槽
+    var cap: i32 = DELEG_RESUME_AUTO_MAX -% done_auto;
+    if free < cap {
+        cap = free;
+    }
+    if cap < 0 {
+        return 0;
+    }
+    return cap;
+}
+
+// F2 判定（纯）。返回 0 = 续，其余是原因码（写日志 / 自测断言用）。
+// 检查顺序即真值表顺序：模式 → 深度 → 已 end → ralph → 无 sid → 同 sid 活着
+// → 额度 → result 已 DONE。`res` 只认 `<dir>/result`（不认日志兜底）。
+fn deleg_resume_verdict(ended: bool, kind: u8, sid_len: usize,
+        res: u8, sid_busy: bool, auto_left: i32,
+        monitor: bool, top: bool) u8 {
+    if !monitor {
+        return DELEG_RSM_MODE;
+    }
+    if !top {
+        return DELEG_RSM_DEPTH;
+    }
+    if ended {
+        return DELEG_RSM_ENDED;
+    }
+    if kind == DELEG_KIND_RALPH {
+        return DELEG_RSM_RALPH;
+    }
+    if sid_len == 0 {
+        return DELEG_RSM_NOSID;
+    }
+    if sid_busy {
+        return DELEG_RSM_BUSY;
+    }
+    if auto_left <= 0 {
+        return DELEG_RSM_BUDGET;
+    }
+    if res == DELEG_RES_DONE {
+        return DELEG_RSM_DONE;
+    }
+    return DELEG_RSM_YES;
+}
+
+// 自动续跑的固定提示词（F2）：① 上一回合被主进程退出打断、会话已恢复；
+// ② 先读现场、从停下的地方接着做，别从头重做；③ 报告契约照旧（不许跑
+// git）。逐行拼（单行常量会撞 80 码点），三句话各两行，模型一眼能读完。
+// 首句第一段「上一回合被主进程退出打断」是 e2e 假网关认续跑请求的唯一标记
+// （testdata/mock_gateway_detach.py 的 RESUME_MARK），改文案要同步改两处。
+fn deleg_resume_prompt(out: &Buf) void {
+    _ = buf_append_cstr(out,
+        "上一回合被主进程退出打断（不是你要停）；会话已恢复，");
+    _ = buf_append_cstr(out, "接着同一个会话继续。\n");
+    _ = buf_append_cstr(out,
+        "先读现场：待办清单、已改的文件、命令与日志，");
+    _ = buf_append_cstr(out, "从停下的地方接着做，别从头重做。\n");
+    _ = buf_append_cstr(out,
+        "报告契约照旧：STATUS/CHANGED/VERIFIED/REMAINING/COMMIT；");
+    _ = buf_append_cstr(out, "不许跑 git 写操作（commit/merge/rebase）。\n");
+}
+
+// 自动续跑链：`{"id":<新>,"from":<旧>,"to":<新>,"sid":"…"}`（additive 事件）。
+// 为什么 `id` 放**新** id：第一遍扫 maxid 认的就是 `id`，于是 handoff 也参与
+// 「next_id 按所有事件取最大」，编号不会因为多一种事件而倒退。
+// `from` 是给第二遍去重用的唯一载荷（同一份日志再扫一次时跳过旧 id）。
+fn deleg_handoff_event(from_id: i32, to_id: i32, sid: &const Buf) void {
+    var pl: Buf = buf_new(sid.len + 96);
+    defer { buf_free(&pl); }
+    _ = buf_append_cstr(&pl, "{\"id\":");
+    _ = buf_append_i64(&pl, to_id as i64);
+    _ = buf_append_cstr(&pl, ",\"from\":");
+    _ = buf_append_i64(&pl, from_id as i64);
+    _ = buf_append_cstr(&pl, ",\"to\":");
+    _ = buf_append_i64(&pl, to_id as i64);
+    deleg_json_key_str(&pl, "sid" as &const byte, sid);
+    _ = buf_append_cstr(&pl, "}");
+    _ = buf_append_byte(&pl, 0);      // agent_log_simple 收 C 串
+    agent_log_simple("subagent/handoff" as &const byte,
+        pl.ptr as &const byte);
+}
+
+// 「已自动续跑为」的监工通知（入队一次）。措辞里那句「已自动续跑为」是
+// 验收判据（docs/monitor-worker-detach-resume-design.md §4.2 B 腿），别改字。
+fn deleg_resume_note(from_id: i32, to_id: i32, pid: i32) void {
+    var note: Buf = buf_new(256);
+    defer { buf_free(&note); }
+    _ = buf_append_cstr(&note, "[监工] sub-");
+    _ = buf_append_i64(&note, from_id as i64);
+    _ = buf_append_cstr(&note,
+        " 上一回合没做完就被主进程退出打断了；已自动续跑为 sub-");
+    _ = buf_append_i64(&note, to_id as i64);
+    _ = buf_append_cstr(&note, "（同一会话，pid ");
+    _ = buf_append_i64(&note, pid as i64);
+    _ = buf_append_cstr(&note, "），完成后另行通知\n");
+    _ = bgn_enqueue(note.ptr as &const byte, note.len);
+}
+
+// 续跑起不来（槽位不够 / fork 失败）时的通知：保守不续，但要说清为什么，
+// 否则监工只看到一条「idle」的旧完成通知，会以为活干完了。
+fn deleg_resume_fail_note(from_id: i32) void {
+    var note: Buf = buf_new(192);
+    defer { buf_free(&note); }
+    _ = buf_append_cstr(&note, "[监工] sub-");
+    _ = buf_append_i64(&note, from_id as i64);
+    _ = buf_append_cstr(&note,
+        " 没做完，但槽位不够，没能自动续跑；用 /msg sub-");
+    _ = buf_append_i64(&note, from_id as i64);
+    _ = buf_append_cstr(&note, " <要求> 继续\n");
+    _ = bgn_enqueue(note.ptr as &const byte, note.len);
+}
+
+// 把一个「已经死了且没做完」的 detached worker 续跑起来。返回 true = 老槽位
+// 已收口、handoff 已写（调用方 `continue`，别再走 deleg_settled）。
+// 为什么不就地复用老槽位：槽位里每个字段都是**上一次 spawn 的快照**
+// （pid/fd/pty/started_ms/read_off/live_*），就地重开会把旧输出与旧探活状态
+// 带进新一轮。`send_message`（deleg.uya:1716）与 `/msg`（:706）也都是
+// 「新 spawn 一个槽位 + 同一个 force_session_id」，这里跟它们保持一致。
+fn deleg_resume_autospawn(cfg: &const Config, t: &DelegTable,
+        d: &Deleg, si: usize) bool {
+    if si >= DELEG_MAX {
+        return false;
+    }
+    var prompt: Buf = buf_new(640);
+    defer { buf_free(&prompt); }
+    if !buf_valid(&prompt) {
+        return false;
+    }
+    deleg_resume_prompt(&prompt);
+    var label: Buf = buf_new(d.label.len + 1);
+    defer { buf_free(&label); }
+    if buf_valid(&label) && d.label.len > 0 {
+        _ = buf_append(&label, d.label.ptr, d.label.len);
+    }
+    var sub_cfg: Config = cfg_default();
+    defer { cfg_free(&sub_cfg); }
+    deleg_clone_cfg(cfg, &sub_cfg, &prompt, &label);
+    deleg_cfg_set(&sub_cfg.force_session_id, &d.sid);
+    const ns: isize = deleg_spawn(&sub_cfg, t, &prompt, &label,
+        DELEG_KIND_SUB, 1, false);
+    if ns < 0 {
+        // 槽位不够 / fork 失败：不写半截事件（下次 resume 还能再试）。
+        deleg_resume_fail_note(d.id);
+        return false;
+    }
+    const nsi: usize = ns as usize;
+    if nsi >= DELEG_MAX {
+        return false;
+    }
+    const nid: i32 = t.items[nsi].id;
+    t.items[nsi].notify_bg = true;   // 新一轮跑完要叫醒监工
+    // 去重：先写 handoff（两条去重腿里更早落地的那条）。
+    deleg_handoff_event(d.id, nid, &d.sid);
+    // 老槽位收口：写 end（下次 resume 不再重放这条 detach），但**不发**完成
+    // 通知 —— 半截输出不是「完成」，发给监工会让它以为这单验收过了。
+    d.reaped = true;
+    d.status = DELEG_DONE;
+    d.code = 0;
+    d.notify_bg = false;
+    d.ended_noted = true;
+    deleg_parent_event(d, "subagent/end" as &const byte);
+    deleg_resume_note(d.id, nid, t.items[nsi].pid);
+    return true;
 }
