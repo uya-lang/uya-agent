@@ -1316,7 +1316,7 @@ schema 真值，不会两边漂移。
 | `web_search` | `queries[]` | — | 答案 + `Sources:` 列表（详见 §5.6） |
 | `subagent` | `prompt` `description` | `run_in_background`(默认 true) | `started background subagent sub-N` / 前台等到终态 |
 | `subagent_output` | `subagent_id` | `wait` `timeout_ms` | 增量正文 + `[status: …]` |
-| `send_message` | `subagent_id` `message` | — | `delivered message to sub-N; continuing as sub-M` |
+| `send_message` | `subagent_id` `message` | — | 空闲 → `delivered message to sub-N; continuing as sub-M`；RUNNING → `queued for sub-N (still working); delivered at its next step boundary`（排进 `<worker dir>/inbox`，与 `/msg` 同一条路） |
 | `interrupt_agent` | `subagent_id` | — | 仅 RUNNING 时按进程组 SIGKILL + 结算（与 `/stop` 共用 `deleg_kill`） |
 | `ralph` | `objective` | `maxRounds` | `[round N] <answer>` 逐轮 |
 | `create_goal` / `get_goal` / `update_goal` | 见 §9.3 | | |
@@ -1962,7 +1962,7 @@ deleg_child_main
 |---|---|
 | `subagent` / `subagent_fork` | 必填 `prompt` + `description`；`run_in_background` 默认 **true**（立刻返回 `started background subagent sub-N`）；前台模式轮询到终态，超时上限 = `cfg.timeout_ms`，超时 SIGKILL 并报 `timed out and was interrupted`；每 50 ms 一次 `agent_pump_block()` 检查用户叫停 |
 | `subagent_output` | `wait=true` 时最多转 600 次 × 100 ms、墙钟 30 000 ms，或用户叫停即返回；**增量**读 `read_off`；无新内容给 `(no new output)`；尾部 `[status: …]` |
-| `send_message` | 要求槽位**不处于 RUNNING**；`d.sid` 空时报 `has no session to continue (ralph rounds are fresh-agent by design)`；实现是**新 spawn 一个槽位**并用同一个 `force_session_id` **续写同一份日志**，回 `delivered message to sub-N; continuing as sub-M` |
+| `send_message` | 空闲（DONE / FAILED）：`d.sid` 空时报 `has no session to continue (ralph rounds are fresh-agent by design)`；实现是**新 spawn 一个槽位**并用同一个 `force_session_id` **续写同一份日志**，回 `delivered message to sub-N; continuing as sub-M`。RUNNING：**不再报错**（老实现硬报 `still working; wait…`，监工的构建提醒因此送不到），改排进 `<worker dir>/inbox` —— 与人的 `/msg` **同一条路**，worker 在**下一个 step 边界**由 `deleg_inbox_claim` 领走，回 `queued for sub-N (still working); delivered at its next step boundary`；多行正文里的换行以 0x1E 落盘（`deleg_inbox_push` / `deleg_inbox_unescape`，老 inbox 无该字节 ⇒ 逐字节兼容） |
 | `interrupt_agent` | 状态机在 `deleg_kill`（与人的 `/stop` **同一份**）：`deleg_poll_all` 后仅在 RUNNING 时**按进程组** SIGKILL + 结算；终态槽位回 `had already finished [status: …]` |
 | `list_agents` | 逐槽打印 `sub-N [subagent\|ralph] <status> — <label>`；无则 `(no background agents)` |
 

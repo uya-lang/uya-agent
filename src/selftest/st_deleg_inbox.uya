@@ -1,0 +1,240 @@
+// src/selftest/st_deleg_inbox.uya — worker inbox 写读与 send_message 排队自测
+//
+// 本文件：deleg-inbox 轮 —— ① `deleg_inbox_push` 往 `<dir>/inbox` 只写**一条**
+//   记录：正文里的每个换行落成 0x1E、末尾补 '\n'（把原始文件读回来逐字节
+//   比对）；② RUNNING 槽位的 `send_message`（模型工具）回排队回执，而不是
+//   老的「still working; wait」，且正文真的进了 inbox；③ `deleg_inbox_unescape`
+//   把 0x1E 还原成 '\n'，其它字节（0x00 / 0x0A / 高位字节）原样。
+// 不变量：只在 `/tmp/uya_dib_*` 的临时目录里写盘，不 fork、不联网、不碰真实
+//   home；槽位表用**局部** `DelegTable`（不碰 `g_deleg`），收尾删 inbox 与
+//   目录本身 —— 任何一条腿失败都不留全局态给后面的轮次。
+// 依赖：agent/deleg（`deleg_init`/`deleg_free`/`deleg_tool_send`）、
+//   agent/deleg_persist（`deleg_inbox_push`/`deleg_inbox_unescape`）、
+//   foundation/bufx（`bufx_mem_eq`/`bufx_contains`）、libc（`sys_*`）、
+//   selftest/st_stats_ctx 的 `stx_num_eq`、selftest/st_tty_sse 的 `ty_fail`
+//   （合并命名空间，无本地 use）。
+// 命名：夹具辅助 `dib_*`；轮名 `deleg_inbox_round`。
+
+// 临时目录前缀：跟别的轮次分开，收尾只删自己建的这一层。
+const DIB_ROOT: &const byte = "/tmp/uya_dib_";
+
+// 夹具：建 `/tmp/uya_dib_<suffix><毫秒>` 目录，路径写进 `path`（不带 NUL）、
+// `z` 是同一路径加 NUL（sys_* 要 C 串）。两个 Buf 都由调用方 `buf_free`；
+// 目录已存在不算失败（同一毫秒重跑）。
+fn dib_mkdir(suffix: &const byte, path: &Buf, z: &Buf) bool {
+    buf_reset(path);
+    buf_reset(z);
+    _ = buf_append_cstr(path, DIB_ROOT);
+    _ = buf_append_cstr(path, suffix);
+    _ = buf_append_i64(path, ua_now_ms() as i64);
+    _ = buf_append(z, path.ptr, path.len);
+    _ = buf_append_byte(z, 0);
+    _ = sys_mkdir(z.ptr as *const byte, 493 as i32) catch {};
+    return true;
+}
+
+// 夹具：把 `<dir>/inbox` 的原始字节整个读进 `out`（只读、不删）。
+// inbox 是**纯文本**（一行一条），不能走会话 JSONL 读器。
+fn dib_read_inbox(dir: &const Buf, out: &Buf) bool {
+    var p: Buf = buf_new(dir.len + 8);
+    defer { buf_free(&p); }
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_cstr(&p, "/inbox");
+    _ = buf_append_byte(&p, 0);
+    const fd: i32 = sys_open(&p.ptr[0] as *const byte,
+        O_RDONLY as i32, 0) catch { return false; };
+    defer { _ = sys_close(fd) catch {}; }
+    buf_reset(out);
+    var tmp: [byte: 512] = [0: 512];
+    while true {
+        const n: isize = sys_read(fd, &tmp[0], 512) catch { 0 as isize; };
+        if n <= 0 {
+            break;
+        }
+        if !buf_append(out, &tmp[0], n as usize) {
+            break;
+        }
+    }
+    return true;
+}
+
+// 夹具收尾：删 `<dir>/inbox` 再删目录本身。尽力而为 —— 文件不在了不算错。
+fn dib_cleanup(dir: &const Buf) void {
+    var p: Buf = buf_new(dir.len + 8);
+    defer { buf_free(&p); }
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_cstr(&p, "/inbox");
+    _ = buf_append_byte(&p, 0);
+    _ = sys_unlink(&p.ptr[0] as *const byte) catch {};
+    buf_reset(&p);
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_byte(&p, 0);
+    _ = sys_rmdir(&p.ptr[0] as *const byte) catch {};
+}
+
+// 夹具：建一张只有一个槽位的局部表（id=1、RUNNING、reaped 让 `deleg_check`
+// 直接返回 —— 没有真进程，pid 必须是 0，别让 `deleg_free` 去动进程组）。
+fn dib_table(t: &DelegTable, dir: &const Buf) void {
+    deleg_init(t);
+    const d: &Deleg = &t.items[0];
+    d.used = true;
+    d.id = 1;
+    d.kind = DELEG_KIND_SUB;
+    d.pid = 0;
+    d.fd = -1;
+    d.reaped = true;
+    d.status = DELEG_RUNNING;
+    d.dir = buf_new(dir.len + 1);
+    _ = buf_append(&d.dir, dir.ptr, dir.len);
+}
+
+// ① push 一条多行正文：inbox 里只应当有一条记录，正文里的 '\n' 落成 0x1E。
+fn dib_push_case(tag: &const byte, ok: &bool) void {
+    var path: Buf = buf_new(96);
+    defer { buf_free(&path); }
+    var z: Buf = buf_new(100);
+    defer { buf_free(&z); }
+    _ = dib_mkdir("a" as &const byte, &path, &z);
+    defer { dib_cleanup(&path); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    defer { deleg_free(&t); }
+    dib_table(&t, &path);
+    var text: Buf = buf_new(128);
+    defer { buf_free(&text); }
+    _ = buf_append_cstr(&text, "第一行\n第二行");
+    if !deleg_inbox_push(&t.items[0], &text) {
+        ty_fail(tag, "push 打不开 inbox", ok);
+        return;
+    }
+    var got: Buf = buf_new(256);
+    defer { buf_free(&got); }
+    if !dib_read_inbox(&path, &got) {
+        ty_fail(tag, "inbox 读不回来", ok);
+        return;
+    }
+    var want: Buf = buf_new(128);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, "第一行");
+    _ = buf_append_byte(&want, 30 as byte);
+    _ = buf_append_cstr(&want, "第二行");
+    _ = buf_append_byte(&want, 10);
+    stx_num_eq(tag, "inbox 字节数（一条记录）",
+        got.len as i64, want.len as i64, ok);
+    if got.len == want.len && want.len > 0
+        && !bufx_mem_eq(got.ptr as &const byte,
+            want.ptr as &const byte, want.len) {
+        ty_fail(tag, "inbox 字节不匹配（换行没落成 0x1E？）", ok);
+    }
+    // 第二次 push 追加，不能覆盖第一条（O_APPEND）
+    if !deleg_inbox_push(&t.items[0], &text) {
+        ty_fail(tag, "第二次 push 失败", ok);
+        return;
+    }
+    if !dib_read_inbox(&path, &got) {
+        ty_fail(tag, "追加后 inbox 读不回来", ok);
+        return;
+    }
+    stx_num_eq(tag, "追加后字节数", got.len as i64,
+        (want.len * 2) as i64, ok);
+}
+
+// ② RUNNING 槽位的 send_message：回排队回执（不是「still working; wait」），
+// 正文真的进 inbox。这是本轮的**回归本体** —— 老实现在这里硬报错，
+// 监工的构建提醒三条全丢。
+fn dib_send_case(tag: &const byte, ok: &bool) void {
+    var path: Buf = buf_new(96);
+    defer { buf_free(&path); }
+    var z: Buf = buf_new(100);
+    defer { buf_free(&z); }
+    _ = dib_mkdir("b" as &const byte, &path, &z);
+    defer { dib_cleanup(&path); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    defer { deleg_free(&t); }
+    dib_table(&t, &path);
+    var args: Buf = buf_new(192);
+    defer { buf_free(&args); }
+    _ = buf_append_cstr(&args,
+        "{\"subagent_id\":\"sub-1\",\"message\":\"结构体 tag 撞车，别追\"}");
+    var raw: &void = malloc(65536);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "分配不了 JSON arena", ok);
+        return;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 65536);
+    var av: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, args.ptr as &const byte, args.len, &av) {
+        ty_fail(tag, "fixture 的 JSON 没解析成功", ok);
+        return;
+    }
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    deleg_tool_send(&c, &t, &av, &out);
+    if !bufx_contains(&out, "queued for sub-1" as &const byte) {
+        ty_fail(tag, "RUNNING 槽位没回排队回执", ok);
+        out_err("[deleg-inbox] ");
+        out_err_bytes(out.ptr as &const byte, out.len);
+        out_err("\n");
+    }
+    if bufx_contains(&out, "still working; wait" as &const byte) {
+        ty_fail(tag, "RUNNING 槽位还在报「still working; wait」", ok);
+    }
+    var got: Buf = buf_new(256);
+    defer { buf_free(&got); }
+    if !dib_read_inbox(&path, &got) {
+        ty_fail(tag, "send_message 没写 inbox", ok);
+        return;
+    }
+    var want: Buf = buf_new(192);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, "结构体 tag 撞车，别追");
+    _ = buf_append_byte(&want, 10);
+    stx_num_eq(tag, "inbox 里的消息字节数",
+        got.len as i64, want.len as i64, ok);
+    if got.len == want.len && want.len > 0
+        && !bufx_mem_eq(got.ptr as &const byte,
+            want.ptr as &const byte, want.len) {
+        ty_fail(tag, "inbox 里的消息正文不对", ok);
+    }
+}
+
+// ③ unescape：只换 0x1E → '\n'，0x00 / 0x0A / 高位字节原样。
+fn dib_unescape_case(tag: &const byte, ok: &bool) void {
+    var src: [byte: 6] = [0: 6];
+    src[0] = 97 as byte;             // 'a'
+    src[1] = 30 as byte;
+    src[2] = 10 as byte;
+    src[3] = 0 as byte;
+    src[4] = 200 as byte;
+    src[5] = 30 as byte;
+    var want: [byte: 6] = [0: 6];
+    want[0] = 97 as byte;
+    want[1] = 10 as byte;
+    want[2] = 10 as byte;
+    want[3] = 0 as byte;
+    want[4] = 200 as byte;
+    want[5] = 10 as byte;
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    deleg_inbox_unescape(&src[0], 6, &out);
+    stx_num_eq(tag, "unescape 字节数", out.len as i64, 6, ok);
+    if out.len != 6 {
+        return;
+    }
+    if !bufx_mem_eq(out.ptr as &const byte,
+            &want[0] as &const byte, 6) {
+        ty_fail(tag, "unescape 的 30→10 映射不对", ok);
+    }
+}
+
+// 轮入口：三条腿都跑（一条红不停，尽量多报几条），全绿才返回 true。
+fn deleg_inbox_round(tag: &const byte) bool {
+    var ok: bool = true;
+    dib_push_case(tag, &ok);
+    dib_send_case(tag, &ok);
+    dib_unescape_case(tag, &ok);
+    return ok;
+}
