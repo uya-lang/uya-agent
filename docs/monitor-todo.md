@@ -358,3 +358,14 @@ P9（监工不写代码 / 合并串行）已实现并验收（本轮提交）。
   `monitor-gate`）连跑两次 PASS；`make doc-audit` 通过。代码由
   worker 写，监工复核 diff 后串行提交（一个任务一个 commit，
   worker 全程没碰 git）。
+- F2 代码完成：`deleg_resume_scan` 的已死分支加 `deleg_resume_verdict`
+  判定（monitor / 顶层 / 非 ralph / sid 非空 / 无 end / 同 sid 无
+  RUNNING / 有额度 / result 缺失或没有 `STATUS: DONE`）；满足则同 sid
+  自动续跑，先写 `subagent/handoff` 再补老 id `subagent/end` 做两层
+  去重；老槽不发完成通知，只发「已自动续跑为」；额度
+  `DELEG_RESUME_AUTO_MAX=3` 且每次至少留 1 个空槽。
+- F2 验收：`make build`、`make lint-size`、`make notify-selftest`、
+  `make tui-selftest`、`make e2e-sub-detach`（A/B 双 PASS）、
+  `make e2e-sub-esc`、`make doc-audit`、`make doc-cover`；红对照两轮
+  （判定改回一律不续 → B 红；去 handoff/end 去重 → 第二次 resume 又续
+  一个）恢复后皆绿。

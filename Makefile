@@ -169,7 +169,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya src/media/clipkind.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya src/selftest/st_par_cap.uya src/selftest/st_resprobe.uya \
-       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
+       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/st_sess_compact.uya src/selftest/st_sess_prefix.uya \
        src/selftest/st_redact_bgn.uya \
        src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_tabs.uya src/selftest/tuis_pane.uya src/selftest/tuis_user.uya src/selftest/tuis_panein.uya src/selftest/tuis_ptytab.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya src/selftest/tuis_input_wrap.uya src/selftest/tuis_pane_scroll.uya src/selftest/emu_vt.uya \
@@ -2643,24 +2643,36 @@ e2e-sub-esc: build
 # worker 的 fd 0 立刻 POLLHUP，而 `tui_poll_keys` 的 -2 分支以前不分青红皂白就置
 # quit ⇒ worker 在下一个 step 边界按「用户要停」收口（docs/monitor-worker-detach-
 # resume-design.md §1）。
+# F2（恢复会话自动续跑）：detach 之后**已经死了**且没做完的 worker，`--continue`
+# 时要自动续跑（同 sid + 固定提示词 + 新槽位 + 「已自动续跑为」通知）。
 # 装置（testdata/mock_gateway_detach.py + pty_drive_detach.py，照 e2e-sub-esc 的套路）：
-#   ① 父代理派一个工人；工人**真的**跑到那条慢 bash（判据在 /proc 的子进程树里）；
-#   ② 父代理那一轮收口之后，驱动给它发 ctrl+d（优雅退出）；
-#   ③ 断言父进程退出码 0 并打出 `[monitor] … detached`、**2 s 后工人仍活着且不是
-#      僵尸**；随后工人把那一轮跑完（`<会话目录>/workers/sub-N/result` 含
-#      `STATUS: DONE`），然后自己退出（不留长期挂着的孤儿）。
-# 对照老树（-2 直接置 quit）：③ 就红 —— 父进程一退，工人 ~1 s 内没了，result 不落盘。
+#   A 腿（--leg a）：① 父代理派一个工人；工人**真的**跑到那条慢 bash（判据在 /proc
+#     的子进程树里）；② 父代理那一轮收口之后，驱动给它发 ctrl+d（优雅退出）；
+#     ③ 断言父进程退出码 0 并打出 `[monitor] … detached`、**2 s 后工人仍活着且不是
+#     僵尸**；随后工人把那一轮跑完（`<会话目录>/workers/sub-N/result` 含
+#     `STATUS: DONE`），然后自己退出（不留长期挂着的孤儿）。
+#   B 腿（--leg b）：同上拿到 detach，但驱动**立刻 SIGKILL** 工人（模拟崩掉；杀之前
+#     断言旧 result 不存在或没有 STATUS: DONE），再 `--continue`。三层断言：新 TUI
+#     的 /proc 子树里出现 `sh -c sleep N`；父会话日志有 `subagent/handoff` from=1,to=2
+#     + `subagent/start` id=2 + `workers/sub-2/result` 含 STATUS: DONE；假网关
+#     resume_reqs>=2 / resume_done_reqs>=1 / parent_note_reqs>=1 且日志有「已自动续跑为」。
+#     最后再 ctrl+d 一次，断言**没有第二次**续跑（handoff 只有 1 条）。
+# 对照老树（-2 直接置 quit）：A 腿③ 就红 —— 父进程一退，工人 ~1 s 内没了，result 不落盘。
+# 对照无 F2：B 腿在「续跑的新工人不存在」与 resume_reqs==0 上红。
+# sleep 取 18s（>=15s）：给「父退出 → 杀工人」留足窗口，又不会把 CI 拖太长。
 e2e-sub-detach: build
 	@set -e; \
 	ws=build/selftest_f1_detach; rm -rf $$ws; mkdir -p $$ws; \
-	python3 testdata/mock_gateway_detach.py 0 > $$ws/gw.log 2>&1 & \
+	python3 testdata/mock_gateway_detach.py 0 18 > $$ws/gw.log 2>&1 & \
 	gw=$$!; \
 	trap "kill $$gw 2>/dev/null || true" EXIT; \
 	sleep 1.2; \
 	port=$$(awk '/^PORT/{print $$2}' $$ws/gw.log); \
 	[ -n "$$port" ] || { echo "FAIL: 假网关没打印端口"; cat $$ws/gw.log; exit 1; }; \
-	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port --workspace $$ws; \
-	echo "e2e-sub-detach: 通过（工人活过 detach、把当前回合跑完才退出）"
+	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port --workspace $$ws --leg a; \
+	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port \
+	    --workspace $$ws/resume --leg b --timeout 180; \
+	echo "e2e-sub-detach: 通过（A：工人活过 detach、把当前回合跑完；B：恢复时自动续跑）"
 
 # P33/P35：/sessions 列表（离线，行式 REPL 走真二进制）：三列 = 标题 / 工作区 / session id，
 # **只列有标题的会话**（空标题的行整条不见），同 id 只留最后一条；

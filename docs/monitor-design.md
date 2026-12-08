@@ -443,6 +443,11 @@ todo 清单是监工的台账，也是人看「谁在干什么」的入口。已
   start_ticks、round_hint、sid、dir、label、watch_base、status）。
   字符串字段一律走 `jw_str_into` 转义：路径里可能有 `"` 或 `\`
   （Windows 的 `C:\…`），拼原串会把整行 JSON 弄坏。
+* 自动续跑的换槽事件 `subagent/handoff`（additive，字段同样走
+  `jw_str_into`）：`{id, from, to, sid}`，`id`/`to` 是新槽位，`from`
+  是旧 id。`deleg_resume_scan` 第一遍把它当成「已有 end」收集进
+  `handed`，第二遍直接跳过；续跑成功时还给老 id 补一条
+  `subagent/end` —— 两条腿都写，下一次 resume 不会重复续同一条链。
 * `--resume` / `/resume` 重放这些事件，重建 detached 注册表；
   `next_id = max(id)+1` **按所有事件**取最大（只看 detach 会倒退，
   可能复用旧 `workers/sub-N` 目录）。
@@ -472,6 +477,15 @@ todo 清单是监工的台账，也是人看「谁在干什么」的入口。已
 * 已退出：读 `result`（缺失时回退到它会话日志的最后一条
   assistant 正文），状态 `detached-done`；`/msg` 用同一 sid 续跑；
   入队一条补发通知（见 §7.2）。
+* 恢复时自动续跑（F2）：会话起始模式是 monitor、顶层扫描、kind 不是
+  ralph、sid 非空、没有 `subagent/end`、同 sid 没有 RUNNING 槽、还有
+  额度，且 `result` 缺失 / 空 / 没有 `STATUS: DONE` ⇒ 同 sid + 固定
+  提示词 `deleg_resume_prompt` + 新槽位自动续跑（判定函数
+  `deleg_resume_verdict`，真值表见设计文档 §7.2）。老槽立刻收口
+  （`notify_bg=false`、`ended_noted=true`），**不发完成通知**，只发
+  「sub-N 已自动续跑为 sub-M」。额度 `DELEG_RESUME_AUTO_MAX=3`，每次
+  按「至少留 1 个空槽」现算；ralph / sid 空 / 同 sid 还活着 / 额度不足
+  一律不续（活着走认领）。
 * 槽位：现为 `DELEG_MAX = 20` 个活槽位（v1 原口径是 4，不另开注册表；
   见 todo 的历史偏差记录）；done 的最旧条目可被新 spawn 顶掉，
   结果仍在盘上。面板只显示最后 4 个窗口（`VIEW_AG_MAX=4`，展示上限）。

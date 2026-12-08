@@ -1,6 +1,6 @@
 # 监工 worker：我退出 agent 后 worker 不许半途死掉，恢复会话后要自动接着干
 
-状态：**F1 已实现**（见 §6 实现记录）；F2（恢复会话自动续跑）待实现（2026-12 用户现场）
+状态：**F1、F2 已实现**（F1 见 §6；F2 见 §7；2026-12 用户现场）
 
 用户原话（两段，同一件事）：
 - 「修复监工模式，有工人没有完成任务就退出，回话后工人要能继续工作」
@@ -61,23 +61,30 @@ assistant 正文 → 补一条完成通知。**没有任何「没做完，自动
   等一个永远不会来的输入没有意义；没做完的活交给 F2 自动续跑。
 - worker 写 PTY（帧/渲染）失败必须继续忽略，不许升级成退出（核对现状）。
 
-### 3.2 F2（agent/deleg_persist.uya，必要时新分片文件）
+### 3.2 F2（已落 `agent/deleg_persist.uya`）
 
-- `deleg_resume_scan` 的「已死」分支加一道判定（新函数，≤100 行）：
+- `deleg_resume_scan` 的「已死」分支加一道判定 `deleg_resume_verdict`
+  （新函数，≤100 行；真值表见 §7.2）：
+  - 会话起始模式必须是 `MODE_MONITOR`，且只在顶层（非子代理）扫描时启用；
   - 没有 `subagent/end`（扫描第一遍已经收好 `ended` 集合，这条天然满足）；
   - `kind == SUB`（ralph 每轮全新，不续）；
   - `sid` 非空；
   - 没做完：`<dir>/result` 缺失 / 空 / 全文没有 `STATUS: DONE`。
-- 满足 ⇒ 走 `send_message` 同一套续跑：同 sid + 固定提示词 + `notify_bg`，
-  返回新的槽位；同时写一条 additive 事件 `subagent/handoff`
-  （`from` 旧 id、`to` 新 id），让**下一次 resume 不再重复续跑同一条链**。
-- 固定提示词（不可断的英文/中文都行，但要说清三件事）：
-  上一回合被主进程退出打断；会话已恢复；先读现场（清单/改动/日志）从停下的
-  地方接着做，别从头重做；报告契约照旧。
-- 同一 sid 单写者：续跑前必须探活（活着的走「认领」，不 spawn）。
-- 槽位不够 / `--no-save` / 探活不可信：按现状保守处理，不续跑（写清原因）。
-- 每次 resume 的自动续跑条数受 `DELEG_MAX` 约束，不许把槽位打满到新任务
-  派不出去（保留至少 1 个空槽，或按现有 reclaim 口径）。
+- 满足 ⇒ 走与 `send_message` 相同的续跑：同 sid + `deleg_resume_prompt`
+  固定提示词 + 新槽位 + `notify_bg`；同时写一条 additive 事件
+  `subagent/handoff`（`from` 旧 id、`to` 新 id、`sid`），并补老 id 的
+  `subagent/end` —— **两条腿都写**，下一次 resume 才不会再续同一条链。
+- 固定提示词（`deleg_resume_prompt`）说清三件事：上一回合被主进程退出
+  打断（不是你要停）；会话已恢复；先读现场从停下的地方接着做，别从头
+  重做；报告契约照旧。
+- 同一 sid 单写者：`deleg_sid_live` 只认 `RUNNING` 且 sid 相同的槽位；
+  续跑前必须探活，**读不到 starttime 一律当活着** ⇒ 走认领、不续跑。
+- 槽位不够 / `--no-save` / 探活不可信：按现状保守处理，不续跑
+  （判定顺序里 `BUDGET` 先于 `DONE`）。
+- 额度：`DELEG_RESUME_AUTO_MAX = 3`；每次按「至少留 1 个空槽」现算
+  （`deleg_resume_budget`），不许把槽位打满到新任务派不出去。
+- 起不来只发 `deleg_resume_fail_note`，绝不写半截事件（先 spawn 成功
+  才写 handoff / end / 通知）。
 
 ## 4. 验收
 
@@ -125,6 +132,19 @@ make doc-audit doc-cover
   再动手，最多重做一小步，不从头推倒。
 - **模式**：F2 只在会话起始模式是 monitor 时启用（用户口径就是监工模式）；
   别的模式的 detach 行为一个字节都不改。
+
+**F2 的风险处置（落地口径）**：
+
+- 重复续跑：handoff 在 `deleg_resume_scan` 第一遍收集进 `handed`，第二遍
+  `deleg_ended_has(&handed, wid)` 直接跳过；同时给老 id 补 `subagent/end`，
+  这样「只认 end 的读者」和「只认 handoff 的读者」都不会再续。
+- 误续：`deleg_result_state` 只认 `STATUS: DONE`（大小写敏感、全文包含），
+  缺 result / 空 result 都算没做完；提示词要求先读现场再动手，最多重做
+  一小步，不从头推倒。
+- 空转 / 孤儿：沿用 F1（worker 回合跑完照常退出）；F2 只在新进程里跑，
+  旧槽位立刻置 DONE 并关通知，不会两条链同时活着。
+- 额度：`DELEG_RESUME_AUTO_MAX = 3` 且每次现算空槽（至少留 1 个），
+  不会因为一次恢复把 `DELEG_MAX` 打满。
 
 ## 6. 实现记录（F1）
 
@@ -202,11 +222,119 @@ worker 的 1/2 在 `deleg_spawn` 的 `use_tui` 分支里 dup 到 PTY **slave**�
   且 `child_reqs` 停在 1（工人拿到 bash 调用之后就没了，第 2 发永远不发）。
   改回后两条都恢复绿。
 
-### 6.5 留给 F2（**本轮没做**，别当成已修）
+### 6.5 留给 F2（已由 §7 落地）
 
-* `deleg_resume_scan` 仍然只把「已 detach 且已死」的槽位结算成 DONE（读 result /
+* 本节记录 F1 收尾时的缺口；F2 已按 §7 补齐，下面这段保留作历史对照。
+* `deleg_resume_scan` 原来只把「已 detach 且已死」的槽位结算成 DONE（读 result /
   回退会话日志最后一条 assistant 正文），**没有**「没做完就自动续跑」的分支。
   所以 F1 只保证「这一回合跑完」；真正被中途杀掉的工人（崩溃 / SIGKILL /
   本机掉电）仍旧要人再推一句。
 * 判别「没做完」的判据（result 缺失 / 空 / 没有 `STATUS: DONE`）与
   `subagent/handoff` 去重事件都还没写。
+
+## 7. 实现记录（F2）
+
+### 7.1 代码落点
+
+| 文件 | 改了什么 |
+|---|---|
+| `src/agent/deleg_persist.uya` | 新增 `DELEG_RESUME_AUTO_MAX=3`、`deleg_result_state`、`deleg_sid_live`、`deleg_resume_budget`、`deleg_resume_verdict`、`deleg_resume_prompt`、`deleg_handoff_event`、`deleg_resume_note` / `deleg_resume_fail_note`、`deleg_resume_autospawn`；`deleg_resume_scan` 五处接入（handed/auto_done、第一遍收 handoff、`next_id` 提前、第二遍跳过、死分支判定 + 续跑） |
+| `src/selftest/st_resume_auto.uya`（新） | 判定真值表 11 行精确原因码、`deleg_result_state` 5 行、四段「判据说 NO」扫描夹具、handoff 去重与 next_id 腿 |
+| `src/selftest/st_bg_notify.uya` | `bgn_resume_round` 的旧 result 夹具补 `STATUS: DONE`（否则会被 F2 正确判成「没做完」）；`bg_notify_rounds` 末尾调用 `resume_auto_rounds` |
+| `Makefile` | `SRC` 加 `st_resume_auto.uya`；`e2e-sub-detach` 加 B 腿（独立 workspace，`--leg b`，sleep 18s） |
+| `testdata/mock_gateway_detach.py` | B 腿增量：`RESUME_MARK` / `PARENT_NOTE_MARK`、`resume_reqs` / `resume_done_reqs` / `parent_note_reqs` / `parent_spawns` 计数器与对应响应 |
+| `testdata/pty_drive_detach.py` | `--leg a|b`；B 腿：父 ctrl+d → 断言旧 result 未 done → SIGKILL 整棵子树 → `--continue` → 三层断言 → 再 ctrl+d 断言不重复续跑 |
+
+### 7.2 判定真值表（`deleg_resume_verdict`）
+
+顺序即优先级；命中即返回对应原因码（`DELEG_RSM_*`）：
+
+| # | 条件 | 结果 |
+|---|---|---|
+| 1 | 非 `MODE_MONITOR` | `MODE`（不续） |
+| 2 | `!top`（子代理自己恢复） | `DEPTH`（不续） |
+| 3 | 已有 `subagent/end` | `ENDED`（不续） |
+| 4 | `kind == RALPH` | `RALPH`（不续） |
+| 5 | sid 为空 | `NOSID`（不续） |
+| 6 | 同 sid 有 RUNNING 槽（`deleg_sid_live`） | `BUSY`（不续，走认领） |
+| 7 | 无额度（`deleg_resume_budget(..., done_auto) <= 0`） | `BUDGET`（不续） |
+| 8 | result 状态 `DONE` | `DONE`（不续） |
+| 9 | 其余（res=缺失/空/未完成） | `YES`（续跑） |
+
+「活着」的判定：`deleg_sid_live` 只看 `RUNNING`；`deleg_resume_scan` 里探活
+`alive == false` 才进判定，读不到 starttime 一律当活着 ⇒ 走认领、不续。
+`deleg_resume_budget(t, done_auto) = min(DELEG_RESUME_AUTO_MAX - done_auto,
+free - 1)` 再夹 0；`done_auto` 是本轮扫描已经续跑的条数（每次现算）。
+
+### 7.3 去重两条腿
+
+1. `subagent/handoff`：`{"id":新,"from":旧,"to":新,"sid":"…"}`，`agent_log_simple`
+   写；第二遍遇到第一遍收集到 `handed` 里的旧 id 直接 `continue`（不结算、
+   不续跑、不通知）。
+2. 老 id 的 `subagent/end`：续跑成功后按正常父事件写一条（`deleg_parent_event`），
+   老槽 `reaped=true / status=DONE / code=0 / notify_bg=false / ended_noted=true`，
+   **不发完成通知**（只发「已自动续跑为」那条）。
+3. 先 handoff 再 end；`t.next_id = maxid +% 1` 在第二遍**之前**赋值，避免续跑
+   时用的还是旧 next_id。
+
+### 7.4 验收（命令与实测）
+
+见本轮报告：`make build` / `make lint-size` / `make notify-selftest` /
+`make tui-selftest` / `make e2e-sub-detach`（A+B）/ `make e2e-sub-esc` /
+`make doc-audit` / `make doc-cover`。红对照两轮：① F2 判定临时改回
+「一律不续」⇒ B 腿在新工人不存在 / `resume_reqs==0` 上红；② 去掉
+handoff/end 去重 ⇒ 第二次 `--continue` 又续一个（`resume_reqs` 继续涨 /
+handoff 两条）。恢复后两轮都绿。
+## 8. F1/F2 复核补丁（监工复核出来的两个真坑）
+
+### 8.1 补丁 1：`deleg_resume_scan` 末尾把 `next_id` 改小了（撞编号）
+
+现场：`deleg_spawn` 用 `t.next_id` 定编号并在成功后 `t.next_id = wid +% 1`；
+F2 让 `deleg_resume_scan` 的第二遍**会 spawn**。函数开头第一遍算出的 `maxid`
+是「扫描开始时日志里的最大 id」，**不含这次新 spawn 的 id**，而函数末尾那句老
+代码 `t.next_id = maxid +% 1;` 又把 spawn 推到的 `nid+1` 改回 `maxid+1`。
+
+后果（实测）：旧工人 id=1 → `maxid=1` → 第二遍 `next_id=2` → 自动续跑出 sub-2
+并 `next_id=3` → 末尾改回 2 ⇒ 用户回来再派一个新工人拿到 **id=2**，与自动续跑
+的那个撞同一个 `workers/sub-2` 目录、同一个 `/watch`（result 互相覆盖、编号链
+断）。
+
+修法（只抬不降，就在末尾那一处）：
+
+```uya
+const floor: i32 = maxid +% 1;
+if t.next_id < floor {
+    t.next_id = floor;
+}
+```
+
+验收（e2e `--leg b` 的 C 腿）：等自动续跑出来的 sub-2 把 result 写到
+`STATUS: DONE`，**在同一个会话里**再派一个新任务（假网关独立标记
+`PARENT2_TASK`/`MARK2`，判据见 `testdata/mock_gateway_detach.py` 文件头），
+断言 ① 新工人拿到 **id 3**（`subagent/start` 的 `"id":3` 事件 +`workers/sub-3`
+目录 + 该 result 含 `STATUS: DONE`）；② `workers/sub-2/result` 内容一字不变。
+红对照：末尾改回 `t.next_id = maxid +% 1;` → 新工人拿 2、sub-2 的 result 被
+覆盖，C 腿当场红。
+
+### 8.2 补丁 2：detach 之后工人卡在浮层里永远等不到回答（F1 遗留）
+
+F1 让 worker 在键盘通道 HUP 之后不再把「读不到键」当成「用户要停」，
+`tui_poll_keys` 在 `tui_keys_dead()` 之后一律返回 0（并把 timeout 睡掉）。
+但**等用户回答**的那几条循环不认这个状态：`tui_decide_wait`
+（`src/term/tui/diff.uya`，confirm / ask / reader / input 四档浮层共用）只认
+`g_tui_quit` / `g_tui_interrupt` / headless done，`ask_tui_line`
+（`src/tools/askuser.uya` 的 TUI 输入行回落通道）同理。工人 detach 之后一旦走到
+审批 / ask 浮层就永远等下去（每圈只睡 50ms，不烧 CPU，但回合不结束、槽位不
+释放、result 不写 —— 用户回来看到一个活着的僵尸）。
+
+修法：两条循环里各加一条 `tui_keys_dead()` 判据，语义**保守收口** ——
+没人能回答 ⇒ 当作「没批准 / 没回答」返回 0（审批侧据此 fail closed，ask 侧回
+的是 dismissed 那一句），回合以一次明确的工具失败 / 取消结束，照常写 result
+退出；下次 resume 时 F2 会把它当「没做完」自动续跑。
+`tui_poll_keys` 本身与 F1 的那几条判据一个字节都没改；主 TUI 路径
+（`tui_keys_dead()` 恒假）行为不变。
+
+验收：`make tui-selftest` 的 `tui-deleg-detach` 轮 F 段（真 HUP 管道 → 开一张
+审批浮层 → `tui_decide_wait` 必须立刻返回 0 + 浮层收掉 + 没交出结果，且耗时
+< 1s）。红对照：撤掉那条判据 ⇒ 该段一直转（正是要抓的死锁形状，用
+`timeout 30 ./build/uya-agent --selftest` 跑能看到它挂在那里）。

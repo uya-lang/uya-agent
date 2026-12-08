@@ -1637,6 +1637,7 @@ plan 审阅的四条裁决：`PLAN_KEEP=0` / `PLAN_APPROVE=1` / `PLAN_NO_CHANNEL
 | `plan/mode` | `{active, mode}` | 会话模式切换：`mode` 是四态真值（`build`/`plan`/`chat`/`monitor`，P126/P139），`active` 是 P26 起就有的 plan 布尔口径（保留给既有读者，两者永远同时写）。会话开始时也写一条（P146）：**最后一条**就是恢复时的真相（§19.51） |
 | `compaction/summary` | — | 自动压缩（§5.3.3） |
 | `subagent/start` | — | 子代理派生（§9.1） |
+| `subagent/handoff` | `{id, from, to, sid}` | 自动续跑换槽（F2）：旧 id → 新 id，同一会话；与老 id 的 `subagent/end` 一起做两层去重 |
 | `cache/evicted` | — | 缓存淘汰 |
 | `llm/degenerate` | 证据字段（§5.4） | 退化响应 |
 | `diag/dump` | 诊断原文（**原始字节**） | `--debug-dump` |
