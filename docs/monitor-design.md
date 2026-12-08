@@ -380,7 +380,13 @@ todo 清单是监工的台账，也是人看「谁在干什么」的入口。已
 * `/watch sub-N`：只读跟随 worker 的会话日志。
 * `/stop sub-N`：按进程组收树；模型侧的 `interrupt_agent` 共用
   同一份状态机。
-* 模型侧 `send_message`：worker 空闲时用同一个 `sid` 续跑。
+* 模型侧 `send_message`：worker 空闲（DONE / FAILED）时用同一个 `sid`
+  续跑；**RUNNING 时排队**——正文追加到 `<worker dir>/inbox`，与 `/msg`
+  是**同一条 inbox 路**（老实现直接报 `still working; wait…`，监工的
+  构建提醒因此一条也送不到），回执是
+  `queued for sub-N (still working); delivered at its next step boundary`。
+  worker 只在**它自己的 step 边界**领取，所以它正卡在一个长 bash 步骤里时
+  这条提醒**不会立刻被看见**（回执里必须说清楚，别让人以为它已读）。
 
 ### 9.2 `/msg`（v1）
 
