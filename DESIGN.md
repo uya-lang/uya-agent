@@ -13013,3 +13013,48 @@ stdlib 里那具死代码）。落地：①②④ 修掉，③ 只做**前置缺
 waker 那一改是全局的，必须看它们）；本次新增行逐行 ≤80 码点自查通过。
 
 
+### 19.57 回合正常收尾但 todo 未完：自动续跑（turn-nudge）
+
+**起点**：sonnet 会话日志第 13–15 回合，回合以 `AGENT_OK` 收尾、todo 里还有
+`in_progress` / `pending`、没有任何事件再唤醒模型，用户连打三次「继续」。
+`tr_should` 只看退出码，`AGENT_OK` 一律不续；截断、空响应、网关体内错误
+各有续跑路径，「正常结束 + todo 未完」没有。设计见
+`docs/turn-end-todo-continue-design.md`。
+
+**改动**：
+
+- 新文件 `src/agent/ag_turn_nudge.uya`：判定 `turn_end_should_nudge` +
+  续跑额度 / 指纹；`ag_request_stream.uya` 只在 `tr_should` 调用点旁挂
+  5 行，不撑大旧文件。
+- 判据：`AGENT_OK`、非子代理、todo 有未完成项、没有在途等待源（job /
+  worker / 通知在队）、用户没在说话（steer / 输入行）、没被中断、同一份
+  todo 指纹下续的次数没超额（默认 2）。用满则提示一行「已停，等你说话」。
+- `todo.uya` 的 `todo_turn_begin` 新增「保留一回合」标志：自动续的那一回合
+  清单原样带过去，下一回合照旧清（monitor 本来就不清）。
+- 自测 `st_turn_nudge`（接进 `notify-selftest`）：绿 1 + 额度 + 红对照 14
+  条，对应设计文档验收的六类红对照。
+
+**踩坑**：
+
+- `g_plan.mode` 与 `g_mode` 是**两个变量**：`monitor_on()` / `plan_on()` 读
+  的是 `plan.uya` 里的 `g_mode` 镜像，只有 `mode_set(&g_plan, m)` 会两边一起
+  改。自测里直接写 `g_plan.mode = MODE_BUILD`，镜像没动，`todo_turn_begin`
+  一直按 monitor 走（不清清单），于是「保留应当只管一回合」这条红了。
+  第一反应怀疑续跑判据，其实判据全绿 —— 红的是夹具。设置和恢复现场都要走
+  `mode_set`（`st_title.uya` 存取模式也是这么写的）。
+- 红对照要把夹具**还回去**：每条红对照改了清单 / 账 / 队列 / steer / 中断
+  之后，自测末尾再武装一次同一份清单，断言判据又说「续」，否则前面的红
+  可能是上一条红对照的残留，不是自己那条。
+- 与 `bg/notify` 互斥靠「没有在途等待源」这一条。`st_bg_notify.uya` 已贴
+  近 2000 行上限，所以 `turn-nudge` 轮放在新文件 `st_turn_nudge.uya`，在
+  `bg_notify_rounds` 里只挂一行；`selftest_main` 开头用
+  `turn_nudge_set_max(0)` 把全局默认钉成「关」，别的轮次不受影响。
+
+**没动的边界**：
+
+1. 不改 system prompt：提醒走历史里的短消息，前缀缓存不受影响。
+2. todo 与现实不同步（模型忘了标 completed）：续一轮由模型自己修正，
+   用满额度后交给用户，不另做对账。
+
+**验证**：`notify-selftest` PASS（含 `turn-nudge` 轮）；`make lint-size`
+通过（本次改动的 6 个文件满足 AGENTS.md 三条指标）。
