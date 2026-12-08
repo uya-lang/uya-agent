@@ -1,0 +1,234 @@
+// src/agent/ag_turn_nudge.uya — 回合正常收尾但 todo 未完：自动续一回合
+//
+// 现场与方案：docs/turn-end-todo-continue-design.md。一句话：回合以 AGENT_OK
+// 收尾、清单里还有 in_progress / pending、而且没有任何「会来唤醒它的东西」
+// 时，替人说一句话再跑一回合，不用人敲「继续」。
+//
+// 挂接点：`agent_turn_loop` 里 `tr_should` 说「不续」的那个分支（它只管失败的
+// 回合，AGENT_OK 一律不续）。判据全在 `tn_decide`，一份答案：
+//   ① AGENT_OK 且不是子代理；② 清单有未完成项；③ 没有在途等待源（运行中的
+//   job / worker、队列里的完成通知）—— 那些归 bg/notify 唤醒，这里不抢；
+//   ④ 人没在说话（键盘有字节 / 输入行有字 / steer 有货）；⑤ 没被中断；
+//   ⑥ 额度：同一份清单状态（指纹）最多连续续 N 次，指纹一变清零。
+// 额度用尽：停下，给人一行提示，等人。
+//
+// 续跑方式：往历史里压一条 `<system-reminder>` user 消息（列出未完成项），
+// 与 `todo_remind_step` 同形状；不改 system prompt（前缀缓存不受影响）。
+// 非 monitor 模式每回合开头会清清单，所以注入成功后要 `todo_keep_next_turn()`。
+// 终止论证：每次续跑先 +1 额度，指纹不变 N 次后必停；指纹变了说明模型在
+// 推进清单，那是进展，不是空转。
+
+const TN_TAG: &const byte = "<system-reminder>\nTodo nudge: ";
+const TN_NO: i32 = 0;
+const TN_YES: i32 = 1;
+const TN_SPENT: i32 = 2;       // 其余条件都满足，但额度用尽
+const TN_MUL: u64 = 1000003;
+const TN_CLIP_CPS: usize = 80; // 提醒里每条清单项最多带几个字符
+const TN_MSG_SPENT: &const byte =
+    "[turn-nudge] todo 仍有未完成项，已停，等你说话";
+
+var g_nudge_max: i32 = 2;
+var g_nudge_set: bool = false;  // 人（或自测）显式设过额度
+var g_nudge_cnt: i32 = 0;
+var g_nudge_fp: u64 = 0;
+var g_nudge_noted: bool = false; // 「已停」那一行本指纹只说一次
+
+// 额度（0 = 关）。显式设过之后非交互进程也生效；自测开头钉成 0。
+export fn turn_nudge_set_max(n: i32) void {
+    g_nudge_set = true;
+    if n < 0 {
+        g_nudge_max = 0;
+        return;
+    }
+    g_nudge_max = n;
+}
+
+export fn turn_nudge_max() i32 {
+    return g_nudge_max;
+}
+
+// 每次进 `agent_turn_loop`（= 一个新的外部触发）复位账。
+export fn turn_nudge_begin() void {
+    g_nudge_cnt = 0;
+    g_nudge_fp = 0;
+    g_nudge_noted = false;
+}
+
+// 清单里没做完的条数（in_progress + pending）。
+fn tn_unfinished() usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < g_todos.n {
+        if g_todos.items[i].status != TD_COMPLETED {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 清单状态指纹：条数 + 各项 status（不含正文，口径见设计文档）。
+fn tn_fingerprint() u64 {
+    var h: u64 = 7;
+    var i: usize = 0;
+    while i < g_todos.n {
+        const hm: u64 = h *% TN_MUL;
+        const s0: u64 = g_todos.items[i].status as u64;
+        h = hm +% (s0 +% (1 as u64));
+        i = i + 1;
+    }
+    const hn: u64 = h *% TN_MUL;
+    return hn +% (g_todos.n as u64);
+}
+
+// 有没有在途的等待源：队列里有完成通知、job 在跑、worker 在跑 / 认领的还活着。
+// 只读，不 poll（没结算的当它还在跑 —— 偏向「不介入」，由 bg/notify 唤醒）。
+fn tn_wait_source() bool {
+    if bg_notes_has_pending() {
+        return true;
+    }
+    var i: usize = 0;
+    while i < JOB_MAX {
+        if g_jobs.items[i].used && g_jobs.items[i].status == JOB_RUNNING {
+            return true;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < DELEG_MAX {
+        const d: &const Deleg = &g_deleg.items[i];
+        if d.used {
+            if d.status == DELEG_RUNNING {
+                return true;
+            }
+            if !d.reaped && deleg_claimed_alive(d) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 判决：TN_NO / TN_YES / TN_SPENT。指纹变了就在这里清额度（幂等）。
+fn tn_decide(cfg: &const Config, rc: i32) i32 {
+    if rc != AGENT_OK || cfg.is_subagent {
+        return TN_NO;
+    }
+    // 与 tr_should 同一条：没人能叫停的场合（管道 / CI）默认不续
+    if !g_nudge_set && !g_interactive {
+        return TN_NO;
+    }
+    if g_nudge_max <= 0 || tn_unfinished() == 0 {
+        return TN_NO;
+    }
+    if tn_wait_source() {
+        return TN_NO;
+    }
+    if agent_bg_input_pending() || bgn_ui_busy() {
+        return TN_NO;
+    }
+    if inbox_len(&g_steer) > 0 {
+        return TN_NO;
+    }
+    if tui_abort_state() != TUI_ABORT_NONE || tui_interrupt_pending() {
+        return TN_NO;
+    }
+    const fp: u64 = tn_fingerprint();
+    if fp != g_nudge_fp {
+        g_nudge_fp = fp;
+        g_nudge_cnt = 0;
+        g_nudge_noted = false;
+    }
+    if g_nudge_cnt >= g_nudge_max {
+        return TN_SPENT;
+    }
+    return TN_YES;
+}
+
+// 该不该续（纯判据；自测直接断言它）。
+export fn turn_end_should_nudge(cfg: &const Config, rc: i32) bool {
+    return tn_decide(cfg, rc) == TN_YES;
+}
+
+// 屏幕上那一行（转录 + TUI 通知条）。p 不要求 NUL 结尾，靠 n。
+fn tn_say(cfg: &const Config, p: &const byte, n: usize) void {
+    out_err_bytes(p, n);
+    out_err("\n");
+    if cfg.tui && tui_active() {
+        tui_add_notice(p, n);
+    }
+}
+
+// 往历史尾部压一条提醒：未完成项逐行列出（每项按字符边界截断）。
+// 旧的同类提醒先撤（历史里只留一条）。
+fn tn_inject(h: &History) bool {
+    var m: Buf = buf_new(4096);
+    if !buf_valid(&m) {
+        return false;
+    }
+    defer { buf_free(&m); }
+    var ok: bool = buf_append_cstr(&m, TN_TAG);
+    ok = ok && buf_append_u64(&m, tn_unfinished() as u64);
+    ok = ok && buf_append_cstr(&m, " todo item(s) are still unfinished");
+    ok = ok && buf_append_cstr(&m, " but your turn ended:\n");
+    var i: usize = 0;
+    while i < g_todos.n && i < TODO_MAX {
+        const it: &const TodoItem = &g_todos.items[i];
+        if it.status != TD_COMPLETED {
+            if it.status == TD_INPROGRESS {
+                ok = ok && buf_append_cstr(&m, "- [in_progress] ");
+            } else {
+                ok = ok && buf_append_cstr(&m, "- [pending] ");
+            }
+            const p: &const byte = it.content.ptr as &const byte;
+            const cb: usize =
+                bufx_utf8_prefix_bytes(p, it.content.len, TN_CLIP_CPS);
+            ok = ok && buf_append(&m, p, cb);
+            ok = ok && buf_append_cstr(&m, "\n");
+        }
+        i = i + 1;
+    }
+    ok = ok && buf_append_cstr(&m, "Keep working on them. If one is");
+    ok = ok && buf_append_cstr(&m, " already done or no longer needed,");
+    ok = ok && buf_append_cstr(&m, " call todo_write with the COMPLETE");
+    ok = ok && buf_append_cstr(&m, " list. If you are blocked, say what");
+    ok = ok && buf_append_cstr(&m, " you need.\n</system-reminder>");
+    if !ok {
+        return false;
+    }
+    const tag_n: usize = bufx_cstr_len(TN_TAG);
+    _ = hist_drop_user_prefix(h, TN_TAG, tag_n);
+    return hist_push(h, ROLE_USER, m.ptr as &const byte, m.len);
+}
+
+// 回合收尾检查点（`agent_turn_loop` 调）：返回 true = 已注入提醒，调用方再开一回合。
+export fn turn_nudge_go(cfg: &const Config, h: &History, rc: i32) bool {
+    const d: i32 = tn_decide(cfg, rc);
+    if d == TN_SPENT {
+        if !g_nudge_noted {
+            g_nudge_noted = true;
+            tn_say(cfg, TN_MSG_SPENT, bufx_cstr_len(TN_MSG_SPENT));
+        }
+        return false;
+    }
+    if d != TN_YES {
+        return false;
+    }
+    if !tn_inject(h) {
+        return false;   // 压不进历史：认账，不续（交回人手）
+    }
+    g_nudge_cnt = g_nudge_cnt +| (1 as i32);
+    todo_keep_next_turn();
+    var b: Buf = buf_new(160);
+    if buf_valid(&b) {
+        _ = buf_append_cstr(&b, "[turn-nudge] todo 未完成，自动续一回合（第 ");
+        _ = buf_append_u64(&b, g_nudge_cnt as u64);
+        _ = buf_append_cstr(&b, "/");
+        _ = buf_append_u64(&b, g_nudge_max as u64);
+        _ = buf_append_cstr(&b, " 次）");
+        tn_say(cfg, b.ptr as &const byte, b.len);
+        buf_free(&b);
+    }
+    return true;
+}

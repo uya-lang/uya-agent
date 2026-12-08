@@ -1,0 +1,357 @@
+// src/selftest/st_turn_nudge.uya — 回合收尾 todo 未完：自动续一回合的判据
+//
+// 本文件：`turn_nudge_rounds()` 是入口：一条绿 + 一串红对照（设计文档「验收」
+//   一节逐条对上）。全是纯函数层，不起 mock、不 fork，Windows 上也照跑。
+//   绿：AGENT_OK 收尾 + 清单有未完成项 + 没有在途等待源 ⇒ 判据说「续」，
+//     `turn_nudge_go` 往历史压恰好一条提醒（只列未完成项），清单跨过下一回合。
+//   额度：指纹不变连续续 N 次后必停，历史里始终只有一条提醒；指纹一变额度清零，
+//     `turn_nudge_begin` 也清零。
+//   红（各自不得续，历史一个字节都不许动）：清单全 completed / 有运行中 job /
+//     有运行中 worker / 队列里有完成通知（worker 刚结束）/ steer 有货 / 输入行
+//     有字 / 回合被中断 / 子代理 / 回合不是 AGENT_OK / 额度 0。
+// 不变量：① 判据只落在可观测的东西上：返回值、历史条数与内容、清单条数；
+//   ② 每条腿自己把全局摆好再断言，跑完一律恢复：模式 / 额度 / 通知开关 / 队列 /
+//   steer / 清单 / 借来的 job 与 worker 槽位 / 输入行 / 中断意图；
+//   ③ 额度用尽那一行会打到 stderr（`[turn-nudge] ... 已停`），是预期输出。
+// 缺口：「键盘有待读字节」探测的是真 fd 0（`agent_bg_input_pending`），自测里没法
+//   注入；同一道闸门里另两路（输入行有字、steer 有货）可注入，由本文件覆盖。
+//   fd 0 那一路只能在真终端里验。
+// 依赖：`st_tty_sse.uya`（`ty_fail`）、`st_bg_notify.uya`（`bgn_push_dummy_job`）、
+//   `agent/ag_turn_nudge.uya`（被测）、`agent/todo.uya`（`todo_from_json`）。
+// 命名：对外 `turn_nudge_rounds`；私有 `tnt_*`。
+
+const TNT_IP: &const byte = "in_progress";
+const TNT_PE: &const byte = "pending";
+const TNT_CO: &const byte = "completed";
+const TNT_NONE: usize = 1000;   // 没借槽位（>= JOB_MAX 与 DELEG_MAX）
+
+var g_tnt_job: usize = 1000;    // 借来的 job 槽位下标
+var g_tnt_deleg: usize = 1000;  // 借来的 worker 槽位下标
+
+// 往 j 里追加 "s"（双引号用字节 34，免得源码里一串转义）。
+fn tnt_str(j: &Buf, s: &const byte) void {
+    _ = buf_append_byte(j, 34);
+    _ = buf_append_cstr(j, s);
+    _ = buf_append_byte(j, 34);
+}
+
+// 一项清单：{"content":name,"status":st}
+fn tnt_item(j: &Buf, name: &const byte, st: &const byte) void {
+    _ = buf_append_byte(j, 123);
+    tnt_str(j, "content");
+    _ = buf_append_byte(j, 58);
+    tnt_str(j, name);
+    _ = buf_append_byte(j, 44);
+    tnt_str(j, "status");
+    _ = buf_append_byte(j, 58);
+    tnt_str(j, st);
+    _ = buf_append_byte(j, 125);
+}
+
+// 往 g_todos 装一份三项清单（item-a / item-b / item-c，状态各自指定）。
+fn tnt_load(s0: &const byte, s1: &const byte, s2: &const byte) bool {
+    var j: Buf = buf_new(256);
+    if !buf_valid(&j) {
+        return false;
+    }
+    defer { buf_free(&j); }
+    _ = buf_append_byte(&j, 123);
+    tnt_str(&j, "data");
+    _ = buf_append_byte(&j, 58);
+    _ = buf_append_byte(&j, 123);
+    tnt_str(&j, "todos");
+    _ = buf_append_byte(&j, 58);
+    _ = buf_append_byte(&j, 91);
+    tnt_item(&j, "item-a", s0);
+    _ = buf_append_byte(&j, 44);
+    tnt_item(&j, "item-b", s1);
+    _ = buf_append_byte(&j, 44);
+    tnt_item(&j, "item-c", s2);
+    _ = buf_append_byte(&j, 93);
+    _ = buf_append_byte(&j, 125);
+    _ = buf_append_byte(&j, 125);
+    return todo_from_json(&g_todos, j.ptr as &const byte, j.len);
+}
+
+// 把所有会影响判决的全局摆回安静态（每条腿开头一次）。
+fn tnt_quiet() void {
+    todo_free(&g_todos);
+    turn_nudge_begin();
+    inbox_free(&g_steer);
+    bg_notes_init();
+    tui_interrupt_clear();
+}
+
+fn tnt_arm(tag: &const byte, s0: &const byte, s1: &const byte,
+           s2: &const byte, ok: &bool) void {
+    tnt_quiet();
+    if !tnt_load(s0, s1, s2) {
+        ty_fail(tag, "夹具：清单没装进去", ok);
+    }
+}
+
+// 借一个空闲 job 槽位摆成「运行中」。reaped 必须为真：不然收尸会 waitpid(-1)。
+fn tnt_job_on() bool {
+    var i: usize = 0;
+    while i < JOB_MAX {
+        const j: &Job = &g_jobs.items[i];
+        if !j.used {
+            j.used = true;
+            j.id = 900;
+            j.pid = -1;
+            j.rfd = -1;
+            j.efd = -1;
+            j.status = JOB_RUNNING;
+            j.reaped = true;
+            g_tnt_job = i;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tnt_job_off() void {
+    if g_tnt_job < JOB_MAX {
+        g_jobs.items[g_tnt_job].used = false;
+    }
+    g_tnt_job = TNT_NONE;
+}
+
+// 借一个空闲 worker 槽位摆成「运行中」（没有真进程，pid = -1）。
+fn tnt_deleg_on() bool {
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        const d: &Deleg = &g_deleg.items[i];
+        if !d.used {
+            d.used = true;
+            d.status = DELEG_RUNNING;
+            d.reaped = false;
+            d.pid = -1;
+            g_tnt_deleg = i;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tnt_deleg_off() void {
+    if g_tnt_deleg < DELEG_MAX {
+        const d: &Deleg = &g_deleg.items[g_tnt_deleg];
+        d.used = false;
+        d.reaped = true;
+    }
+    g_tnt_deleg = TNT_NONE;
+}
+
+// 红对照的统一断言：判据说不续、`turn_nudge_go` 也不注入、历史条数不变。
+fn tnt_red(tag: &const byte, what: &const byte, c: &const Config,
+           h: &History, rc: i32, ok: &bool) void {
+    const n0: usize = h.len;
+    var bad: bool = turn_end_should_nudge(c, rc);
+    if turn_nudge_go(c, h, rc) {
+        bad = true;
+    }
+    if h.len != n0 {
+        bad = true;
+    }
+    if bad {
+        ty_fail(tag, what, ok);
+    }
+}
+
+// 历史第 1 条（提醒）的内容：user 角色、点名未完成项、不列已完成项。
+fn tnt_msg_has(h: &const History, lit: &const byte, ln: usize) bool {
+    const m: &const Msg = msg_at(h, 1);
+    const p: &const byte = m.text as &const byte;
+    return find_from(p, m.text_len, lit, ln, 0) >= 0;
+}
+
+fn tnt_green(tag: &const byte, c: &const Config, h: &History,
+             ok: &bool) void {
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_CO, ok);
+    if !turn_end_should_nudge(c, AGENT_OK) {
+        ty_fail(tag, "该续却没续（或别的轮次留下了在途 job / worker / 通知）",
+            ok);
+        return;
+    }
+    if !turn_nudge_go(c, h, AGENT_OK) {
+        ty_fail(tag, "判据说续，turn_nudge_go 却没注入提醒", ok);
+        return;
+    }
+    if h.len != 2 {
+        ty_fail(tag, "历史应当是 system + 恰好一条提醒", ok);
+        return;
+    }
+    if msg_at(h, 1).role != ROLE_USER {
+        ty_fail(tag, "提醒应当是 user 角色", ok);
+    }
+    if !tnt_msg_has(h, "Todo nudge: 2 " as &const byte, 14) {
+        ty_fail(tag, "提醒没写对未完成条数（应当是 2）", ok);
+    }
+    if !tnt_msg_has(h, "item-a" as &const byte, 6)
+        || !tnt_msg_has(h, "item-b" as &const byte, 6) {
+        ty_fail(tag, "提醒没列全未完成项（in_progress / pending）", ok);
+    }
+    if tnt_msg_has(h, "item-c" as &const byte, 6) {
+        ty_fail(tag, "提醒不该列已完成项", ok);
+    }
+    // 续跑的那一回合不许清清单；再下一回合照旧清（保留只管一回合）
+    todo_turn_begin(&g_todos);
+    if g_todos.n != 3 {
+        ty_fail(tag, "续跑回合开头把清单清了（keep_next_turn 没生效）", ok);
+    }
+    todo_turn_begin(&g_todos);
+    if g_todos.n != 0 {
+        ty_fail(tag, "保留应当只管一回合（下一回合要照旧清）", ok);
+    }
+}
+
+// 额度腿：接着绿腿的账（已续 1 次、额度 2、指纹 = IP/PE/CO）。
+fn tnt_quota(tag: &const byte, c: &const Config, h: &History,
+             ok: &bool) void {
+    if !tnt_load(TNT_IP, TNT_PE, TNT_CO) {
+        ty_fail(tag, "夹具：额度腿的清单没装进去", ok);
+        return;
+    }
+    // 第 2 次：额度内，提醒是替换不是追加
+    if !turn_nudge_go(c, h, AGENT_OK) || h.len != 2 {
+        ty_fail(tag, "额度内第 2 次没续上，或历史里提醒不止一条", ok);
+    }
+    // 第 3 次：指纹没变、额度用尽 ⇒ 必停，历史不动
+    tnt_red(tag, "指纹不变且额度用尽却还在续（会死循环）", c, h, AGENT_OK, ok);
+    // 指纹一变（清单有进展）额度清零，提醒里不再列已完成的 item-a
+    if !tnt_load(TNT_CO, TNT_IP, TNT_PE) {
+        ty_fail(tag, "夹具：改状态后的清单没装进去", ok);
+        return;
+    }
+    if !turn_nudge_go(c, h, AGENT_OK) || h.len != 2 {
+        ty_fail(tag, "清单有进展（指纹变了）却没有续上", ok);
+    } else if tnt_msg_has(h, "item-a" as &const byte, 6)
+        || !tnt_msg_has(h, "item-b" as &const byte, 6) {
+        ty_fail(tag, "进展后的提醒内容不对（该列 item-b、不该列 item-a）", ok);
+    }
+    // 新指纹下再用满额度，然后 turn_nudge_begin（新的外部触发）复位
+    _ = turn_nudge_go(c, h, AGENT_OK);
+    if turn_end_should_nudge(c, AGENT_OK) {
+        ty_fail(tag, "新指纹下额度也该用尽", ok);
+    }
+    turn_nudge_begin();
+    if !turn_end_should_nudge(c, AGENT_OK) {
+        ty_fail(tag, "turn_nudge_begin 没把额度复位", ok);
+    }
+}
+
+// 红对照 A：清单 / 等待源 / 人在说话（steer）。
+fn tnt_reds_a(tag: &const byte, c: &const Config, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_CO, TNT_CO, TNT_CO, ok);
+    tnt_red(tag, "清单全部 completed 却续了", c, &h, AGENT_OK, ok);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    if tnt_job_on() {
+        tnt_red(tag, "有运行中的 job 却续了", c, &h, AGENT_OK, ok);
+    } else {
+        ty_fail(tag, "夹具：没有空闲的 job 槽位", ok);
+    }
+    tnt_job_off();
+    if tnt_deleg_on() {
+        tnt_red(tag, "有运行中的 worker 却续了", c, &h, AGENT_OK, ok);
+    } else {
+        ty_fail(tag, "夹具：没有空闲的 worker 槽位", ok);
+    }
+    tnt_deleg_off();
+    // worker 刚结束、完成通知还在队里：归 bg/notify 唤醒，这里不抢
+    bg_notify_set(true);
+    bg_notes_init();
+    bgn_push_dummy_job(1, "M" as &const byte);
+    tnt_red(tag, "队列里有完成通知（worker 刚结束）却续了", c, &h,
+        AGENT_OK, ok);
+    bg_notes_init();
+    bg_notify_set(false);
+    // 人先说：steer 里有货
+    if inbox_push(&g_steer, "hi" as &const byte, 2) {
+        tnt_red(tag, "steer 里有货却续了（抢了人的话）", c, &h, AGENT_OK, ok);
+    } else {
+        ty_fail(tag, "夹具：steer 压不进去", ok);
+    }
+    inbox_free(&g_steer);
+}
+
+// 红对照 B：输入行 / 中断 / 子代理 / 回合结果 / 额度 0。
+fn tnt_reds_b(tag: &const byte, c: &const Config, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    if !tui_active() {
+        tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+        const saved: Buf = tty_ui.line;
+        var b: Buf = buf_new(16);
+        _ = buf_append_cstr(&b, "x");
+        tty_ui.line = b;
+        tnt_red(tag, "输入行有字却续了（抢了人的键盘）", c, &h, AGENT_OK, ok);
+        buf_free(&tty_ui.line);
+        tty_ui.line = saved;
+    }
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    tui_abort_note_scroll(TUI_ABORT_TURN);
+    tnt_red(tag, "回合被中断（esc / ctrl+c）却续了", c, &h, AGENT_OK, ok);
+    tui_interrupt_clear();
+    tui_abort_note_scroll(TUI_ABORT_QUIT);
+    tnt_red(tag, "用户要退出却续了", c, &h, AGENT_OK, ok);
+    tui_interrupt_clear();
+    var cs: Config = cfg_default();
+    defer { cfg_free(&cs); }
+    cs.is_subagent = true;
+    tnt_red(tag, "子代理却续了", &cs, &h, AGENT_OK, ok);
+    tnt_red(tag, "回合以 AGENT_INTERRUPTED 收尾却续了", c, &h,
+        AGENT_INTERRUPTED, ok);
+    tnt_red(tag, "回合以 AGENT_NET 收尾却被 nudge 续了", c, &h,
+        AGENT_NET, ok);
+    tnt_red(tag, "回合以 AGENT_MAX_TOKENS 收尾却被 nudge 续了", c, &h,
+        AGENT_MAX_TOKENS, ok);
+    const saved_max: i32 = turn_nudge_max();
+    turn_nudge_set_max(0);
+    tnt_red(tag, "额度 0（关）却续了", c, &h, AGENT_OK, ok);
+    turn_nudge_set_max(saved_max);
+}
+
+// 入口：绿 → 额度 → 红 A → 红 B → 收尾对照（夹具恢复后判据又说续）。
+export fn turn_nudge_rounds(tag: &const byte) bool {
+    var ok: bool = true;
+    const saved_mode: u8 = g_plan.mode;
+    const saved_max: i32 = turn_nudge_max();
+    // 走 mode_set：`monitor_on()` 读的是 g_mode 镜像，直接写 g_plan.mode 不生效
+    mode_set(&g_plan, MODE_BUILD);
+    turn_nudge_set_max(2);
+    bg_notify_set(false);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_green(tag, &c, &h, &ok);
+    tnt_quota(tag, &c, &h, &ok);
+    tnt_reds_a(tag, &c, &ok);
+    tnt_reds_b(tag, &c, &ok);
+    // 红对照把夹具都还回去了吗：同一份清单，判据应当又说续
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, &ok);
+    if !turn_end_should_nudge(&c, AGENT_OK) {
+        ty_fail(tag, "红对照收尾后夹具没有恢复（判据仍说不续）", &ok);
+    }
+    // 恢复现场：清单 / 账 / 队列 / steer / 中断 / 模式 / 额度 / 通知开关
+    tnt_quiet();
+    mode_set(&g_plan, saved_mode);
+    turn_nudge_set_max(saved_max);
+    bg_notify_set(false);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（绿 1 + 额度 + 红对照 14 条：全 completed / job / ");
+        out_err("worker / 通知在队 / steer / 输入行 / 中断 / 退出 / 子代理 / ");
+        out_err("非 OK 三种 / 额度 0 / 额度用尽）\n");
+    }
+    return ok;
+}
