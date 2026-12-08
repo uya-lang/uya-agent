@@ -19,14 +19,62 @@
 // 顺序上的两个硬约束（都踩过）：
 //   1) `sys_chdir` 成功才算提交 —— 沙箱的 san_bind_root 对相对路径读的是 getcwd，
 //      子进程的默认 cwd 也是它，所以进程 cwd 必须跟着工作区走；
-//   2) 重建 `cfg.workspace` 之后必须**立刻**重指 `g_fsctx.workspace`（那是裸指针，
-//      指向旧缓冲就是悬垂）。
+//   2) 重建 `cfg.workspace` 之后必须**立刻**换掉 `g_fsctx` 手里那份副本（见下面 P112：
+//      它是自己持有的一份拷贝，不再是任何 Config 缓冲的裸别名）。
 // ============================================================
 
 export const WS_OK: i32 = 0;
 export const WS_E_MISSING: i32 = 1;    // 目标不存在 / 不是目录 / 没有权限
 export const WS_E_FAIL: i32 = 2;       // 内存、getcwd 之类
 export const WS_E_SAME: i32 = 3;       // 已经就是它（幂等，不记录）
+
+// ============================================================
+// P112：`g_fsctx.workspace` 的**所有权**
+//
+// 它以前直接写 `cfg.workspace.ptr` —— 一个裸别名：谁把 Config 传进来，FsCtx 就指着
+// 谁的缓冲。进程级 Config 活得够久时看不出毛病，但只要调用方 `cfg_free`（自测里的
+// 本地 Config 就是这一类），文件工具 / `run_shell` 的默认 workdir / `fs_display` 的
+// 短路径就都在读已释放的堆，表现是「file not found」或路径变垃圾，最坏 SIGSEGV。
+// 现在 FsCtx 自己持有一份副本：切换时拷新的、放旧的；拷不出来就整笔失败，
+// 旧副本一个字节都不动。
+// ============================================================
+var g_fsctx_ws: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// 让 `g_fsctx` 拥有 `path[0:n]` 的一份**独立副本**（换新副本 + 释放旧副本）。
+// 失败（内存）时旧副本原样保留并返回 false —— 调用方据此整笔回退，别把 cwd 与状态
+// 留在「一半换了一半没换」的中间态上。
+// 顺序上唯一要紧的一点：新副本**装好之后**才释放旧的（Buf 是线性值，全局那份既读不出来
+// 也换不回去，所以中间不能有任何失败点）。
+fn fsctx_workspace_own(path: &const byte, n: usize) bool {
+    var nb: Buf = buf_new(n + 8);
+    if !buf_valid(&nb) {
+        return false;
+    }
+    if !buf_append(&nb, path, n) {
+        buf_free(&nb);
+        return false;
+    }
+    // 先把 FsCtx 指到新副本上（这一步不会失败），再原地换掉全局那份（释放旧副本）
+    g_fsctx.workspace = nb.ptr as &const byte;
+    g_fsctx.workspace_len = nb.len;
+    buf_free(&g_fsctx_ws);
+    g_fsctx_ws = nb;
+    return true;
+}
+
+// 切工作区**中途**失败时把进程 cwd 退回 `cfg.workspace`：chdir 已经成功、状态却没能
+// 提交，不退回就等于「cfg 说在 A，进程其实站在 B」。退不回去也不报错 —— cwd 只是
+// 顺手跟上，权威状态是 `cfg.workspace` 与 FsCtx 手里那份副本。
+fn ws_chdir_back(cfg: &const Config) void {
+    var back: Buf = buf_new(cfg.workspace.len + 1);
+    defer { buf_free(&back); }
+    if !buf_valid(&back) {
+        return;
+    }
+    _ = buf_append(&back, cfg.workspace.ptr as &const byte, cfg.workspace.len);
+    _ = buf_append_byte(&back, 0);
+    _ = sys_chdir(&back.ptr[0] as *const byte) catch {};
+}
 
 // 把当前工作区切到 `path`（相对路径按**当前**工作区解析）。
 // 只改状态，不记录、不通知 —— 记录与通知在 agent_workspace_commit。
@@ -53,6 +101,12 @@ export fn agent_workspace_switch(cfg: &Config, path: &const byte, n: usize) i32 
     // 量出来会偏大直接判不等（这条一开始就写错了：幂等分支永远走不到）。
     if target.len == cfg.workspace.len &&
         bufx_mem_eq(target.ptr as &const byte, cfg.workspace.ptr as &const byte, target.len) {
+        // 状态不动，但 FsCtx 那份副本必须**就位** —— 它可能还指着某个别的 Config
+        // 缓冲（`fsctx_init` 就是那么写的），那条路上换过工作区之后照样会悬垂。
+        const cur: &const byte = cfg.workspace.ptr as &const byte;
+        if !fsctx_workspace_own(cur, cfg.workspace.len) {
+            return WS_E_FAIL;   // 内存不够：cwd 与状态都没动，调用方照失败处理
+        }
         return WS_E_SAME;
     }
     var tz: Buf = buf_new(target.len + 1);
@@ -69,27 +123,24 @@ export fn agent_workspace_switch(cfg: &Config, path: &const byte, n: usize) i32 
     var canon: Buf = buf_new(1024);
     defer { buf_free(&canon); }
     if !agent_getcwd_into(&canon) {
-        var back: Buf = buf_new(cfg.workspace.len + 1);
-        defer { buf_free(&back); }
-        _ = buf_append(&back, cfg.workspace.ptr as &const byte, cfg.workspace.len);
-        _ = buf_append_byte(&back, 0);
-        _ = sys_chdir(&back.ptr[0] as *const byte) catch {};
+        ws_chdir_back(cfg);
         return WS_E_FAIL;
     }
     var nb: Buf = buf_new(canon.len + 8);
     if !buf_valid(&nb) || !buf_append(&nb, canon.ptr as &const byte, canon.len) {
-        var back2: Buf = buf_new(cfg.workspace.len + 1);
-        defer { buf_free(&back2); }
-        _ = buf_append(&back2, cfg.workspace.ptr as &const byte, cfg.workspace.len);
-        _ = buf_append_byte(&back2, 0);
-        _ = sys_chdir(&back2.ptr[0] as *const byte) catch {};
+        ws_chdir_back(cfg);
         return WS_E_FAIL;
     }
-    // 提交：换缓冲 + 立刻重指 FsCtx（裸指针）
+    // FsCtx 拿自己的副本（P112）：拷不出来就整笔回退 —— `cfg.workspace`、FsCtx 的
+    // 旧副本、cwd 三样一个字节都没动，调用方看到的还是切换之前的样子。
+    if !fsctx_workspace_own(canon.ptr as &const byte, canon.len) {
+        buf_free(&nb);
+        ws_chdir_back(cfg);
+        return WS_E_FAIL;
+    }
+    // 提交：换掉 cfg 的缓冲（FsCtx 上面已经拿到自己那份，这里不再指它）
     var old: Buf = cfg.workspace;
     cfg.workspace = nb;
-    g_fsctx.workspace = cfg.workspace.ptr as &const byte;
-    g_fsctx.workspace_len = cfg.workspace.len;
     buf_free(&old);
     return WS_OK;
 }
