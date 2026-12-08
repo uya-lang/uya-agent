@@ -1,0 +1,485 @@
+// src/session/resprobe.uya — 本机资源探测（监工并行上限的输入）
+//
+// 本文件：读 /proc 与 cgroup v2，产出 ResSnap
+// {ncpu_eff, load1_x100, mem_avail_kib, pids_room, known_mask}。
+// 设计见 docs/monitor-adaptive-parallel-design.md §4。
+// 不变量：
+//   ① 所有读取都在可注入的根目录 `root` 之下（空串 = 真机），自测用 fixture；
+//   ② 读不到 / 形状不对 = 该项未知：known_mask 对应位保持 0、数值字段为 0，
+//      不编造；cgroup 写 `max`（无限额）同样不置位 —— 没有数可报，约束放开；
+//   ③ cgroup 从 /proc/self/cgroup 给的**自己那一层**起逐级读到根，各层取最严。
+//      根目录本身没有 cpu.max / memory.max，限额都在嵌套层里（systemd 用户
+//      会话里只读根目录会得到全「未知」）；
+//   ④ 解析函数是纯函数；全部整数运算，乘加一律饱和。
+// 依赖：foundation/bufx、tools/fsx（fs_read_file_all）、session/procx
+//   （procx_find_kb —— `<label> <数字> kB` 这种行只留一份解析器）。
+// 命名：`rp_*`、`RP_*`、`ResSnap`、`resprobe_*`。
+
+// known_mask 位（与 agent/par_cap 的 PAR_K_* 一一对应，自测钉值）
+export const RP_K_CPU: i32 = 1;
+export const RP_K_LOAD: i32 = 2;
+export const RP_K_MEM: i32 = 4;
+export const RP_K_PIDS: i32 = 8;
+
+const RP_TXT_MAX: usize = 16384;        // status / cgroup 单个文件的读上限
+const RP_CPUINFO_MAX: usize = 1048576;  // cpuinfo 每核约 1.3 KB，留足
+const RP_CG_DEPTH: i32 = 64;            // cgroup 逐级向上的层数保险
+const RP_CACHE_MS: u64 = 2000;          // 采样缓存的最短间隔
+
+export struct ResSnap {
+    ncpu_eff: i64,
+    load1_x100: i64,
+    mem_avail_kib: i64,
+    pids_room: i64,
+    known_mask: i32,
+}
+
+// cgroup 各层累计：cpu = 0 表示没见到限额；其余 -1 表示没见到限额。
+struct RpCg {
+    cpu: i64,
+    mem_room: i64,
+    pids_room: i64,
+}
+
+// ---- 纯函数：文本解析 ----
+
+// 从 pos 起读一串十进制数字。一个数字都没有返回 false；end = 第一个非数字下标。
+fn rp_num(t: &[byte], pos: usize, v: &i64, end: &usize) bool {
+    const ten: i64 = 10;
+    const off: i64 = 48;
+    var acc: i64 = 0;
+    var j: usize = pos;
+    while j < t.len && is_digit(t.ptr[j]) {
+        const ch: i64 = t.ptr[j] as i64;
+        const dg: i64 = ch -| off;
+        const sh: i64 = acc *| ten;
+        acc = sh +| dg;
+        j = j + 1;
+    }
+    if j == pos {
+        return false;
+    }
+    v[0] = acc;
+    end[0] = j;
+    return true;
+}
+
+fn rp_skip_sp(t: &[byte], pos: usize) usize {
+    var j: usize = pos;
+    while j < t.len && (t.ptr[j] == 32 as byte || t.ptr[j] == 9 as byte) {
+        j = j + 1;
+    }
+    return j;
+}
+
+fn rp_at_word(t: &[byte], pos: usize, w: &const byte) bool {
+    const n: usize = bufx_cstr_len(w);
+    if n == 0 || pos + n > t.len {
+        return false;
+    }
+    return bufx_mem_eq(&t.ptr[pos] as &const byte, w, n);
+}
+
+// 单值文件（memory.max / pids.max / *.current）：`max` → v = -1（无限额），
+// 否则一个非负整数。形状不对返回 false。
+fn rp_parse_one(t: &[byte], v: &i64) bool {
+    const p: usize = rp_skip_sp(t, 0);
+    if rp_at_word(t, p, "max" as &const byte) {
+        v[0] = -1;
+        return true;
+    }
+    var end: usize = 0;
+    return rp_num(t, p, v, &end);
+}
+
+// cpu.max：`max <period>` → lim = 0（无限额）；`<quota> <period>` →
+// floor(quota / period)，至少 1。period 为 0 / 形状不对返回 false。
+fn rp_parse_cpu_max(t: &[byte], lim: &i64) bool {
+    var p: usize = rp_skip_sp(t, 0);
+    if rp_at_word(t, p, "max" as &const byte) {
+        lim[0] = 0;
+        return true;
+    }
+    var quota: i64 = 0;
+    var period: i64 = 0;
+    var e: usize = 0;
+    if !rp_num(t, p, &quota, &e) {
+        return false;
+    }
+    p = rp_skip_sp(t, e);
+    if !rp_num(t, p, &period, &e) || period <= 0 {
+        return false;
+    }
+    var n: i64 = quota / period;
+    if n < 1 {
+        n = 1;
+    }
+    lim[0] = n;
+    return true;
+}
+
+// 核列表 `0-43` / `0,2-5,8`：数出核数。末尾允许空白或换行，别的字符 = 形状不对。
+fn rp_parse_cpulist(t: &[byte], pos: usize, out: &i64) bool {
+    const one: i64 = 1;
+    var j: usize = pos;
+    var total: i64 = 0;
+    var more: bool = true;
+    while more {
+        var lo: i64 = 0;
+        var e: usize = 0;
+        if !rp_num(t, j, &lo, &e) {
+            return false;
+        }
+        var hi: i64 = lo;
+        j = e;
+        if j < t.len && t.ptr[j] == 45 as byte {      // '-'
+            if !rp_num(t, j + 1, &hi, &e) {
+                return false;
+            }
+            j = e;
+        }
+        if hi < lo {
+            return false;
+        }
+        const span: i64 = hi -| lo;
+        const cnt: i64 = span +| one;
+        total = total +| cnt;
+        if j < t.len && t.ptr[j] == 44 as byte {      // ','
+            j = j + 1;
+        } else {
+            more = false;
+        }
+    }
+    if j < t.len {
+        const c: byte = t.ptr[j];
+        if c != 10 as byte && c != 32 as byte && c != 9 as byte
+            && c != 13 as byte {
+            return false;
+        }
+    }
+    out[0] = total;
+    return true;
+}
+
+// /proc/self/status 里的 `Cpus_allowed_list:` 行 → 核数。只认行首匹配。
+fn rp_status_cpus(t: &[byte], out: &i64) bool {
+    const lab: &const byte = "Cpus_allowed_list:" as &const byte;
+    const ln: usize = bufx_cstr_len(lab);
+    var i: usize = 0;
+    while i + ln <= t.len {
+        const ls: bool = i == 0 || t.ptr[i - 1] == 10 as byte;
+        if ls && bufx_mem_eq(&t.ptr[i] as &const byte, lab, ln) {
+            return rp_parse_cpulist(t, rp_skip_sp(t, i + ln), out);
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// /proc/cpuinfo：数行首是 `processor` 且后面跟空白或冒号的行。
+fn rp_cpuinfo_count(t: &[byte], out: &i64) bool {
+    const lab: &const byte = "processor" as &const byte;
+    const ln: usize = bufx_cstr_len(lab);
+    const one: i64 = 1;
+    var n: i64 = 0;
+    var i: usize = 0;
+    while i + ln < t.len {
+        const ls: bool = i == 0 || t.ptr[i - 1] == 10 as byte;
+        if ls && bufx_mem_eq(&t.ptr[i] as &const byte, lab, ln) {
+            const c: byte = t.ptr[i + ln];
+            if c == 32 as byte || c == 9 as byte || c == 58 as byte {
+                n = n +| one;
+            }
+        }
+        i = i + 1;
+    }
+    if n <= 0 {
+        return false;
+    }
+    out[0] = n;
+    return true;
+}
+
+// /proc/loadavg 第 1 项 ×100：`5.27` → 527，`5.2` → 520，`5` → 500，
+// 小数多于两位截断。第 1 项后面不是 '.' / 空白 / 换行 = 形状不对。
+fn rp_parse_load(t: &[byte], out: &i64) bool {
+    const ten: i64 = 10;
+    const off: i64 = 48;
+    const hundred: i64 = 100;
+    var ip: i64 = 0;
+    var e: usize = 0;
+    if !rp_num(t, rp_skip_sp(t, 0), &ip, &e) {
+        return false;
+    }
+    var frac: i64 = 0;
+    if e < t.len && t.ptr[e] == 46 as byte {         // '.'
+        var k: usize = e + 1;
+        var d: i32 = 0;
+        while d < 2 && k < t.len && is_digit(t.ptr[k]) {
+            const ch: i64 = t.ptr[k] as i64;
+            const dg: i64 = ch -| off;
+            const sh: i64 = frac *| ten;
+            frac = sh +| dg;
+            d = d + 1;
+            k = k + 1;
+        }
+        if d == 1 {
+            frac = frac *| ten;
+        }
+    } else if e < t.len {
+        const c: byte = t.ptr[e];
+        if c != 32 as byte && c != 9 as byte && c != 10 as byte {
+            return false;
+        }
+    }
+    const whole: i64 = ip *| hundred;
+    out[0] = whole +| frac;
+    return true;
+}
+
+// ---- 读文件 ----
+
+// 把 root + rel 拼成 NUL 结尾的路径放进 pb，再整文件读进 text。读不到 false。
+fn rp_read_abs(root: &const byte, rel: &const byte, pb: &Buf,
+    text: &Buf, limit: usize) bool {
+    buf_reset(pb);
+    if !buf_append_cstr(pb, root) || !buf_append_cstr(pb, rel) {
+        return false;
+    }
+    if !buf_append_byte(pb, 0) {
+        return false;
+    }
+    return fs_read_file_all(pb.ptr as &const byte, text, limit);
+}
+
+// 读 `<dir>/<name>`：临时在 dir 后面接 `/name\0`，读完把长度复位。
+fn rp_read_in(dir: &Buf, name: &const byte, text: &Buf,
+    limit: usize) bool {
+    const keep: usize = dir.len;
+    var res: bool = false;
+    if buf_append_byte(dir, 47) && buf_append_cstr(dir, name)
+        && buf_append_byte(dir, 0) {
+        res = fs_read_file_all(dir.ptr as &const byte, text, limit);
+    }
+    dir.len = keep;
+    return res;
+}
+
+// ---- cgroup v2：自己那一层起逐级向上 ----
+
+// 取 /proc/self/cgroup 里 `0::<path>` 那一行的 path，追加到 dir。
+fn rp_cg_path(t: &[byte], dir: &Buf) bool {
+    var i: usize = 0;
+    while i + 3 <= t.len {
+        const ls: bool = i == 0 || t.ptr[i - 1] == 10 as byte;
+        if ls && t.ptr[i] == 48 as byte && t.ptr[i + 1] == 58 as byte
+            && t.ptr[i + 2] == 58 as byte {
+            var j: usize = i + 3;
+            while j < t.len && t.ptr[j] != 10 as byte {
+                if !buf_append_byte(dir, t.ptr[j]) {
+                    return false;
+                }
+                j = j + 1;
+            }
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 一对 `<max 文件>` / `<current 文件>` → 余量 = max - current（下限 0）。
+// 无限额（max）/ 任一读不到 / 形状不对 → false（这一层不贡献约束）。
+fn rp_cg_room(dir: &Buf, text: &Buf, mx: &const byte, cur: &const byte,
+    room: &i64) bool {
+    var lim: i64 = 0;
+    var used: i64 = 0;
+    if !rp_read_in(dir, mx, text, RP_TXT_MAX) {
+        return false;
+    }
+    if !rp_parse_one(text.ptr[0: text.len], &lim) || lim < 0 {
+        return false;
+    }
+    if !rp_read_in(dir, cur, text, RP_TXT_MAX) {
+        return false;
+    }
+    if !rp_parse_one(text.ptr[0: text.len], &used) || used < 0 {
+        return false;
+    }
+    var r: i64 = lim -| used;
+    if r < 0 {
+        r = 0;
+    }
+    room[0] = r;
+    return true;
+}
+
+// 读一层：cpu.max / memory.{max,current} / pids.{max,current}，取最严。
+fn rp_cg_level(dir: &Buf, text: &Buf, acc: &RpCg) void {
+    var lim: i64 = 0;
+    if rp_read_in(dir, "cpu.max" as &const byte, text, RP_TXT_MAX)
+        && rp_parse_cpu_max(text.ptr[0: text.len], &lim) && lim > 0 {
+        if acc.cpu == 0 || lim < acc.cpu {
+            acc.cpu = lim;
+        }
+    }
+    var room: i64 = 0;
+    if rp_cg_room(dir, text, "memory.max" as &const byte,
+        "memory.current" as &const byte, &room) {
+        const kib: i64 = room / 1024;
+        if acc.mem_room < 0 || kib < acc.mem_room {
+            acc.mem_room = kib;
+        }
+    }
+    if rp_cg_room(dir, text, "pids.max" as &const byte,
+        "pids.current" as &const byte, &room) {
+        if acc.pids_room < 0 || room < acc.pids_room {
+            acc.pids_room = room;
+        }
+    }
+}
+
+// 从自己那一层逐级读到 cgroup 根（含根本身）。读不到 /proc/self/cgroup
+// 就什么都不累计（acc 保持「没见到限额」）。
+fn rp_cg_walk(root: &const byte, pb: &Buf, text: &Buf, acc: &RpCg) void {
+    var dir: Buf = buf_new(256);
+    defer { buf_free(&dir); }
+    if !buf_valid(&dir) {
+        return;
+    }
+    if !rp_read_abs(root, "/proc/self/cgroup" as &const byte, pb, text,
+        RP_TXT_MAX) {
+        return;
+    }
+    if !buf_append_cstr(&dir, root)
+        || !buf_append_cstr(&dir, "/sys/fs/cgroup" as &const byte) {
+        return;
+    }
+    const base: usize = dir.len;
+    if !rp_cg_path(text.ptr[0: text.len], &dir) {
+        return;
+    }
+    if dir.len > base && dir.ptr[dir.len - 1] == 47 as byte {
+        dir.len = dir.len - 1;                    // `0::/` → 根本身
+    }
+    var depth: i32 = 0;
+    while depth < RP_CG_DEPTH {
+        rp_cg_level(&dir, text, acc);
+        if dir.len <= base {
+            break;
+        }
+        while dir.len > base && dir.ptr[dir.len - 1] != 47 as byte {
+            dir.len = dir.len - 1;
+        }
+        if dir.len > base {
+            dir.len = dir.len - 1;
+        }
+        depth = depth + 1;
+    }
+}
+
+// ---- 四项探测 ----
+
+// ncpu_eff = min(Cpus_allowed_list 核数, cgroup quota 核数)；
+// status 读不到退回 cpuinfo 的 processor 数；都没有才未知。
+fn rp_probe_cpu(root: &const byte, pb: &Buf, text: &Buf, acc: &const RpCg,
+    out: &ResSnap) void {
+    var n: i64 = 0;
+    var have: bool = false;
+    if rp_read_abs(root, "/proc/self/status" as &const byte, pb, text,
+        RP_TXT_MAX) && rp_status_cpus(text.ptr[0: text.len], &n) {
+        have = true;
+    } else if rp_read_abs(root, "/proc/cpuinfo" as &const byte, pb, text,
+        RP_CPUINFO_MAX) && rp_cpuinfo_count(text.ptr[0: text.len], &n) {
+        have = true;
+    }
+    if acc.cpu > 0 {
+        if !have || acc.cpu < n {
+            n = acc.cpu;
+        }
+        have = true;
+    }
+    if have {
+        out.ncpu_eff = n;
+        out.known_mask = out.known_mask | RP_K_CPU;
+    }
+}
+
+fn rp_probe_load(root: &const byte, pb: &Buf, text: &Buf,
+    out: &ResSnap) void {
+    var v: i64 = 0;
+    if rp_read_abs(root, "/proc/loadavg" as &const byte, pb, text,
+        RP_TXT_MAX) && rp_parse_load(text.ptr[0: text.len], &v) {
+        out.load1_x100 = v;
+        out.known_mask = out.known_mask | RP_K_LOAD;
+    }
+}
+
+// mem_avail = min(MemAvailable, cgroup 余量)（KiB）。
+fn rp_probe_mem(root: &const byte, pb: &Buf, text: &Buf, acc: &const RpCg,
+    out: &ResSnap) void {
+    var kb: i64 = 0;
+    var have: bool = false;
+    if rp_read_abs(root, "/proc/meminfo" as &const byte, pb, text,
+        RP_TXT_MAX) && procx_find_kb(text.ptr[0: text.len],
+        "MemAvailable:" as &const byte, &kb) {
+        have = true;
+    }
+    if acc.mem_room >= 0 {
+        if !have || acc.mem_room < kb {
+            kb = acc.mem_room;
+        }
+        have = true;
+    }
+    if have {
+        out.mem_avail_kib = kb;
+        out.known_mask = out.known_mask | RP_K_MEM;
+    }
+}
+
+// 一次完整采样。root = 空串走真机；自测传 fixture 目录。
+export fn resprobe_snap(root: &const byte, out: &ResSnap) void {
+    out[0] = ResSnap{
+        ncpu_eff: 0, load1_x100: 0, mem_avail_kib: 0, pids_room: 0,
+        known_mask: 0
+    };
+    var pb: Buf = buf_new(256);
+    var text: Buf = buf_new(4096);
+    defer { buf_free(&pb); buf_free(&text); }
+    if !buf_valid(&pb) || !buf_valid(&text) {
+        return;
+    }
+    var acc: RpCg = RpCg{ cpu: 0, mem_room: -1, pids_room: -1 };
+    rp_cg_walk(root, &pb, &text, &acc);
+    rp_probe_cpu(root, &pb, &text, &acc, out);
+    rp_probe_load(root, &pb, &text, out);
+    rp_probe_mem(root, &pb, &text, &acc, out);
+    if acc.pids_room >= 0 {
+        out.pids_room = acc.pids_room;
+        out.known_mask = out.known_mask | RP_K_PIDS;
+    }
+}
+
+// ---- 缓存：最短间隔 2 s，派发路径上不做每次读盘 ----
+// 时钟由调用方传入（now_ms），所以这一层也能自测。
+var g_rp_snap: ResSnap = ResSnap{
+    ncpu_eff: 0, load1_x100: 0, mem_avail_kib: 0, pids_room: 0, known_mask: 0
+};
+var g_rp_at_ms: u64 = 0;
+var g_rp_have: bool = false;
+
+export fn resprobe_reset() void {
+    g_rp_have = false;
+}
+
+export fn resprobe_get(root: &const byte, now_ms: u64, out: &ResSnap) void {
+    if g_rp_have && now_ms >= g_rp_at_ms
+        && now_ms - g_rp_at_ms < RP_CACHE_MS {
+        out[0] = g_rp_snap;
+        return;
+    }
+    resprobe_snap(root, out);
+    g_rp_snap = out[0];
+    g_rp_at_ms = now_ms;
+    g_rp_have = true;
+}
