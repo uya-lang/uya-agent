@@ -8280,6 +8280,56 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     **判断层**分开验：子进程 `sess_open` 的成功自报 + 父进程列举失败，
     两条同时成立时，病一定在取数层。
 
+185. **工人 detach 之后被当成「用户要停」，恢复会话又不会自己续跑**
+    （P6 的合约在真 TUI worker 上从来没成立过；完整设计与验收见
+    `docs/monitor-worker-detach-resume-design.md`）
+
+    现场：监工派工人 → 工人还在跑 → 用户 ctrl+d 退出 agent → 工人几乎同时
+    消失；`--resume` 回来只看到一句 idle，活停在那里，要人再推一句。
+
+    第一条链（F1，`2f2171d`）：主进程退出把 PTY **master** 一起带走 ⇒ worker
+    的 fd 0 立刻 `POLLHUP` ⇒ `tty_read_stdin` 报 -2 ⇒ `tui_poll_keys` 的 -2
+    分支置 `g_tui_quit` ⇒ 下一个 step 边界按 `AGENT_INTERRUPTED` 收口 ⇒
+    `deleg_tui_round` 的「等输入」第一件事查 quit ⇒ 收工写 result 退出。
+    教训：
+    ① **同一个「读不到键」在不同进程角色下语义完全不同**：主 TUI 是「终端
+    没了要收工」，detached worker 是「用户走了，我把这一轮跑完」。判据必须
+    按角色分开（`tui_worker_mode` / `tui_keys_dead`），别共用一条全局 quit
+    ——那段注释里写的「这里必须收工」只对主 TUI 成立。
+    ② 判据钉住之后**别再 poll 那个死 fd**（HUP 是水平触发，P122 的空转就是
+    这么来的），但要把**这次请求的等待时间睡掉**，否则调用方「poll(ms) →
+    干活」的节拍变成 0。
+    ③ 屏幕跟着 master 一起没了，还可以省掉画帧：实测 detach 之后那条 `sleep`
+    期间 worker 的单核 CPU 从 14.5% 降到 2.0%。
+    ④ 连带一处：等**用户回答**的浮层（`tui_decide_wait` / `ask_tui_line`）也要
+    认「键盘通道没了」，否则工人 detach 之后卡在审批浮层里永远等下去（不烧
+    CPU，但回合不结束、槽位不释放、result 不落盘 —— 一个活着的僵尸）。语义取
+    保守方向：审批 fail closed、ask 按 dismissed，让回合以明确失败收口。
+
+    第二条链（F2，`25ef71c`）：`deleg_resume_scan` 对已经死掉的 detach 只有
+    「结算成 DONE」一条路，没有「没做完就续跑」。教训：
+    ⑤ **判「做完」只认 `<dir>/result`，不拿 worker 会话日志兜底**：多轮 worker
+    的日志最后一条 assistant 可能是**上一轮**的 `STATUS: DONE`，拿它兜底会把
+    该续的判成做完（比误续更坏）。
+    ⑥ 「扫日志时顺手 spawn」要小心编号：第二遍续跑把 `next_id` 推进一步，而
+    老代码在函数末尾按**扫描开始时**的 `maxid` 重设它 ⇒ 续跑出来的 sub-2 之后，
+    用户回来派的第一个工人又拿到 2，撞同一个 `workers/sub-2`（result 互相覆盖、
+    `/watch` 歧义）。**编号只许往上抬**。
+    ⑦ 去重要两条腿：additive 事件 `subagent/handoff`（`id/from/to/sid`）+ 老 id
+    的 `subagent/end`。老槽位收口但**不发完成通知**——半截输出不是完成。
+    ⑧ 自动续跑的启用面要与**报告契约**同一个表达式（`g_plan.mode ==
+    MODE_MONITOR`）+ 顶层进程，否则「会续」与「包了契约」两条判据会漂开；
+    ralph 每轮全新、`--no-save` 没有日志，两条都不续。
+    ⑨ **测试的失败模式也要安全**：「补丁被撤掉时这条腿挂住」比假绿还难查
+    （CI 挂起 ≠ 红）。凡是等某个外设状态的断言都要有截止时间（目标级
+    `timeout N`，或 fork 子进程 + `WNOHANG` 轮询后 `SIGKILL`）。
+
+    验收装置：`make e2e-sub-detach`（真 TUI + 假网关 + PTY 驱动；A 腿=工人活过
+    detach 并写出 `STATUS: DONE`；B 腿=杀掉工人后 `--continue` 自动续跑，三层
+    断言：真进程 / 注册表事件与 result / 假网关计数器；C 腿=续跑之后新派发的
+    工人必须是 sub-3）、`make tui-selftest` 的 `tui-deleg-detach` 轮（真 HUP
+    管道）、`make notify-selftest` 的 `resume-auto` 轮（判定真值表）。
+
 ---
 
 ## 17. 工具实现要点

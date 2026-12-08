@@ -336,5 +336,36 @@ F1 让 worker 在键盘通道 HUP 之后不再把「读不到键」当成「用�
 
 验收：`make tui-selftest` 的 `tui-deleg-detach` 轮 F 段（真 HUP 管道 → 开一张
 审批浮层 → `tui_decide_wait` 必须立刻返回 0 + 浮层收掉 + 没交出结果，且耗时
-< 1s）。红对照：撤掉那条判据 ⇒ 该段一直转（正是要抓的死锁形状，用
-`timeout 30 ./build/uya-agent --selftest` 跑能看到它挂在那里）。
+< 1s）。红对照：撤掉那条判据 ⇒ 该段立刻红（失败模式见 §9）。
+
+## 9. F 段的失败模式（「挂住」改成一定自己收口并报红）
+
+§8.2 那条 F 段原来在自测**主进程**里直接调 `tui_decide_wait`：补丁被撤掉时它
+不返回 ⇒ 整轮 `make tui-selftest` 挂在那里，只剩 `timeout` 的 exit=124，看不出
+是哪条红了。「挂住」比「假绿」更难查 —— CI 挂起时一行 FAIL 都没有。
+
+改法（`src/selftest/st_deleg_detach.uya`）：整段搬进 `sys_fork()` 出来的子进程。
+子进程按顺序做完「真 HUP 管道 → 开审批浮层 → `tui_decide_wait`」，把结论装进
+**退出码**（0 = 全对；1 = 没置上 keys_dead；2 = 浮层没开起来；3 = 返回值不是 0；
+4 = 浮层还开着；5 = 没人回答却交出结果；6 = 耗时 > 1s；9 = 建不出管道）。
+父进程用 `waitpid(WNOHANG)` + 10ms 小睡做**有截止时间**（2s）的等待：
+
+* 子进程按时退出 ⇒ 按退出码翻成一句 FAIL 文案（`tuis_dd_fail_text`）；
+* 超过 2s 还没退 ⇒ `SIGKILL` 并报
+  `F：keys_dead 之后浮层等了 >2s（判据不在循环里）`；
+* 子进程被信号带走（`st & 127 != 0`）⇒ 也报红，别把崩溃读成绿。
+
+两条实现上的坑（代码注释里各有一份）：
+
+① 子进程复位只能做 TUI 那一套，**不能**调 `tuis_dd_reset` —— 它内部的
+`tuis_tasks_clear` 会走 `jobs_free` / `deleg_free`，那是真的 `sh_kill_tree`；
+fork 出来的副本杀的是**同一批真 pid**，会带走父进程正在跑的后台任务 / worker。
+② 子进程先 `tui_child_detach()`（清掉继承来的终端与键盘状态），再置 F 段自己
+的状态（`g_tui_on` 真、headless 假、key_fd = 那条真 HUP 的管道）。
+
+红对照（实测）：把 `tui_decide_wait` 里那条 `if tui_keys_dead()` 注掉、`make
+build`，再跑 `timeout 240 env UYA_SELFTEST_TUI_ONLY=1 ./build/uya-agent
+--selftest` ⇒ **1m41s 自己退出**（exit=3，不是 124），并打印
+`selftest[tui-deleg-detach] FAIL: F：keys_dead 之后浮层等了 >2s（判据不在循环里）`
+＋ `SELFTEST TUI FAIL`；恢复补丁重编 ⇒ `SELFTEST TUI PASS`（2m12s，与改动前
+同量级）。

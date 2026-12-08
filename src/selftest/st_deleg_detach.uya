@@ -177,21 +177,41 @@ fn tuis_dd_reset_case(tag: &const byte, ok: &bool) void {
     tui_key_fd_set(0);
 }
 
-// F 段（F2 复核补丁，docs/monitor-worker-detach-resume-design.md §8.2）：
-// 键盘通道没了之后，「等回答」的浮层必须**立刻**按「没人回答」收口 —— 否则
-// detach 之后走到审批 / ask 浮层的 worker 就成了活僵尸（50ms 睡一圈不烧 CPU，
-// 但回合不结束、槽位不释放、result 不写，监工下次也续不上）。
-// 打的是所有浮层**共用的那一条等待**（`tui_decide_wait`：confirm / ask /
-// reader / input 四档都走它），不是某一种形态。
-// 红对照（撤掉那条判据）：这个循环会一直转 —— 正是要抓的死锁形状，用
-// `timeout 30 ./build/uya-agent --selftest` 跑就能看见它挂在那里。
-fn tuis_dd_dead_answer_case(tag: &const byte, ok: &bool) void {
-    tuis_dd_reset(100, 30);
+// F 段父进程的有界等待预算（ms）。子进程自己判「立刻」用 1s，父进程这条兜底
+// 放宽到 2s：真机上偶发抖动不该被误判成「判据没了」，而 2s 又远小于 CI 耐心。
+const TUIS_DD_F_DEADLINE_MS: i32 = 2000;
+
+// F 段子进程的复位：`tui_child_detach` 先清掉从父进程继承来的终端 / 键盘状态，
+// 再把 TUI 自己那套状态清回初值。
+//
+// 这里**不能**直接调 `tuis_dd_reset`：它会走 `tuis_tasks_clear`，而里面的
+// `jobs_free` / `deleg_free` 会 `sh_kill_tree` —— fork 出来的子进程杀的是**同一批
+// 真 pid**，会把父进程正在跑的后台任务 / worker 一起带走。所以只复位 TUI 状态。
+fn tuis_dd_child_setup() void {
+    tui_child_detach();
+    tui_reset_all();
+    g_sess.title.len = 0;
+    ui_use(UI_BE_TUI);
+    tui_set_size(100, 30);
+    tui_state_init("deepseek-chat" as &const byte, 13,
+        "deepseek" as &const byte, 8, "test" as &const byte, 4);
+    tui_set_cwd("/home/tester/proj" as &const byte, 17,
+        "/home/tester" as &const byte, 12);
+    tui_set_branch("main" as &const byte, 4);
+    tui_set_color(false, false);
+    tui_set_headless(false);
+    tui_key_fd_set(0);
+}
+
+// F 段的子进程体：开一张审批浮层、真跑一次 `tui_decide_wait`，把结论装进**退出码**
+// 带回去（父进程只认退出码，子进程不许往 fd 2 写断言 —— 那会和父进程的输出抢行）。
+// 返回 0 = 全都对；1..6 / 9 = 各自红，文案见 `tuis_dd_fail_text`。
+fn tuis_dd_child_body() i32 {
+    tuis_dd_child_setup();
     var rfd: i32 = -1;
     var wfd: i32 = -1;
     if !tuis_dd_pipe(&rfd, &wfd) {
-        tuis_fail(tag, "F：建不出管道（判据没有腿）", ok);
-        return;
+        return 9;                      // 建不出管道（判据没有腿）
     }
     tuis_dd_hang_up(wfd);
     tui_worker_mode_on();
@@ -201,52 +221,126 @@ fn tuis_dd_dead_answer_case(tag: &const byte, ok: &bool) void {
     tui_set_headless(false);
     tui_key_fd_set(rfd);
     _ = tui_poll_keys(0);              // 真读一拍，把 keys_dead 置上
-    var bad: bool = false;
     if !tui_keys_dead() {
-        tuis_fail(tag, "F：没置上 keys_dead（后面的断言不作数）", ok);
-        bad = true;
+        tui_key_fd_set(0);
+        _ = sys_close(rfd) catch {};
+        return 1;                      // 没置上 keys_dead（后面的断言不作数）
     }
     var out: Buf = buf_new(64);
     defer { buf_free(&out); }
     const body: &const byte = "rm -rf /tmp/f2" as &const byte;
     const items: &const byte = "批准并执行\n拒绝\n" as &const byte;
-    if !bad {
-        tui_overlay_confirm(TUI_OVK_APPROVE, body, bufx_cstr_len(body),
-            items, bufx_cstr_len(items));
-        if g_tui_ov != TUI_OV_CONFIRM {
-            tuis_fail(tag, "F：审批浮层没开起来（这条腿会假绿）", ok);
-            bad = true;
-        }
+    tui_overlay_confirm(TUI_OVK_APPROVE, body, bufx_cstr_len(body),
+        items, bufx_cstr_len(items));
+    if g_tui_ov != TUI_OV_CONFIRM {
+        tui_key_fd_set(0);
+        _ = sys_close(rfd) catch {};
+        return 2;                      // 审批浮层没开起来（这条腿会假绿）
     }
-    var rc: i32 = -1;
-    var t0: u64 = 0 as u64;
-    var t1: u64 = 0 as u64;
-    if !bad {
-        t0 = tui_now_ms();
-        rc = tui_decide_wait(&out);
-        t1 = tui_now_ms();
-    }
-    const still_open: bool = g_tui_ov != TUI_OV_NONE;
+    const t0: u64 = tui_now_ms();
+    const d: i32 = tui_decide_wait(&out);      // 判据被撤时**不会回来**
+    const t1: u64 = tui_now_ms();
+    const open: bool = g_tui_ov != TUI_OV_NONE;
+    const n: usize = out.len;
     tui_key_fd_set(0);
     _ = sys_close(rfd) catch {};
-    // 收尾：把「逻辑上在跑」关掉（g_tui_on 假），别让后面的轮次在真 TUI 态里跑。
-    tui_headless_enable(false);
-    if bad {
-        return;
+    if d != 0 {
+        return 3;                      // 保守收口必须是 0
     }
-    if rc != 0 {
-        tuis_fail(tag, "F：键盘没了之后浮层还判了「批准」（保守收口必须是 0）",
-            ok);
+    if open {
+        return 4;                      // 收口之后浮层还开着
     }
-    if still_open {
-        tuis_fail(tag, "F：收口之后浮层还开着（屏上会留一张死框）", ok);
-    }
-    if out.len != 0 {
-        tuis_fail(tag, "F：没人回答却交回了一份结果", ok);
+    if n != 0 {
+        return 5;                      // 没人回答却交回了一份结果
     }
     // 预算算「立刻」：判据在循环里 ⇒ 一圈就回。1s 足够宽松（不测微秒）。
     if t0 != 0 as u64 && t1 > t0 && t1 - t0 > 1000 as u64 {
-        tuis_fail(tag, "F：keys_dead 之后浮层还等了 >1s（判据不在循环里）", ok);
+        return 6;                      // 不是「立刻」
+    }
+    return 0;
+}
+
+// 把子进程的退出码翻回一句人话（F 段的断言文本只此一份，父进程只打印）。
+fn tuis_dd_fail_text(c: i32) &const byte {
+    if c == 1 {
+        return "F：没置上 keys_dead（后面的断言不作数）" as &const byte;
+    }
+    if c == 2 {
+        return "F：审批浮层没开起来（这条腿会假绿）" as &const byte;
+    }
+    if c == 3 {
+        return "F：键盘没了之后浮层还判了「批准」（保守收口必须是 0）" as &const byte;
+    }
+    if c == 4 {
+        return "F：收口之后浮层还开着（屏上会留一张死框）" as &const byte;
+    }
+    if c == 5 {
+        return "F：没人回答却交回了一份结果" as &const byte;
+    }
+    if c == 6 {
+        return "F：keys_dead 之后浮层还等了 >1s（判据不在循环里）" as &const byte;
+    }
+    if c == 9 {
+        return "F：建不出管道（判据没有腿）" as &const byte;
+    }
+    return "F：子进程带着意外的退出码回来了（判据没有作数）" as &const byte;
+}
+
+// F 段（F2 复核补丁，docs/monitor-worker-detach-resume-design.md §8.2）：
+// 键盘通道没了之后，「等回答」的浮层必须**立刻**按「没人回答」收口 —— 否则
+// detach 之后走到审批 / ask 浮层的 worker 就成了活僵尸（50ms 睡一圈不烧 CPU，
+// 但回合不结束、槽位不释放、result 不写，监工下次也续不上）。
+// 打的是所有浮层**共用的那一条等待**（`tui_decide_wait`：confirm / ask /
+// reader / input 四档都走它），不是某一种形态。
+//
+// 失败模式（本段的另一半目的）：判据被撤掉时那次等待**不会自己回来**，所以整段
+// 跑在 fork 出来的子进程里，父进程只做**有截止时间**（约 2s）的等待 —— 到点
+// `SIGKILL` + 报红。于是「判据没了」在回归里表现为**一条 FAIL**，而不是整个
+// tui-selftest 挂在那里（退出码 124 = CI 挂住，没人知道哪条红了）。
+fn tuis_dd_dead_answer_case(tag: &const byte, ok: &bool) void {
+    const pid64: i64 = sys_fork() catch { -1 as i64; };
+    if pid64 < 0 {
+        tuis_fail(tag, "F：fork 不出子进程（判据没有腿）", ok);
+        return;
+    }
+    if pid64 == 0 {
+        sys_exit(tuis_dd_child_body());   // 子进程：只交退出码，不打印
+    }
+    const cpid: i32 = i64_to_i32(pid64);
+    var st: i32 = 0;
+    var waited: i32 = 0;
+    var got: i32 = 0;
+    while waited < TUIS_DD_F_DEADLINE_MS {
+        got = sys_waitpid(cpid, &st, 1) catch { 0; };   // 1 = WNOHANG
+        if got == cpid {
+            break;
+        }
+        deleg_wait_slice(10);          // 裸 sleep：别拿无效 fd 去 poll（会空转）
+        waited = waited + 10;
+    }
+    if got != cpid {
+        _ = sys_kill(cpid as i64, 9) catch {};          // 9 = SIGKILL
+        // 收尸也**不许**无条件阻塞（`waitpid(..., 0)` 又开了一个新的无限等待）：
+        // 再给 1s 的 WNOHANG，收不到就让它当僵尸，反正报红已经定了。
+        var left: i32 = 0;
+        while left < 1000 {
+            if (sys_waitpid(cpid, &st, 1) catch { 0; }) == cpid {
+                break;
+            }
+            deleg_wait_slice(10);
+            left = left + 10;
+        }
+        tuis_fail(tag,
+            "F：keys_dead 之后浮层等了 >2s（判据不在循环里）", ok);
+        return;
+    }
+    if (st & 127) != 0 {               // 低 7 位：被信号带走的子进程不算绿
+        tuis_fail(tag, "F：子进程被信号带走了（判据没有作数）", ok);
+        return;
+    }
+    const code: i32 = (st >> 8) & 255;
+    if code != 0 {
+        tuis_fail(tag, tuis_dd_fail_text(code), ok);
     }
 }
 
