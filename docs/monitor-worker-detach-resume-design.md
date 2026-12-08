@@ -105,7 +105,27 @@ assistant 正文 → 补一条完成通知。**没有任何「没做完，自动
 - B（F2）：同上，但父进程退出后由驱动 SIGKILL 工人（模拟崩掉/被杀），
   然后 `--resume` → 断言**新工人进程**起来、假网关收到带续跑提示的请求、
   该轮给出 `CHILD-DONE-OK`、监工上下文出现「已自动续跑为」那一行。
-- 红对照：老树（现状）上 A 的「工人仍活着」当场红，B 的续跑请求永不出现。
+- C（F2 复核补丁，`--leg b` 内）：自动续跑过 sub-2 之后在同一个会话里再派一发，
+  断言新工人拿到 id 3、`workers/sub-2/result` 不被覆盖（next_id 只抬不降）。
+- D（认领腿，`--leg d`，**独立 workspace + 独立假网关**）：退出时工人**还在跑**，
+  而且很快就 `--continue` 回来了 —— 正确行为是「认领 + 让它接着跑 + 跑完叫醒
+  监工」，**绝不能**再续跑出一个重复的工人（F2 的 `alive` gate 就是为它设的）：
+  1. 同 A 拿到 ctrl+d 退出码 0 与 `subagent/detach` 事件，但判活的时间点是
+     **退出那一刻**（A 判的是「2 s 后仍活着」）；
+  2. **工人还活着**时立刻 `--continue` 起新 TUI；断言认领而不是续跑：
+     日志/屏上出现「已认领，仍在运行」、假网关收到 parent-claim 回话、
+     父会话日志**没有** `subagent/handoff` 也没有第二条 `subagent/start`
+     （`"id":2` 不许出现）、`resume_reqs` 恒 0；
+  3. 真进程：认领来的工人**不在**新 TUI 的子树里（父进程一退它就被 init 收养），
+     所以判据是「全局只有一条 `sh -c sleep N`」+「它仍在原工人的子树里」+
+     「新 TUI 子树里一个工人都没有」；
+  4. 原工人跑完：`workers/sub-1/result` 含 `STATUS: DONE`；随后完成通知把监工
+     叫醒（假网关 `parent_done_reqs` ≥ 1、屏上 `PARENT-WOKE-OK`），且
+     `[子代理完成] sub-1` 在父会话日志里**只出现一次**（去重）；再 ctrl+d
+     退出码 0。
+- 红对照：老树（现状）上 A 的「工人仍活着」当场红，B 的续跑请求永不出现；
+  D 把 F2 的 `alive` 探活短路成恒 false ⇒ 多一个工人（`subagent/handoff`、
+  `"id":2`、`resume_reqs` 全被写出来），D 腿当场红。
 
 ### 4.3 回归
 
@@ -337,6 +357,57 @@ F1 让 worker 在键盘通道 HUP 之后不再把「读不到键」当成「用�
 验收：`make tui-selftest` 的 `tui-deleg-detach` 轮 F 段（真 HUP 管道 → 开一张
 审批浮层 → `tui_decide_wait` 必须立刻返回 0 + 浮层收掉 + 没交出结果，且耗时
 < 1s）。红对照：撤掉那条判据 ⇒ 该段立刻红（失败模式见 §9）。
+
+### 8.3 D 腿：退出时工人还在跑 → `--continue` 必须**认领**（F2 `alive` gate 的端到端证据）
+
+§7.2 真值表第 6 条是 `BUSY`（同 sid 有活着的槽位 ⇒ 只认领、不续跑），
+`deleg_resume_scan` 里对应的是那句 `alive` 探活：`kill(pid, 0)` 成功且
+starttime 对得上 ⇒ 只登记 RUNNING + 入队一条「已认领，仍在运行」，**不 spawn**。
+在此之前这条 gate 只有单测（真值表 + 扫描夹具），没有真 TUI 的端到端证据；
+而用户原话里更常见的现场恰好是这一半：**退出时工人还在跑，人很快就
+`--continue` 回来了**。认错这一半的代价是「多出一个重复工人」：两个进程写同一个
+sid、同一个 `<dir>/result`，`/watch` 也分不清谁是谁。
+
+装置（`make e2e-sub-detach` 的第四条腿，`testdata/pty_drive_detach.py --leg d`）：
+用**独立 workspace + 独立假网关**（计数器从 0 开始，不被 A/B 污染）。剧本：
+
+1. 父代理派工人 → 工人跑到那条慢 bash（`sleep 15`）→ 父代理那一轮收口；
+2. ctrl+d → 退出码 0 + `subagent/detach` 事件落盘；**退出那一刻**断言工人还活着
+   （A 腿判的是「2 s 后仍活着」，D 腿必须更早，否则现场已经变成 A/B 那两条腿）；
+3. 立刻 `--continue`（新 PTY、同 workspace / agent-home），断言**认领**：
+   * 父会话日志/屏上出现「已认领，仍在运行」，假网关收到一发 parent-claim
+     （`parent_claim_reqs == 1`）；
+   * 父会话日志**没有** `subagent/handoff`、也没有第二条 `subagent/start`
+     （不许出现 `"id":2`；父层 start 事件恰好 1 条）；`resume_reqs == 0`；
+   * 真进程：认领来的工人**不是**新 TUI 的子进程（主进程一退出它就被 init
+     收养），所以判据是「全局只有一条 `bash -c sleep N && echo …`」+「它仍在
+     原工人的子树里」+「新 TUI 的子树里一个工人都没有」。这三条**边等认领
+     通知边采样、取峰值**（`max_sleeps`）：只测「等完之后那一刻」会漏 ——
+     两条 `sleep 15` 到那时都已经跑完了；
+4. 原工人跑完写 `workers/sub-1/result`（含 `STATUS: DONE` / `CHILD-DONE-OK`）；
+5. 完成通知把监工自动叫醒：假网关收到一发带「[子代理完成] sub-1」的请求
+   （`parent_done_reqs == 1`）、屏上出现 `PARENT-WOKE-OK`，且这条通知在父会话
+   日志里**只出现一次**（`done_note_count == 1`，去重）；再 ctrl+d ⇒ 退出码 0。
+
+实测（本机，绿）：`elapsed_secs ≈ 17.2`，判据全绿（节选）——
+`alive_at_exit=True`、`claim_note=True`、`claim_ok_seen=True`、
+`parent_claim_reqs=1`、`handoff_count=0`、`start_count=1`、`start_id2=False`、
+`resume_reqs=0`、`resume_done_reqs=0`、`max_sleeps=1`（认领窗口峰值）、
+`sleep_in_orig=True`、`new_tree_worker=None`、`result1_has_done=True`、
+`parent_done_reqs=1`、`done_note_count=1`（完成通知只一次）、`exit2_code=0`。
+
+红对照（实测）：把 `deleg_resume_scan` 里那段探活临时短路成 `alive = false`
+（即「不看工人是否还活着」）、重编 ⇒ D 腿 **16 条 FAIL**，全指向「又续了一个
+工人」：`claim_note=False` / `claim_ok_seen=False` / `parent_claim_reqs=0`
+（认领通知整条不出现）、`handoff_count=1`（多了一条 handoff）、
+`start_id2=True` / `start_count=2`（父层多了一条 `subagent/start`）、
+`resume_reqs=2` / `resume_done_reqs=1`（续跑请求真的打进来了）、
+`max_sleeps=2`（认领窗口里同时跑着两条 `sleep 15`）、`sleep_in_orig=False`、
+`new_tree_worker=<pid>`（第二个工人挂在新 TUI 的子树里）、
+`orig_worker_alive=False`、`parent_done_reqs=0` / `done_note_count=0`
+（原工人的完成通知再也不会来了）。耗时 `≈150.2s` —— 认领通知永远不会出现，
+D 腿是等满 deadline 才报红的（不是假挂：每段都有截止时间）。恢复探活后重跑
+`make e2e-sub-detach` ⇒ A/B/C/D 四条腿全绿。
 
 ## 9. F 段的失败模式（「挂住」改成一定自己收口并报红）
 

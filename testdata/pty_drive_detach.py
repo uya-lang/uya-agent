@@ -25,6 +25,23 @@
   4. 再 ctrl+d 退出码 0，并断言**没有第二次**续跑（resume_reqs 不再涨、
      `subagent/handoff` 只有一条）。
 
+D 腿（认领腿，`--leg d`，独立 workspace + 独立假网关；用户原话的另一半）：
+  1. 同 A 的第 1~2 步：工人跑到慢 bash → 父进程 ctrl+d 退出码 0、detach 事件落盘；
+     区别只在**判活的时间点**：退出那一刻工人必须还在跑（不是「2s 后还在」）；
+  2. **工人还在跑**时立刻 `--continue` 起新 TUI（这是用户更常见的现场）：
+     * 必须「认领」：父会话日志/屏上出现「已认领，仍在运行」，假网关收到
+       一发 parent-claim 回话（`parent_claim_reqs` >= 1）；
+     * 父会话日志里**没有** `subagent/handoff`，也没有第二条 `subagent/start`
+       （`"id":2` 不许出现）；假网关 `resume_reqs` / `resume_done_reqs` 一直是 0；
+     * 真进程：认领来的工人**不是**新 TUI 的子进程（父进程一退它就被 init
+       收养），所以判据是「全局只有一条 `sh -c sleep N`」+「它仍在原工人的
+       子树里」+「新 TUI 子树里一个工人都没有」——多出一个就是重复工人；
+  3. 原工人跑完：`workers/sub-1/result` 含 `STATUS: DONE`；
+  4. 监工被自动叫醒：假网关收到一发带「[子代理完成] sub-1」的父请求
+     （`parent_done_reqs` >= 1），屏上出现 `PARENT-WOKE-OK`，且
+     `[子代理完成] sub-1` 在父会话日志里**只出现一次**（去重）；
+  5. 再 ctrl+d ⇒ 退出码 0。
+
 C 腿（F2 复核补丁，`--leg b` 内、紧接在 B 腿 ③ 之后）：等自动续跑出来的
    sub-2 把 result 写到 STATUS: DONE，**在同一个会话里**给父层再派一个新任务：
      1. 新工人必须拿到 **id 3**（`subagent/start` 的 `"id":3` 事件 +
@@ -39,7 +56,8 @@ C 腿（F2 复核补丁，`--leg b` 内、紧接在 B 腿 ③ 之后）：等自
 90s；B 腿默认 150s），不会卡到无限等。
 
 用例：
-    python3 testdata/pty_drive_detach.py --port PORT --workspace DIR [--leg a|b]
+    python3 testdata/pty_drive_detach.py --port PORT --workspace DIR \
+        [--leg a|b|d]
 
 输出一行 VERDICT: PASS/FAIL 并列出各判据；PTY_DUMP=1 时总是打屏。
 """
@@ -67,6 +85,13 @@ PARENT2_TASK = "再派一个工人"
 MARK2 = "DETACH_WORKER2_MARK_9a11"
 CHILD2_FINAL = "CHILD2-DONE-OK"
 PARENT2_DONE = "PARENT-DONE2-OK"
+# D 腿（认领腿）：工人**还在跑**时回会话 —— 必须认领，不许再造一个工人。
+# 前三条是产品文案（`deleg_resume_scan` / `bg_notes_push_agent` 里的原文），
+# 后两条是假网关对「认领通知」「完成通知」那两发的回话（与 mock 同一组常量）。
+CLAIM_MARK = "已认领，仍在运行"
+DONE_SUB1_MARK = "[子代理完成] sub-1"
+CLAIM_OK = "PARENT-CLAIM-OK"
+WAKE_OK = "PARENT-WOKE-OK"
 
 COLS = 110
 ROWS = 30
@@ -88,6 +113,9 @@ B_FRAME3_SECS = 20.0    # B 腿：第三次 --continue 的首帧 / 恢复行（�
 C_PARENT_SECS = 30.0    # C 腿：等父层再派那一发收口（PARENT-DONE2-OK）
 C_RESULT_SECS = 40.0    # C 腿：等 workers/sub-3/result 落盘（那条命令只有 sleep 1）
 C_STATE_SECS = 20.0     # C 腿：等假网关 parent2 / child2 计数器
+D_CLAIM_SECS = 30.0     # D 腿：等「已认领，仍在运行」那条通知被投递 + 认领回话
+D_RESULT_SECS = 40.0    # D 腿：等原工人跑完（那条 sleep 最多 15s）
+D_WAKE_SECS = 40.0      # D 腿：等完成通知叫醒监工（网关 parent_done_reqs）
 
 CSI_RE = re.compile(rb"\x1b\[([0-9;?]*)([A-Za-z])")
 OSC_RE = re.compile(rb"\x1b\]([^\x07\x1b]*)(\x07|\x1b\\)")
@@ -305,6 +333,27 @@ def find_worker(tui_pid, needle):
     return None
 
 
+def find_needle_pids(needle):
+    """全局扫 /proc：cmdline 里含 needle 的所有 pid。
+
+    D 腿专用的另一条口径：认领来的工人**不是**新 TUI 的子进程（父进程一退它
+    就被 init 收养），所以「有没有第二个工人」只能按「全局唯一的那条
+    `sh -c sleep N`」判，不能只看某一棵子树。
+    """
+    out = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if needle in cmdline_of(pid):
+            out.append(pid)
+    return out
+
+
 def alive(pid, starttime):
     """还活着 = /proc 里还有这个 pid、状态不是僵尸、且 starttime 对得上（防 pid 复用）。"""
     if not pid:
@@ -407,6 +456,22 @@ def log_line_has(workspace, *needles):
             if all(n in ln for n in needles):
                 return True
     return False
+
+
+def logs_count_line(workspace, *needles):
+    """所有会话日志里**同一行**同时含全部 needles 的行数（跨文件求和）。
+
+    比 `logs_count` 严：一条事件的所有字段一定在同一行，而分开找会把别人
+    同名的标记也算进来 —— 例如工人会话的**头部**事件也是一条
+    `{"type":"subagent/start",…,"delegationDepth":1}`，它是「这个会话是子代理
+    开的」，不是「父层又派了一个工人」。
+    """
+    n = 0
+    for p in find_worker_logs(workspace):
+        for ln in read_text(p).splitlines():
+            if all(x in ln for x in needles):
+                n += 1
+    return n
 
 
 def worker_dir_exists(workspace, sub):
@@ -1073,17 +1138,306 @@ def check_leg_b(v):
     return failures
 
 
+# ============================================================
+# D 腿（认领腿）：退出时工人还在跑 → 立刻回来 → 认领它，不许续跑第二个
+# ============================================================
+def stage_d_detach(fd, scr, dl, v, workspace, raw):
+    """D 腿 ①：父 ctrl+d 优雅退出，而工人**还在跑**（认领腿的前提）。"""
+    v["alive_before_detach"] = alive(v.get("worker_pid"),
+                                     v.get("worker_starttime"))
+    send(fd, b"\x04")
+    v["exit_code"] = wait_exit(v["tui_pid"], EXIT_SECS, fd, scr, raw)
+    v["detach_line"] = raw.has("[monitor]") and raw.has("detached")
+    v["detach_event"] = logs_contain(
+        workspace, '"type":"subagent/detach"')
+    # 判活的时间点与 A 腿不同：这里是「退出那一刻还活着」——D 腿要的就是
+    # 「退出时工人还在跑」，晚一秒它跑完了，现场就变成 A/B 那两条腿了。
+    v["alive_at_exit"] = alive(v.get("worker_pid"),
+                               v.get("worker_starttime"))
+
+
+def stage_d_claim(fd2, scr2, dl, v, port, workspace, raw2):
+    """D 腿 ②：`--continue` 回来 → **认领**原工人，不许续跑出第二个。"""
+    pump(fd2, scr2, dl.slice(FRAME_SECS), raw2)
+    v["frame2_ok"] = "Ask anything" in scr2.text()
+    st = state_get(port)
+    sleep_secs = int(st.get("sleep_secs", 15)) if st else 15
+    # 全局扫描用**整条命令**当 needle：本机 / CI 上可能还有别人的 `sleep 15`
+    # （那是别的会话的现场），只按 `sleep N` 找会把它算成第二个工人。
+    needle = ("sleep %d && echo CHILD_SLEEP_DONE" % sleep_secs).encode()
+    wpid = v.get("worker_pid")
+    # 「已认领，仍在运行」是 `deleg_resume_scan` 认领成功那一刻入队的通知；
+    # 空闲循环（`bg_notes_drive`）把它投递成一条 user 消息并自己开一回合 ——
+    # 所以它会在父会话日志里，也换来假网关的一发 parent-claim 回话。
+    #
+    # 等它的同时**边采样本**：绿 = 任何时刻都恰好一个工人在跑、都在原工人
+    # 子树里、新 TUI 子树里一个都没有；红对照（撤掉 alive gate）会同时出现
+    # 两个工人 —— 只看「等完之后那一刻」会漏掉，因为两条 `sleep 15` 都会跑完。
+    max_sleeps = len(find_needle_pids(needle))
+    in_orig_ok = True
+    new_tree_seen = None
+    end = time.monotonic() + dl.slice(D_CLAIM_SECS)
+    claim_seen = False
+    while time.monotonic() < end:
+        cur = find_needle_pids(needle)
+        if len(cur) > max_sleeps:
+            max_sleeps = len(cur)
+        if cur and wpid is not None and not all(
+                p in subtree(wpid) for p in cur):
+            in_orig_ok = False
+        nw = find_worker(v["tui_pid2"], needle)
+        if nw is not None and new_tree_seen is None:
+            new_tree_seen = nw
+        if logs_contain(workspace, CLAIM_MARK) or CLAIM_MARK in scr2.text():
+            claim_seen = True
+            break
+        if not pump(fd2, scr2, 0.2, raw2):
+            break
+    v["claim_note"] = claim_seen
+    v["max_sleeps"] = max_sleeps
+    v["sleep_in_orig"] = in_orig_ok
+    v["new_tree_worker"] = new_tree_seen
+    v["claim_ok_seen"] = wait_text(fd2, scr2, CLAIM_OK, D_CLAIM_SECS, dl, raw2)
+    st = wait_state(port, lambda s: s.get("parent_claim_reqs", 0) >= 1,
+                    D_CLAIM_SECS, dl)
+    v["parent_claim_reqs"] = st.get("parent_claim_reqs", 0) if st else None
+    v["parent_spawns_d"] = st.get("parent_spawns", 0) if st else None
+    # 注册表：只有原来那一条 start（id 1），一条 handoff 都不许有。
+    # 用「同一行同时含 `"id":`」的口径：工人会话头部那条 subagent/start 不算
+    # 「父层又派了一个工人」（见 `logs_count_line`）。
+    v["start_count"] = logs_count_line(workspace, '"type":"subagent/start"',
+                                       '"id":')
+    v["start_id2"] = log_line_has(workspace, '"type":"subagent/start"',
+                                  '"id":2')
+    v["handoff_count"] = logs_count(workspace, '"type":"subagent/handoff"')
+    # 诊断：等完之后那一刻还剩几条（工人跑完就没了，不作判据）。
+    sleeps = find_needle_pids(needle)
+    v["sleep_pids"] = sleeps
+    v["sleep_count"] = len(sleeps)
+    v["orig_worker_alive"] = alive(wpid, v.get("worker_starttime"))
+    # 假网关：认领腿一条续跑请求都不该有（续跑走 RESUME_MARK 那一支）。
+    st = state_get(port) or {}
+    v["resume_reqs"] = st.get("resume_reqs", 0)
+    v["resume_done_reqs"] = st.get("resume_done_reqs", 0)
+
+
+def stage_d_finish(fd2, scr2, dl, v, port, workspace, raw2):
+    """D 腿 ③④：原工人跑完写 result → 完成通知叫醒监工（只一次）→ 退出码 0。"""
+    txt = ""
+    end = time.monotonic() + dl.slice(D_RESULT_SECS)
+    while time.monotonic() < end:
+        txt = result_text_for(workspace, "sub-1")
+        if "STATUS: DONE" in txt:
+            break
+        if not pump(fd2, scr2, 0.2, raw2):
+            break
+    v["result1_has_done"] = "STATUS: DONE" in txt
+    v["result1_has_child"] = "CHILD-DONE-OK" in txt
+    # 跑完就该走（不留长期挂着的孤儿）。
+    end = time.monotonic() + dl.slice(GONE_SECS)
+    gone = False
+    while time.monotonic() < end:
+        if not alive(v.get("worker_pid"), v.get("worker_starttime")):
+            gone = True
+            break
+        time.sleep(0.1)
+    v["worker_gone"] = gone
+    # 被完成通知叫醒：假网关收到一发 parent-done（正文带「[子代理完成] sub-1」）。
+    v["wake_ok_seen"] = wait_text(fd2, scr2, WAKE_OK, D_WAKE_SECS, dl, raw2)
+    st = wait_state(port, lambda s: s.get("parent_done_reqs", 0) >= 1,
+                    D_WAKE_SECS, dl)
+    v["parent_done_reqs"] = st.get("parent_done_reqs", 0) if st else None
+    v["parent_claim_reqs_end"] = (st or {}).get("parent_claim_reqs", 0)
+    v["resume_reqs_end"] = (st or {}).get("resume_reqs", 0)
+    v["resume_done_reqs_end"] = (st or {}).get("resume_done_reqs", 0)
+    # 去重（这族 bug 的常见形态：每次 resume 都补发一条旧完成通知）。
+    v["done_note_count"] = logs_count(workspace, DONE_SUB1_MARK)
+    v["claim_note_count"] = logs_count(workspace, CLAIM_MARK)
+    v["done_note_on_screen"] = DONE_SUB1_MARK in scr2.text()
+    send(fd2, b"\x04")
+    v["exit2_code"] = wait_exit(v["tui_pid2"], EXIT_SECS, fd2, scr2, raw2)
+
+
+def drive_leg_d(port, workspace, timeout):
+    """D 腿：退出时工人还在跑 → `--continue` 认领它（不许续跑出第二个）。"""
+    os.makedirs(workspace, exist_ok=True)
+    dl = Deadline(timeout)
+    v = {"leg": "d"}
+    t0 = time.monotonic()
+    tui_pid, fd = launch(port, workspace)
+    v["tui_pid"] = tui_pid
+    scr = Screen()
+    raw = Raw()
+    tui2 = None
+    fd2 = None
+    scr2 = None
+    raw2 = None
+    exited = False
+    exited2 = False
+    try:
+        stage_spawn(fd, scr, dl, v, port, raw)
+        stage_d_detach(fd, scr, dl, v, workspace, raw)
+        exited = True               # 父 #1 已在 stage_d_detach 收尸
+        # **立刻**回来：工人还在跑（`stage_d_detach` 的 alive_at_exit 钉着）。
+        tui2, fd2 = launch(port, workspace, extra=["--continue"])
+        v["tui_pid2"] = tui2
+        scr2 = Screen()
+        raw2 = Raw()
+        stage_d_claim(fd2, scr2, dl, v, port, workspace, raw2)
+        stage_d_finish(fd2, scr2, dl, v, port, workspace, raw2)
+        v["state_at_end"] = state_get(port)
+        exited2 = True              # 父 #2 已在 stage_d_finish 收尸
+    finally:
+        if not exited:
+            try:
+                os.kill(tui_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                os.waitpid(tui_pid, 0)
+            except OSError:
+                pass
+        if tui2 is not None and not exited2:
+            for p in subtree(tui2):
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                os.waitpid(tui2, 0)
+            except OSError:
+                pass
+        # 工人万一还活着就杀掉（本驱动自己的产物，不留垃圾）。
+        wpid = v.get("worker_pid")
+        if wpid and alive(wpid, v.get("worker_starttime")):
+            try:
+                os.kill(wpid, signal.SIGKILL)
+            except OSError:
+                pass
+        for fd_ in (fd, fd2):
+            if fd_ is not None:
+                try:
+                    os.close(fd_)
+                except OSError:
+                    pass
+    st = state_get(port)
+    if st:
+        for k in ("parent_reqs", "child_reqs", "child_bash_calls",
+                  "child_final_reqs", "stray_reqs", "resume_reqs",
+                  "resume_done_reqs", "parent_note_reqs", "parent_spawns",
+                  "parent_claim_reqs", "parent_done_reqs"):
+            v.setdefault(k, st.get(k, 0))
+    v["elapsed_secs"] = round(time.monotonic() - t0, 1)
+    v["final_frame"] = scr2.text() if scr2 is not None else ""
+    return v
+
+
+def check_leg_d(v):
+    failures = []
+
+    def check(cond, msg):
+        if not cond:
+            failures.append(msg)
+
+    check(v.get("frame_ok"), "首帧没画出来（'Ask anything' 不在屏上）")
+    check(v.get("gateway_state_ok"), "假网关的 /state 读不到（判据少一条腿）")
+    check(v.get("worker_spawned"), "工人没派出去 / 没跑到慢 bash")
+    check(v.get("tab_seen"), "主屏没出现 sub-1 [subagent]")
+    check(v.get("parent_idle"), "父代理那一轮没收口（没有 PARENT-DONE-OK）")
+    check(v.get("alive_before_detach"), "发 ctrl+d 之前工人就已经不在了")
+    check(v.get("exit_code") == 0,
+          "父进程 ctrl+d 之后没以 0 退出（%r）" % (v.get("exit_code"),))
+    check(v.get("detach_line"), "父进程没打出 detach 那一行")
+    check(v.get("detach_event"),
+          "父会话日志没有 subagent/detach 事件（优雅退出才写 detach）")
+    check(v.get("alive_at_exit"),
+          "父进程退出那一刻工人已经不在了（D 腿前提不成立：它应该还在跑）")
+    # 认领而不是续跑：通知、回合、注册表、网关四条腿。
+    check(v.get("frame2_ok"), "第二个 TUI 首帧没画出来")
+    check(v.get("claim_note"),
+          "监工上下文没有「已认领，仍在运行」（工人没被认领回来）")
+    check(v.get("claim_ok_seen"),
+          "屏上没有 PARENT-CLAIM-OK（认领通知没被投递成一个回合）")
+    check((v.get("parent_claim_reqs") or 0) >= 1,
+          "网关 parent_claim_reqs < 1（%r）：认领通知没进模型上下文"
+          % (v.get("parent_claim_reqs"),))
+    check(v.get("handoff_count") == 0,
+          "父会话日志出现了 subagent/handoff（%r 条）：F2 又续了一个工人"
+          % (v.get("handoff_count"),))
+    check(not v.get("start_id2"),
+          "父会话日志出现了 subagent/start id=2：续跑出了第二个工人")
+    check(v.get("start_count") == 1,
+          "subagent/start 不是 1 条（%r）：工人数量不对"
+          % (v.get("start_count"),))
+    check((v.get("resume_reqs") or 0) == 0,
+          "网关 resume_reqs == %r（应为 0）：出现了续跑请求"
+          % (v.get("resume_reqs"),))
+    check((v.get("resume_done_reqs") or 0) == 0,
+          "网关 resume_done_reqs == %r（应为 0）：续跑工人跑完了"
+          % (v.get("resume_done_reqs"),))
+    # 真进程：认领窗口里任何时刻都只有一个工人在跑，而且是原来那个
+    # （不是新起的）；新 TUI 的子树里一个都不许有。
+    check(v.get("max_sleeps") == 1,
+          "认领窗口里同时跑着 %r 个工人（应恰好 1 个）：重复工人"
+          % (v.get("max_sleeps"),))
+    check(v.get("sleep_in_orig"),
+          "那条 sleep 不在原工人的子树里（%r）：认领的不是同一个工人"
+          % (v.get("sleep_pids"),))
+    check(v.get("new_tree_worker") is None,
+          "新 TUI 的子树里冒出一个工人（pid %r）：重复工人"
+          % (v.get("new_tree_worker"),))
+    check(v.get("orig_worker_alive"),
+          "认领之后原工人不在了（并不是「接着跑」）")
+    # 工人跑完 → result 落盘 → 完成通知叫醒监工 → 只叫一次。
+    check(v.get("result1_has_done"),
+          "workers/sub-1/result 没落盘 / 不含 STATUS: DONE")
+    check(v.get("result1_has_child"),
+          "workers/sub-1/result 不含 CHILD-DONE-OK")
+    check(v.get("worker_gone"), "工人跑完却没退出（留了个长期挂着的孤儿）")
+    check(v.get("wake_ok_seen"), "屏上没有 PARENT-WOKE-OK（监工没被叫醒）")
+    check((v.get("parent_done_reqs") or 0) >= 1,
+          "网关 parent_done_reqs < 1（%r）：完成通知没进模型上下文"
+          % (v.get("parent_done_reqs"),))
+    check(v.get("done_note_count") == 1,
+          "「[子代理完成] sub-1」在父会话日志里出现 %r 次（应为 1）：去重失效"
+          % (v.get("done_note_count"),))
+    check((v.get("resume_reqs_end") or 0) == 0,
+          "收尾时网关 resume_reqs == %r（应为 0）：中途续跑过"
+          % (v.get("resume_reqs_end"),))
+    check(v.get("exit2_code") == 0,
+          "第二次 ctrl+d 退出码不是 0（%r）" % (v.get("exit2_code"),))
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--workspace", required=True)
-    ap.add_argument("--leg", choices=("a", "b"), default="a",
-                    help="a = F1 detach 后工人跑完；b = F2 恢复时自动续跑")
+    ap.add_argument("--leg", choices=("a", "b", "d"), default="a",
+                    help="a = F1 detach 后工人跑完；b = F2 恢复时自动续跑；"
+                         "d = 工人还在跑时恢复必须认领它（不许续跑第二个）")
     ap.add_argument("--timeout", type=float, default=90.0,
                     help="整场判据的总上限（秒）；B 腿建议 150+")
     args = ap.parse_args()
 
-    if args.leg == "b":
+    if args.leg == "d":
+        v = drive_leg_d(args.port, args.workspace, args.timeout)
+        failures = check_leg_d(v)
+        keys = ("frame_ok", "gateway_state_ok", "worker_pid", "worker_spawned",
+                "tab_seen", "parent_idle", "alive_before_detach",
+                "exit_code", "detach_line", "detach_event", "alive_at_exit",
+                "frame2_ok", "claim_note", "claim_ok_seen",
+                "parent_claim_reqs", "parent_spawns_d", "start_count",
+                "start_id2", "handoff_count", "sleep_pids", "sleep_count",
+                "max_sleeps", "orig_worker_alive", "sleep_in_orig",
+                "new_tree_worker",
+                "resume_reqs", "resume_done_reqs", "result1_has_done",
+                "result1_has_child", "worker_gone", "wake_ok_seen",
+                "parent_done_reqs", "parent_claim_reqs_end",
+                "resume_reqs_end", "resume_done_reqs_end", "done_note_count",
+                "claim_note_count", "done_note_on_screen", "exit2_code",
+                "state_at_end", "elapsed_secs")
+    elif args.leg == "b":
         v = drive_leg_b(args.port, args.workspace, args.timeout)
         failures = check_leg_b(v)
         keys = ("frame_ok", "gateway_state_ok", "worker_pid", "worker_spawned",

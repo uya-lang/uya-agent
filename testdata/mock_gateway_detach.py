@@ -40,6 +40,19 @@ C 腿（F2 复核补丁：`deleg_resume_scan` 末尾的 next_id 只许往上抬�
     C 工人 2 发（带工具结果）       → `CHILD2-DONE-OK` + `STATUS: DONE`
     父带「C 工人工具结果」的那一发  → `PARENT-DONE2-OK`
 
+D 腿（认领腿：退出时工人还在跑，用户很快就 `--continue` 回来）：
+    这个假网关由 Makefile 为 D 腿**单独起一个**（独立 workspace + 独立进程），
+    所以下面的计数器从 0 开始，不会被 A/B 腿的请求污染。
+      * 判据顺序：`[子代理完成] sub-1` → `已认领，仍在运行` → PARENT_TASK。
+        两条都是父会话历史里的**粘性**标记（后面的请求都带着），所以完成通知
+        必须排在认领通知之前 —— 认领之后的那发一出现完成通知就是「叫醒」。
+      * 认领腿**不该**出现续跑请求（`resume_reqs` 恒 0）。这里不做额外拦截：
+        F2 的 `alive` gate 若被撤掉，续跑请求会真的打进来（`resume_reqs` 涨、
+        `resume-bash` 那一支会再发一条 `sleep N` ⇒ 现场出现第二个工人），
+        这正是红对照要看到的东西。
+    认领通知那一发（无工具结果，历史里有「已认领，仍在运行」）→ `PARENT-CLAIM-OK`
+    完成通知那一发（历史里有「[子代理完成] sub-1」）  → `PARENT-WOKE-OK`
+
 第 2 条工人请求里**没有**工具结果时不会再发一次 bash（与 subesc 的防假绿写法
 不同：那里是「没修好就一直转」，这里是「工人真的跑完那条 sleep 才走终答」）——
 假绿那一侧的对照交给 e2e 的红腿（把 F2 判定接回「一律不续」，B 腿当场红）。
@@ -54,7 +67,8 @@ C 腿（F2 复核补丁：`deleg_resume_scan` 末尾的 next_id 只许往上抬�
                   "resume_reqs":0,"resume_done_reqs":0,
                   "parent_note_reqs":0,"parent_spawns":1,
                   "parent2_reqs":0,"parent2_spawns":0,
-                  "child2_reqs":0,"child2_final_reqs":0}
+                  "child2_reqs":0,"child2_final_reqs":0,
+                  "parent_claim_reqs":0,"parent_done_reqs":0}
 """
 import json
 import socket
@@ -88,6 +102,14 @@ CHILD2_CMD = "sleep 1 && echo CHILD2_SLEEP_DONE"
 CHILD2_FINAL = "CHILD2-DONE-OK"
 CHILD2_STATUS = "\nSTATUS: DONE\nCHANGED: testdata/mock_gateway_detach.py\n"
 
+# D 腿（认领腿）：工人还在跑时 `--continue` 回来 —— 必须认领，不许续跑第二个。
+# 前两条是产品文案（`deleg_resume_scan` 的认领通知 / `bg_notes_push_agent` 的
+# 完成通知原文），后两条是本假网关各自那一发的回话（与驱动同一组常量）。
+CLAIM_MARK = "已认领，仍在运行"
+DONE_SUB1_MARK = "[子代理完成] sub-1"
+CLAIM_OK = "PARENT-CLAIM-OK（监工认领仍在跑的工人）"
+WAKE_OK = "PARENT-WOKE-OK（监工被完成通知叫醒）"
+
 LOCK = threading.Lock()
 STATE = {
     "req_seq": 0,
@@ -106,6 +128,9 @@ STATE = {
     "parent2_spawns": 0,
     "child2_reqs": 0,
     "child2_final_reqs": 0,
+    # D 腿（认领腿）：认领通知那一发 / 完成通知叫醒那一发。
+    "parent_claim_reqs": 0,
+    "parent_done_reqs": 0,
 }
 
 BASE = {"id": "chatcmpl-detach", "object": "chat.completion.chunk",
@@ -200,6 +225,12 @@ def handle_chat(conn, body):
     # 所以 RESUME_MARK 必须先判，否则会被当成「第一次派发」，永远走不到续跑那支。
     if RESUME_MARK in text:
         kind = "resume-done" if has_tool else "resume-bash"
+    elif DONE_SUB1_MARK in text:
+        # D 腿：完成通知那一发（历史里已经有了认领通知，所以它必须排在后面）。
+        kind = "parent-done"
+    elif CLAIM_MARK in text:
+        # D 腿：认领通知那一发（`deleg_resume_scan` 认领成功后入队、空闲循环投递）。
+        kind = "parent-claim"
     elif PARENT2_TASK in text:
         # C 腿：这个会话的历史里已有「已自动续跑为」，所以这一支必须排在
         # PARENT_TASK 那支**之前**（先判它，否则会被判成 parent-note）。
@@ -242,6 +273,14 @@ def handle_chat(conn, body):
                 STATE["child_final_reqs"] += 1
             else:
                 STATE["child_bash_calls"] += 1
+        elif kind in ("parent-claim", "parent-done"):
+            # 两条都是父层那一侧的请求（进 parent_reqs 总数，语义与 parent-note
+            # 一致）；各自再记一个专用计数器给 D 腿用。
+            STATE["parent_reqs"] += 1
+            if kind == "parent-claim":
+                STATE["parent_claim_reqs"] += 1
+            else:
+                STATE["parent_done_reqs"] += 1
         elif kind in ("parent2-spawn", "parent2-final"):
             STATE["parent2_reqs"] += 1
             if kind == "parent2-spawn":
@@ -311,6 +350,16 @@ def handle_chat(conn, body):
     if kind == "parent2-final":
         sse(conn, {"role": "assistant",
                    "content": "PARENT-DONE2-OK（父层再派一发收口）"})
+        stream_end(conn, "stop")
+        return
+
+    if kind == "parent-claim":
+        sse(conn, {"role": "assistant", "content": CLAIM_OK})
+        stream_end(conn, "stop")
+        return
+
+    if kind == "parent-done":
+        sse(conn, {"role": "assistant", "content": WAKE_OK})
         stream_end(conn, "stop")
         return
 

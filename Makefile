@@ -2659,20 +2659,45 @@ e2e-sub-esc: build
 #     最后再 ctrl+d 一次，断言**没有第二次**续跑（handoff 只有 1 条）。
 # 对照老树（-2 直接置 quit）：A 腿③ 就红 —— 父进程一退，工人 ~1 s 内没了，result 不落盘。
 # 对照无 F2：B 腿在「续跑的新工人不存在」与 resume_reqs==0 上红。
+#   D 腿（--leg d，用户原话的另一半）：退出时工人**还在跑**，而且很快就 `--continue`
+#     回来了。正确行为是「认领 + 让它接着跑 + 跑完叫醒监工」，**绝不能**再续跑出
+#     一个重复的工人（F2 的 `alive` gate 就是为它设的，但一直没端到端证据）：
+#     ① 同 A 拿到 ctrl+d 退出码 0，但判活的时间点是「退出那一刻」（工人还在跑）；
+#     ② 立刻 `--continue`；③ 断言认领而不是续跑：屏上/日志有「已认领，仍在运行」、
+#     父会话日志没有 `subagent/handoff` 也没有第二条 `subagent/start`（不许出现
+#     `"id":2`）、假网关 resume_reqs==0、全局只有一条 `sh -c sleep N` 且它仍在原工人
+#     子树里（认领来的工人已被 init 收养，**不在**新 TUI 的子树里 —— 所以判据是
+#     「全局唯一」而不是「新子树里唯一」）；④ 原工人跑完写 result；⑤ 完成通知把
+#     监工叫醒（parent_done_reqs>=1、屏上 `PARENT-WOKE-OK`），且「[子代理完成] sub-1」
+#     在父会话日志里只出现一次；⑥ 再 ctrl+d 退出码 0。
+#     D 腿用**独立 workspace + 独立假网关**（计数器从 0 开始，不被 A/B 污染）；
+#     sleep 取 15s：够「父退出 → 立刻回来」那段窗口，又不拖长。
+# 收尾用**单引号** trap（`'kill $$gw $$gw2 …'`）：trap 体在**退出时**才展开；
+# 双引号会在设置那一刻就展开，而 `gw2` 要到 D 腿才赋值 ⇒ D 腿的假网关会漏成孤儿。
 # sleep 取 18s（>=15s）：给「父退出 → 杀工人」留足窗口，又不会把 CI 拖太长。
 e2e-sub-detach: build
 	@set -e; \
 	ws=build/selftest_f1_detach; rm -rf $$ws; mkdir -p $$ws; \
+	gw2=; \
 	python3 testdata/mock_gateway_detach.py 0 18 > $$ws/gw.log 2>&1 & \
 	gw=$$!; \
-	trap "kill $$gw 2>/dev/null || true" EXIT; \
+	trap 'kill $$gw $$gw2 2>/dev/null || true' EXIT; \
 	sleep 1.2; \
 	port=$$(awk '/^PORT/{print $$2}' $$ws/gw.log); \
 	[ -n "$$port" ] || { echo "FAIL: 假网关没打印端口"; cat $$ws/gw.log; exit 1; }; \
 	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port --workspace $$ws --leg a; \
 	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port \
 	    --workspace $$ws/resume --leg b --timeout 180; \
-	echo "e2e-sub-detach: 通过（A：工人活过 detach、把当前回合跑完；B：恢复时自动续跑）"
+	mkdir -p $$ws/claim; \
+	python3 testdata/mock_gateway_detach.py 0 15 > $$ws/claim/gw.log 2>&1 & \
+	gw2=$$!; \
+	sleep 1.2; \
+	port2=$$(awk '/^PORT/{print $$2}' $$ws/claim/gw.log); \
+	[ -n "$$port2" ] || { echo "FAIL: D 腿假网关没打印端口"; \
+	    cat $$ws/claim/gw.log; exit 1; }; \
+	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port2 \
+	    --workspace $$ws/claim --leg d --timeout 120; \
+	echo "e2e-sub-detach: 通过（A：detach 后工人跑完；B：自动续跑；C：编号不撞；D：认领、不重复、叫醒）"
 
 # P33/P35：/sessions 列表（离线，行式 REPL 走真二进制）：三列 = 标题 / 工作区 / session id，
 # **只列有标题的会话**（空标题的行整条不见），同 id 只留最后一条；
