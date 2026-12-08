@@ -305,6 +305,12 @@ export fn tui_child_detach() void {
     g_tui_quit = false;
     g_tui_headless_done = false;
     g_tui_interrupt = false;
+    // F1：worker 态与「键盘通道没了」都是**进程级一次性状态**，fork 出来的副本
+    // 可能带着父进程的值 ⇒ 子进程一律清回默认（worker 位由 deleg_tui_child 在
+    // 自己的 TUI 起来之后重新置上）。
+    g_tui_worker = false;
+    g_tui_keys_dead = false;
+    g_tui_key_fd = 0;
     tty_sink_on = false;
 }
 
@@ -698,6 +704,75 @@ export fn tui_handle_keys() void {
 }
 
 // ============================================================
+// F1：worker 态（父进程 detach 之后仍要把**当前回合跑完**的子代理）
+//
+// 现场（docs/monitor-worker-detach-resume-design.md §1）：主进程优雅退出会把
+// worker 的 PTY **master** 一起带走 ⇒ worker 的 fd 0 立刻 POLLHUP ⇒
+// `tty_read_stdin` 报 -2 ⇒ 以前这里直接置 `g_tui_quit`，worker 的下一个 step
+// 边界就按「用户要停」收口，活干到一半就退了。
+//
+// 但 detach 的语义（P6）是「我先走，你接着跑」：worker 只是**再也收不到键盘**，
+// 不是「用户按了 ctrl+d」。所以这里分出一个 worker 态：
+//   * 默认**关**（主 TUI / 滚动模式 / headless 子代理一律不置）；
+//   * 只有 `deleg_tui_child`（真 TUI 子进程，`deleg_want_tui` 那一档）在
+//     `agent_tui_start` 之后置上（那里面的 `tui_begin_session` 会清这一位）；
+//   * 非 worker 态走的是**原来那段代码一个字节都没改**的 -2 分支（照旧收工）。
+// ============================================================
+
+var g_tui_worker: bool = false;
+// 键盘通道已经没了（fd 0 真 EOF / POLLHUP 下的读失败）。**只在 worker 态**才置。
+// 置上之后 `tui_poll_keys` 一次都不再 poll fd 0：HUP 会让 poll 立刻返回，不跳过
+// 就是 100% CPU 空转（本仓 P122 记过同款现场）。
+var g_tui_keys_dead: bool = false;
+// 自测：`tui_poll_keys` 去读哪个 fd（默认 0）。worker 态那条判据必须用**一条真
+// HUP 的管道**才测得出，而自测进程的 fd 0 不可控（终端 / /dev/null / 管道都可能）。
+var g_tui_key_fd: i32 = 0;
+// 真去 poll 输入 fd 的次数（自测断言「键盘通道没了之后不再读」）。
+var g_tui_key_reads: usize = 0;
+
+// 置 worker 态（幂等）。只有 `deleg_tui_child` 调；**别处不许调**。
+export fn tui_worker_mode_on() void {
+    g_tui_worker = true;
+}
+
+// 当前是不是 worker 态（只读；自测断言「主 TUI 没被误置」用）。
+export fn tui_worker_mode() bool {
+    return g_tui_worker;
+}
+
+// 键盘通道是不是已经没了（只读）。`deleg_tui_wait_line` 靠它收工。
+export fn tui_keys_dead() bool {
+    return g_tui_keys_dead;
+}
+
+// 自测：把读键盘的 fd 换成一条自己造的管道（测 -2 那条路）。传 0 即复位。
+// 生产路径一次都不调 —— 它与 `tui_set_headless` 同一条分工（自测专用接缝）。
+export fn tui_key_fd_set(fd: i32) void {
+    g_tui_key_fd = fd;
+}
+
+// 真去 poll 输入 fd 的累计次数（自测用来钉「键盘没了之后不再读」）。
+export fn tui_key_read_count() usize {
+    return g_tui_key_reads;
+}
+
+// 键盘通道没了之后把**这次请求的等待时间**让出去。
+//
+// 为什么不能直接 return 0：调用方全是「poll(ms) → 干活」的循环（审批浮层 /
+// pager / 主循环 / 工人等输入），早退就把它们的节拍变成 0 ⇒ 100% CPU 空转。
+// 睡完照常返回（0 = 没读到键），调用方看不出区别。
+fn tui_keys_dead_wait(ms: i32) void {
+    if ms <= 0 {
+        return;
+    }
+    var ts: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+    ts.tv_sec = (ms / 1000) as i64;
+    ts.tv_nsec = (((ms % 1000) as i64) * (1000000 as i64));
+    var rem: TimeSpec = TimeSpec{ tv_sec: 0, tv_nsec: 0 };
+    _ = sys_nanosleep(&ts, &rem) catch {};
+}
+
+// ============================================================
 // 读键盘（fd 0，非阻塞；返回读到的字节数）
 // ============================================================
 
@@ -715,6 +790,13 @@ export fn tui_poll_keys(timeout_ms: i32) usize {
         }
         return 0;
     }
+    // F1：worker 态下键盘通道已经没了（见上面那一节）。**一次都不许再 poll**：
+    // HUP 是水平触发的，poll 每圈立刻返回 ⇒ 这里直接按「没读到键」作答，
+    // 但把这次请求的等待时间睡掉（调用方的节拍不变，见 tui_keys_dead_wait）。
+    if g_tui_keys_dead {
+        tui_keys_dead_wait(timeout_ms);
+        return 0;
+    }
     // P83：fd 0 被剪贴板等待方借走了（armed 中）就**别去 read** —— 终端应答与用户按键
     // 走同一条 fd 0，两边都读的话先跑的把字节吃掉：实测症状是「能力探测永远超时」，
     // 因为应答被这里当按键喂进了键解码器（踩坑 137）。透传字节由等待方喂回
@@ -725,7 +807,8 @@ export fn tui_poll_keys(timeout_ms: i32) usize {
     var tmp: [byte: 512] = [0: 512];
     // 唯一的读入口（`tty_read_stdin`）：POSIX 侧是 `poll(timeout) + read`，Windows 侧
     // 是平台垫片（ReadConsoleInputW 自己翻译，见 src/cshim/win32_agent.c）。
-    const n: isize = tty_read_stdin(0, &tmp[0], 512, timeout_ms);
+    g_tui_key_reads = g_tui_key_reads + 1;
+    const n: isize = tty_read_stdin(g_tui_key_fd, &tmp[0], 512, timeout_ms);
     if n == -2 {
         // 输入侧没了（`tty_read_stdin` 的专用哨兵：真 EOF，或 POLLHUP 下的读失败 ——
         // 终端关掉 / pane·SSH 断开都走这一路）。这里**必须收工**，不能当成「本轮没
@@ -733,6 +816,15 @@ export fn tui_poll_keys(timeout_ms: i32) usize {
         // 都读不到、也无处阻塞 ⇒ 100% CPU 冻在最后一帧，而且会话日志里一个事件都
         // 不会多（没有回合、没有回执）——「/new 之后卡死、CPU 打满」的一类现场正是
         // 这个形状。滚动模式那边由 `read_line` 按同一口径收口。
+        //
+        // F1 例外：**worker 不在这里收工**。它的 -2 只有一个来源 —— 父进程优雅退出
+        // 时把 PTY master 带走（P6 的 detach：父进程放手，子进程接着跑自己的回合）。
+        // 那不是「用户要停」，所以只记「键盘通道没了」，回合照跑完；主 TUI 与滚动
+        // 模式一个字节都不变（下面那两行就是老代码原样）。
+        if g_tui_worker {
+            g_tui_keys_dead = true;
+            return 0;
+        }
         g_tui_quit = true;
         return 0;
     }
@@ -774,7 +866,7 @@ export fn tui_poll_keys(timeout_ms: i32) usize {
         tui_handle_keys();
         return n as usize;
     }
-    if tty_read_more_pending(0) {
+    if tty_read_more_pending(g_tui_key_fd) {
         // 还有后续字节：ESC 继续挂着
     } else {
         tui_key_flush_esc();
@@ -897,6 +989,12 @@ export fn tui_reset_all() void {
     tui_queue_reset();
     buf_reset(&g_tui_cmds);
     g_tui_interrupt = false;
+    // F1：worker 态 / 键盘通道没了 / 测试 fd / 读计数 一起清回初值 —— 自测轮次之间
+    // 上一段留下的 worker 位会让这一段的 HUP 判据「莫名变绿」（那正是假绿）。
+    g_tui_worker = false;
+    g_tui_keys_dead = false;
+    g_tui_key_fd = 0;
+    g_tui_key_reads = 0;
     g_tui_quit = false;
     g_tui_headless_done = false;
     g_tui_ctrl_c_armed = false;
@@ -978,6 +1076,10 @@ export fn tui_begin_session() void {
     g_tui_quit = false;
     g_tui_headless_done = false;
     g_tui_interrupt = false;
+    // F1：新 UI 会话 = 新的键盘通道。worker 位也在这里落回默认 —— 所以
+    // `deleg_tui_child` 必须在 `agent_tui_start`（它会走到这里）**之后**才置它。
+    g_tui_worker = false;
+    g_tui_keys_dead = false;
     // P105：上一轮没取走的提示词不许跟着新会话进来（换会话 = 换历史，那些提示词
     // 属于上一条会话的上下文）。tui_queue_reset 同时清提交槽与执行中快照。
     tui_queue_reset();
@@ -1124,6 +1226,14 @@ export fn tui_tick(now_ms: u64) bool {
         tui_mark_dirty();
     }
     if !need && !g_tui_dirty {
+        return false;
+    }
+    // F1：worker 的**屏幕已经跟着 PTY master 一起没了**（键盘通道 HUP 就是同一个
+    // 事件，见上面那一节）。再往下画帧只会写进一个死掉的 fd：`tui_write_all` 每次
+    // 要重试到 8192 次才放手，实测 detach 之后那条 `sleep` 期间 worker 仍要烧掉约
+    // 14% 的单核 —— 不是忙等（判据在 e2e 的 `worker_cpu_pct`），但是纯浪费。
+    // 所以这里直接收工：脏位与帧节流时间戳都不动（没人会再看这张屏），回合照常跑。
+    if g_tui_keys_dead {
         return false;
     }
     // 帧率上限：转轮在动时 33ms，否则空闲仍走原来的 120ms 节流

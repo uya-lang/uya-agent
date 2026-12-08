@@ -178,6 +178,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/selftest/tuis_hint_caret.uya \
        src/selftest/tuis_inforow.uya \
        src/selftest/tuis_selfheal.uya \
+       src/selftest/st_deleg_detach.uya \
        src/selftest/st_web.uya src/selftest/st_web_childcfg.uya src/selftest/st_web_live.uya src/selftest/st_web_logpath.uya src/selftest/st_tls_pin.uya src/selftest/st_tls_ca.uya src/selftest/st_redact.uya src/selftest/st_redact_deleg.uya src/selftest/st_redact_jobs.uya src/selftest/st_redact_log.uya \
        src/selftest/st_dns.uya src/selftest/st_proxy.uya \
        src/selftest/st_clip.uya src/selftest/st_wire.uya src/selftest/tuis_ui_port.uya src/selftest/tuis_events.uya \
@@ -196,7 +197,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -2636,6 +2637,30 @@ e2e-sub-esc: build
 	[ -n "$$port" ] || { echo "FAIL: 假网关没打印端口"; cat $$ws/gw.log; exit 1; }; \
 	UYA_BIN=$(OUT) python3 testdata/pty_drive_subesc.py --port $$port --workspace $$ws; \
 	echo "e2e-sub-esc: 通过（Esc 停本回合、工人不退出、输入继续接着跑完）"
+
+# F1（P6 的 detach 契约）：**用户退出 agent 之后，真 TUI worker 要把当前回合跑完**。
+# 现场是「工人没做完就退出」：主进程优雅退出会把它那块 PTY 的 master 带走，
+# worker 的 fd 0 立刻 POLLHUP，而 `tui_poll_keys` 的 -2 分支以前不分青红皂白就置
+# quit ⇒ worker 在下一个 step 边界按「用户要停」收口（docs/monitor-worker-detach-
+# resume-design.md §1）。
+# 装置（testdata/mock_gateway_detach.py + pty_drive_detach.py，照 e2e-sub-esc 的套路）：
+#   ① 父代理派一个工人；工人**真的**跑到那条慢 bash（判据在 /proc 的子进程树里）；
+#   ② 父代理那一轮收口之后，驱动给它发 ctrl+d（优雅退出）；
+#   ③ 断言父进程退出码 0 并打出 `[monitor] … detached`、**2 s 后工人仍活着且不是
+#      僵尸**；随后工人把那一轮跑完（`<会话目录>/workers/sub-N/result` 含
+#      `STATUS: DONE`），然后自己退出（不留长期挂着的孤儿）。
+# 对照老树（-2 直接置 quit）：③ 就红 —— 父进程一退，工人 ~1 s 内没了，result 不落盘。
+e2e-sub-detach: build
+	@set -e; \
+	ws=build/selftest_f1_detach; rm -rf $$ws; mkdir -p $$ws; \
+	python3 testdata/mock_gateway_detach.py 0 > $$ws/gw.log 2>&1 & \
+	gw=$$!; \
+	trap "kill $$gw 2>/dev/null || true" EXIT; \
+	sleep 1.2; \
+	port=$$(awk '/^PORT/{print $$2}' $$ws/gw.log); \
+	[ -n "$$port" ] || { echo "FAIL: 假网关没打印端口"; cat $$ws/gw.log; exit 1; }; \
+	UYA_BIN=$(OUT) python3 testdata/pty_drive_detach.py --port $$port --workspace $$ws; \
+	echo "e2e-sub-detach: 通过（工人活过 detach、把当前回合跑完才退出）"
 
 # P33/P35：/sessions 列表（离线，行式 REPL 走真二进制）：三列 = 标题 / 工作区 / session id，
 # **只列有标题的会话**（空标题的行整条不见），同 id 只留最后一条；
