@@ -230,7 +230,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--base-url URL` | 默认 `https://api.deepseek.com/v1`（也支持 `http://127.0.0.1:11434/v1` 这类本地明文端点） |
 | `--model NAME` | 默认 `deepseek-chat`。走模型目录收口 —— 命中就把该模型的 provider / contextWindow / maxTokens / input / compat **一起**搬过来（`/model` 同口径），目录里没有就只换名字并告警（能力保持不动）。**同名模型跨提供方**（两家都发布同一个 id）时用 `--model 提供方/名字` 指定是哪一家；只给名字时用当前提供方，并在回执里点出同名的那一家。**命令行是一次性的**：它不会改 `settings.yaml`（要改默认用 `/model`） |
 | `--provider NAME` | 提供方键（可省略）：`settings.yaml` 里 `providers.<key>` 的那个 key，配 `--model` 用；省略时由目录反查（同口径的 env 档是 `UYA_AGENT_PROVIDER`，优先级 cli > env > 设置）。显式给的这个键**当场生效**（端点 / 凭据 / 线协议一起解析），与 `--model` 谁先谁后都一样；**显式优先** —— 该提供方没发布这个名字时不会跨提供方回退（不会把你点的键悄悄换掉） |
-| `--provider-config FILE` | **一份 YAML 里的多个供应商**（同口径的 env 档是 `UYA_AGENT_PROVIDER_CONFIG`，命令行压过它）。文件里可以有 `providers:`（每家有 `baseURL` / `api` / `apiKeyEnv` / `apiKey` / `models[]`）以及可省的 `default:` 与 `agent-default-model`；也认 `llm-pi-ai: { providers: … }` 这种从 DSH `settings.yaml` 拷来的形状。选哪一家：`--provider` > 文件 `default:` > `agent-default-model.provider` > 唯一一家 > 多家里没指定时在 **TTY 上问一次**；**stdin 不是终端就直接报错并列出可用项**（不猜，也不吃管道里的任务输入）。与 `--no-dsh-config` 一起用时它就是端点 / 凭据 / 模型目录的全部来源；文件坏了当场按用法错退出，绝不静默回退到 `settings.yaml`。详见 §1.6 末 |
+| `--provider-config FILE` | **一份 YAML 里的多个供应商**（同口径的 env 档是 `UYA_AGENT_PROVIDER_CONFIG`，命令行压过它）。文件里可以有 `providers:`（每家有 `baseURL` / `api` / `apiKeyEnv` / `apiKey` / `models[]`）以及可省的 `default:` 与 `agent-default-model`；根上还认一个可省的 `proxy:`（出站代理，写法同 `--proxy`，空串 = 直连、压过 `UYA_AGENT_PROXY`）；也认 `llm-pi-ai: { providers: … }` 这种从 DSH `settings.yaml` 拷来的形状。选哪一家：`--provider` > 文件 `default:` > `agent-default-model.provider` > 唯一一家 > 多家里没指定时在 **TTY 上问一次**；**stdin 不是终端就直接报错并列出可用项**（不猜，也不吃管道里的任务输入）。与 `--no-dsh-config` 一起用时它就是端点 / 凭据 / 模型目录的全部来源；文件坏了当场按用法错退出，绝不静默回退到 `settings.yaml`。详见 §1.6 末 |
 | `--effort V` | 推理强度（`--reasoning-effort` 的别名）：先按当前模型公布的档位校验，不在集合里则拒绝（`--reasoning-effort` 不校验、原样透传）。与 `--model` 一样是**一次性**的，不写回设置 |
 | `--reasoning-effort V` | 推理强度：**completions 发顶层 `reasoning_effort`，responses 发 `reasoning.effort`**（`compat.supportsReasoningEffort=false` 或 `off`/`none` = 不发），默认取 DSH 的 `agent-default-model.reasoningEffort` |
 | `--workspace DIR` | 工具的活动目录，默认当前目录；恢复会话时默认跟随会话记录的工作区，显式指定优先 |
@@ -259,7 +259,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
 | `--no-sandbox` | 关掉 bash 的内核沙箱（bwrap）：confined 模式不再套壳、也不再 fail closed（启动打一行警告） |
 | `--bwrap PATH` | 指定 bwrap 可执行文件（默认探测 `/usr/bin/bwrap`、`/bin/bwrap`、`/usr/local/bin/bwrap`） |
-| `--proxy URL` | **出站请求走代理**：`host:port` / `http://host:port` / `http://user:pass@host:port`（端口省了按 8080）。只支持 **`http://` 明文代理**：HTTPS 目标打 `CONNECT` 隧道（TLS 仍与目标主机谈，指纹/pin/TOFU 判据一个字不变），HTTP 目标用绝对形式转发。**本机目标一律直连**（`localhost` / `127.0.0.0/8` / `::1`）。值非法**报错退出**（`1`），不静默直连。env 档是 `UYA_AGENT_PROXY`，CLI 压过它。运行中用 `/proxy on|off` 当场开关（进程内生效，不写会话日志） |
+| `--proxy URL` | **出站请求走代理**：`host:port` / `http://host:port` / `http://user:pass@host:port`（端口省了按 8080）。只支持 **`http://` 明文代理**：HTTPS 目标打 `CONNECT` 隧道（TLS 仍与目标主机谈，指纹/pin/TOFU 判据一个字不变），HTTP 目标用绝对形式转发。**本机目标一律直连**（`localhost` / `127.0.0.0/8` / `::1`）。值非法**报错退出**（`1`），不静默直连。env 档是 `UYA_AGENT_PROXY`，CLI 压过它；也可以用 `--provider-config` 文件根上的 `proxy:`（同一套写法，空串 = 直连；`--proxy` / `--no-proxy` 仍然压过它）。运行中用 `/proxy on|off` 当场开关（进程内生效，不写会话日志） |
 | `--no-proxy` | 不走代理（**压过** `UYA_AGENT_PROXY`）；`--web` / `--dsh-web` 的会话子进程也会拿到空值，挡住继承来的代理 |
 | `--no-worktree` | **关掉独立工作区执行**（逃生口）。它**默认就是开**：会话开始建 git worktree + `dsh/<slug>` 分支，干完用 `worktree` 工具 `finish` 提交/合并/删除。非 git 目录会自动 fail soft（不建、照常在原工作区干活）；CI / 只想动主检出时用这个开关或 `/worktree off` 关掉（P111 之后没有 `--worktree` —— 打开不再需要参数） |
 | `--skill-dir DIR` | 额外的技能根（冒号分隔，可多次） |
@@ -509,7 +509,8 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 `UYA_AGENT_PROXY`（**出站代理**：`host:port` / `http://user:pass@host:port`，
 同 `--proxy`；只认 `http://` 明文代理，`https://` 与 `socks5://` **报错退出**而不是
 静默直连 —— 静默直连在只有代理能出网的环境里等于把失败说成「网络不好」。
-`--print-config` 的 `proxy = …` 会打印实际生效的值与来源）、
+`--print-config` 的 `proxy = …` 会打印实际生效的值与来源；也可以用 `--provider-config`
+文件根上的 `proxy:`，同一套写法、空串 = 直连，`--proxy` / `--no-proxy` 仍然压过它）、
 以及 key（三选一）：`UYA_AGENT_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`。
 
 **退出码**：`0` 成功 · `1` 用法/配置错 · `2` 传输错（DNS/TCP/TLS/超时）· `3` 模型或协议错
@@ -559,6 +560,7 @@ providers:
     models:
       - id: beta-large
         contextWindow: 400000
+proxy: http://127.0.0.1:2334      # 可省；出站代理（写法同 --proxy；空串 = 直连）
 default: alpha                  # 可省
 agent-default-model:            # 可省
   provider: alpha
@@ -581,6 +583,19 @@ agent-default-model:            # 可省
 `<cwd>/.env` → `$DSH_HOME/.env` → 文件里的 `apiKey:` 明文。四档都没有就告警、
 留空（不会拿上一家的 key 顶上）。`--print-config` 的 `provider_config = <文件>`
 （没给就是 `(none)`）与各行的 `(source: …)` 一起说明每个值从哪来。
+
+**代理**（根上的 `proxy:`，可省）：语法与 `--proxy` 完全一致（`host:port` /
+`http://host:port` / `http://user:pass@host:port`，端口省了按 8080，只支持 `http://`
+明文代理）。优先级一句话：`--no-proxy` > `--proxy` > 文件里的 `proxy:` >
+`UYA_AGENT_PROXY` > 没配 —— 文件压过环境变量（那份文件是人在命令行上显式点的），
+命令行两个开关仍然压得住它。`--print-config` 这一行是
+`proxy = <值>  (source: provider-config)`；写 `proxy: ""` = **显式直连**（裸 `proxy:`
+不算空值，按形状错报错），压过继承来的 `UYA_AGENT_PROXY`，印成
+`proxy = (disabled by provider-config proxy:)  (source: provider-config)`
+（`--web` / `--dsh-web` 的子进程也拿到空值，挡住继承）。值非法（如 `socks5://…`）
+启动期报错退出（`1`），「来源」点名 `--provider-config 的 proxy:`。本轮**不认
+per-provider `proxy:`**，也**不读 `settings.yaml` 的 proxy**；运行中 `/proxy on|off`
+语义不变（`on` 用的就是这份文件里的那条值）。
 
 **与 `--no-dsh-config` 一起用**：这份文件就是端点、凭据、模型目录的全部来源
 （机器上没有 DSH home 也能跑）。文件读不到 / YAML 坏了 / 没有 `providers:` 都

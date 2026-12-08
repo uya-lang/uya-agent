@@ -8,6 +8,9 @@
 #   ① --provider ② 文件里的 default: ③ 唯一供应商 ④ 非交互 stdin 报错
 #   ⑤ 不存在的供应商 ⑥ --model 压过文件 ⑦ 嵌套 llm-pi-ai ⑧ --no-dsh-config
 #   ⑨ 坏文件 ⑩ provider_config 行 ⑪ env 通道（cli 压过它）⑫ TTY 选号
+#   ⑬ 文件根上的 proxy: ⑭ 空串=直连且压过 env ⑮ 文件没写→env 照旧
+#   ⑯ --proxy 压过文件 ⑰ --no-proxy 压过文件 ⑱ 取值非法
+#   ⑲ 形状错（写成 map）⑳ 嵌套形状也认根级 proxy:
 #
 # 用法：bash scripts/e2e_provider_config.sh [二进制]
 #   默认 build/uya-agent；本脚本只测，不负责构建。
@@ -106,6 +109,29 @@ cfg_nested=$tmp/nested.yaml
 
 cfg_empty=$tmp/empty.yaml
 printf 'providers: {}\n' > "$cfg_empty"
+
+# P185：文件根上的 `proxy:` —— 有值 / 空串（= 显式直连）/ 两种坏值。
+# 前两份从 cfg_single 派生（`printf + cat` 前缀拼，别用 GNU 专有的 sed -i），
+# 这样「唯一供应商自动选中」这条老路子不变，断言只看代理那一行。
+cfg_proxy=$tmp/proxy.yaml
+{ printf 'proxy: http://127.0.0.1:2334\n'; cat "$cfg_single"; } \
+    > "$cfg_proxy"
+
+cfg_proxy_direct=$tmp/proxy-direct.yaml
+{ printf 'proxy: ""\n'; cat "$cfg_single"; } > "$cfg_proxy_direct"
+
+# 嵌套形状（llm-pi-ai: 缩进一层）——根上的 proxy: 与 providers 的形状无关。
+cfg_proxy_nested=$tmp/proxy-nested.yaml
+{ printf 'proxy: http://127.0.0.1:2334\n'; cat "$cfg_nested"; } \
+    > "$cfg_proxy_nested"
+
+# 取值非法（socks5 不在本轮范围）与形状错（写成 flow map，不是标量）。
+cfg_proxy_bad=$tmp/proxy-bad.yaml
+{ printf 'proxy: socks5://127.0.0.1:1\n'; cat "$cfg_single"; } \
+    > "$cfg_proxy_bad"
+cfg_proxy_map=$tmp/proxy-map.yaml
+{ printf 'proxy: {url: 127.0.0.1:1}\n'; cat "$cfg_single"; } \
+    > "$cfg_proxy_map"
 
 # --- ① 多供应商、没有 default、--provider beta ------------------------
 # BETA_KEY 故意不给：beta 的 `apiKey:` 字面量必须兜底，否则是 (none)。
@@ -283,8 +309,93 @@ esac
 want 'provider = beta' '⑫ 选 2 之后应当落在 beta（提示顺序 alpha、beta）'
 want 'model = b-model' '⑫ 选 2 之后模型不对'
 
+# --- ⑬ 文件根上的 proxy: 生效 -----------------------------------------
+# 抓的假绿：把 `proxy:` 解析出来却没接进 cfg —— 那时这行仍然印
+# `(none)  (source: default)`，只有真接上了才会出现 provider-config 来源。
+if ! out=$(run --provider-config "$cfg_proxy" --print-config 2>&1); then
+    fail '⑬ 文件里的 proxy: 有值应当照常成功'
+fi
+want 'proxy = http://127.0.0.1:2334  (source: provider-config)' \
+    '⑬ 文件里的 proxy: 没生效（或来源标签不对）'
+
+# --- ⑭ 空串 = 显式直连，且压过继承来的 UYA_AGENT_PROXY ---------------
+# 抓的假绿：只在「没别的来源」时才承认文件的空串 —— 那时 env 那条会漏出来，
+# 值印成 127.0.0.1:9999、来源印成 env。这里绕过 run()，显式塞 env（照 ⑧/⑪）。
+if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+    ALPHA_KEY=alpha-key-1234 UYA_AGENT_PROXY=127.0.0.1:9999 \
+    "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
+    --agent-home "$fake_home/agent" --provider-config "$cfg_proxy_direct" \
+    --print-config 2>&1); then
+    fail '⑭ proxy: "" 应当照常成功（退出码非 0）'
+fi
+want 'proxy = (disabled by provider-config proxy:)' \
+    '⑭ 文件的空串没被认成「显式直连」'
+want '(source: provider-config)' '⑭ 来源标签不对（env 那条赢了？）'
+nowant '9999' '⑭ 继承来的 UYA_AGENT_PROXY 漏出来了（空串没压过 env）'
+
+# --- ⑮ 文件没写 proxy: ⇒ 环境变量照旧生效（⑬⑭ 不是恒真的反例）------
+# 抓的假绿：把文件那一档写成了无条件覆盖 —— 文件没意见时却把 env 顶掉，
+# 这里会印 (none)。
+if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+    ALPHA_KEY=alpha-key-1234 UYA_AGENT_PROXY=127.0.0.1:9999 \
+    "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
+    --agent-home "$fake_home/agent" --provider-config "$cfg_single" \
+    --print-config 2>&1); then
+    fail '⑮ 文件没写 proxy: 时应当照常成功'
+fi
+want 'proxy = 127.0.0.1:9999  (source: env)' \
+    '⑮ 文件没写这个键却把 env 顶掉了'
+
+# --- ⑯ --proxy 压过文件里的 proxy: ------------------------------------
+# 抓的假绿：文件那一档被写在 CLI 之后 —— 那会印 2334 + provider-config。
+if ! out=$(run --provider-config "$cfg_proxy" --proxy 127.0.0.1:7777 \
+    --print-config 2>&1); then
+    fail '⑯ --proxy 压过文件时应当成功'
+fi
+want 'proxy = 127.0.0.1:7777  (source: cli)' '⑯ --proxy 没压过文件'
+nowant '2334' '⑯ 文件里的代理漏出来了（CLI 没压过它）'
+
+# --- ⑰ --no-proxy 压过文件里的 proxy: ---------------------------------
+if ! out=$(run --provider-config "$cfg_proxy" --no-proxy \
+    --print-config 2>&1); then
+    fail '⑰ --no-proxy 压过文件时应当成功'
+fi
+want 'proxy = (disabled by --no-proxy)  (source: cli)' \
+    '⑰ --no-proxy 没压过文件（或来源标签不对）'
+
+# --- ⑱ 文件里的取值非法 ⇒ 启动期就报错退出 ----------------------------
+# 抓的假绿：把文件里的值当成「自己人」跳过校验 —— 只有真走
+# agent_setup_proxy 才会在启动期退出并点「来源：--provider-config」。
+rc=0
+out=$(run --provider-config "$cfg_proxy_bad" --print-config 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail '⑱ 文件里的 socks5:// 代理应当非 0 退出'
+want '只支持 http://' '⑱ 报错没说清只收 http://'
+want '来源：--provider-config' '⑱ 报错没点明是文件里的 proxy: 给的'
+
+# --- ⑲ 形状错（proxy: 写成 map）⇒ 报错 --------------------------------
+# 抓的假绿：把非标量静默当成「没写」（等于悄悄改成直连），或者直接崩。
+# 只断短语「proxy」「字符串」，不锁死整句文案。
+rc=0
+out=$(run --provider-config "$cfg_proxy_map" --print-config 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail '⑲ proxy: 写成 map 应当非 0 退出'
+want 'proxy' '⑲ 报错没点出是 proxy 这个键'
+want '字符串' '⑲ 报错没说清只收字符串'
+
+# --- ⑳ 嵌套形状（llm-pi-ai:）也认**根级** proxy: ----------------------
+# 抓的假绿：把查找绑在 providers 的某一种形状上 —— 嵌套那份会找不到，
+# 这里印 (none)。
+if ! out=$(run --provider-config "$cfg_proxy_nested" --provider alpha \
+    --print-config 2>&1); then
+    fail '⑳ 嵌套形状 + 根级 proxy: 应当成功'
+fi
+want 'proxy = http://127.0.0.1:2334  (source: provider-config)' \
+    '⑳ 嵌套形状下根级 proxy: 没被认（查找绑到了 providers 形状上）'
+want 'provider = alpha' '⑳ 嵌套形状下的供应商选择被带坏了'
+
 # --- 收尾 -------------------------------------------------------------
 echo "e2e-provider-config: 通过（cli/env 两档选择、default、唯一供应商、" \
     "非交互报错、不存在的供应商、--model 压过文件、嵌套形状、" \
-    "--no-dsh-config、坏文件、provider_config 行、TTY 选号）"
+    "--no-dsh-config、坏文件、provider_config 行、TTY 选号、" \
+    "文件根上的 proxy:（生效/空串直连压过 env/被 --proxy 与 " \
+    "--no-proxy 压过/值非法/形状错/嵌套形状））"
 exit 0

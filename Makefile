@@ -2232,7 +2232,7 @@ e2e-proxy: build
 	ws=$$(pwd)/build/selftest_proxy_e2e; req=$$ws/req.bin; \
 	rm -rf $$ws; mkdir -p $$ws; \
 	plog=$$ws/proxy.log; gwlog=$$ws/gw.log; \
-	cleanup() { for p in $$pp $$gwp $$rp $$gws $$ps2 $$dp; do \
+	cleanup() { for p in $$pp $$gwp $$rp $$gws $$ps2 $$dp $$pp2; do \
 		kill $$p 2>/dev/null || true; done; rm -rf $$ws; }; \
 	trap cleanup EXIT; \
 	: "--- 起夹具：网关先起（代理要把它当 --upstream 的目标改写）---"; \
@@ -2439,7 +2439,52 @@ e2e-proxy: build
 		cat $$ws/out6.txt; exit 1; }; \
 	grep -q "PORTABLE-OK" $$ws/out6.txt \
 		|| { echo "FAIL: 绕过代理那一轮没拿到答复"; cat $$ws/out6.txt; exit 1; }; \
-	echo "e2e-proxy: 通过（请求真穿过代理到上游；流式/凭据/CLI 档各一条；代理失败说人话；非法值 rc=1；回环绕过；隧道掐断时目标/代理分开印且不印旧指纹）"
+	: "---- ⑪ 正腿：代理写在 --provider-config 的根级 proxy: 里 ----"; \
+	: "  环境里没有 UYA_AGENT_PROXY：要绿就只能靠那份 pf 文件里的 proxy: 。"; \
+	: "  判据落在代理日志的**绝对形式**请求行上 —— 直连（假绿）印不出来。"; \
+	python3 testdata/mock_proxy.py 0 $$ws/pf.log \
+		--upstream 127.0.0.1:$$gport > $$ws/pf.port 2>&1 & pp2=$$!; \
+	sleep 0.6; \
+	pfport=$$(awk '/^PORT/{print $$2}' $$ws/pf.port); \
+	[ -n "$$pfport" ] || { echo "FAIL: pf 腿的假代理没起来"; \
+		cat $$ws/pf.port; exit 1; }; \
+	: "--- pf 文件：端点/协议/模型全在文件里，代理也在文件里 ---"; \
+	printf '%s\n' \
+		"proxy: 127.0.0.1:$$pfport" \
+		"providers:" \
+		"  mock:" \
+		"    api: openai-completions" \
+		"    baseURL: http://mock-proxy-e2e.invalid:$$gport/v1" \
+		"    apiKey: k" \
+		"    models:" \
+		"      - id: px-pf" \
+		"default: mock" > $$ws/pf.yaml; \
+	: "--- 不给 --model/--api/--base-url，env 里也不留任何代理 ---"; \
+	: "  路线/模型/协议/目录这一族 env 也全摘掉：宿主里一般留着"; \
+	: "  UYA_AGENT_PROVIDER / MODEL / BASE_URL 这些值，它们会顶掉 pf 文件"; \
+	: "  里的 default:，于是这条腿的证据就不再只来自文件 —— 红了也分不清"; \
+	: "  是「文件没生效」还是「环境赢了」。前提是文件唯一，所以摘干净。"; \
+	rc=0; \
+	env -u UYA_AGENT_PROVIDER -u UYA_AGENT_MODEL -u UYA_AGENT_BASE_URL \
+		-u UYA_AGENT_PROXY -u UYA_AGENT_API -u UYA_AGENT_API_KEY \
+		-u UYA_AGENT_PROVIDER_CONFIG -u UYA_AGENT_CONTEXT_WINDOW \
+		-u UYA_AGENT_REASONING_EFFORT -u DSH_HOME \
+		$(OUT) --no-dsh-config --no-tui --no-stream \
+		--provider-config $$ws/pf.yaml --workspace $$ws \
+		--agent-home $$ws/pfhome --timeout-ms 20000 "hi" \
+		> $$ws/pfout.txt 2>&1 || rc=$$?; \
+	[ "$$rc" = "0" ] || { echo "FAIL: pf 文件里的 proxy: 那一轮没跑通（rc=$$rc）"; \
+		cat $$ws/pfout.txt; cat $$ws/pf.log; exit 1; }; \
+	grep -q "PORTABLE-OK" $$ws/pfout.txt \
+		|| { echo "FAIL: pf 腿的答复没上屏"; cat $$ws/pfout.txt; exit 1; }; \
+	grep -q "^ABS POST http://mock-proxy-e2e.invalid:$$gport/v1" $$ws/pf.log \
+		|| { echo "FAIL: 文件里的 proxy: 没生效（代理日志里没有绝对形式请求行）"; \
+		echo "      直连也能让答复上屏，所以这里绿了就是假绿：代理被绕过"; \
+		cat $$ws/pf.log; cat $$ws/pfout.txt; exit 1; }; \
+	grep -q '"model":"px-pf"\|"model": *"px-pf"' $$req \
+		|| { echo "FAIL: 请求里的模型不是 pf 文件写的 px-pf（被别处默认值顶掉）"; \
+		head -c 400 $$req; exit 1; }; \
+	echo "e2e-proxy: 通过（请求真穿过代理到上游；流式/凭据/CLI 档各一条；代理失败说人话；非法值 rc=1；回环绕过；隧道掐断时目标/代理分开印且不印旧指纹；pf 文件里的 proxy: 在无环境代理时也真走代理）"
 
 
 # 步数默认值回归（离线，--print-config 不联网）：默认不限步数（0）；CLI 与环境变量同口径。

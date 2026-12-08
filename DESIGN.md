@@ -10652,6 +10652,28 @@ CONNECT 那一次读写留在 `net/httpc`（它才知道名字解析与泵点）
 必然走这条路 ⇒ 不修就等于新功能的报错被重试层吃掉。现在失败档位跨重试留住
 （`g_rtx_tls_kind`），`make e2e-retry` 的死端口负控腿也随之从「断言那句笼统话」收紧成
 「断言**连不上服务器**，且不许出现 TLS 校验」。
+
+**P185：`--provider-config` 文件里的 `proxy:`**
+
+来源从**两条**（`--proxy` / `--no-proxy` 与 `$UYA_AGENT_PROXY`）变**三条**：一份自包含的
+供应商配置文件（P150）现在也能在**文件根**（与 `providers:` / `llm-pi-ai:` / `default:` /
+`agent-default-model` 同级）写一个可省的 `proxy:`，语法与 `--proxy` **同一个解析器**
+（`net/proxyx`，不另写一份）。优先级只有一条链：
+`--no-proxy` > `--proxy` > 文件里的 `proxy:` > `UYA_AGENT_PROXY` > 没配 —— 文件压过
+环境变量，因为 `--provider-config` 是**人在命令行上显式点的那份文件**，而 env 是继承来的
+（可能是上一个 shell 留的）；命令行两个开关仍然压得住文件。来源多一档 `proxy_src = 4`
+（既有 `2 = env` / `3 = cli` 旁），`--print-config` 印
+`proxy = <值>  (source: provider-config)`；**空串 = 显式直连**（只认 `proxy: ""`；
+裸 `proxy:` 解析成 `YK_NULL`，按形状错报错，不当成「空值」静默改成直连）压过继承来的
+`UYA_AGENT_PROXY`，印成
+`proxy = (disabled by provider-config proxy:)  (source: provider-config)`，并且按不变量 5
+给 `--web` / `--dsh-web` 子进程注入**空值**挡住继承 —— 父子不许分叉。值非法仍走既有出口
+报错退出（`1`），「来源」那一点名 `--provider-config 的 proxy:`。本轮**不做 per-provider
+`proxy:`**：代理是传输层的**进程级**状态，而「本机目标一律直连」（不变量 3）已经把最常见的
+per-provider 需求（本地网关 + 远端供应商共用一份文件）覆盖掉了；真要按提供方分，得在
+`/model` 切提供方时重新解析代理，那是另一轮。同样**不读 `settings.yaml` 的 proxy** ——
+只认这一份文件与既有的两档，来源不会变成四处。
+
 ---
 
 ### 19.17 P92：`tls_pins` 要多条 —— 「新证书过了发证机构校验才学进库」
