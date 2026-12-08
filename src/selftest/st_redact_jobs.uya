@@ -1,0 +1,504 @@
+// src/selftest/st_redact_jobs.uya — 后台任务这条出口（出口B）的脱敏自测
+//
+// 本文件：`redact_jobs_round`（六条腿）：A job_output 的新增段命中脱敏且不误伤
+//   无关变量；B 结算通知的正文；C 一条密钥赋值被两次增量读劈开；D 1 MiB 丢前缀
+//   的落点切在密钥行中间；E 多次增量读的**拼接** == 整段一次脱敏，且游标按原始
+//   字节推进（无漏无重）；F 无密钥文本逐字节原样 + 脱敏幂等。
+// 不变量：① 假值一律 `sk-FAKE-0000`：不读真环境、不打印任何真值；② 任务输出由
+//   夹具直接写进 `Job.buf`（不靠子进程出字节），fork 出来的孩子只为让 `job_check`
+//   有 pid 可收 —— **绝不注册 pid=-1**（那会让 `waitpid(-1)` 收走自测进程的别的
+//   孩子，见 st_bg_notify.uya 的同款说明）；③ 红的时候逐条点名（`ty_fail`），
+//   一条红不挡后面的，一次看全。
+// 依赖：合并命名空间里的 `bgn_job_fork_sleep` / `bgn_job_wait_done` /
+//   `bgn_job_args_into` / `bgn_job_parse` / `bgn_job_cleanup`
+//   （st_bg_notify.uya）、`ty_fail`（st_tty_sse.uya）、`find_from`
+//   （st_round_driver.uya）、`redact_buf`（tools/redact.uya）、`write_all_fd`
+//   （foundation/bufx）、`bg_notes_*`（agent/ag_bg_notes.uya）、`jobs_*`。
+// 命名：对外 `redact_jobs_round`；私有 `rdj_*`。
+
+// 假密钥的值：六条腿共用，断言只看它在不在输出里
+const RDJ_SECRET: &const byte = "sk-FAKE-0000";
+// job_output 回执里输出的终点：它后面全是装饰，不参与「拼接 == 整体脱敏」
+const RDJ_MARK: &const byte = "\n[status: ";
+// 占位文案（这次没有可交出去的新增输出）
+const RDJ_NONE: &const byte = "(no new output)";
+// 截断标记（在 `[status: …]` 之前出现，也算装饰，不参与拼接比较）
+const RDJ_CUTMARK: &const byte = "\n[output truncated]";
+// 腿 D 的密钥行（27 字节：`=` 在第 14 字节，值到第 25 字节）
+const RDJ_CUT: &const byte = "MY_SECRET_KEY=sk-FAKE-0000\n";
+// 腿 D 每块写多少字节：与 shellselftest 的 B3 同量级（管道只有 64 KiB）
+const RDJ_BLK: usize = 16383;
+
+// 摆一条任务：真 fork 一个「睡 ms 毫秒就退」的孩子；rfd < 0 = 不给管道
+// （输出由夹具自己塞）。返回任务 id（失败 -1），pid 从 pid 回传。
+fn rdj_open(jt: &JobTable, ms: i32, rfd: i32, pid: &i32) i32 {
+    jobs_init(jt);
+    var lbl: Buf = buf_new(16);
+    defer { buf_free(&lbl); }
+    _ = buf_append_cstr(&lbl, "脱敏夹具");
+    pid[0] = bgn_job_fork_sleep(ms);
+    if pid[0] < 0 {
+        return -1;
+    }
+    return job_register(jt, pid[0], rfd, lbl.ptr as &const byte, lbl.len);
+}
+
+// 往任务的输出缓冲里直接塞一段（模拟子进程刚写出来）
+fn rdj_poke(jt: &JobTable, lit: &const byte) void {
+    _ = buf_append_cstr(&jt.items[0].buf, lit);
+}
+
+// 调一次 job_output（`wait=false`，即瞄一眼）；返回 false = 夹具自己坏了
+fn rdj_call(jt: &JobTable, jid: i32, out: &Buf) bool {
+    var raw: &void = malloc(4096);
+    if ((raw as &byte) as usize) == 0 {
+        return false;
+    }
+    defer { free(raw); }
+    var args: Buf = buf_new(96);
+    defer { buf_free(&args); }
+    bgn_job_args_into(&args, jid, -1);
+    var av: JsonValue = JsonValue.json_null();
+    if !bgn_job_parse(&args, raw, &av) {
+        return false;
+    }
+    jobs_tool_output(jt, &av, out);
+    return true;
+}
+
+// 两段字节是否完全一样（拼接结果 vs 整段一次脱敏的结果）
+fn rdj_same(a: &const Buf, b: &const Buf) bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a.ptr[i] != b.ptr[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 把一次回执里「属于任务输出」的那段接进 acc：`[status: …]` 起是装饰，
+// `(no new output)` 是占位（不是输出），两者一个字节都不接。
+fn rdj_payload(src: &const Buf, acc: &Buf) void {
+    const k: isize = find_from(src.ptr as &const byte, src.len, RDJ_MARK,
+        bufx_cstr_len(RDJ_MARK), 0);
+    const k2: isize = find_from(src.ptr as &const byte, src.len, RDJ_CUTMARK,
+        bufx_cstr_len(RDJ_CUTMARK), 0);
+    var n: usize = src.len;
+    if k >= 0 {
+        n = k as usize;
+    }
+    if k2 >= 0 && (k2 as usize) < n {
+        n = k2 as usize;
+    }
+    if bufx_eq_cstr(src.ptr as &const byte, n, RDJ_NONE) {
+        return;
+    }
+    _ = buf_append(acc, src.ptr, n);
+}
+
+// 腿 A：job_output 的新增段里不能有密钥原值，无关变量不许被误伤
+fn rdj_leg_hit(tag: &const byte, ok: &bool) void {
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid: i32 = -1;
+    const jid: i32 = rdj_open(&jt, 400, -1, &pid);
+    if jid < 0 {
+        ty_fail(tag, "腿A：fork / register 失败" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    rdj_poke(&jt, "OPENAI_API_KEY_0011AI=sk-FAKE-0000\n");
+    rdj_poke(&jt, "PATH=/usr/bin\n");
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    if !rdj_call(&jt, jid, &out) {
+        ty_fail(tag, "腿A：参数 JSON 没解析成功" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    if bufx_contains(&out, RDJ_SECRET) {
+        ty_fail(tag, "腿A：job_output 还带着假密钥原值" as &const byte, ok);
+    }
+    if !bufx_contains(&out, "OPENAI_API_KEY_0011AI=***") {
+        ty_fail(tag, "腿A：回执里没有脱敏后的那一行" as &const byte, ok);
+    }
+    if !bufx_contains(&out, "PATH=/usr/bin") {
+        ty_fail(tag, "腿A：无关变量 PATH 被误伤" as &const byte, ok);
+    }
+    bgn_job_cleanup(&jt, pid);
+}
+
+// 腿 B：结算时推给模型的完成通知（正文带输出尾部）同样不许带原值，
+// 而且**不许动 read_off** —— 通知里带的是拷贝，增量语义不能被通知吃掉。
+fn rdj_leg_notify(tag: &const byte, ok: &bool) void {
+    bg_notes_init();
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid: i32 = -1;
+    const jid: i32 = rdj_open(&jt, 100, -1, &pid);
+    if jid < 0 {
+        ty_fail(tag, "腿B：fork / register 失败" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    rdj_poke(&jt, "UYA_AGENT_API_KEY=sk-FAKE-0000\n");
+    rdj_poke(&jt, "PATH=/usr/bin\n");
+    jt.items[0].read_off = 1;          // 假装模型已经读过 1 字节
+    if !bgn_job_wait_done(&jt, 0) {
+        ty_fail(tag, "腿B：子进程 3 s 还没结算" as &const byte, ok);
+    }
+    if bg_notes_len() != 1 {
+        ty_fail(tag, "腿B：结算后没有完成通知" as &const byte, ok);
+    } else {
+        const it: &const Buf = &g_bg_notes.items[0];
+        if bufx_contains(it, RDJ_SECRET) {
+            ty_fail(tag, "腿B：完成通知还带着假密钥原值" as &const byte, ok);
+        }
+        if !bufx_contains(it, "UYA_AGENT_API_KEY=***") {
+            ty_fail(tag, "腿B：通知里没有脱敏后的那一行" as &const byte, ok);
+        }
+        if !bufx_contains(it, "PATH=/usr/bin") {
+            ty_fail(tag, "腿B：通知里的无关变量被误伤" as &const byte, ok);
+        }
+    }
+    if jt.items[0].read_off != 1 {
+        ty_fail(tag, "腿B：通知把 read_off 动了（增量语义被吃）" as &const byte,
+            ok);
+    }
+    bgn_job_cleanup(&jt, pid);
+}
+
+// 腿 C：一条密钥赋值被两次读取劈开（第一次只读到 `MY_SECRET_K`）。逐片各自
+// 脱敏必漏：后半截 `EY=…` 单独看不出是赋值（名字被切了，段里不再有 KEY）。
+// 要求：被劈开的那一段不许把原值交出去（盖成 `***` 也算过）。
+fn rdj_leg_split(tag: &const byte, ok: &bool) void {
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid: i32 = -1;
+    const jid: i32 = rdj_open(&jt, 800, -1, &pid);
+    if jid < 0 {
+        ty_fail(tag, "腿C：fork / register 失败" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    var o1: Buf = buf_new(256);
+    defer { buf_free(&o1); }
+    var o2: Buf = buf_new(256);
+    defer { buf_free(&o2); }
+    rdj_poke(&jt, "MY_SECRET_K");
+    const r1: bool = rdj_call(&jt, jid, &o1);
+    rdj_poke(&jt, "EY=sk-FAKE-0000\n");
+    const r2: bool = rdj_call(&jt, jid, &o2);
+    if !r1 || !r2 {
+        ty_fail(tag, "腿C：参数 JSON 没解析成功" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    var acc: Buf = buf_new(256);
+    defer { buf_free(&acc); }
+    rdj_payload(&o1, &acc);
+    rdj_payload(&o2, &acc);
+    if bufx_contains(&acc, RDJ_SECRET) {
+        ty_fail(tag, "腿C：被劈开的密钥原值漏了出去" as &const byte, ok);
+    }
+    if !bufx_contains(&acc, "***") {
+        ty_fail(tag, "腿C：残行没有被盖成占位" as &const byte, ok);
+    }
+    // 同一行被切四刀（刀口落在名字里、也落在值里）：每一片都不许带原值，
+    // 而游标必须把这 27 个原始字节全部记作「已交付」（无漏无重）。
+    bgn_job_cleanup(&jt, pid);
+    var jt2: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid2: i32 = -1;
+    const jid2: i32 = rdj_open(&jt2, 800, -1, &pid2);
+    if jid2 < 0 {
+        ty_fail(tag, "腿C2：fork / register 失败" as &const byte, ok);
+        bgn_job_cleanup(&jt2, pid2);
+        return;
+    }
+    var acc2: Buf = buf_new(256);
+    defer { buf_free(&acc2); }
+    var o3: Buf = buf_new(128);
+    defer { buf_free(&o3); }
+    var raw2: usize = 0;
+    var q: usize = 0;
+    while q < 4 {
+        var piece: &const byte = "MY";
+        if q == 1 {
+            piece = "_SECR";
+        } else if q == 2 {
+            piece = "ET_KEY=sk-F";
+        } else if q == 3 {
+            piece = "AKE-0000\n";
+        }
+        rdj_poke(&jt2, piece);
+        raw2 = raw2 + bufx_cstr_len(piece);
+        buf_reset(&o3);
+        if !rdj_call(&jt2, jid2, &o3) {
+            ty_fail(tag, "腿C2：参数 JSON 没解析成功" as &const byte, ok);
+            break;
+        }
+        rdj_payload(&o3, &acc2);
+        if jt2.items[0].read_off != raw2 {
+            ty_fail(tag, "腿C2：游标没按原始字节推进" as &const byte, ok);
+        }
+        q = q + 1;
+    }
+    if bufx_contains(&acc2, RDJ_SECRET) || bufx_contains(&acc2, "sk-F")
+        || bufx_contains(&acc2, "FAKE") {
+        ty_fail(tag, "腿C2：四刀的某一片把原值放出去了" as &const byte, ok);
+    }
+    if jt2.items[0].read_off != raw2 || acc2.len >= raw2 {
+        ty_fail(tag, "腿C2：拼接没有盖住全部原始字节" as &const byte, ok);
+    }
+    bgn_job_cleanup(&jt2, pid2);
+}
+
+// 往管道里喂一段并 drain 一次（管道只有 64 KiB，不 drain 会写死）
+fn rdj_feed(jt: &JobTable, wfd: i32, p: &const byte, n: usize) bool {
+    if !write_all_fd(wfd, p, n) {
+        return false;
+    }
+    job_drain(jt, 0);
+    return true;
+}
+
+// 腿 D：尾部缓冲越界丢前缀，落点切在密钥行中间（`NAME=` 的头被丢掉 ⇒
+// 保留段的第一行不是行首，按行首匹配的脱敏认不出）。要求：落点推到行首，
+// 推不动时也绝不能把原值留在保留段里；截断标记照常给（判据在脱敏之前）。
+fn rdj_leg_cut(tag: &const byte, ok: &bool) void {
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        ty_fail(tag, "腿D：pipe2 失败" as &const byte, ok);
+        return;
+    }
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid: i32 = -1;
+    const jid: i32 = rdj_open(&jt, 3000, fds[0], &pid);
+    if jid < 0 {
+        ty_fail(tag, "腿D：job_register 失败" as &const byte, ok);
+        _ = sys_close(fds[0]) catch {};
+        _ = sys_close(fds[1]) catch {};
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    var fed: bool = rdj_feed(&jt, fds[1], RDJ_CUT, bufx_cstr_len(RDJ_CUT));
+    // 铺到 JOB_BUF_MAX + 16 字节：丢前缀的落点（第 16 字节）落在值中间
+    var blk: [byte: RDJ_BLK] = [0: RDJ_BLK];
+    var i: usize = 0;
+    while i < RDJ_BLK {
+        blk[i] = 112 as byte;          // 'p'
+        i = i + 1;
+    }
+    var left: usize = JOB_BUF_MAX - 12;
+    while fed && left > 0 {
+        var n: usize = RDJ_BLK;
+        if n > left {
+            n = left;
+        }
+        if !rdj_feed(&jt, fds[1], &blk[0] as &const byte, n) {
+            fed = false;
+        }
+        left = left - n;
+    }
+    if fed && !rdj_feed(&jt, fds[1], "\n", 1) {
+        fed = false;
+    }
+    _ = sys_close(fds[1]) catch {};
+    if !fed {
+        ty_fail(tag, "腿D：往管道里喂字节失败" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    if !jt.items[0].truncated {
+        ty_fail(tag, "腿D：夹具没推过界（没触发丢前缀）" as &const byte, ok);
+    }
+    var out: Buf = buf_new(4096);
+    defer { buf_free(&out); }
+    if !rdj_call(&jt, jid, &out) {
+        ty_fail(tag, "腿D：参数 JSON 没解析成功" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    if bufx_contains(&jt.items[0].buf, RDJ_SECRET) {
+        ty_fail(tag, "腿D：保留段里还留着密钥原值" as &const byte, ok);
+    }
+    if bufx_contains(&out, "FAKE") {
+        ty_fail(tag, "腿D：切在行中间的残行把值放出去了" as &const byte, ok);
+    }
+    if !bufx_contains(&out, "[output truncated]") {
+        ty_fail(tag, "腿D：截断标记丢了（判据要先于脱敏）" as &const byte, ok);
+    }
+    // 无漏：保留段里的字节要一个不少地交出去（多丢的只有那个残行头）
+    var acc: Buf = buf_new(JOB_BUF_MAX + 64);
+    defer { buf_free(&acc); }
+    rdj_payload(&out, &acc);
+    if acc.len != jt.items[0].buf.len {
+        ty_fail(tag, "腿D：交付的字节数与保留段不等" as &const byte, ok);
+        out_err("  acc = ");
+        out_err_dec(acc.len);
+        out_err(" buf = ");
+        out_err_dec(jt.items[0].buf.len);
+        out_err("\n");
+    }
+    if jt.items[0].read_off != jt.items[0].buf.len {
+        ty_fail(tag, "腿D：交付后游标没落在缓冲末尾" as &const byte, ok);
+    }
+    bgn_job_cleanup(&jt, pid);
+}
+
+// 腿 E：多次增量读的**拼接**必须与「整段一次脱敏」逐字节一样，且游标按
+// **原始**字节数推进（脱敏把输出缩短了，游标跟着缩就是漏读/重读的根）。
+fn rdj_leg_cursor(tag: &const byte, ok: &bool) void {
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid: i32 = -1;
+    const jid: i32 = rdj_open(&jt, 900, -1, &pid);
+    if jid < 0 {
+        ty_fail(tag, "腿E：fork / register 失败" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    var whole: Buf = buf_new(512);
+    defer { buf_free(&whole); }
+    var acc: Buf = buf_new(512);
+    defer { buf_free(&acc); }
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    var raw: usize = 0;
+    var k: usize = 0;
+    while k < 3 {
+        var lit: &const byte = "TOKEN_A=sk-FAKE-0000\nplain line 1\n";
+        if k == 1 {
+            lit = "中文行 漢字\nUYA_PASSWORD_2=sk-FAKE-0000\n";
+        } else if k == 2 {
+            lit = "MONKEY=banana\nTAIL_LINE=no-secret\n";
+        }
+        _ = buf_append_cstr(&whole, lit);
+        rdj_poke(&jt, lit);
+        raw = raw + bufx_cstr_len(lit);
+        buf_reset(&out);
+        if !rdj_call(&jt, jid, &out) {
+            ty_fail(tag, "腿E：参数 JSON 没解析成功" as &const byte, ok);
+            break;
+        }
+        rdj_payload(&out, &acc);
+        if jt.items[0].read_off != raw {
+            ty_fail(tag, "腿E：游标没按原始字节数推进" as &const byte, ok);
+            out_err("  read_off = ");
+            out_err_dec(jt.items[0].read_off);
+            out_err(" raw = ");
+            out_err_dec(raw);
+            out_err("\n");
+        }
+        k = k + 1;
+    }
+    redact_buf(&whole);
+    if !rdj_same(&acc, &whole) {
+        ty_fail(tag, "腿E：增量拼接 != 整段脱敏（有漏读或重读）"
+            as &const byte, ok);
+        out_err("  acc = ");
+        out_err_dec(acc.len);
+        out_err(" whole = ");
+        out_err_dec(whole.len);
+        out_err(" raw = ");
+        out_err_dec(raw);
+        out_err("\n");
+    }
+    // 脱敏确实缩短了输出，而游标仍落在原始末尾（这才叫按原始字节推进）
+    if acc.len >= raw {
+        ty_fail(tag, "腿E：脱敏没有改变长度（这条腿没测到东西）"
+            as &const byte, ok);
+    }
+    var again: Buf = buf_new(256);
+    defer { buf_free(&again); }
+    var more: Buf = buf_new(64);
+    defer { buf_free(&more); }
+    if rdj_call(&jt, jid, &again) {
+        rdj_payload(&again, &more);
+        if more.len != 0 {
+            ty_fail(tag, "腿E：读过的字节被重读了" as &const byte, ok);
+        }
+    }
+    bgn_job_cleanup(&jt, pid);
+}
+
+// 腿 F：没有密钥变量的文本**逐字节**原样（误伤就是打破增量语义）；
+// 以及幂等：脱敏过的文本再过一次脱敏，一个字都不许再变。
+fn rdj_leg_plain(tag: &const byte, ok: &bool) void {
+    var jt: JobTable = JobTable{ items: [], next_id: 1 };
+    var pid: i32 = -1;
+    const jid: i32 = rdj_open(&jt, 400, -1, &pid);
+    if jid < 0 {
+        ty_fail(tag, "腿F：fork / register 失败" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    const P1: &const byte = "MONKEY=banana\nKEYBOARD_LAYOUT=us\n";
+    const P2: &const byte = "AUTHOR=someone\nPATH=/usr/bin\nprintf: 完成\n";
+    rdj_poke(&jt, P1);
+    rdj_poke(&jt, P2);
+    var raw2: Buf = buf_new(256);
+    defer { buf_free(&raw2); }
+    _ = buf_append_cstr(&raw2, P1);
+    _ = buf_append_cstr(&raw2, P2);
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    var acc: Buf = buf_new(512);
+    defer { buf_free(&acc); }
+    if !rdj_call(&jt, jid, &out) {
+        ty_fail(tag, "腿F：参数 JSON 没解析成功" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    rdj_payload(&out, &acc);
+    if !rdj_same(&acc, &raw2) {
+        ty_fail(tag, "腿F：无密钥的文本被改写了（误伤）" as &const byte, ok);
+        out_err("  acc = ");
+        out_err_dec(acc.len);
+        out_err(" raw = ");
+        out_err_dec(raw2.len);
+        out_err("\n");
+    }
+    // 命中一次之后再把回执过一遍脱敏：`NAME=***` 必须是稳定点
+    rdj_poke(&jt, "AWS_SECRET_KEY=sk-FAKE-0000\n");
+    var o2: Buf = buf_new(256);
+    defer { buf_free(&o2); }
+    var hit: Buf = buf_new(256);
+    defer { buf_free(&hit); }
+    if !rdj_call(&jt, jid, &o2) {
+        ty_fail(tag, "腿F：第二次读取没跑起来" as &const byte, ok);
+        bgn_job_cleanup(&jt, pid);
+        return;
+    }
+    rdj_payload(&o2, &hit);
+    if !bufx_contains(&hit, "AWS_SECRET_KEY=***") {
+        ty_fail(tag, "腿F：新增段没有脱敏" as &const byte, ok);
+    }
+    var twice: Buf = buf_new(hit.len + 16);
+    defer { buf_free(&twice); }
+    _ = buf_append(&twice, hit.ptr, hit.len);
+    redact_buf(&twice);
+    if !rdj_same(&twice, &hit) {
+        ty_fail(tag, "腿F：脱敏不幂等" as &const byte, ok);
+    }
+    bgn_job_cleanup(&jt, pid);
+}
+
+// 入口：六条腿都跑（一条红不挡后面的，一次看全）
+export fn redact_jobs_round(tag: &const byte) bool {
+    var ok: bool = true;
+    rdj_leg_hit(tag, &ok);
+    rdj_leg_notify(tag, &ok);
+    rdj_leg_split(tag, &ok);
+    rdj_leg_cut(tag, &ok);
+    rdj_leg_cursor(tag, &ok);
+    rdj_leg_plain(tag, &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（job_output / 完成通知 / 劈开的密钥 / 丢前缀落点 /");
+        out_err(" 拼接==整体脱敏 / 幂等不误伤）\n");
+    }
+    return ok;
+}

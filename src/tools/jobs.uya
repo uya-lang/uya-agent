@@ -5,7 +5,9 @@
 //   （fork 已在调用方完成）、**收养** `job_adopt`（进程已经在跑，只接手它的两路读端，
 //   给 monitor 的「让路」用）、腾位置的 `job_reclaim_oldest`、收养判据
 //   `jobs_can_adopt` 与 `job_adopt_last_reclaimed`（上一次回收了哪条旧任务），
-//   以及三个工具入口 `jobs_tool_list`/`jobs_tool_output`/`jobs_tool_kill`。
+//   以及三个工具入口 `jobs_tool_list`/`jobs_tool_output`/`jobs_tool_kill`；交付脱敏
+//   的 `job_line_snap`/`job_mask_head`/`job_at_line`/`job_emit_redacted`/
+//   `job_note_body`。
 // 不变量：① 输出只保留**内存尾部**（`JOB_BUF_MAX`=1 MiB）：超出丢弃旧字节并在结果里标
 //   `[output truncated]`（DSH 会落盘 spill，本项目记为偏离）；丢弃的前缀必须切在
 //   **UTF-8 字符边界**（1 MiB 不是 3 的倍数，按字节切会留下孤立续字节）；② 状态三态 `JOB_RUNNING`/
@@ -27,6 +29,11 @@
 //   用户按中断就立刻收工（后台任务本身不动，要 `job_kill` 才杀）；
 //   ⑧ 已知代价：被收养的进程两路管道各读各的，「stdout 与 stderr 的真实交错顺序」
 //   丢失 —— 只保留「先 stdout 后 stderr」的分段（后台任务两路并进一路，没有这个问题）。
+//   ⑨ 交给模型的输出（`jobs_tool_output` 的新增段、结算通知的正文）在**交付前**
+//   过一遍 `redact_buf`（tools/redact.uya）：变量名带 KEY / TOKEN / SECRET… 的
+//   赋值行整行盖成 `***`。脱敏只作用在「已确定要交付的那段」的**副本**上：
+//   `j.buf` 永远是原始字节，`read_off` 永远按**原始**字节数推进（脱敏会改长度，
+//   按脱敏后的长度推进就会漏读/重读）；交付若切在一行中间，那一行按残行盖掉。
 // 依赖：libc.syscall/unistd/fcntl/signal（poll/read/waitpid/kill）、foundation/bufx、
 //   foundation/jsonx；本仓 tools/shellx（`sh_kill_tree`）、agent（泵点 `agent_pump_light`/
 //   `agent_pump_block`）。
@@ -50,6 +57,13 @@ use libc.signal;
 export const JOB_MAX: usize = 8;
 const JOB_BUF_MAX: usize = 1048576;   // 每个任务保留的输出上限（尾部）
 const JOB_OUT_READ: usize = 32768;
+// 值被盖掉之后留下的占位（与 tools/redact.uya 的 RD_MASK 同文案）
+const JOB_MASK: &const byte = "***";
+// 交付路径自己兜不住时替原文的那句（fail closed：原文一个字节都不出门）
+const JOB_HOLD: &const byte = "[output withheld: out of memory]\n";
+// 丢前缀的落点往后找行首最多找这么多字节。找不到 = 一条长过窗口的超长行，
+// 硬推会把大段没读过的输出一起丢掉 —— 那种残行改由 `job_mask_head` 盖掉。
+const JOB_LINE_SNAP: usize = 65536;
 
 export const JOB_RUNNING: u8 = 0;
 export const JOB_DONE: u8 = 1;
@@ -67,6 +81,7 @@ export struct Job {
     rfd: i32,            // stdout 读端（后台任务里 stderr 早已并进这一路）
     efd: i32,            // 第二路（stderr）读端；-1 = 没有（后台任务）/ 已经并掉
     err_marked: bool,    // 第二路第一次读到字节时补过 `[stderr]` 抬头（每 Job 一次）
+    head_line: bool,     // buf 开头是不是真正的行首（丢前缀的落点定，见 job_line_snap）
     status: u8,
     exit_code: i32,
     truncated: bool,
@@ -93,6 +108,7 @@ fn job_empty() Job {
         rfd: -1,
         efd: -1,
         err_marked: false,
+        head_line: true,
         status: JOB_RUNNING,
         exit_code: 0,
         truncated: false,
@@ -214,6 +230,9 @@ fn job_drain_fd(j: &Job, fd: i32, is_err: bool, tmp: &byte) void {
                 drop = drop + 1;
                 back = back + 1;
             }
+            // 落点再推到行首（见 job_line_snap）：推不动（超长残行）时 head_line
+            // 记假，交付路径会把残行整段盖掉，绝不放原文。
+            j.head_line = job_line_snap(j, &drop);
             buf_drop_prefix(&j.buf, drop);
             if j.read_off > drop {
                 j.read_off = j.read_off - drop;
@@ -223,6 +242,61 @@ fn job_drain_fd(j: &Job, fd: i32, is_err: bool, tmp: &byte) void {
             j.truncated = true;
         }
     }
+}
+
+// 丢前缀的落点从「UTF-8 字符边界」再推到**行首**，返回推完之后落点是不是行首。
+// 切在一行中间 ⇒ 保留段的第一行是残行，而 `redact_*` 只认行首的 `NAME=VALUE`：
+// 名字被切成 `EY=…` 时段里没有 KEY / TOKEN 了，那行的值就会照原样出去。所以
+// 本来就在行首什么都不动；否则往后找下一个换行、推到它之后（上限 JOB_LINE_SNAP，
+// 见 job_mask_head 的兜底）。找到/本来就在给 true。
+fn job_line_snap(j: &const Job, drop: &usize) bool {
+    const at: usize = drop[0];
+    if at == 0 || j.buf.ptr[at - 1] == 10 as byte {
+        return true;
+    }
+    var i: usize = at;
+    var span: usize = 0;
+    while i < j.buf.len && span < JOB_LINE_SNAP {
+        if j.buf.ptr[i] == 10 as byte {
+            drop[0] = i + 1;
+            return true;
+        }
+        i = i + 1;
+        span = span + 1;
+    }
+    return false;
+}
+
+// 把 b 开头那一行整段盖掉：这一段是从一行**中间**开始的（交付切过一行、或丢
+// 前缀切在行中间），行首匹配认不出被切开的名字尾段，值就会漏 —— 与 redact.uya
+// 的取舍一致：宁可多藏。内存兜不住就整段扣下，同样不放原文。
+fn job_mask_head(b: &Buf) void {
+    var i: usize = 0;
+    while i < b.len && b.ptr[i] != 10 as byte {
+        i = i + 1;
+    }
+    if i == 0 {
+        return;                     // 本来就切在行首之后：没有残行
+    }
+    var keep: Buf = buf_new(b.len - i + 8);
+    defer { buf_free(&keep); }
+    if !buf_valid(&keep) || !buf_append(&keep, &b.ptr[i], b.len - i) {
+        buf_reset(b);
+        _ = buf_append_cstr(b, JOB_HOLD);
+        return;
+    }
+    buf_reset(b);
+    _ = buf_append_cstr(b, JOB_MASK);
+    _ = buf_append(b, keep.ptr, keep.len);
+}
+
+// 从 read_off 起的那一段是不是从行首开始：落在换行之后就是行首；read_off == 0
+// 时要看保留段的开头（丢前缀的落点决定，见 job_line_snap）。
+fn job_at_line(j: &const Job) bool {
+    if j.read_off == 0 {
+        return j.head_line;
+    }
+    return j.buf.ptr[j.read_off - 1] == 10 as byte;
 }
 
 // 把两路管道里**现有**的字节都读干净（非阻塞）。顺序固定：先 stdout 再 stderr ——
@@ -300,9 +374,11 @@ fn job_note_terminal(t: &JobTable, idx: usize) void {
         return;
     }
     j.noted = true;
+    var body: Buf = job_note_body(j);
+    defer { buf_free(&body); }
     _ = bg_notes_push_job(j.id, j.status, j.exit_code, j.start_ms, ua_now_ms(),
         j.label.ptr as &const byte, j.label.len,
-        j.buf.ptr as &const byte, j.buf.len, j.truncated);
+        body.ptr as &const byte, body.len, j.truncated);
     // 滚动区那一行（`--quiet` / 子代理进程里 view_enabled() 为假，一个字节都不写）。
     // 与子代理的 `view_agents_note` 对称：终态的通知只此一处发。
     view_jobs_note(j.id, j.status, j.exit_code, j.start_ms, ua_now_ms(),
@@ -340,6 +416,7 @@ export fn job_register(t: &JobTable, pid: i32, rfd: i32, label: &const byte, lab
     j.rfd = rfd;
     j.efd = -1;              // 后台任务：stderr 早已并进 rfd（形状与 P7 逐字节一致）
     j.err_marked = false;
+    j.head_line = true;
     j.status = JOB_RUNNING;
     j.exit_code = 0;
     j.truncated = false;
@@ -456,6 +533,7 @@ export fn job_adopt(t: &JobTable, pid: i32, rfd: i32, efd: i32,
     j.rfd = rfd;
     j.efd = efd;
     j.err_marked = false;
+    j.head_line = true;
     j.status = JOB_RUNNING;
     j.exit_code = 0;
     j.truncated = false;
@@ -568,6 +646,49 @@ fn job_wait(t: &JobTable, idx: usize, timeout_ms: i32) void {
     }
 }
 
+// 把 [read_off, end) 交付给调用方：原始字节先拷一份、脱敏、再出去，游标按
+// **原始**字节数推进（脱敏后的长度与它无关 —— 跟着缩就会漏读/重读）。这一段
+// 若不是从行首开始（上一次交付切在一行中间），开头那个残行整段盖掉。
+// 返回 false = 临时缓冲拿不到：一个字节都不许出门，游标也不动（下次再试）。
+fn job_emit_redacted(j: &Job, end: usize, out: &Buf) bool {
+    if end <= j.read_off {
+        return true;
+    }
+    const take: usize = end - j.read_off;
+    var tmp: Buf = buf_new(take + 16);
+    defer { buf_free(&tmp); }
+    if !buf_valid(&tmp) || !buf_append(&tmp, &j.buf.ptr[j.read_off], take) {
+        return false;
+    }
+    redact_buf(&tmp);
+    if !job_at_line(j) {
+        job_mask_head(&tmp);
+    }
+    if !buf_append(out, tmp.ptr, tmp.len) {
+        return false;
+    }
+    j.read_off = end;
+    return true;
+}
+
+// 结算通知的正文（`bg_notes_push_job` 的 body 参数）：整段拷一份、脱敏，
+// 顺序必须是**先脱敏、后截尾**：`bgn_tail_into` 按字节切，切点会落在一行中间，
+// 那时再脱就认不出行首了；先脱敏则切到哪一段都不会露出原值。read_off 不动
+// （通知带的是拷贝，job_output 的增量语义不许被通知吃掉）。
+fn job_note_body(j: &const Job) Buf {
+    var body: Buf = buf_new(j.buf.len + 16);
+    if !buf_valid(&body) || !buf_append(&body, j.buf.ptr, j.buf.len) {
+        buf_reset(&body);
+        _ = buf_append_cstr(&body, JOB_HOLD);
+        return body;
+    }
+    redact_buf(&body);
+    if !j.head_line {
+        job_mask_head(&body);
+    }
+    return body;
+}
+
 // job_output 工具：默认只回**增量**（上次交出去之后的字节）；`wait=true` 则先阻塞等
 // 任务结束或超时（默认 30000 ms，`timeout_ms` 上限 600000）；无新输出回 `(no new output)`，
 // 尾部补状态行 `[status: …, exit N]`（被信号杀时 exit = 128 + 信号号）。
@@ -631,12 +752,11 @@ export fn jobs_tool_output(t: &JobTable, args: &const JsonValue, out: &Buf) void
     }
 
     const j: &Job = &t.items[si];
+    // 新增输出过一遍脱敏再交给模型（游标按原始字节推进，见 job_emit_redacted）
     if j.read_off < j.buf.len {
-        const take: usize = j.buf.len - j.read_off;
-        _ = buf_append(out, &j.buf.ptr[j.read_off], take);
-        j.read_off = j.buf.len;
-    } else if j.buf.len == 0 {
-        _ = buf_append_cstr(out, "(no new output)");
+        if !job_emit_redacted(j, j.buf.len, out) {
+            _ = buf_append_cstr(out, JOB_HOLD);
+        }
     } else {
         _ = buf_append_cstr(out, "(no new output)");
     }

@@ -1,0 +1,530 @@
+// src/selftest/st_redact_deleg.uya — 出口A（子代理终答）脱敏的自测轮
+//
+// 本文件：`redact_deleg_round` —— 终答进 `d.buf` 的两条路都要过 `redact_buf`：
+//   `deleg_result_into`（读 `<dir>/result`，认领结算与 resume 重放共用）与
+//   `deleg_answer_from_log`（result 缺失时回退读 worker 会话日志），外加一条
+//   真走 `deleg_check` 的认领接线腿（fd<0 分支，src/agent/deleg.uya:1241）。
+// 不变量：① 夹具里只有明显假值（`sk-FAKE-0000` / `sk-FAKE-AFTER`），不读环境、
+//   不跑 env / printenv；② 只写 /tmp 下的夹具目录，不起 worker、不连网、不 fork；
+//   ③ **截断判据是原文字节数**：敏感行放在截断点之前、哨兵放在之后 —— 脱敏一旦
+//     在读取中途生效，哨兵会被读进来、`d.buf.len` 也对不上（这两条就是红判据）；
+//   ④ 没有密钥的终答逐字节原样（接线前后都必须绿：它是「不误伤」那半）。
+// 依赖：agent/deleg（`Deleg`/`DelegTable`/`deleg_init`/`deleg_free`/
+//   `deleg_check`/`DELEG_BUF_MAX`）、agent/deleg_persist（`deleg_result_into`/
+//   `deleg_answer_from_log`）、tools/redact（`redact_buf`）、session/session
+//   （`sess_mkdir_p`/`sess_session_path`）、st_stats_ctx 的 `stx_*`、
+//   st_tty_sse 的 `ty_fail`（合并命名空间，无本地 use）。
+// 命名：对外 `redact_deleg_round`；私有 `rdg_*`。
+
+// 夹具里那条敏感行的字节数：原文 24（"FAKE_TOKEN=sk-FAKE-0000\n"），
+// 脱敏后 15（"FAKE_TOKEN=***\n"）—— 两条截断腿的长度判据由这两个数推出来。
+const RDG_LINE_RAW: usize = 24;
+const RDG_LINE_MASKED: usize = 15;
+
+// 写一个文件（path 不带 NUL，这里补）；O_TRUNC：连跑两次从同一份夹具开始
+fn rdg_put(path: &const Buf, body: &const Buf) bool {
+    var pz: Buf = buf_new(path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, path.ptr, path.len);
+    _ = buf_append_byte(&pz, 0);
+    const fd: i32 = sys_open(&pz.ptr[0] as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch { return false; };
+    defer { _ = sys_close(fd) catch {}; }
+    if body.len == 0 {
+        return true;
+    }
+    return write_all_fd(fd, body.ptr as &const byte, body.len);
+}
+
+// 追加 path+suffix 再补 NUL，然后 unlink（目录留在 /tmp 方便复现，
+// 与 st_bg_notify 的夹具同一口径）
+fn rdg_rm(path: &const Buf, suffix: &const byte) void {
+    var pz: Buf = buf_new(path.len + 24);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, path.ptr, path.len);
+    _ = buf_append_cstr(&pz, suffix);
+    _ = buf_append_byte(&pz, 0);
+    _ = sys_unlink(&pz.ptr[0] as *const byte) catch {};
+}
+
+// 造本轮夹具根（/tmp/uya_rdeleg_<毫秒>）并建好
+fn rdg_base(out: &Buf) void {
+    _ = buf_append_cstr(out, "/tmp/uya_rdeleg_");
+    _ = buf_append_i64(out, ua_now_ms() as i64);
+    var dz: Buf = buf_new(out.len + 1);
+    defer { buf_free(&dz); }
+    _ = buf_append(&dz, out.ptr, out.len);
+    _ = buf_append_byte(&dz, 0);
+    _ = sess_mkdir_p(&dz.ptr[0] as &const byte);
+}
+
+// 夹具子目录：<base>/<name> 追加进 out，并把目录建出来
+fn rdg_sub(base: &const Buf, name: &const byte, out: &Buf) bool {
+    _ = buf_append(out, base.ptr, base.len);
+    _ = buf_append_byte(out, 47);
+    _ = buf_append_cstr(out, name);
+    var dz: Buf = buf_new(out.len + 1);
+    defer { buf_free(&dz); }
+    _ = buf_append(&dz, out.ptr, out.len);
+    _ = buf_append_byte(&dz, 0);
+    return sess_mkdir_p(&dz.ptr[0] as &const byte);
+}
+
+// 把终答写进 <dir>/result（`deleg_result_into` 读的就是这一份）
+fn rdg_put_result(dir: &const Buf, body: &const Buf) bool {
+    var rp: Buf = buf_new(dir.len + 16);
+    defer { buf_free(&rp); }
+    _ = buf_append(&rp, dir.ptr, dir.len);
+    _ = buf_append_cstr(&rp, "/result");
+    return rdg_put(&rp, body);
+}
+
+// 占用槽位 0：dir 指向夹具（fd<0 = 认领来的 worker，没有管道可读）
+fn rdg_slot(t: &DelegTable, dir: &const Buf) void {
+    const d: &Deleg = &t.items[0];
+    d.used = true;
+    d.id = 1;
+    d.kind = DELEG_KIND_SUB;
+    d.pid = -1;
+    d.fd = -1;
+    d.status = DELEG_RUNNING;
+    d.dir = buf_new(dir.len + 1);
+    _ = buf_append(&d.dir, dir.ptr, dir.len);
+    d.label = buf_new(32);
+    _ = buf_append_cstr(&d.label, "redact worker");
+    d.buf = buf_new(1024);
+}
+
+// 定长数组下标在 `&DelegTable` 上不做借用证明：走指针运算（与
+// deleg_persist.uya 重放认领那一段、st_bg_notify 同一口径）
+fn rdg_slot_at(t: &DelegTable, si: usize) &Deleg {
+    const base: &Deleg = &t.items[0];
+    const esz: usize = @size_of(Deleg) as usize;
+    return @ptr_from_usize(@usize_from_ptr(base as &const void)
+        + si * esz) as &Deleg;
+}
+
+// 收尾：pid 先摘掉（断言失败的槽位别让 deleg_free 误杀自己），再复位槽位表
+fn rdg_release(t: &DelegTable) void {
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        t.items[i].pid = -1;
+        i = i + 1;
+    }
+    deleg_free(t);
+    deleg_init(t);
+}
+
+// 一条腿的公共夹具：建目录 + 写 result + 占用槽位；失败时点名
+fn rdg_case_open(base: &const Buf, name: &const byte, body: &const Buf,
+        t: &DelegTable, dir: &Buf, tag: &const byte, ok: &bool) bool {
+    if (!rdg_sub(base, name, dir)) {
+        ty_fail(tag, "夹具目录建不出来", ok);
+        return false;
+    }
+    if (!rdg_put_result(dir, body)) {
+        rdg_rm(dir, "/result");
+        ty_fail(tag, "result 夹具写不进去", ok);
+        return false;
+    }
+    rdg_slot(t, dir);
+    return true;
+}
+
+// a) 命中被脱敏 + 无关行原样：同一份终答里两类行都有，逐字节比对
+fn rdg_test_hit(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+    _ = buf_append_cstr(&body, "STATUS: DONE\n");
+    _ = buf_append_cstr(&body, "OPENAI_API_KEY=sk-FAKE-0000\n");
+    _ = buf_append_cstr(&body, "PATH=/usr/bin:/bin\n");
+    _ = buf_append_cstr(&body, "MONKEY=banana\n");
+    _ = buf_append_cstr(&body, "报告写在 /tmp/uya_rdeleg_x/a.patch 里\n");
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_case_open(base, "hit", &body, &t, &dir, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    buf_reset(&body);
+    if (!deleg_result_into(rdg_slot_at(&t, 0))) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "deleg_result_into 说没有终答", ok);
+        return;
+    }
+    var want: Buf = buf_new(512);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, "STATUS: DONE\n");
+    _ = buf_append_cstr(&want, "OPENAI_API_KEY=***\n");
+    _ = buf_append_cstr(&want, "PATH=/usr/bin:/bin\n");
+    _ = buf_append_cstr(&want, "MONKEY=banana\n");
+    _ = buf_append_cstr(&want, "报告写在 /tmp/uya_rdeleg_x/a.patch 里\n");
+    stx_buf_eq(tag, "result 终答：敏感行盖掉、其余逐字节",
+        &t.items[0].buf, &want, ok);
+    rdg_rm(&dir, "/result");
+    rdg_release(&t);
+}
+
+// b) 没有密钥的终答：一字节都不动（含长度）
+fn rdg_test_plain(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+    _ = buf_append_cstr(&body, "STATUS: PARTIAL\n");
+    _ = buf_append_cstr(&body, "改了 src/agent/deleg_persist.uya 两处\n");
+    _ = buf_append_cstr(&body, "VERIFIED: make lint-size 退出码 0\n");
+    _ = buf_append_cstr(&body, "KEYBOARD_LAYOUT=us MONKEY=banana\n");
+    _ = buf_append_cstr(&body, "AUTHOR=nobody TOKENIZERS=1 PATH=/bin\n");
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_case_open(base, "plain", &body, &t, &dir, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    if (!deleg_result_into(rdg_slot_at(&t, 0))) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "纯文本终答没读进来", ok);
+        return;
+    }
+    stx_buf_eq(tag, "无密钥终答逐字节原样", &t.items[0].buf, &body, ok);
+    stx_num_eq(tag, "无密钥终答长度也不变", t.items[0].buf.len as i64,
+        body.len as i64, ok);
+    rdg_rm(&dir, "/result");
+    rdg_release(&t);
+}
+
+// c) 幂等：就地再脱一次、或同一份 result 重读一次，都不再变化
+fn rdg_test_idem(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+    _ = buf_append_cstr(&body, "STATUS: DONE\n");
+    _ = buf_append_cstr(&body, "MY_PASSWORD=sk-FAKE-0000\n");
+    _ = buf_append_cstr(&body, "尾行没有换行 X_TOKEN=sk-FAKE-0000");
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_case_open(base, "idem", &body, &t, &dir, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    buf_reset(&body);
+    if (!deleg_result_into(rdg_slot_at(&t, 0))) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "幂等腿的终答没读进来", ok);
+        return;
+    }
+    var once: Buf = buf_new(t.items[0].buf.len + 1);
+    defer { buf_free(&once); }
+    _ = buf_append(&once, t.items[0].buf.ptr, t.items[0].buf.len);
+    // 就地再脱一遍：`***` 前面仍是敏感名，盖出来的还是同一串星号
+    redact_buf(&t.items[0].buf);
+    stx_buf_eq(tag, "第二次脱敏不再变化", &t.items[0].buf, &once, ok);
+    if (!deleg_result_into(rdg_slot_at(&t, 0))) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "重读 result 说没有终答", ok);
+        return;
+    }
+    stx_buf_eq(tag, "重读同一份 result 结果相同", &t.items[0].buf, &once, ok);
+    rdg_rm(&dir, "/result");
+    rdg_release(&t);
+}
+
+// d) 截断边界（哨兵在 262144 之后）：读取按**原文**字节封顶，脱敏在其之后
+fn rdg_test_cut(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    const n: usize = 4000;
+    var body: Buf = buf_new(DELEG_BUF_MAX + 64);
+    defer { buf_free(&body); }
+    var i: usize = 0;
+    while i < n {
+        _ = buf_append_cstr(&body, "FAKE_TOKEN=sk-FAKE-0000\n");
+        i = i + 1;
+    }
+    // 填到**正好** DELEG_BUF_MAX（一条长 'f' 行 + 换行）：哨兵从下一字节起
+    const pad: usize = DELEG_BUF_MAX - n * RDG_LINE_RAW - 1;
+    i = 0;
+    while i < pad {
+        _ = buf_append_byte(&body, 102 as byte);
+        i = i + 1;
+    }
+    _ = buf_append_byte(&body, 10 as byte);
+    _ = buf_append_cstr(&body, "OVER_CUT_SENTINEL=sk-FAKE-AFTER\n");
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_case_open(base, "cut", &body, &t, &dir, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    buf_reset(&body);
+    if (!deleg_result_into(rdg_slot_at(&t, 0))) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "截断腿的终答没读进来", ok);
+        return;
+    }
+    const d: &const Deleg = &t.items[0];
+    // 判据一：截断点在原文第 DELEG_BUF_MAX 字节 —— 之后的哨兵一字节都不许进
+    if (bufx_contains(&d.buf, "OVER_CUT_SENTINEL" as &const byte)) {
+        ty_fail(tag, "脱敏改变了截断判据（截断点之后的哨兵被读了进来）", ok);
+    }
+    if (bufx_contains(&d.buf, "sk-FAKE-AFTER" as &const byte)) {
+        ty_fail(tag, "截断点之后的假密钥泄进终答", ok);
+    }
+    // 判据二：读进来的是整整 DELEG_BUF_MAX 原文字节，脱敏只是就地缩短
+    const want: usize = DELEG_BUF_MAX - n * (RDG_LINE_RAW - RDG_LINE_MASKED);
+    stx_num_eq(tag, "读满 262144 原文字节再脱敏", d.buf.len as i64,
+        want as i64, ok);
+    if (!bufx_contains(&d.buf, "FAKE_TOKEN=***" as &const byte)) {
+        ty_fail(tag, "截断点之前的敏感行没被盖掉", ok);
+    }
+    rdg_rm(&dir, "/result");
+    rdg_release(&t);
+}
+
+// e) 截断点落在密钥值中间：留下来的那一小截照样整段盖掉
+fn rdg_test_straddle(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    // 保留的尾巴是 "FAKE_TOKEN=sk-FAK"（17 字节），后面 7 字节落在截断之外
+    const tail: usize = 17;
+    var body: Buf = buf_new(DELEG_BUF_MAX + 64);
+    defer { buf_free(&body); }
+    const pad: usize = DELEG_BUF_MAX - tail - 1;
+    var i: usize = 0;
+    while i < pad {
+        _ = buf_append_byte(&body, 102 as byte);
+        i = i + 1;
+    }
+    _ = buf_append_byte(&body, 10 as byte);
+    _ = buf_append_cstr(&body, "FAKE_TOKEN=sk-FAKE-0000\n");
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_case_open(base, "straddle", &body, &t, &dir, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    buf_reset(&body);
+    if (!deleg_result_into(rdg_slot_at(&t, 0))) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "跨截断腿的终答没读进来", ok);
+        return;
+    }
+    const d: &const Deleg = &t.items[0];
+    if (bufx_contains(&d.buf, "sk-FAK" as &const byte)) {
+        ty_fail(tag, "截断处的半截密钥值没被盖掉", ok);
+    }
+    if (!bufx_contains(&d.buf, "FAKE_TOKEN=***" as &const byte)) {
+        ty_fail(tag, "跨截断的那一行没被当成赋值行", ok);
+    }
+    // 原文读到整整 DELEG_BUF_MAX 字节；尾巴 17 字节盖成 14（没有换行）
+    const want: usize = DELEG_BUF_MAX - tail + RDG_LINE_MASKED - 1;
+    stx_num_eq(tag, "跨截断行也是先截断、后脱敏", d.buf.len as i64,
+        want as i64, ok);
+    rdg_rm(&dir, "/result");
+    rdg_release(&t);
+}
+
+// 建 path 的父目录（path 是 Buf，不带 NUL）
+fn rdg_mkdir_parent(path: &const Buf) bool {
+    var cut: usize = 0;
+    var i: usize = 0;
+    while i < path.len {
+        if (path.ptr[i] == 47 as byte) {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == 0 {
+        return false;
+    }
+    var d: Buf = buf_new(cut + 1);
+    defer { buf_free(&d); }
+    _ = buf_append(&d, path.ptr, cut);
+    _ = buf_append_byte(&d, 0);
+    return sess_mkdir_p(&d.ptr[0] as &const byte);
+}
+
+// 回退路径的夹具目录：cfg.agent_home=<base>/home、cfg.workspace=<base>/ws，
+// 再把 <home>/sessions/<ws>/…/rdeleg-log/session.jsonl 这条路径算进 lp
+fn rdg_log_home(cfg: &Config, base: &const Buf, lp: &Buf,
+        tag: &const byte, ok: &bool) void {
+    var home: Buf = buf_empty();
+    defer { buf_free(&home); }
+    if (!rdg_sub(base, "home", &home)) {
+        ty_fail(tag, "回退腿的 home 建不出来", ok);
+        return;
+    }
+    cfg.agent_home = buf_new(home.len + 1);
+    _ = buf_append(&cfg.agent_home, home.ptr, home.len);
+    var ws: Buf = buf_empty();
+    defer { buf_free(&ws); }
+    if (!rdg_sub(base, "ws", &ws)) {
+        ty_fail(tag, "回退腿的 ws 建不出来", ok);
+        return;
+    }
+    cfg.workspace = buf_new(ws.len + 1);
+    _ = buf_append(&cfg.workspace, ws.ptr, ws.len);
+    var hz: Buf = buf_new(home.len + 1);
+    defer { buf_free(&hz); }
+    _ = buf_append(&hz, home.ptr, home.len);
+    _ = buf_append_byte(&hz, 0);
+    var wz: Buf = buf_new(ws.len + 1);
+    defer { buf_free(&wz); }
+    _ = buf_append(&wz, ws.ptr, ws.len);
+    _ = buf_append_byte(&wz, 0);
+    const sid: &const byte = "rdeleg-log" as &const byte;
+    if (!sess_session_path(&hz.ptr[0] as &const byte,
+            &wz.ptr[0] as &const byte, sid, bufx_cstr_len(sid), lp)) {
+        ty_fail(tag, "回退腿算不出日志路径", ok);
+    }
+}
+
+// 那条带假密钥的 assistant 正文（一行敏感、两行不该动）
+fn rdg_log_body(cfg: &const Config, body: &Buf) void {
+    // 行宽豁免：会话日志的 JSON 字面量整块不可断（断了就验不到真形状）
+    _ = buf_append_cstr(body, "{\"type\":\"session\",\"version\":0,");
+    _ = buf_append_cstr(body, "\"id\":\"rdeleg-log\",\"createdAt\":1,");
+    _ = buf_append_cstr(body, "\"cwd\":\"");
+    _ = buf_append(body, cfg.workspace.ptr, cfg.workspace.len);
+    _ = buf_append_cstr(body, "\",\"delegationDepth\":0,");
+    _ = buf_append_cstr(body, "\"agentPreset\":\"standard\"}\n");
+    _ = buf_append_cstr(body, "{\"type\":\"assistant/message\",");
+    _ = buf_append_cstr(body, "\"seq\":2,\"time\":2,\"data\":{\"turn\":1,");
+    _ = buf_append_cstr(body, "\"step\":1,\"message\":{\"role\":\"assistant\",");
+    _ = buf_append_cstr(body, "\"content\":\"改完了。\\n");
+    _ = buf_append_cstr(body, "UYA_AGENT_API_KEY=sk-FAKE-0000\\n");
+    _ = buf_append_cstr(body, "PATH=/usr/bin\\n");
+    _ = buf_append_cstr(body, "STATUS: DONE\"},\"usage\":{");
+    _ = buf_append_cstr(body, "\"inputTokens\":1,\"outputTokens\":1}}}\n");
+}
+
+// f) 回退路径：result 不在、只有 worker 会话日志时，兜底终答同样要脱敏
+fn rdg_test_log(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    var lp: Buf = buf_new(1024);
+    defer { buf_free(&lp); }
+    rdg_log_home(&c, base, &lp, tag, &ok);
+    if (lp.len == 0) {
+        return;
+    }
+    var body: Buf = buf_new(1024);
+    defer { buf_free(&body); }
+    rdg_log_body(&c, &body);
+    if (!rdg_mkdir_parent(&lp) || !rdg_put(&lp, &body)) {
+        ty_fail(tag, "回退腿的 worker 日志写不进去", ok);
+        return;
+    }
+    buf_reset(&body);
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    if (!rdg_sub(base, "log", &dir)) {
+        rdg_rm(&lp, "");
+        ty_fail(tag, "回退腿的槽位目录建不出来", ok);
+        return;
+    }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    rdg_slot(&t, &dir);
+    const d: &Deleg = rdg_slot_at(&t, 0);
+    d.sid = buf_new(16);
+    _ = buf_append_cstr(&d.sid, "rdeleg-log");
+    if (deleg_result_into(d)) {
+        rdg_release(&t);
+        rdg_rm(&lp, "");
+        ty_fail(tag, "没有 result 却读出了终答", ok);
+        return;
+    }
+    deleg_answer_from_log(&c, &t, 0, d);
+    if (d.buf.len == 0) {
+        rdg_release(&t);
+        rdg_rm(&lp, "");
+        ty_fail(tag, "兜底没从 worker 日志取到终答", ok);
+        return;
+    }
+    if (bufx_contains(&d.buf, "sk-FAKE-0000" as &const byte)) {
+        ty_fail(tag, "回退路径的终答里还看得到假密钥原值", ok);
+    }
+    var want: Buf = buf_new(128);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, "改完了。\nUYA_AGENT_API_KEY=***\n");
+    _ = buf_append_cstr(&want, "PATH=/usr/bin\nSTATUS: DONE");
+    stx_buf_eq(tag, "回退路径逐字节（只盖敏感那一行）", &d.buf, &want, ok);
+    rdg_release(&t);
+    rdg_rm(&lp, "");
+}
+
+// g) 接线腿：认领来的槽位（fd<0）走 `deleg_check` 结算，也就是
+// src/agent/deleg.uya:1241 那条路 —— 交给监工的终答必须已经是脱敏过的
+fn rdg_test_claim(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    var body: Buf = buf_new(256);
+    defer { buf_free(&body); }
+    _ = buf_append_cstr(&body, "REPORT\n");
+    _ = buf_append_cstr(&body, "export UYA_AGENT_API_KEY=sk-FAKE-0000\n");
+    _ = buf_append_cstr(&body, "STATUS: DONE\n");
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_case_open(base, "claim", &body, &t, &dir, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    buf_reset(&body);
+    // 假「还活着」：pid 是自己（不发任何信号），start_ticks=0 让探活放行，
+    // result 已落地 —— `deleg_check` 因此走「终态信号压过假活」那一支
+    const d: &Deleg = rdg_slot_at(&t, 0);
+    d.pid = i64_to_i32(sys_getpid() catch { 0 as i64; });
+    d.start_ticks = 0;
+    d.notify_bg = false;
+    d.ended_noted = false;
+    deleg_check(&t, 0);
+    if (d.status != DELEG_DONE || !d.reaped) {
+        rdg_rm(&dir, "/result");
+        rdg_release(&t);
+        ty_fail(tag, "有 result 的认领槽位没结算成 DONE", ok);
+        return;
+    }
+    if (bufx_contains(&d.buf, "sk-FAKE-0000" as &const byte)) {
+        ty_fail(tag, "认领结算的终答里还看得到假密钥原值", ok);
+    }
+    var want: Buf = buf_new(128);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, "REPORT\n");
+    _ = buf_append_cstr(&want, "export UYA_AGENT_API_KEY=***\n");
+    _ = buf_append_cstr(&want, "STATUS: DONE\n");
+    stx_buf_eq(tag, "认领路径逐字节（export 前缀也盖）", &d.buf, &want, ok);
+    rdg_rm(&dir, "/result");
+    rdg_release(&t);
+}
+
+// redact-deleg 轮入口：两条读取路 + 一条认领接线腿（全在内存/夹具里）
+export fn redact_deleg_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var base: Buf = buf_empty();
+    defer { buf_free(&base); }
+    rdg_base(&base);
+    rdg_test_hit(base, tag, &ok);
+    rdg_test_plain(base, tag, &ok);
+    rdg_test_idem(base, tag, &ok);
+    rdg_test_cut(base, tag, &ok);
+    rdg_test_straddle(base, tag, &ok);
+    rdg_test_log(base, tag, &ok);
+    rdg_test_claim(base, tag, &ok);
+    if (ok) {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（命中/不误伤/幂等/截断前后/跨截断行/回退/认领接线）\n");
+    }
+    return ok;
+}

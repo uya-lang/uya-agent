@@ -1,0 +1,659 @@
+// src/selftest/st_redact_log.uya — 会话日志落盘脱敏（P170 出口D）的自测轮
+//
+// 本文件：`redact_log_round` —— 五组断言：① **等价式**：在已转义的记录上脱敏，
+//   必须与「先在原文上过 redact_buf、再 JSON 转义」逐字节相同（这条钉死「日志侧
+//   没有第二套判据」，也是「落盘每行仍是合法 JSON」的构造性证明）；② 记录形状
+//   用例（串首 / `\n` 转义之后 / 收尾引号 / 转义对不许切 / 一处多枚 / 不误伤）；
+//   ③ 幂等；④ 快路探针（`sess_log_has_assign`）；⑤ **真落盘接线腿**：真开一份
+//   session.jsonl、写三条含假密钥的事件、把文件整份读回来验字节。
+// 不变量：① 假值一律 `sk-FAKE-0000`，绝不读真环境、绝不打真值；② 判据一律读
+//   **盘上的字节**（`dshd_read_file` 回来的那份），不看内存里算出来的脱敏结果 ——
+//   后者只能证明函数自己算对了（踩坑 106 同族）；③ 掩码把值盖短之后，落盘每行
+//   仍必须是合法 JSON、seq 仍连续、按字节切的 (off,len) 仍能一行不差地复原 ——
+//   这就是「偏移量记的是脱敏后真实写入的字节」；④ 每轮先 unlink 夹具再写，
+//   连跑两次都必须 PASS；⑤ 红了逐条点名、不早退（一次看到所有红）。
+// 依赖：见锚点 selftest.uya 的文件头（合并命名空间，无本地 use）；
+//   `session/sessred`（`sess_log_redact` / `sess_log_has_assign`）、
+//   `session/session`（`sess_log_empty` / `sess_session_path` / `sess_open` /
+//   `sess_open_resume` / `sess_begin` / `sess_end` / `sess_close` /
+//   `sess_reader_load` / `sess_next` / `sess_line_seq` / `jw_str_into`）、
+//   `session/dshfile`（`dshd_read_file`）、`tools/redact`（等价式对岸那份规则）、
+//   `stx_eq`（st_stats_ctx.uya）、`ty_fail`（st_tty_sse.uya）、`js_parse`。
+// 命名：对外 `redact_log_round`；私有 `rdl_*`；常量 `RDL_*`。
+
+// 夹具根：**绝对路径**（`/tmp/selftest_sess_redact_<pid>`），不是相对的 `build/...`。
+// ⚠ 照 `st_mcp.uya` / `st_goal_worktree.uya` 顶部那条教训：整轮 selftest 里前面好几轮
+// 会**真的 chdir**（工作区那几轮），到这一轮时 cwd 已经不是仓库根 —— 相对路径会在别处
+// 建目录、甚至建不出来（实测症状一模一样：单跑 PASS、整轮报「会话没能真落盘」，
+// sess-open 诊断里 mkdir=0 errno=2）。绝对路径 + pid 唯一，把这两点一起摘干净。
+fn rdl_home(out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, "/tmp/selftest_sess_redact_" as &const byte);
+    const pid: i64 = sys_getpid() catch { 0 as i64; };
+    _ = buf_append_i64(out, pid);
+    // 收尾 NUL（len 不含它）：home.ptr 会被直接当 C 串交给 sys_open / mkdir
+    // （`buf_append_cstr_z` 的注释点名的那个坑）。漏了它，路径后面会粘上堆里
+    // 的残留字节 —— 实测 home 变成 `…_472083d":"abc"}…`，索引写到了别处。
+    const n: usize = out.len;
+    _ = buf_append_byte(out, 0);
+    buf_truncate(out, n);
+}
+
+// 工作区路径只参与「目录名怎么折」这一件事，不落盘，相对写法无妨
+const RDL_WS: &const byte = "build/selftest_sess_redact_ws";
+const RDL_ID: &const byte = "rdl-selftest-000000000000000000";
+// 假密钥的原值：只要出现在盘上就是红
+const RDL_LEAK: &const byte = "sk-FAKE-0000";
+// 掩码后的形状（`***` 与 tools/redact.uya 的 RD_MASK 逐字节相同）
+const RDL_MASK: &const byte = "***";
+
+// 两个 Buf 逐字节相同吗（不一样就把两边都打出来）
+fn rdl_eq(tag: &const byte, what: &const byte, got: &Buf, want: &Buf,
+          ok: &bool) void {
+    const same: bool = got.len == want.len
+        && bufx_mem_eq(got.ptr as &const byte, want.ptr as &const byte,
+            got.len);
+    if same {
+        return;
+    }
+    out_err("selftest[");
+    out_err(tag);
+    out_err("] FAIL: ");
+    out_err(what);
+    out_err("：期望 \"");
+    out_err_bytes(want.ptr as &const byte, want.len);
+    out_err("\"，实际 \"");
+    out_err_bytes(got.ptr as &const byte, got.len);
+    out_err("\"\n");
+    ok[0] = false;
+}
+
+// 一段字节是不是合法 JSON（拿本仓的解析器判，不靠肉眼）
+fn rdl_json_ok(p: &const byte, n: usize) bool {
+    const raw: &void = malloc(65536);
+    if ((raw as &byte) as usize) == 0 {
+        return false;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 65536);
+    var root: JsonValue = JsonValue.json_null();
+    return js_parse(&arena, p, n, &root);
+}
+
+// 用**生产的转义器**拼一条真实形状的记录（含尾换行）：载荷原样进 data.content
+fn rdl_record(out: &Buf, payload: &const byte, n: usize) bool {
+    if !buf_append_cstr(out, "{\"type\":\"tool/result\",\"seq\":7,") {
+        return false;
+    }
+    if !buf_append_cstr(out,
+        "\"time\":1700000000000,\"data\":{\"content\":") {
+        return false;
+    }
+    if !jw_str_into(out, payload, n) {
+        return false;
+    }
+    if !buf_append_cstr(out, "}}") {
+        return false;
+    }
+    return buf_append_byte(out, 10);
+}
+
+// 等价式的一条载荷：A=「转义后在记录上脱敏」，B=「先脱敏再转义」，必须相同。
+// 只在「载荷里确有可藏的赋值」时额外断言 A 里已经看不到原值 —— 否则「两条路
+// 都什么都不做」也能把等价式骗绿。
+fn rdl_equiv_case(tag: &const byte, what: &const byte,
+    payload: &const byte, expect_masked: bool, ok: &bool) void {
+    const n: usize = bufx_cstr_len(payload);
+    var rec: Buf = buf_new(n + 128);
+    defer { buf_free(&rec); }
+    var raw: Buf = buf_new(n + 128);
+    defer { buf_free(&raw); }
+    var want: Buf = buf_new(n + 128);
+    defer { buf_free(&want); }
+    var got: Buf = buf_new(n + 128);
+    defer { buf_free(&got); }
+    if !buf_valid(&rec) || !buf_valid(&raw) || !buf_valid(&want)
+        || !buf_valid(&got) {
+        ty_fail(tag, "等价式夹具的 Buf 没建起来（内存）" as &const byte, ok);
+        return;
+    }
+    if !rdl_record(&rec, payload, n) {
+        ty_fail(tag, "等价式：A 路拼记录失败" as &const byte, ok);
+        return;
+    }
+    _ = buf_append(&raw, payload, n);
+    redact_buf(&raw);
+    if !rdl_record(&want, raw.ptr as &const byte, raw.len) {
+        ty_fail(tag, "等价式：B 路拼记录失败" as &const byte, ok);
+        return;
+    }
+    if !sess_log_redact(rec.ptr as &const byte, rec.len, &got) {
+        ty_fail(tag, "等价式：sess_log_redact 失败（内存）" as &const byte,
+            ok);
+        return;
+    }
+    rdl_eq(tag, what, &got, &want, ok);
+    // 落盘每行仍是合法 JSON（脱敏发生在转义之后，也不许破坏转义）
+    if !rdl_json_ok(got.ptr as &const byte, got.len - 1) {
+        ty_fail(tag, "等价式：脱敏后的记录不是合法 JSON" as &const byte, ok);
+    }
+    if expect_masked
+        && bufx_contains(&got, RDL_LEAK as &const byte) {
+        ty_fail(tag, "等价式：掩码没生效（原值还在）" as &const byte, ok);
+    }
+    if expect_masked && !bufx_contains(&got, RDL_MASK as &const byte) {
+        ty_fail(tag, "等价式：掩码没写进去" as &const byte, ok);
+    }
+}
+
+// 第一条腿：等价式（顺带钉住 JSON 合法性与原值消失）
+fn rdl_equiv_cases(tag: &const byte, ok: &bool) void {
+    rdl_equiv_case(tag, "串首就是赋值" as &const byte,
+        "DEEPSEEK_API_KEY=sk-FAKE-0000" as &const byte, true, ok);
+    rdl_equiv_case(tag, "第二行 + 中文 + 引号" as &const byte,
+        "看这个\nOPENAI_API_KEY=\"sk-FAKE-0000\" 中文尾巴\n" as &const byte,
+        true, ok);
+    rdl_equiv_case(tag, "export 前缀 + 反斜杠" as &const byte,
+        "export UYA_AGENT_API_KEY=sk-FAKE-0000\nx=a\\b\n" as &const byte,
+        true, ok);
+    rdl_equiv_case(tag, "declare -x 带引号与等号" as &const byte,
+        "declare -x MYSQL_PASSWD=\"a=b\" 尾\n" as &const byte, true, ok);
+    rdl_equiv_case(tag, "值里有控制字节" as &const byte,
+        "CLIENT_SECRET=x\ty\nPATH=/bin\n" as &const byte, true, ok);
+    rdl_equiv_case(tag, "一行多个 =（整段盖掉）" as &const byte,
+        "HTTP_AUTH=a=b=c\n" as &const byte, true, ok);
+    rdl_equiv_case(tag, "没有可藏的（PATH/MONKEY/AUTHOR）" as &const byte,
+        "PATH=/usr/bin:/bin\nMONKEY=banana\nAUTHOR=nobody\n" as &const byte,
+        false, ok);
+    rdl_equiv_case(tag, "空值没有可藏的" as &const byte,
+        "X_TOKEN=\nnext line\n" as &const byte, false, ok);
+    rdl_equiv_case(tag, "嵌套 JSON 的 args（行首规则之外）" as &const byte,
+        "{\"command\":\"echo OPENAI_API_KEY=sk-FAKE-0000\"}" as &const byte,
+        false, ok);
+}
+
+// 纯记录用例：输入字面 → 输出字面（逐字节）
+fn rdl_case(tag: &const byte, what: &const byte, rec: &const byte,
+    want: &const byte, ok: &bool) void {
+    const n: usize = bufx_cstr_len(rec);
+    var got: Buf = buf_new(n + 32);
+    defer { buf_free(&got); }
+    var exp: Buf = buf_new(n + 32);
+    defer { buf_free(&exp); }
+    if !buf_valid(&got) || !buf_valid(&exp) {
+        ty_fail(tag, "用例的 Buf 没建起来（内存）" as &const byte, ok);
+        return;
+    }
+    _ = buf_append(&exp, want, bufx_cstr_len(want));
+    if !sess_log_redact(rec, n, &got) {
+        ty_fail(tag, "sess_log_redact 失败（内存）" as &const byte, ok);
+        return;
+    }
+    rdl_eq(tag, what, &got, &exp, ok);
+}
+
+// 原样放行的用例：输出必须与输入逐字节相同
+fn rdl_same(tag: &const byte, what: &const byte, rec: &const byte,
+    ok: &bool) void {
+    rdl_case(tag, what, rec, rec, ok);
+}
+
+// 第二条腿：记录形状（这里的 `\\n` 是日志里那两个字节，`\n` 是真的尾换行）
+fn rdl_shape_cases(tag: &const byte, ok: &bool) void {
+    rdl_case(tag, "值从串首开始，掩码停在收尾引号前" as &const byte,
+        "{\"c\":\"DEEPSEEK_API_KEY=sk-FAKE-0000\"}\n" as &const byte,
+        "{\"c\":\"DEEPSEEK_API_KEY=***\"}\n" as &const byte, ok);
+    rdl_case(tag, "第二行（\\n 转义之后）也算行首" as &const byte,
+        "{\"c\":\"total 8\\nOPENAI_API_KEY=sk-FAKE-0000\\nB\"}\n"
+            as &const byte,
+        "{\"c\":\"total 8\\nOPENAI_API_KEY=***\\nB\"}\n" as &const byte,
+        ok);
+    rdl_case(tag, "值里的转义对整对跨过，不许切一半" as &const byte,
+        "{\"c\":\"DB_PASSWORD=\\\"a\\\\b\\\" 中文\"}\n" as &const byte,
+        "{\"c\":\"DB_PASSWORD=***\"}\n" as &const byte, ok);
+    rdl_case(tag, "export 前缀 + 后面的行不动" as &const byte,
+        "{\"c\":\"export UYA_AGENT_API_KEY=sk-FAKE-0000\\nnext\"}\n"
+            as &const byte,
+        "{\"c\":\"export UYA_AGENT_API_KEY=***\\nnext\"}\n" as &const byte,
+        ok);
+    rdl_case(tag, "一条记录里三处都藏" as &const byte,
+        "{\"c\":\"A_KEY=1\\nB_TOKEN=2\",\"d\":\"CLIENT_SECRET=3\"}\n"
+            as &const byte,
+        "{\"c\":\"A_KEY=***\\nB_TOKEN=***\",\"d\":\"CLIENT_SECRET=***\"}\n"
+            as &const byte, ok);
+    rdl_case(tag, "值里有 \\u00XX 转义对" as &const byte,
+        "{\"c\":\"X_TOKEN=a\\u0001b\"}\n" as &const byte,
+        "{\"c\":\"X_TOKEN=***\"}\n" as &const byte, ok);
+    rdl_same(tag, "键名像密钥但没有等号" as &const byte,
+        "{\"AUTHOR\":\"nobody\",\"c\":\"ok\"}\n" as &const byte, ok);
+    rdl_same(tag, "不在行首的赋值（行首规则之外）" as &const byte,
+        "{\"c\":\"see OPENAI_API_KEY=sk-FAKE-0000 here\"}\n" as &const byte,
+        ok);
+    rdl_same(tag, "空值不藏" as &const byte,
+        "{\"c\":\"X_TOKEN=\"}\n" as &const byte, ok);
+    rdl_same(tag, "无关变量一个字节都不动" as &const byte,
+        "{\"c\":\"PATH=/usr/bin:/bin\\nMONKEY=banana\\nKEYRING=x\"}\n"
+            as &const byte, ok);
+    rdl_same(tag, "结构里没有 = 时整条原样" as &const byte,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"abc\"}\n"
+            as &const byte, ok);
+}
+
+// 幂等：同一份字节过两遍必须一模一样（`*` 不是名字字符）
+fn rdl_idem_case(tag: &const byte, what: &const byte, rec: &const byte,
+    ok: &bool) void {
+    const n: usize = bufx_cstr_len(rec);
+    var once: Buf = buf_new(n + 32);
+    defer { buf_free(&once); }
+    var twice: Buf = buf_new(n + 32);
+    defer { buf_free(&twice); }
+    if !buf_valid(&once) || !buf_valid(&twice) {
+        ty_fail(tag, "幂等用例的 Buf 没建起来（内存）" as &const byte, ok);
+        return;
+    }
+    if !sess_log_redact(rec, n, &once) || !sess_log_redact(
+        once.ptr as &const byte, once.len, &twice) {
+        ty_fail(tag, "幂等用例：sess_log_redact 失败（内存）" as &const byte,
+            ok);
+        return;
+    }
+    rdl_eq(tag, what, &twice, &once, ok);
+}
+
+// 第三条腿：幂等
+fn rdl_idem_cases(tag: &const byte, ok: &bool) void {
+    rdl_idem_case(tag, "一处密钥" as &const byte,
+        "{\"c\":\"DEEPSEEK_API_KEY=sk-FAKE-0000\\nPATH=/bin\"}\n"
+            as &const byte, ok);
+    rdl_idem_case(tag, "多处 + 中文 + 转义对" as &const byte,
+        "{\"c\":\"A_TOKEN=1\\nexport B_KEY=\\\"x\\\" 中文\",\"d\":\"P=1\"}\n"
+            as &const byte, ok);
+    rdl_idem_case(tag, "本来就没什么可藏的" as &const byte,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"abc\"}\n"
+            as &const byte, ok);
+}
+
+// 第四条腿：快路探针（没有 `=` 就不必改一个字节）
+fn rdl_probe_cases(tag: &const byte, ok: &bool) void {
+    if sess_log_has_assign("{\"type\":\"session\",\"seq\":0}\n" as &const byte,
+        25) {
+        ty_fail(tag, "探针：没有 = 却报有" as &const byte, ok);
+    }
+    const yes: &const byte =
+        "{\"c\":\"DEEPSEEK_API_KEY=sk-FAKE-0000\"}\n" as &const byte;
+    if !sess_log_has_assign(yes, bufx_cstr_len(yes)) {
+        ty_fail(tag, "探针：有 = 却没报" as &const byte, ok);
+    }
+}
+
+// 夹具载荷一：用户粘的 env 输出（密钥在第二行，旁边是无关变量与中文）
+fn rdl_payload1(b: &Buf) void {
+    _ = buf_append_cstr(b, "看这个\nDEEPSEEK_API_KEY=sk-FAKE-0000\n");
+    _ = buf_append_cstr(b, "PATH=/usr/bin:/bin 中文尾巴\n");
+}
+
+// 夹具载荷二：工具结果里的 export / declare -x，值带引号与反斜杠
+fn rdl_payload2(b: &Buf) void {
+    _ = buf_append_cstr(b, "export UYA_AGENT_API_KEY=\"sk-FAKE-0000\"\n");
+    _ = buf_append_cstr(b, "declare -x MYSQL_PASSWD=a\\b=c 中文\n");
+    _ = buf_append_cstr(b, "MONKEY=banana 不能被误伤\n");
+}
+
+// 夹具载荷三：一个密钥都没有（这条必须逐字节不变）
+fn rdl_payload3(b: &Buf) void {
+    _ = buf_append_cstr(b, "PATH=/usr/bin:/bin\nHOME=/home/fake\n");
+    _ = buf_append_cstr(b, "普通一行，含等号 a=b=c\n");
+}
+
+// 按 NUL 结尾复制一份路径（系统调用要 char*）
+fn rdl_cstr_z(src: &Buf, out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append(out, src.ptr, src.len);
+    _ = buf_append_byte(out, 0);
+}
+
+// 写一份真日志：header + 三条事件（载荷由调用方给），返回 seq 走到哪了
+fn rdl_write_log(tag: &const byte, home: &Buf, path: &Buf, start_seq: i64,
+    resume: bool, ok: &bool) i64 {
+    var log: SessionLog = sess_log_empty();
+    defer { sess_log_free(&log); }
+    var pz: Buf = buf_new(path.len + 1);
+    defer { buf_free(&pz); }
+    rdl_cstr_z(path, &pz);
+    var opened: bool = false;
+    if resume {
+        opened = sess_open_resume(&log, home.ptr as &const byte,
+            RDL_WS as &const byte, pz.ptr as &const byte, path.len,
+            "selftest-model" as &const byte, "uya-agent" as &const byte,
+            RDL_ID as &const byte, true, start_seq);
+    } else {
+        opened = sess_open(&log, home.ptr as &const byte,
+            RDL_WS as &const byte, "selftest-model" as &const byte,
+            "uya-agent" as &const byte, RDL_ID as &const byte, true,
+            start_seq, true);
+    }
+    if !opened || !log.save {
+        ty_fail(tag, "落盘腿：会话没能真落盘（建目录/开盘失败）"
+            as &const byte, ok);
+        return start_seq;
+    }
+    var ev: Buf = buf_new(1024);
+    defer { buf_free(&ev); }
+    var pl: Buf = buf_new(512);
+    defer { buf_free(&pl); }
+    rdl_payload1(&pl);
+    if !sess_begin(&log, "user/message" as &const byte, &ev)
+        || !buf_append_cstr(&ev, "{\"role\":\"user\",\"content\":")
+        || !jw_str_into(&ev, pl.ptr as &const byte, pl.len)
+        || !buf_append_cstr(&ev, "}")
+        || !sess_end(&log, &ev) {
+        ty_fail(tag, "落盘腿：第一条事件没写进去" as &const byte, ok);
+        return log.seq;
+    }
+    // 只改要落盘的那一份：调用方手里的 Buf 必须还是原样（内存/界面不受影响）
+    if !bufx_contains(&ev, RDL_LEAK as &const byte) {
+        ty_fail(tag, "落盘腿：调用方的 Buf 被就地改了" as &const byte, ok);
+    }
+    buf_reset(&pl);
+    rdl_payload2(&pl);
+    if !sess_begin(&log, "tool/result" as &const byte, &ev)
+        || !buf_append_cstr(&ev, "{\"content\":")
+        || !jw_str_into(&ev, pl.ptr as &const byte, pl.len)
+        || !buf_append_cstr(&ev, "}")
+        || !sess_end(&log, &ev) {
+        ty_fail(tag, "落盘腿：第二条事件没写进去" as &const byte, ok);
+        return log.seq;
+    }
+    buf_reset(&pl);
+    rdl_payload3(&pl);
+    if !sess_begin(&log, "assistant/message" as &const byte, &ev)
+        || !buf_append_cstr(&ev, "{\"message\":")
+        || !jw_str_into(&ev, pl.ptr as &const byte, pl.len)
+        || !buf_append_cstr(&ev, "}")
+        || !sess_end(&log, &ev) {
+        ty_fail(tag, "落盘腿：第三条事件没写进去" as &const byte, ok);
+        return log.seq;
+    }
+    sess_close(&log, home.ptr as &const byte);
+    return log.seq;
+}
+
+// 按字节把文件切成行，逐行验：合法 JSON、seq 连续、偏移量自洽
+fn rdl_scan_lines(tag: &const byte, what: &const byte, file: &Buf,
+    n_events: i64, ok: &bool) void {
+    var off: usize = 0;
+    var nlines: i64 = 0;
+    while off < file.len {
+        var e: usize = off;
+        while e < file.len && file.ptr[e] != 10 as byte {
+            e = e + 1;
+        }
+        if e >= file.len {
+            ty_fail(tag, "末行没有换行结尾（脱敏把终止符吃掉了？）"
+                as &const byte, ok);
+            return;
+        }
+        var line: Buf = buf_new(e - off + 8);
+        if !buf_valid(&line) {
+            ty_fail(tag, "切片 Buf 没建起来（内存）" as &const byte, ok);
+            return;
+        }
+        _ = buf_append(&line, &file.ptr[off], e - off);
+        if !rdl_json_ok(line.ptr as &const byte, line.len) {
+            ty_fail(tag, "落盘的一行不是合法 JSON" as &const byte, ok);
+        }
+        // 第一行是 header（没有 seq），之后每行的 seq 就是事件序号
+        if nlines > 0 && sess_line_seq(&line) != nlines -% 1 {
+            ty_fail(tag, what, ok);
+        }
+        buf_free(&line);
+        off = e + 1;
+        nlines = nlines +% 1;
+    }
+    if nlines == 0 {
+        ty_fail(tag, "文件是空的（一条记录都没落盘）" as &const byte, ok);
+        return;
+    }
+    if nlines -% 1 != n_events {
+        ty_fail(tag, "行数与事件数对不上（偏移量的口径错了）" as &const byte,
+            ok);
+    }
+}
+
+// 盘上那份字节该看到什么：三处掩码都在、原值不在、无关变量一个字节没少
+fn rdl_disk_bytes(tag: &const byte, file: &Buf, ok: &bool) void {
+    if bufx_contains(file, RDL_LEAK as &const byte) {
+        ty_fail(tag, "落盘腿：假密钥原值还在盘上" as &const byte, ok);
+    }
+    if !bufx_contains(file, "DEEPSEEK_API_KEY=***" as &const byte) {
+        ty_fail(tag, "落盘腿：第二行的密钥没被盖（\\n 转义不算行首？）"
+            as &const byte, ok);
+    }
+    if !bufx_contains(file, "export UYA_AGENT_API_KEY=***" as &const byte) {
+        ty_fail(tag, "落盘腿：export 前缀那条没被盖" as &const byte, ok);
+    }
+    if !bufx_contains(file, "declare -x MYSQL_PASSWD=***" as &const byte) {
+        ty_fail(tag, "落盘腿：declare -x 那条没被盖" as &const byte, ok);
+    }
+    // 不误伤：无关变量、中文、以及「没有可藏的那条事件」都要原样在盘上
+    if !bufx_contains(file, "PATH=/usr/bin:/bin" as &const byte) {
+        ty_fail(tag, "落盘腿：PATH 被误伤" as &const byte, ok);
+    }
+    if !bufx_contains(file, "MONKEY=banana" as &const byte) {
+        ty_fail(tag, "落盘腿：MONKEY 被误伤" as &const byte, ok);
+    }
+    if !bufx_contains(file, "中文尾巴" as &const byte) {
+        ty_fail(tag, "落盘腿：中文被切坏了" as &const byte, ok);
+    }
+    if !bufx_contains(file, "a=b=c" as &const byte) {
+        ty_fail(tag, "落盘腿：没有密钥那条也被改了" as &const byte, ok);
+    }
+}
+
+// 第五条腿：真落盘 —— 断言一律读盘上的字节
+fn rdl_disk_leg(tag: &const byte, ok: &bool) void {
+    var home: Buf = buf_new(64);
+    defer { buf_free(&home); }
+    rdl_home(&home);
+    var path: Buf = buf_new(512);
+    defer { buf_free(&path); }
+    if !sess_session_path(home.ptr as &const byte, RDL_WS as &const byte,
+        RDL_ID as &const byte, bufx_cstr_len(RDL_ID as &const byte), &path) {
+        ty_fail(tag, "落盘腿：算不出会话路径" as &const byte, ok);
+        return;
+    }
+    var pz: Buf = buf_new(path.len + 1);
+    defer { buf_free(&pz); }
+    rdl_cstr_z(&path, &pz);
+    _ = sys_unlink(pz.ptr as &const byte) catch {};
+    const seq_end: i64 = rdl_write_log(tag, &home, &path, 0 as i64, false, ok);
+    var file: Buf = buf_new(4096);
+    defer { buf_free(&file); }
+    if dshd_read_file(pz.ptr as &const byte, &file) != DSHD_OK {
+        ty_fail(tag, "落盘腿：读不回自己写的日志" as &const byte, ok);
+        return;
+    }
+    rdl_disk_bytes(tag, &file, ok);
+    // header + 3 条事件；每行都要仍是合法 JSON 且 seq 连续
+    rdl_scan_lines(tag, "seq 不连续（掩码改短了记录？）" as &const byte,
+        &file, 3, ok);
+    // 盘上的字节再过一遍脱敏：必须一个字节都不变（幂等）
+    var again: Buf = buf_new(file.len + 32);
+    defer { buf_free(&again); }
+    if !buf_valid(&again)
+        || !sess_log_redact(file.ptr as &const byte, file.len, &again) {
+        ty_fail(tag, "落盘腿：重跑脱敏失败（内存）" as &const byte, ok);
+    } else {
+        rdl_eq(tag, "落盘腿：盘上的字节再过一遍不该有变化" as &const byte,
+            &again, &file, ok);
+    }
+    // 读侧：sess_next 要能一行不差地数出三条事件，且没有丢尾巴
+    var r: SessReader = sess_reader_empty();
+    defer { sess_reader_free(&r); }
+    if !sess_reader_load(pz.ptr as &const byte, &r) {
+        ty_fail(tag, "落盘腿：sess_reader_load 读不回这份日志" as &const byte,
+            ok);
+    } else {
+        var line: Buf = buf_new(1024);
+        defer { buf_free(&line); }
+        var cnt: i64 = 0;
+        while sess_next(&r, &line) {
+            if !rdl_json_ok(line.ptr as &const byte, line.len) {
+                ty_fail(tag, "读侧：sess_next 给的一行不是合法 JSON"
+                    as &const byte, ok);
+            }
+            if sess_line_seq(&line) != cnt {
+                ty_fail(tag, "读侧：seq 与条数不吻合" as &const byte, ok);
+            }
+            if bufx_contains(&line, RDL_LEAK as &const byte) {
+                ty_fail(tag, "读侧：还能读到原值" as &const byte, ok);
+            }
+            cnt = cnt +% 1;
+        }
+        if cnt != 3 || r.dropped_tail {
+            ty_fail(tag, "读侧：恢复读到的事件数不对（日志被改坏了）"
+                as &const byte, ok);
+        }
+        // 偏移量口径：sess_next 走完必须正好停在文件末尾
+        if r.pos != file.len {
+            ty_fail(tag, "偏移量口径：读侧游标没停在真实末尾" as &const byte,
+                ok);
+        }
+    }
+    // 续写（--resume 那条路）：先前落盘的字节一个都不许变
+    const before: usize = file.len;
+    _ = rdl_write_log(tag, &home, &path, seq_end, true, ok);
+    var after: Buf = buf_new(8192);
+    defer { buf_free(&after); }
+    if dshd_read_file(pz.ptr as &const byte, &after) != DSHD_OK
+        || after.len <= before {
+        ty_fail(tag, "续写腿：没能在同一份日志后续写" as &const byte, ok);
+        return;
+    }
+    if !bufx_mem_eq(after.ptr as &const byte, file.ptr as &const byte,
+        before) {
+        ty_fail(tag, "续写腿：先前落盘的字节被改过" as &const byte, ok);
+    }
+    if bufx_contains(&after, RDL_LEAK as &const byte) {
+        ty_fail(tag, "续写腿：原值又出现在盘上" as &const byte, ok);
+    }
+    rdl_scan_lines(tag, "续写后 seq 不连续" as &const byte, &after, 6, ok);
+}
+
+// 第六条腿：--no-save 时一个字节都不该落盘（快路/脱敏都不许代劳）
+fn rdl_nosave_leg(tag: &const byte, ok: &bool) void {
+    var home: Buf = buf_new(64);
+    defer { buf_free(&home); }
+    rdl_home(&home);
+    var log: SessionLog = sess_log_empty();
+    defer { sess_log_free(&log); }
+    if !sess_open(&log, home.ptr as &const byte, RDL_WS as &const byte,
+        "selftest-model" as &const byte, "uya-agent" as &const byte,
+        "rdl-nosave-0000000000000000000" as &const byte, false, 0 as i64,
+        true) {
+        ty_fail(tag, "no-save 腿：sess_open(save=false) 应当成功"
+            as &const byte, ok);
+        return;
+    }
+    var ev: Buf = buf_new(256);
+    defer { buf_free(&ev); }
+    var pl: Buf = buf_new(512);
+    defer { buf_free(&pl); }
+    rdl_payload1(&pl);
+    if !sess_begin(&log, "user/message" as &const byte, &ev)
+        || !buf_append_cstr(&ev, "{\"content\":")
+        || !jw_str_into(&ev, pl.ptr as &const byte, pl.len)
+        || !buf_append_cstr(&ev, "}")
+        || !sess_end(&log, &ev) {
+        ty_fail(tag, "no-save 腿：事件没被接住" as &const byte, ok);
+        return;
+    }
+    sess_close(&log, home.ptr as &const byte);
+    var path: Buf = buf_new(512);
+    defer { buf_free(&path); }
+    var pz: Buf = buf_new(640);
+    defer { buf_free(&pz); }
+    if sess_session_path(home.ptr as &const byte, RDL_WS as &const byte,
+        "rdl-nosave-0000000000000000000" as &const byte, 27, &path) {
+        rdl_cstr_z(&path, &pz);
+        var got: Buf = buf_new(1024);
+        defer { buf_free(&got); }
+        const st: i32 = dshd_read_file(pz.ptr as &const byte, &got);
+        if st == DSHD_OK && got.len != 0 {
+            ty_fail(tag, "no-save 腿：不落盘的会话写出了字节" as &const byte,
+                ok);
+        }
+        _ = sys_unlink(pz.ptr as &const byte) catch {};
+    }
+}
+
+// 索引出口腿：`sess_write_index` 写的是第二个出口（index.jsonl），它的 title
+// 也来自模型/用户输入 —— 不能因为「不是 session.jsonl」就绕开同一条规则。
+// 写一条 title 里带假密钥的索引行，只断言**盘上的字节**。
+fn rdl_index_leg(tag: &const byte, ok: &bool) void {
+    var home: Buf = buf_new(64);
+    defer { buf_free(&home); }
+    rdl_home(&home);
+    var ip: Buf = buf_new(home.len + 16);
+    defer { buf_free(&ip); }
+    _ = buf_append(&ip, home.ptr as &const byte, home.len);
+    _ = buf_append_cstr(&ip, "/index.jsonl");
+    var ipz: Buf = buf_new(ip.len + 1);
+    defer { buf_free(&ipz); }
+    rdl_cstr_z(&ip, &ipz);
+    _ = sys_unlink(ipz.ptr as &const byte) catch {};
+    var log: SessionLog = sess_log_empty();
+    defer { sess_log_free(&log); }
+    if !sess_open(&log, home.ptr as &const byte, RDL_WS as &const byte,
+        "selftest-model" as &const byte, "uya-agent" as &const byte,
+        RDL_ID as &const byte, true, 0 as i64, true) || !log.save {
+        ty_fail(tag, "索引腿：会话没能真落盘" as &const byte, ok);
+        return;
+    }
+    // title 里放一整行「行首赋值」：`\n` 在索引里是 `\n` 转义对，规则要认得出
+    _ = buf_append_cstr(&log.title, "说明\nGITHUB_TOKEN=");
+    _ = buf_append_cstr(&log.title, RDL_LEAK);
+    sess_close(&log, home.ptr as &const byte);
+    var idx: Buf = buf_new(1024);
+    defer { buf_free(&idx); }
+    if dshd_read_file(ipz.ptr as &const byte, &idx) != DSHD_OK || idx.len == 0 {
+        ty_fail(tag, "索引腿：读不回 index.jsonl" as &const byte, ok);
+        return;
+    }
+    if bufx_contains(&idx, RDL_LEAK as &const byte) {
+        ty_fail(tag, "索引腿：假密钥原值还在 index.jsonl 上" as &const byte, ok);
+    }
+    if !bufx_contains(&idx, "GITHUB_TOKEN=***" as &const byte) {
+        ty_fail(tag, "索引腿：title 里的密钥没被盖" as &const byte, ok);
+    }
+    if !bufx_contains(&idx, "\"title\":" as &const byte)
+        || !bufx_contains(&idx, "\"id\":\"" as &const byte) {
+        ty_fail(tag, "索引腿：结构键被改坏了" as &const byte, ok);
+    }
+    var jn: usize = idx.len;
+    if jn > 0 && idx.ptr[jn - 1] == 10 as byte {
+        jn = jn - 1;
+    }
+    if !rdl_json_ok(idx.ptr as &const byte, jn) {
+        ty_fail(tag, "索引腿：索引行不是合法 JSON" as &const byte, ok);
+    }
+}
+
+// 出口D 轮入口：等价式 + 形状 + 幂等 + 探针 + 真落盘 + 索引出口
+export fn redact_log_round(tag: &const byte) bool {
+    var ok: bool = true;
+    rdl_equiv_cases(tag, &ok);
+    rdl_shape_cases(tag, &ok);
+    rdl_idem_cases(tag, &ok);
+    rdl_probe_cases(tag, &ok);
+    rdl_disk_leg(tag, &ok);
+    rdl_nosave_leg(tag, &ok);
+    rdl_index_leg(tag, &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（等价式 / 记录形状 / 幂等 / 快路探针 / 真落盘 / no-save / 索引）\n");
+    }
+    return ok;
+}
