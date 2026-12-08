@@ -1,0 +1,721 @@
+// src/session/provcfg.uya — `--provider-config`：一份 YAML 里的多提供方、选择与凭据
+//
+// 本文件：进程级「提供方配置文件」的路径（`provcfg_set_path`/`provcfg_path`/
+//   `provcfg_active`）、一次性解析（`provcfg_load`/`provcfg_ready`/`provcfg_tree`）、
+//   providers 表与条目的访问器（`provcfg_providers`/`provcfg_count`/`provcfg_name`/
+//   `provcfg_node`/`provcfg_default*`/`provcfg_first_model`/
+//   `provcfg_pick_model`）、凭据解析（`provcfg_key`）、选择与交互提示
+//   （`provcfg_select`/`provcfg_sel_name`/`provcfg_sel_model`）。
+// 不变量：① **只解析一次** —— `provcfg_load` 幂等（`g_pc_loaded` = 跑过、`g_pc_ok` =
+//   成功），失败也只报一次错；② 树是**进程级全局**（`g_pc_tree`：Uya 结构体不能自
+//   引用，且 `provcfg_tree()` 要交出一个活得比调用更久的 `&const YTree`）；③ 文件
+//   形状**只认两种**：根 `providers:` 与 `llm-pi-ai.providers:`（后者是 DSH
+//   settings.yaml 的原样拷贝），别的一概不看；④ 提示与清单一律写 **stderr**
+//   （`out_err*`），stdout 只留给命令输出；⑤ 多提供方又没指定时对**非交互 stdin
+//   绝不猜**：直接报错并列出可用项（返回 false，调用方按用法错误退出），也绝不
+//   把 piped 的任务 stdin 吃掉当选择。
+// 依赖：foundation/yamlcfg（`YTree` 与 `yt_*` 访问器）、foundation/bufx（`Buf`）；
+//   session/dshcfg（`dsh_env_file_get` 的 `.env` 取值与 `DSHSRC_*`）、agent 侧的
+//   `out_err*` 家族与 `agent_dsh_home`、term/tty（`tty_probe`/`tty_read_stdin`）。
+// 命名：对外 `provcfg_*`，私有 `pc_*`，常量 `PC_*`；进程级状态 `g_pc_*`。
+//
+// 文件形状（`-h` 里也写着同一份）：
+//   providers:
+//     alpha:                        # 键名就是 --provider 认的名字
+//       api: openai-completions     # 可省；名字同 DSH settings.yaml 的 api:
+//       baseURL: https://alpha.example/v1
+//       apiKeyEnv: ALPHA_KEY
+//       apiKey: sk-...              # 可省；apiKeyEnv 取不到时的明文兜底
+//       models:
+//         - id: alpha-large
+//           contextWindow: 128000
+//           maxTokens: 8192
+//           input: [text, image]
+//   default: alpha                  # 可省
+//   agent-default-model:            # 可省
+//     provider: alpha
+//     model: alpha-large
+
+use libc.syscall;
+use libc.unistd;
+
+// 交互选择时一行输入的上限：够放一个序号（6 位）或一个提供方键名。
+const PC_LINE_MAX: usize = 64;
+
+// 无效输入的容忍次数：第 3 次之后收口报错（不无限重问，也不悄悄选第一个）。
+const PC_ATTEMPTS: i32 = 3;
+
+// 清单里三列的起始宽度（只影响对齐：键名那一列 8、`api=…` 那一列 26）。
+// 都只是空白，抄错也无害 —— 但它们决定了清单在 80 列终端里读不读得过去。
+const PC_COL_NAME: usize = 8;
+const PC_COL_API: usize = 26;
+
+// `provcfg_load` 跑过了没有（幂等闸门）
+var g_pc_loaded: bool = false;
+
+// 上一次 `provcfg_load` 成功了没有（`g_pc_loaded` 为 true 时才有意义）
+var g_pc_ok: bool = false;
+
+// 解析出来的树。**必须是全局**：`provcfg_tree()` 的返回值会被 dshcfg 拿去当
+// `&const YTree` 用，栈上的树一旦返回就是悬空指针（且它近 700 KiB，别放栈上）。
+var g_pc_tree: YTree = YTree{ nodes: [], n: 0, lines: [], nlines: 0,
+    raw: Buf{ ptr: null, len: 0, cap: 0 }, cur: 0, err_line: 0 };
+
+// 配置文件路径（`--provider-config` / `UYA_AGENT_PROVIDER_CONFIG` 落在这里）
+var g_pc_path: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// `provcfg_select` 选中的提供方键（YAML 里的那个 key）
+var g_pc_sel: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// `provcfg_select` 选中的模型名（空 = 文件没给、也留不住，沿用 cfg 里的名字）
+var g_pc_sel_model: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// 记下配置文件路径（`p` 可以是 argv / getenv 的 C 串，也可以是 Buf 的 ptr ——
+// 只按 `n` 拷）。`n == 0` = 清空（= 没配这一档）。只拷不解析：解析在 `provcfg_load`。
+export fn provcfg_set_path(p: &const byte, n: usize) void {
+    buf_reset(&g_pc_path);
+    if n == 0 {
+        return;
+    }
+    _ = buf_append(&g_pc_path, p, n);
+}
+
+// 当前配置文件路径（内部全局切片，调用方不许留存；空 = 没配）
+export fn provcfg_path() &[byte] {
+    if (g_pc_path.ptr as usize) == 0 {
+        return &""[0: 0];
+    }
+    return g_pc_path.ptr[0: g_pc_path.len];
+}
+
+// 有没有 `--provider-config`（或它的 env 档）。**只看路径非空**，不看解析结果。
+export fn provcfg_active() bool {
+    return g_pc_path.len > 0;
+}
+
+// 文件读到了、解析成了、里面确实有 providers。没 ready 时所有访问器都退化成空。
+export fn provcfg_ready() bool {
+    return g_pc_loaded && g_pc_ok && provcfg_providers() >= 0;
+}
+
+// 解析出来的树（`dshcfg` 的 `dsh_provfile_load` / `modelx` 的 `mx_collect_pf` 用）。
+// 调用方必须先确认 `provcfg_ready()`。
+export fn provcfg_tree() &const YTree {
+    return &g_pc_tree;
+}
+
+// 读 + 解析配置文件，结果留在 `g_pc_tree`。幂等：第二次调用直接返回上一次的结果。
+// 失败时**已经打好** error 行（读不到 / 解析不了 / 没有 providers），返回 false
+// —— 调用方据此按用法错误退出，绝不回退到别的配置源。
+export fn provcfg_load() bool {
+    if g_pc_loaded {
+        return g_pc_ok;
+    }
+    g_pc_loaded = true;
+    g_pc_ok = false;
+    const pp: &[byte] = provcfg_path();
+    if pp.len == 0 {
+        return false;
+    }
+    // 路径要走 sys_open（C 串口径），Buf.ptr 不是 NUL 结尾 ⇒ 拷一份补 0 的
+    var pz: Buf = buf_new(pp.len + 8);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, pp.ptr, pp.len);
+    _ = buf_append_byte(&pz, 0);
+    const fd: i32 = sys_open(pz.ptr as *const byte, O_RDONLY as i32, 0) catch {
+        -1 as i32;
+    };
+    if fd < 0 {
+        out_err("error: 读不到 provider 配置文件 ");
+        out_err_bytes(pp.ptr, pp.len);
+        out_err("\n");
+        return false;
+    }
+    _ = sys_close(fd) catch {};
+    yt_init(&g_pc_tree);
+    if !yt_load_file(pz.ptr as &const byte, &g_pc_tree) {
+        // 空文件与语法错误都是 false（yamlcfg 不细分），文案把两种都点到
+        out_err("error: provider 配置解析不了（空文件或 YAML 不合法）：");
+        out_err_bytes(pp.ptr, pp.len);
+        out_err("\n");
+        return false;
+    }
+    if provcfg_providers() < 0 {
+        out_err("error: provider 配置里没有 providers（至少要一个供应商）：");
+        out_err_bytes(pp.ptr, pp.len);
+        out_err("\n");
+        return false;
+    }
+    g_pc_ok = true;
+    pc_warn_entries();
+    return true;
+}
+
+// providers 这个 MAP 的节点下标：根 `providers:` 优先，其次 `llm-pi-ai.providers:`
+// （DSH settings.yaml 的原样拷贝）。都没有 / 不是 map ⇒ -1。
+export fn provcfg_providers() i32 {
+    const root: i32 = yt_root(&g_pc_tree);
+    if root < 0 {
+        return -1;
+    }
+    const p: i32 = yt_get(&g_pc_tree, root, "providers");
+    if p >= 0 && yt_kind(&g_pc_tree, p) == YK_MAP {
+        return p;
+    }
+    const pi: i32 = yt_get(&g_pc_tree, root, "llm-pi-ai");
+    if pi >= 0 {
+        const p2: i32 = yt_get(&g_pc_tree, pi, "providers");
+        if p2 >= 0 && yt_kind(&g_pc_tree, p2) == YK_MAP {
+            return p2;
+        }
+    }
+    return -1;
+}
+
+// 供应商条数（providers 那个 map 的子节点数；没 ready 时是 0）
+export fn provcfg_count() usize {
+    const provs: i32 = provcfg_providers();
+    if provs < 0 {
+        return 0;
+    }
+    return yt_len(&g_pc_tree, provs);
+}
+
+// 第 i 个供应商的**键名**（YAML 书写顺序，与 DSH 同序）。越界 = 空。
+export fn provcfg_name(i: usize, out: &Buf) void {
+    buf_reset(out);
+    const provs: i32 = provcfg_providers();
+    if provs < 0 {
+        return;
+    }
+    const c: i32 = yt_at(&g_pc_tree, provs, i);
+    if c < 0 {
+        return;
+    }
+    const k: &[byte] = yt_key(&g_pc_tree, c);
+    _ = buf_append(out, k.ptr, k.len);
+}
+
+// 键名 → 该供应商的节点下标（-1 = 文件里没有）
+export fn provcfg_node(name: &const byte, n: usize) i32 {
+    if n == 0 {
+        return -1;
+    }
+    const provs: i32 = provcfg_providers();
+    if provs < 0 {
+        return -1;
+    }
+    // `yt_get` 的 key 是 C 串口径（内部 `bufx_cstr_len`），这里补一份尾 NUL
+    var kz: Buf = buf_new(n + 8);
+    defer { buf_free(&kz); }
+    _ = buf_append(&kz, name, n);
+    _ = buf_append_byte(&kz, 0);
+    return yt_get(&g_pc_tree, provs, kz.ptr as &const byte);
+}
+
+// 文件根的 `default:`（没写 = false）
+export fn provcfg_default(out: &Buf) bool {
+    buf_reset(out);
+    const root: i32 = yt_root(&g_pc_tree);
+    if root < 0 {
+        return false;
+    }
+    return pc_copy(out, yt_get_str(&g_pc_tree, root, "default"));
+}
+
+// `agent-default-model.provider`（没写 = false）
+export fn provcfg_default_provider(out: &Buf) bool {
+    buf_reset(out);
+    const adm: i32 = pc_adm_node();
+    if adm < 0 {
+        return false;
+    }
+    return pc_copy(out, yt_get_str(&g_pc_tree, adm, "provider"));
+}
+
+// `agent-default-model.model`（没写 = false）
+export fn provcfg_default_model(out: &Buf) bool {
+    buf_reset(out);
+    const adm: i32 = pc_adm_node();
+    if adm < 0 {
+        return false;
+    }
+    return pc_copy(out, yt_get_str(&g_pc_tree, adm, "model"));
+}
+
+// 选中那家发布的第一条 `models[].id`（没有 models[] / 全是空 id = false）
+export fn provcfg_first_model(prov: i32, out: &Buf) bool {
+    buf_reset(out);
+    if prov < 0 {
+        return false;
+    }
+    const models: i32 = yt_get(&g_pc_tree, prov, "models");
+    if models < 0 {
+        return false;
+    }
+    var c: i32 = yt_child(&g_pc_tree, models);
+    while c >= 0 {
+        const id: &[byte] = yt_get_str(&g_pc_tree, c, "id");
+        if id.len > 0 {
+            return buf_append(out, id.ptr, id.len);
+        }
+        c = yt_next(&g_pc_tree, c);
+    }
+    return false;
+}
+
+// 给某个提供方挑一条模型：文件里 `agent-default-model.model`（当它的 provider
+// 空着、或者正好就是这一家）优先，否则 `models[]` 的第一条 id。
+// 写进 `out`（先 reset）；一条都没有 = false（调用方沿用现有名字）。
+export fn provcfg_pick_model(name: &const byte, n: usize, out: &Buf) bool {
+    buf_reset(out);
+    const nd: i32 = provcfg_node(name, n);
+    if nd < 0 {
+        return false;
+    }
+    var dm: Buf = buf_new(96);
+    defer { buf_free(&dm); }
+    var dp: Buf = buf_new(96);
+    defer { buf_free(&dp); }
+    if provcfg_default_model(&dm) {
+        const has_dp: bool = provcfg_default_provider(&dp);
+        const same: bool = !has_dp
+            || (dp.len == n && bufx_mem_eq(dp.ptr as &const byte, name, n));
+        if same {
+            _ = buf_append(out, dm.ptr, dm.len);
+            return true;
+        }
+    }
+    return provcfg_first_model(nd, out);
+}
+
+// 一个提供方的凭据解析（优先级与 DSH 那条链**前四档同序**，末档换成文件里的明文）：
+//   ① `apiKeyEnv` 指的变量在**进程环境**里（返回 DSHSRC_ENV）
+//   ② 同名变量在 `<cwd>/.env` 里（DSHSRC_CWD_ENV）
+//   ③ 同名变量在 `$DSH_HOME/.env` 里（DSHSRC_HOME_ENV；home 为空就跳过）
+//   ④ 文件里的 `apiKey:` 明文（DSHSRC_PROVFILE）
+// 都没有 ⇒ 打一行 warning 并返回 DSHSRC_NONE（`out` 保持空 —— 绝不拿别家的 key 顶上）。
+// `cwd` 是 **C 串**口径（`dsh_env_file_get` 拿它拼路径去 sys_open）。
+export fn provcfg_key(prov: i32, cwd: &const byte, out: &Buf) u8 {
+    buf_reset(out);
+    if prov < 0 {
+        return DSHSRC_NONE;
+    }
+    const envname: &[byte] = yt_get_str(&g_pc_tree, prov, "apiKeyEnv");
+    if envname.len > 0 {
+        // getenv / dsh_env_file_get 的 key 都是 C 串口径 ⇒ 补一份尾 NUL
+        var nz: Buf = buf_new(envname.len + 8);
+        defer { buf_free(&nz); }
+        _ = buf_append(&nz, envname.ptr, envname.len);
+        _ = buf_append_byte(&nz, 0);
+        const raw: &byte = getenv(nz.ptr as &const byte);
+        if (raw as usize) != 0 && bufx_cstr_len(raw) > 0 {
+            _ = buf_append(out, raw, bufx_cstr_len(raw));
+            return DSHSRC_ENV;
+        }
+        if pc_env_file_key(cwd, nz.ptr as &const byte, out) {
+            return DSHSRC_CWD_ENV;
+        }
+        if pc_home_env_key(nz.ptr as &const byte, out) {
+            return DSHSRC_HOME_ENV;
+        }
+    }
+    const lit: &[byte] = yt_get_str(&g_pc_tree, prov, "apiKey");
+    if lit.len > 0 {
+        _ = buf_append(out, lit.ptr, lit.len);
+        return DSHSRC_PROVFILE;
+    }
+    out_err("warning: provider ");
+    const nm: &[byte] = yt_key(&g_pc_tree, prov);
+    out_err_bytes(nm.ptr, nm.len);
+    out_err(" 没解析出凭据（apiKeyEnv / apiKey 都没有）\n");
+    return DSHSRC_NONE;
+}
+
+// 选提供方 + 选模型，结果落在 `g_pc_sel` / `g_pc_sel_model`。
+// `wanted` = 命令行/环境变量点名的那一家（`wn == 0` = 没指定）；
+// `explicit_model` = 调用时**显式**给的模型（`mn == 0` = 没指定，按文件挑）。
+// false = 已经打过 error 行（调用方按用法错误退出，不许自己猜一个继续）。
+export fn provcfg_select(wanted: &const byte, wn: usize,
+                         explicit_model: &const byte, mn: usize) bool {
+    buf_reset(&g_pc_sel);
+    buf_reset(&g_pc_sel_model);
+    const cnt: usize = provcfg_count();
+    if cnt == 0 {
+        out_err("error: --provider-config 里没有 providers（至少要一个供应商）：");
+        const pp: &[byte] = provcfg_path();
+        out_err_bytes(pp.ptr, pp.len);
+        out_err("\n");
+        return false;
+    }
+    if !pc_pick_provider(wanted, wn, cnt) {
+        return false;
+    }
+    buf_reset(&g_pc_sel_model);
+    if mn > 0 {
+        _ = buf_append(&g_pc_sel_model, explicit_model, mn);
+    } else {
+        _ = provcfg_pick_model(g_pc_sel.ptr as &const byte, g_pc_sel.len,
+            &g_pc_sel_model);
+    }
+    return true;
+}
+
+// 选中的提供方键（内部全局切片，调用方不许留存；空 = 还没选）
+export fn provcfg_sel_name() &[byte] {
+    if (g_pc_sel.ptr as usize) == 0 {
+        return &""[0: 0];
+    }
+    return g_pc_sel.ptr[0: g_pc_sel.len];
+}
+
+// 选中的模型名（空 = 文件没说，沿用 cfg 里已有的名字）
+export fn provcfg_sel_model() &[byte] {
+    if (g_pc_sel_model.ptr as usize) == 0 {
+        return &""[0: 0];
+    }
+    return g_pc_sel_model.ptr[0: g_pc_sel_model.len];
+}
+
+// ---- 以下为私有：选择算法与提示输出 ----
+
+// `agent-default-model` 这个 MAP 的节点下标（没有 = -1）
+fn pc_adm_node() i32 {
+    const root: i32 = yt_root(&g_pc_tree);
+    if root < 0 {
+        return -1;
+    }
+    return yt_get(&g_pc_tree, root, "agent-default-model");
+}
+
+// 把一段切片拷进 out（先 reset）；切片为空 = false（= 「这一项没写」）
+fn pc_copy(out: &Buf, v: &[byte]) bool {
+    buf_reset(out);
+    if v.len == 0 {
+        return false;
+    }
+    return buf_append(out, v.ptr, v.len);
+}
+
+// 把 name 落成选中值（先 reset）
+fn pc_set_sel(name: &const byte, n: usize) void {
+    buf_reset(&g_pc_sel);
+    _ = buf_append(&g_pc_sel, name, n);
+}
+
+// 逗号分隔的可用供应商键清单（**不带换行**）；给「不在 <path> 里；可用：…」用。
+fn pc_list_names() void {
+    const n: usize = provcfg_count();
+    var name: Buf = buf_new(64);
+    defer { buf_free(&name); }
+    var i: usize = 0;
+    while i < n {
+        if i > 0 {
+            out_err(", ");
+        }
+        provcfg_name(i, &name);
+        out_err_bytes(name.ptr, name.len);
+        i = i + 1;
+    }
+}
+
+// 「`error: 供应商 <wanted> 不在 <path> 里；可用：a, b, c`」—— 恒返回 false
+// （调用点写成 `return pc_bad_name(...)`，读起来就是「报了错、选不出来」）。
+fn pc_bad_name(wanted: &const byte, wn: usize) bool {
+    out_err("error: 供应商 ");
+    out_err_bytes(wanted, wn);
+    out_err(" 不在 ");
+    const pp: &[byte] = provcfg_path();
+    out_err_bytes(pp.ptr, pp.len);
+    out_err(" 里；可用：");
+    pc_list_names();
+    out_err("\n");
+    return false;
+}
+
+// 文件里一个**候选**名（`default:` / `agent-default-model.provider`）的三种结局：
+// 0 = 这一项没写（继续看下一档）、1 = 命中（已写进 out）、-1 = 写了但不在文件里
+// （已打 error，调用方直接返回 false）。
+fn pc_candidate(name: &const byte, n: usize, out: &Buf) i32 {
+    buf_reset(out);
+    if n == 0 {
+        return 0;
+    }
+    if provcfg_node(name, n) < 0 {
+        _ = pc_bad_name(name, n);
+        return -1;
+    }
+    _ = buf_append(out, name, n);
+    return 1;
+}
+
+// 选提供方（优先级：显式给的 > 文件 `default:` > `agent-default-model.provider`
+// > 唯一那一条 > TTY 上问）。非 TTY 的「多 + 没指定」当场报错，绝不猜。
+fn pc_pick_provider(wanted: &const byte, wn: usize, cnt: usize) bool {
+    if wn > 0 {
+        if provcfg_node(wanted, wn) < 0 {
+            return pc_bad_name(wanted, wn);
+        }
+        pc_set_sel(wanted, wn);
+        return true;
+    }
+    var cand: Buf = buf_new(96);
+    defer { buf_free(&cand); }
+    _ = provcfg_default(&cand);
+    const r1: i32 = pc_candidate(cand.ptr as &const byte, cand.len, &g_pc_sel);
+    if r1 != 0 {
+        return r1 > 0;
+    }
+    _ = provcfg_default_provider(&cand);
+    const r2: i32 = pc_candidate(cand.ptr as &const byte, cand.len, &g_pc_sel);
+    if r2 != 0 {
+        return r2 > 0;
+    }
+    if cnt == 1 {
+        provcfg_name(0, &g_pc_sel);
+        return true;
+    }
+    if !tty_probe(0) {
+        out_err("error: --provider-config 里有 ");
+        out_err_dec(cnt);
+        out_err(" 个供应商，非交互环境（stdin 不是终端）必须用 --provider 指定一个");
+        out_err("\n  可用：");
+        pc_list_names();
+        out_err("\n");
+        return false;
+    }
+    return pc_choose(cnt, &g_pc_sel);
+}
+
+// TTY 上的交互选择：打印清单 → 读一行（最多 `PC_ATTEMPTS` 次）→ 序号或键名落到
+// `out`。回车 / EOF / 连续无效都收口成 false（并且已经说清「怎么改」）。
+fn pc_choose(cnt: usize, out: &Buf) bool {
+    var line: Buf = buf_new(96);
+    defer { buf_free(&line); }
+    pc_print_choices(cnt);
+    var attempt: i32 = 0;
+    while attempt < PC_ATTEMPTS {
+        const rr: i32 = pc_read_line(&line);
+        if rr == 0 {
+            out_err("\nerror: 没选供应商（stdin 关掉了）；用 --provider 指定\n");
+            return false;
+        }
+        pc_trim(&line);
+        if line.len == 0 {
+            out_err("error: 没选供应商；用 --provider 指定（或给 ");
+            const pp: &[byte] = provcfg_path();
+            out_err_bytes(pp.ptr, pp.len);
+            out_err(" 加 default:）\n");
+            return false;
+        }
+        const idx: i32 = pc_parse_index(&line, cnt);
+        if idx > 0 {
+            const ii: usize = (idx - 1) as usize;
+            provcfg_name(ii, out);
+            return true;
+        }
+        if provcfg_node(line.ptr as &const byte, line.len) >= 0 {
+            _ = buf_append(out, line.ptr as &const byte, line.len);
+            return true;
+        }
+        attempt = attempt + 1;
+        if attempt < PC_ATTEMPTS {
+            out_err("无效输入，重试（1-");
+            out_err_dec(cnt);
+            out_err(" 或供应商名）: ");
+        }
+    }
+    out_err("\nerror: 没选供应商（连续 ");
+    out_err_dec(PC_ATTEMPTS as usize);
+    out_err(" 次无效输入）；用 --provider 指定\n");
+    return false;
+}
+
+// 打印供应商清单（**只走 stderr**）。每行三列：序号 + 键名、api=…、baseURL。
+// 清单里没有的东西印 `-`（不是空着 —— 空着读起来像「解析丢了」）。
+fn pc_print_choices(cnt: usize) void {
+    const pp: &[byte] = provcfg_path();
+    out_err("--provider-config ");
+    out_err_bytes(pp.ptr, pp.len);
+    out_err(" 里有 ");
+    out_err_dec(cnt);
+    out_err(" 个供应商：\n");
+    var name: Buf = buf_new(64);
+    defer { buf_free(&name); }
+    var api: Buf = buf_new(96);
+    defer { buf_free(&api); }
+    var url: Buf = buf_new(256);
+    defer { buf_free(&url); }
+    var i: usize = 0;
+    while i < cnt {
+        provcfg_name(i, &name);
+        const nd: i32 = provcfg_node(name.ptr as &const byte, name.len);
+        buf_reset(&api);
+        buf_reset(&url);
+        if nd >= 0 {
+            _ = pc_copy(&api, yt_get_str(&g_pc_tree, nd, "api"));
+            _ = pc_copy(&url, yt_get_str(&g_pc_tree, nd, "baseURL"));
+        }
+        out_err("  ");
+        out_err_dec(i + 1);
+        out_err(") ");
+        out_err_bytes(name.ptr, name.len);
+        pc_pad(name.len, PC_COL_NAME);
+        out_err("api=");
+        if api.len > 0 {
+            out_err_bytes(api.ptr, api.len);
+        } else {
+            out_err("-");
+        }
+        pc_pad(api.len + 4, PC_COL_API);
+        if url.len > 0 {
+            out_err_bytes(url.ptr, url.len);
+        } else {
+            out_err("-");
+        }
+        out_err("\n");
+        i = i + 1;
+    }
+    out_err(" 选择 [1-");
+    out_err_dec(cnt);
+    out_err("]（回车 = 取消）: ");
+}
+
+// 补空格到 width（已经够宽就一个字节都不加）
+fn pc_pad(n: usize, width: usize) void {
+    var i: usize = n;
+    while i < width {
+        out_err(" ");
+        i = i + 1;
+    }
+}
+
+// 一行输入 → 序号（1..cnt）；不是纯十进制、或越界都返回 0（= 「不是序号」，
+// 交给「按键名」那一支去判）。走 `parse_u64_at`：它遇到非数字当场返回 -1。
+fn pc_parse_index(line: &const Buf, cnt: usize) i32 {
+    if line.len == 0 || line.len > 6 {
+        return 0;
+    }
+    const v: i64 = parse_u64_at(line.ptr[0: line.len], 0, line.len);
+    if v < 1 || v > cnt as i64 {
+        return 0;
+    }
+    return v as i32;
+}
+
+// 从 stdin 读一行（上限 `PC_LINE_MAX`）。返回 1 = 读到一行（可能是空行）、
+// 0 = 输入侧没了（`tty_read_stdin` 的 -2：真 EOF / POLLHUP）。
+// 走唯一的读入口：-1 = 本轮没有数据（继续等，不 100% 空转是因为它自带 poll）。
+fn pc_read_line(out: &Buf) i32 {
+    buf_reset(out);
+    var tmp: [byte: 8] = [0: 8];
+    while true {
+        const n: isize = tty_read_stdin(0, &tmp[0], 8, 1000);
+        if n == -2 {
+            // 输入侧没了：手上已有半行就交出去（与滚动模式的 read_line 同口径）
+            return if out.len > 0 { 1 } else { 0 };
+        }
+        if n <= 0 {
+            continue;            // 本轮没有数据（EINTR / EAGAIN）：继续等
+        }
+        const m: usize = n as usize;
+        var i: usize = 0;
+        while i < 8 {
+            if i >= m {
+                break;
+            }
+            const c: byte = tmp[i];
+            if c == 10 as byte {
+                return 1;
+            }
+            if out.len < PC_LINE_MAX {
+                _ = buf_append_byte(out, c);
+            }
+            i = i + 1;
+        }
+    }
+    return 1;
+}
+
+// 去掉行首尾的空白与行尾 CR/LF（原地：先截尾、再丢前缀）
+fn pc_trim(b: &Buf) void {
+    var e: usize = b.len;
+    while e > 0 {
+        const c: byte = b.ptr[e - 1];
+        if c != 32 as byte && c != 9 as byte
+            && c != 10 as byte && c != 13 as byte {
+            break;
+        }
+        e = e - 1;
+    }
+    buf_truncate(b, e);
+    var s: usize = 0;
+    while s < b.len {
+        const c: byte = b.ptr[s];
+        if c != 32 as byte && c != 9 as byte {
+            break;
+        }
+        s = s + 1;
+    }
+    buf_drop_prefix(b, s);
+}
+
+// 每个供应商都该有 `models[]` 与 `baseURL` 才算声明完整。不完整**仍然可用**
+// （只给端点 + apiKeyEnv 也是一种写法），所以只打 warning，不回 false、不动 ok。
+fn pc_warn_entries() void {
+    const cnt: usize = provcfg_count();
+    var name: Buf = buf_new(64);
+    defer { buf_free(&name); }
+    var i: usize = 0;
+    while i < cnt {
+        provcfg_name(i, &name);
+        const nd: i32 = provcfg_node(name.ptr as &const byte, name.len);
+        if nd >= 0 {
+            pc_warn_one(nd, &name);
+        }
+        i = i + 1;
+    }
+}
+
+// 单个供应商的两条 warning（上面那个循环的体，拆出来守住「函数 ≤100 行」）
+fn pc_warn_one(nd: i32, name: &const Buf) void {
+    const url: &[byte] = yt_get_str(&g_pc_tree, nd, "baseURL");
+    const models: i32 = yt_get(&g_pc_tree, nd, "models");
+    if url.len == 0 {
+        out_err("warning: provider ");
+        out_err_bytes(name.ptr, name.len);
+        out_err(" 没写 baseURL（端点只能沿用当前值）\n");
+    }
+    if models < 0 || yt_len(&g_pc_tree, models) == 0 {
+        out_err("warning: provider ");
+        out_err_bytes(name.ptr, name.len);
+        out_err(" 没写 models[]（模型只能手写 --model）\n");
+    }
+}
+
+// `<cwd>/.env` 里的 KEY=VALUE。`cwd` 是 C 串口径；空 cwd 直接跳过
+// （没有「相对路径 .env」这种事，拼出来的 "/.env" 只会在根目录找一个空文件）。
+fn pc_env_file_key(cwd: &const byte, keyz: &const byte, out: &Buf) bool {
+    if bufx_cstr_len(cwd) == 0 {
+        return false;
+    }
+    var p: Buf = buf_new(bufx_cstr_len(cwd) + 8);
+    defer { buf_free(&p); }
+    _ = buf_append_cstr(&p, cwd);
+    _ = buf_append_cstr_z(&p, "/.env");
+    return dsh_env_file_get(p.ptr as &const byte, keyz, out);
+}
+
+// `$DSH_HOME/.env` 里的同名变量。home 为空（没有 DSH / `--no-dsh-config`）
+// 时跳过这一档 —— 拼不出路径就别去猜 `/..env`。
+fn pc_home_env_key(keyz: &const byte, out: &Buf) bool {
+    const dh: &[byte] = agent_dsh_home();
+    if dh.len == 0 {
+        return false;
+    }
+    var p: Buf = buf_new(dh.len + 8);
+    defer { buf_free(&p); }
+    _ = buf_append(&p, dh.ptr, dh.len);
+    _ = buf_append_cstr_z(&p, "/.env");
+    return dsh_env_file_get(p.ptr as &const byte, keyz, out);
+}

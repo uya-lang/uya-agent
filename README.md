@@ -230,6 +230,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--base-url URL` | 默认 `https://api.deepseek.com/v1`（也支持 `http://127.0.0.1:11434/v1` 这类本地明文端点） |
 | `--model NAME` | 默认 `deepseek-chat`。走模型目录收口 —— 命中就把该模型的 provider / contextWindow / maxTokens / input / compat **一起**搬过来（`/model` 同口径），目录里没有就只换名字并告警（能力保持不动）。**同名模型跨提供方**（两家都发布同一个 id）时用 `--model 提供方/名字` 指定是哪一家；只给名字时用当前提供方，并在回执里点出同名的那一家。**命令行是一次性的**：它不会改 `settings.yaml`（要改默认用 `/model`） |
 | `--provider NAME` | 提供方键（可省略）：`settings.yaml` 里 `providers.<key>` 的那个 key，配 `--model` 用；省略时由目录反查（同口径的 env 档是 `UYA_AGENT_PROVIDER`，优先级 cli > env > 设置）。显式给的这个键**当场生效**（端点 / 凭据 / 线协议一起解析），与 `--model` 谁先谁后都一样；**显式优先** —— 该提供方没发布这个名字时不会跨提供方回退（不会把你点的键悄悄换掉） |
+| `--provider-config FILE` | **一份 YAML 里的多个供应商**（同口径的 env 档是 `UYA_AGENT_PROVIDER_CONFIG`，命令行压过它）。文件里可以有 `providers:`（每家有 `baseURL` / `api` / `apiKeyEnv` / `apiKey` / `models[]`）以及可省的 `default:` 与 `agent-default-model`；也认 `llm-pi-ai: { providers: … }` 这种从 DSH `settings.yaml` 拷来的形状。选哪一家：`--provider` > 文件 `default:` > `agent-default-model.provider` > 唯一一家 > 多家里没指定时在 **TTY 上问一次**；**stdin 不是终端就直接报错并列出可用项**（不猜，也不吃管道里的任务输入）。与 `--no-dsh-config` 一起用时它就是端点 / 凭据 / 模型目录的全部来源；文件坏了当场按用法错退出，绝不静默回退到 `settings.yaml`。详见 §1.6 末 |
 | `--effort V` | 推理强度（`--reasoning-effort` 的别名）：先按当前模型公布的档位校验，不在集合里则拒绝（`--reasoning-effort` 不校验、原样透传）。与 `--model` 一样是**一次性**的，不写回设置 |
 | `--reasoning-effort V` | 推理强度：**completions 发顶层 `reasoning_effort`，responses 发 `reasoning.effort`**（`compat.supportsReasoningEffort=false` 或 `off`/`none` = 不发），默认取 DSH 的 `agent-default-model.reasoningEffort` |
 | `--workspace DIR` | 工具的活动目录，默认当前目录；恢复会话时默认跟随会话记录的工作区，显式指定优先 |
@@ -481,6 +482,8 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 `UYA_AGENT_PROVIDER`（提供方键 = `settings.yaml` 里 `providers.<key>` 的那个 key，
 与 `--provider` 同口径：端点 / 凭据 / 线协议跟着它解析，CLI 压过它；容器 / CI /
 `--dsh-web` 的对话子进程只有环境这一条入口，这个变量就是给它们的）、
+`UYA_AGENT_PROVIDER_CONFIG`（同 `--provider-config`：一份 YAML 里的多个供应商；
+容器 / CI 与 `--dsh-web` 的对话子进程只有环境这一条入口时用它，命令行压过它）、
 `UYA_AGENT_WORKSPACE`、
 `UYA_AGENT_MAX_STEPS`（步数熔断上限，`0` = 不限，也是默认值；非法值告警后按「不限」处理）、
 `UYA_AGENT_API`（非法值告警后按「未声明」处理，即仍会先试 responses）、
@@ -529,6 +532,82 @@ TCP 连不上会打出目标 `主机:端口`；TLS 握手失败再单独一档�
 > `2` / `3` 现在只在**重试预算用尽**时才会出现：瞬时失败（连接不上、5xx、限流、流早断）
 > 先退避重发，默认不限次数，直到成功或你中断（`--api-retry-max 0` 可关掉重试，让脚本
 > 立刻拿到旧行为）。**失败种类不因重试而混同**：传输错始终是 `2`、非 200/协议错始终是 `3`。
+
+#### 用一份 YAML 指定多个供应商（`--provider-config`）
+
+一个文件声明多家供应商，启动时选一家用（env 档 `UYA_AGENT_PROVIDER_CONFIG`
+同口径，命令行压过它）：
+
+```bash
+uya-agent --provider-config ./providers.yaml --provider beta --print-config
+```
+
+```yaml
+providers:
+  alpha:
+    api: openai-completions
+    baseURL: https://alpha.example/v1
+    apiKeyEnv: ALPHA_KEY        # 环境变量名；取不到再看 apiKey: 明文
+    models:
+      - id: alpha-large
+        contextWindow: 128000
+  beta:
+    api: openai-responses
+    baseURL: https://beta.example/v1
+    apiKeyEnv: BETA_KEY
+    apiKey: sk-...              # 可省：明文兜底
+    models:
+      - id: beta-large
+        contextWindow: 400000
+default: alpha                  # 可省
+agent-default-model:            # 可省
+  provider: alpha
+  model: alpha-large
+```
+
+也认 `llm-pi-ai: { providers: … }` 这种从 DSH `settings.yaml` 直接拷来的形状
+（一个文件里两种形状不会同时生效：根上的 `providers:` 优先）。
+
+**选哪一家**：`--provider` / `UYA_AGENT_PROVIDER` > 文件里的 `default:` >
+`agent-default-model.provider` > 文件里只有一家就用它 > 多家里没指定时在 **TTY
+上列出清单**让你选号或输键名；**stdin 不是终端时直接报错并列出可用项**，绝不
+猜、也不会把管道里的任务输入吃掉当选择。`--provider` 点的名字不在文件里同样是
+报错（`不在 <path> 里；可用：…`），退出码 `1`。
+
+**模型**：`agent-default-model.model` > 该家 `models[]` 的第一条 `id`；
+`--model` 永远压过文件（文件里没发布这个名字时只换名字、不跨提供方回退）。
+
+**凭据**（不跨供应商借 key）：`apiKeyEnv` 指的变量在进程环境 →
+`<cwd>/.env` → `$DSH_HOME/.env` → 文件里的 `apiKey:` 明文。四档都没有就告警、
+留空（不会拿上一家的 key 顶上）。`--print-config` 的 `provider_config = <文件>`
+（没给就是 `(none)`）与各行的 `(source: …)` 一起说明每个值从哪来。
+
+**与 `--no-dsh-config` 一起用**：这份文件就是端点、凭据、模型目录的全部来源
+（机器上没有 DSH home 也能跑）。文件读不到 / YAML 坏了 / 没有 `providers:` 都
+按用法错退出（退出码 `1`），**不会静默回退到 `settings.yaml`** —— 那会让人以为
+文件生效了，而请求打在另一个提供方上。
+
+#### Tab 补全（bash / zsh）
+
+补全脚本由二进制自己生成（`--completion bash|zsh` 打到 stdout），**拷一个
+`uya-agent` 就够**：脚本不读仓库文件、不认安装路径；`--provider` / `--model`
+这类值在按 Tab 时回调**同一个**二进制取候选，所以 `--provider-config` /
+`--dsh-home` 也没有额外的安装步骤。
+
+```bash
+# ~/.bashrc
+eval "$(uya-agent --completion bash)"
+
+# ~/.zshrc
+eval "$(uya-agent --completion zsh)"
+```
+
+覆盖全部启动参数（`--provider-config`、`--provider`、`--model`、`--effort`、
+`--permission`、`--tls-verify` …）；路径参数补文件/目录，`--provider` 补模型
+目录里的提供方键，`--model` 同时补 `名字` 与 `提供方/名字` 两种写法。
+`--completion-values <值域>` 是脚本内部用的候选入口（`shells` / `apis` /
+`permissions` / `clips` / `tls` / `efforts` / `providers` / `models`），也可以
+单独调来查看候选。
 
 ---
 
