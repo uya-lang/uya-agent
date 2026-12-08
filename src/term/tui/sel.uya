@@ -12,6 +12,12 @@
 // 依赖：term/tui/style（帧模型与行表）、term/tty（字符宽度与 UTF-8 步进）。
 // 命名：`tui_sel_*`（对外）、`g_tui_sel_*`（内部）。
 //
+// P186：本文件里还有**另一族**状态 `tui_nsel_*` —— 它记的不是「我们选了哪几行」，
+//   而是「**终端自己的**选区可能还活着」（用户按住 shift 拖 / 鼠标上报已关掉）。
+//   两族必须分清：`tui_sel_*` 的高亮是我们画在帧里的，重画多少次都还在；而终端原生
+//   选区的像素在终端的显存里，**只要我们把它选中那几行的字节重发一遍，它当场消失**。
+//   所以 `tui_nsel_*` 只服务一件事：让「无谓的自动重画」（自愈帧、跑马灯）让路。
+//
 // 为什么要有这个文件：终端把鼠标交给我们之后，它自己的拖选就没了（§16 踩坑 72），
 // 而真机实测用户这台终端（deepin-terminal 6.5.21 / QTermWidget）**既不认 OSC 5522
 // 也不认 OSC 52** —— 探针 `ESC[?5522$p` 零应答、OSC 52 写 `c`/`p` 两块板子一个字节
@@ -134,12 +140,114 @@ export fn tui_sel_clear() void {
 }
 
 // 复位到初值（自测复位 / 换会话）。与 clear 分开只为语义清楚：这个连内部计数一起清。
+// P186：终端原生选区的让路状态一起清 —— 换了会话/屏，那个选区早就不是屏幕上那片
+// 字了，再让路只是白丢自愈。
 export fn tui_sel_reset() void {
     tui_sel_clear();
     g_tui_sel_ar = 0;
     g_tui_sel_ac = 0;
     g_tui_sel_er = 0;
     g_tui_sel_ec = 0;
+    tui_nsel_clear();
+}
+
+// ============================================================
+// 「终端原生选区可能还活着」（P186）
+//
+// 与上面的 `tui_sel_*` 是**两回事**，别混：
+//   * `tui_sel_*` = **我们自己的**选区（鼠标上报开着时按住左键拖，P85）。高亮由我们
+//     画在帧里，重画多少次都还在；
+//   * `tui_nsel_*` = **终端自己的**选区（按住 shift 拖，或鼠标上报已经关掉）。它的
+//     像素在终端显存里，我们看不见也画不出 —— 而**被选中那几行的字节只要被重发一遍，
+//     它就当场消失**（真机对照 A–E，见 docs/tui-native-selection-yield-design.md）。
+// 所以这里只记一件事：「用户刚在终端里选了一片字，别去动那几行」。让路点在三处：
+// frame 的 `tui_selfheal_tick` / `tui_flush` 的 `heal` 判据、hook 的跑马灯那一拍 ——
+// 三处都只让「无谓的自动重画」，真实内容变化（流式输出、按键回显、滚动）照常画。
+// ============================================================
+
+// 让路的有效期（毫秒）。30 s 的量级：够用户选完、看清、再 ctrl+shift+c / 右键复制
+// （真机上这一步常要十来秒，边复制边挪窗口也常见），又不至于把「残字自愈」永久关掉
+// —— 用户一旦开始打字（任何非鼠标事件就让路结束），30 s 只是「他什么都不干」时
+// 那条兜底上限。
+//
+// **有效期的施加点是 `tui_nsel_expire(now)`**，两个调用点（都是每拍跑）：
+// frame 的 `tui_selfheal_tick`（非 headless 的心跳）与 hook 的 `tui_marquee_step`
+// （headless 下也会被调、手里有 now_ms）。`tui_flush` 只读布尔、自己不问时钟
+// （P166 纪律），所以**没有这两拍，标志就永不退场** —— 静止屏的残字自愈会被永久
+// 关掉。静态帧（一条 tick 都不走）时按标志本身算，不假装过期。
+const TUI_NSEL_MS: u64 = 30000;
+
+var g_tui_nsel_on: bool = false;     // 终端原生选区可能还活着
+var g_tui_nsel_ms: u64 = 0;          // 最近一次 shift 拖选事件是什么时候
+
+// 记一笔「用户正在用终端自己的选区」。shift 拖选的**每一个**事件都刷新时间戳
+// （按下 / 拖动 / 抬起都走到 keys 的同一个出口），拖多久就保多久。
+export fn tui_nsel_touch(now_ms: u64) void {
+    g_tui_nsel_on = true;
+    g_tui_nsel_ms = now_ms;
+}
+
+// 标志本身（**不读时钟**）：`tui_flush` 里要用它，而 flush 按 P166 的纪律不许自己
+// 问时钟（问了那条自愈判据在自测里就钉不住）。**它不知道过期** —— 过期由
+// `tui_nsel_expire` 在走时钟的那几拍里把标志清掉（见上面 TUI_NSEL_MS 的注释），
+// 调用方不许把它当「还没过期」用。
+export fn tui_nsel_on() bool {
+    return g_tui_nsel_on;
+}
+
+// 标志为真且还没过期 —— `tui_nsel_yield` 与 `tui_nsel_expire` 两处用它。
+// 时钟往回跳（NTP 校时）时按「还活着」算：宁可少画一帧，也不许把用户刚做出来的
+// 选区抹掉。now_ms == 0 = 没有时钟（静态帧 / 画布）⇒ 同样按标志本身算（不撤）。
+// 存下来的戳是 0（`tui_now_ms()` 在 gettimeofday 失败时返回 0）也按活着算 ——
+// 否则 `now - 0 < TUI_NSEL_MS` 恒假，让路整个失效。宁可少画一帧。
+export fn tui_nsel_live(now_ms: u64) bool {
+    if !g_tui_nsel_on {
+        return false;
+    }
+    if g_tui_nsel_ms == 0 || now_ms == 0 || now_ms < g_tui_nsel_ms {
+        return true;
+    }
+    return now_ms - g_tui_nsel_ms < TUI_NSEL_MS;
+}
+
+// 清掉让路状态（用户已经不用那个选区了：打字 / 普通按下 / 复位 / 整屏重画 /
+// 上面那条有效期到期）。
+export fn tui_nsel_clear() void {
+    g_tui_nsel_on = false;
+    g_tui_nsel_ms = 0;
+}
+
+// 有效期施加点：`on && !live` ⇒ 清标志，并返回「这一拍真把它撤了」。
+//
+// 两个调用点（`tui_selfheal_tick` / `tui_marquee_step`）都调它 —— 前者只在非
+// headless 的心跳里跑（`hook.tui_tick` 里是 `if !g_tui_headless && …`），后者
+// headless 下也会被调，有效期因此不会只落在一条路径上。
+// 调用方拿到 true 时**还要**把帧数那条上界从头算（`g_tui_since_full = 0`），
+// 否则让路一结束、那个数早越界，下一帧立刻补一次自愈 —— 正好又抹掉用户刚做完的
+// 那片选区。本函数只管标志，不碰 frame 的计数（那是 frame 的账）。
+export fn tui_nsel_expire(now_ms: u64) bool {
+    if !g_tui_nsel_on {
+        return false;
+    }
+    if tui_nsel_live(now_ms) {
+        return false;
+    }
+    tui_nsel_clear();
+    return true;
+}
+
+// 让路总判据（带时钟）：自愈心跳与跑马灯共用。两条是**或**：
+//   ① 用户刚用 shift 拖过（上面那三位）；
+//   ② **鼠标上报已经被用户关掉**（F2 / `/mouse off` / `--no-mouse`）。这条路径下
+//      终端把鼠标整个拿回去了，我们**收不到任何 shift 信号**，而整屏逐行重发照样
+//      会把用户刚拖出来的选区抹掉 —— 让路是这条路径唯一的修法。
+// 代价（README / DESIGN 里写着）：鼠标上报关掉期间自愈的**两条**上界都停（时间那条
+// + 帧数那条），只剩真实内容变化照常画；残字因此可能长留，`ctrl+l` 手动重画一帧。
+export fn tui_nsel_yield(now_ms: u64) bool {
+    if tui_nsel_live(now_ms) {
+        return true;
+    }
+    return !tui_mouse_enabled();
 }
 
 // 第 r 行被选中的**显示列**区间 [c0, c1)（成帧时逐行问它）。返回 false = 这一行没选区。
