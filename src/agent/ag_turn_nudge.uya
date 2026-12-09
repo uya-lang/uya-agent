@@ -1,17 +1,36 @@
-// src/agent/ag_turn_nudge.uya — 回合正常收尾但 todo 未完：自动续一回合
+// src/agent/ag_turn_nudge.uya — 回合正常收尾但活没干完：自动续一回合
 //
 // 本文件：判据 `tn_decide`（导出成 `turn_end_should_nudge` 让自测直接
-//   断言）与收尾检查点 `turn_nudge_go`（注入提醒 + 报第几次）。
+//   断言）与收尾检查点 `turn_nudge_go`（注入提醒 + 报第几次 + 记一条
+//   `turn/nudge`）。
 // 不变量：① 判据只读 —— 写历史、动额度都只在 `turn_nudge_go` 里，且
 //   注入成功才 +1（压不进历史就认账交回人手，不空烧额度）；② 清单指纹
 //   一变即清零，计数只在「模型没推进清单」时增长，所以必然停在 N 次内；
 //   ③ 只要有任何会再来唤醒人的东西（在途 job / worker、待取通知）或人
 //   正在输入，一律不续 —— 不与唤醒源抢那一回合。
+// 两条路（判据各一份、额度各一份）：
+//   * 交互（`!cfg.is_subagent`）：清单还有未完成项、没人会来唤醒、人没在
+//     说话 ⇒ 替人打一句「继续」。额度 `--turn-nudge` /
+//     `UYA_AGENT_TURN_NUDGE_MAX`（出厂 2）。
+//   * 工人（`cfg.is_subagent`）：**交付态优先** —— 本回合终答里没有交付行
+//     （`STATUS: DONE|PARTIAL|BLOCKED` 或 `REMAINING:`）⇒ 再续一回合把活
+//     干完。额度按「有没有未完成清单项」分两档：有 ⇒ `TN_WORKER_MAX` = 3；
+//     没有（含压根没清单 —— 现场大多数工人）⇒ `TN_WORKER_ONCE` = 1。只有
+//     显式 `turn_nudge_set_max(0)` 才关。这是
+//     「工人中途退出 / 莫名其妙停下来」的根：工人以纯文本（进度句）收尾
+//     ⇒ 回合 AGENT_OK ⇒ 旧判据一律不续 ⇒ 进程 `sys_exit(0)` ⇒ 父进程看到
+//     `subagent/end`（`DELEG_DONE` 的显示名就是 idle）。
+// 可观测（A）：每次 `turn_nudge_go` 的出口都往会话日志写一条 `turn/nudge`
+//   （`{"decision":"yes|spent|no","gate":"…","cnt":k,"max":m,"unfinished":n}`，
+//   与 `turn/retry` 同形状）。以前判据只在 stderr（fd 2）上留痕，事后翻
+//   会话日志一条都查不到 —— 排障看到的是「一次都没触发」的假象。
 // 依赖：agent/todo（TD_* / TODO_MAX / todo_keep_next_turn）、
-//   tools/jobs（g_jobs）、agent/deleg（g_deleg /
-//   deleg_claimed_alive）、agent/ag_bg_notes、session/inbox（g_steer）、
-//   term/tui/hook（中断态 / 通知条）、agent/ag_config（out_err_bytes /
-//   hist_push / hist_drop_user_prefix）、foundation/bufx。
+//   tools/jobs（g_jobs）、agent/deleg（g_deleg）、agent/ag_bg_notes、
+//   session/inbox（g_steer）、term/tui/hook（中断态 / 通知条）、
+//   agent/ag_config（out_err_bytes / hist_push / hist_drop_user_prefix /
+//   g_last_answer）、session/session（sess_begin / sess_end / jw_str_into /
+//   sess_has_cstr）、agent/ag_title_prompt（agent_last_answer）、
+//   foundation/bufx。
 // 命名：`tn_*` 私有判据、`turn_nudge_*` 对外、`TN_*` 常量与判决码。
 //
 // 现场与方案：docs/turn-end-todo-continue-design.md。一句话：回合以 AGENT_OK
@@ -19,12 +38,7 @@
 // 时，替人说一句话再跑一回合，不用人敲「继续」。
 //
 // 挂接点：`agent_turn_loop` 里 `tr_should` 说「不续」的那个分支（它只管失败的
-// 回合，AGENT_OK 一律不续）。判据全在 `tn_decide`，一份答案：
-//   ① AGENT_OK 且不是子代理；② 清单有未完成项；③ 没有在途等待源（运行中的
-//   job / worker、队列里的完成通知）—— 那些归 bg/notify 唤醒，这里不抢；
-//   ④ 人没在说话（键盘有字节 / 输入行有字 / steer 有货）；⑤ 没被中断；
-//   ⑥ 额度：同一份清单状态（指纹）最多连续续 N 次，指纹一变清零。
-// 额度用尽：停下，给人一行提示，等人。
+// 回合，AGENT_OK 一律不续）。判据全在 `tn_decide`，一份答案。
 //
 // 续跑方式：往历史里压一条 `<system-reminder>` user 消息（列出未完成项），
 // 与 `todo_remind_step` 同形状；不改 system prompt（前缀缓存不受影响）。
@@ -33,19 +47,31 @@
 // 推进清单，那是进展，不是空转。
 
 const TN_TAG: &const byte = "<system-reminder>\nTodo nudge: ";
+const TN_WTAG: &const byte = "<system-reminder>\nDelivery nudge: ";
 const TN_NO: i32 = 0;
 const TN_YES: i32 = 1;
 const TN_SPENT: i32 = 2;       // 其余条件都满足，但额度用尽
 const TN_MUL: u64 = 1000003;
 const TN_CLIP_CPS: usize = 80; // 提醒里每条清单项最多带几个字符
+const TN_WORKER_MAX: i32 = 3;  // 工人额度：清单里还有未完成项
+// 工人额度：清单已全绿 / 压根没清单。现场量过 87 个 `subagent/end`：
+// 终答没 `STATUS: DONE` 的 55 个里，未完成清单项 > 0 的是 **0 个** ——
+// 大多数工人不写清单。给它们一次「补一行收尾」的机会就够（再多是烧钱）。
+const TN_WORKER_ONCE: i32 = 1;
+const TN_G_NONE: &const byte = "none";
 const TN_MSG_SPENT: &const byte =
     "[turn-nudge] todo 仍有未完成项，已停，等你说话";
+const TN_WMSG_SPENT: &const byte =
+    "[turn-nudge] 续跑额度用尽，已停：终答里没有交付行（STATUS / REMAINING）";
 
 var g_nudge_max: i32 = 2;
 var g_nudge_set: bool = false;  // 人（或自测）显式设过额度
 var g_nudge_cnt: i32 = 0;
 var g_nudge_fp: u64 = 0;
 var g_nudge_noted: bool = false; // 「已停」那一行本指纹只说一次
+// 最后一次判决**被哪道门挡住**（A 的可观测项，只读方是 `tn_log`）。
+// 判据本身仍是只读的：这里记的是「为什么不续」，不参与判决。
+var g_nudge_gate: &const byte = TN_G_NONE;
 
 // 额度（0 = 关）。显式设过之后非交互进程也生效；自测开头钉成 0。
 export fn turn_nudge_set_max(n: i32) void {
@@ -68,6 +94,31 @@ export fn turn_nudge_begin() void {
     g_nudge_cnt = 0;
     g_nudge_fp = 0;
     g_nudge_noted = false;
+    g_nudge_gate = TN_G_NONE;
+}
+
+// 本进程这次收尾该用哪一份额度：交互看 `--turn-nudge`（出厂 2），工人
+// 独立一份，且按「有没有未完成清单项」分两档（`TN_WORKER_MAX` /
+// `TN_WORKER_ONCE`）。显式关（`turn_nudge_set_max(0)`）两档都关。
+// 分档是为了控成本：清单在推进的工人值得续满，一次性工人只给一次机会。
+fn tn_max_for(cfg: &const Config) i32 {
+    if !cfg.is_subagent {
+        return g_nudge_max;
+    }
+    if g_nudge_set && g_nudge_max <= 0 {
+        return 0;
+    }
+    if tn_unfinished() == 0 {
+        return TN_WORKER_ONCE;
+    }
+    return TN_WORKER_MAX;
+}
+
+// 记下「被哪道门挡住」，返回判决码（`tn_verdict(TN_NO, "no-todo")` 比一串
+// 门号常量好读，事件里也能直接印成人能看懂的名字）。
+fn tn_verdict(code: i32, gate: &const byte) i32 {
+    g_nudge_gate = gate;
+    return code;
 }
 
 // 清单里没做完的条数（in_progress + pending）。
@@ -97,12 +148,8 @@ fn tn_fingerprint() u64 {
     return hn +% (g_todos.n as u64);
 }
 
-// 有没有在途的等待源：队列里有完成通知、job 在跑、worker 在跑 / 认领的还活着。
-// 只读，不 poll（没结算的当它还在跑 —— 偏向「不介入」，由 bg/notify 唤醒）。
-fn tn_wait_source() bool {
-    if bg_notes_has_pending() {
-        return true;
-    }
+// 有在跑的后台 job 吗（交互与工人两条路都读它）。
+fn tn_job_running() bool {
     var i: usize = 0;
     while i < JOB_MAX {
         if g_jobs.items[i].used && g_jobs.items[i].status == JOB_RUNNING {
@@ -110,61 +157,177 @@ fn tn_wait_source() bool {
         }
         i = i + 1;
     }
-    i = 0;
+    return false;
+}
+
+// 交互路径有没有在途的等待源：队列里有完成通知、job 在跑、worker 在跑。
+// 只读，不 poll（没结算的当它还在跑 —— 偏向「不介入」，由 bg/notify 唤醒）。
+//
+// B（1 行修）：**只有 `DELEG_RUNNING` 才让路**。已结算（DONE / KILLED /
+// FAILED）的槽位即便还没收尸也不让 —— 它不会再产出任何东西，唤醒由它的
+// 完成通知（`bg_notes`）负责。别拿 `deleg_claimed_alive` 去判已结算的槽位：
+// 它在 `start_ticks == 0` / 读不到 `/proc` 时**保守返回 true**，于是一个
+// `used && status=DONE && reaped=false && start_ticks=0` 的「已结算未收尸」
+// 槽位会把 nudge **永久钉成不续**（`deleg_abort_slot` 就会留这种）。
+fn tn_wait_source() bool {
+    if bg_notes_has_pending() {
+        g_nudge_gate = "wait-notes";
+        return true;
+    }
+    if tn_job_running() {
+        g_nudge_gate = "wait-job";
+        return true;
+    }
+    var i: usize = 0;
     while i < DELEG_MAX {
         const d: &const Deleg = &g_deleg.items[i];
-        if d.used {
-            if d.status == DELEG_RUNNING {
-                return true;
-            }
-            if !d.reaped && deleg_claimed_alive(d) {
-                return true;
-            }
+        if d.used && d.status == DELEG_RUNNING {
+            g_nudge_gate = "wait-running";
+            return true;
         }
         i = i + 1;
     }
     return false;
 }
 
-// 判决：TN_NO / TN_YES / TN_SPENT。指纹变了就在这里清额度（幂等）。
-fn tn_decide(cfg: &const Config, rc: i32) i32 {
-    if rc != AGENT_OK || cfg.is_subagent {
-        return TN_NO;
-    }
-    // 与 tr_should 同一条：没人能叫停的场合（管道 / CI）默认不续
-    if !g_nudge_set && !g_interactive {
-        return TN_NO;
-    }
-    if g_nudge_max <= 0 || tn_unfinished() == 0 {
-        return TN_NO;
-    }
-    if tn_wait_source() {
-        return TN_NO;
-    }
-    if agent_bg_input_pending() || bgn_ui_busy() {
-        return TN_NO;
-    }
-    if inbox_len(&g_steer) > 0 {
-        return TN_NO;
-    }
-    if tui_abort_state() != TUI_ABORT_NONE || tui_interrupt_pending() {
-        return TN_NO;
-    }
+// 额度账：同一份清单状态（指纹）最多连续续 N 次；指纹一变就清零。
+// 指纹变了是「模型在推进清单」的证据，那是进展，不是空转。
+fn tn_quota(cfg: &const Config) i32 {
     const fp: u64 = tn_fingerprint();
     if fp != g_nudge_fp {
         g_nudge_fp = fp;
         g_nudge_cnt = 0;
         g_nudge_noted = false;
     }
-    if g_nudge_cnt >= g_nudge_max {
-        return TN_SPENT;
+    if g_nudge_cnt >= tn_max_for(cfg) {
+        return tn_verdict(TN_SPENT, "budget");
     }
-    return TN_YES;
+    return tn_verdict(TN_YES, TN_G_NONE);
+}
+
+// 交互路径的判决。判据顺序与语义与 P104 起**一字不差**（自测逐条钉着）。
+fn tn_decide_main(cfg: &const Config) i32 {
+    // 与 tr_should 同一条：没人能叫停的场合（管道 / CI）默认不续
+    if !g_nudge_set && !g_interactive {
+        return tn_verdict(TN_NO, "non-interactive");
+    }
+    if g_nudge_max <= 0 {
+        return tn_verdict(TN_NO, "off");
+    }
+    if tn_unfinished() == 0 {
+        return tn_verdict(TN_NO, "no-todo");
+    }
+    if tn_wait_source() {
+        return tn_verdict(TN_NO, g_nudge_gate);
+    }
+    if agent_bg_input_pending() || bgn_ui_busy() {
+        return tn_verdict(TN_NO, "user-typing");
+    }
+    if inbox_len(&g_steer) > 0 {
+        return tn_verdict(TN_NO, "steer");
+    }
+    if tui_abort_state() != TUI_ABORT_NONE || tui_interrupt_pending() {
+        return tn_verdict(TN_NO, "abort");
+    }
+    return tn_quota(cfg);
+}
+
+// 工人这一回合交付了吗：**本回合终答**里有没有交付行。
+// 认四种（`deleg.uya` 给工人追加的契约原文就是 `STATUS: DONE|PARTIAL|
+// BLOCKED`，`REMAINING:` 是「做不完就说清」的出口）：工人已经明确报告了
+// 结果，就别再逼它重试同一件事 —— 把 PARTIAL / BLOCKED 当「没交付」会让
+// 它反复重试一件它已经说了做不完的事。
+// 接口是 `agent_last_answer()`（最后一个有正文的助手消息），**不扫历史** ——
+// 多轮续跑过的工人历史里可能躺着上一轮的 `STATUS: DONE`
+// （`deleg_persist.uya` 的 `deleg_result_state` 为此只认 result 文件）。
+fn tn_worker_delivered() bool {
+    const a: &[byte] = agent_last_answer();
+    if a.len == 0 {
+        return false;
+    }
+    return sess_has_cstr(a, "STATUS: DONE" as &const byte)
+        || sess_has_cstr(a, "STATUS: PARTIAL" as &const byte)
+        || sess_has_cstr(a, "STATUS: BLOCKED" as &const byte)
+        || sess_has_cstr(a, "REMAINING:" as &const byte);
+}
+
+// 工人（子代理）的判决。只对 AGENT_OK 生效（失败回合归 ag_turn_retry）。
+// 顺序：显式关 → 交付态 → 在跑的 job → 中断 → 额度。
+//
+// 这里**没有**「清单全绿 ⇒ 不续」那一档（曾经有，被现场数据打脸）：现场
+// 87 个 `subagent/end` 里终答没有交付行的 55 个，未完成清单项 > 0 的是 0
+// 个 —— 工人不写清单是常态，拿清单当判据会把它们全漏掉。没交付就续，
+// 成本由 `tn_max_for` 的两档额度兜住。
+fn tn_decide_worker(cfg: &const Config) i32 {
+    if g_nudge_set && g_nudge_max <= 0 {
+        return tn_verdict(TN_NO, "off");
+    }
+    if tn_worker_delivered() {
+        return tn_verdict(TN_NO, "delivered");
+    }
+    // 工人自己还有在跑的 job：续一回合只会空转（job 的完成通知在工人进程
+    // 内没人收）。这一档只保证不空转，不假装能等到它。
+    if tn_job_running() {
+        return tn_verdict(TN_NO, "wait-job");
+    }
+    if tui_abort_state() != TUI_ABORT_NONE || tui_interrupt_pending() {
+        return tn_verdict(TN_NO, "abort");
+    }
+    return tn_quota(cfg);
+}
+
+// 判决：TN_NO / TN_YES / TN_SPENT，并记下被哪道门挡住（`g_nudge_gate`）。
+fn tn_decide(cfg: &const Config, rc: i32) i32 {
+    if rc != AGENT_OK {
+        return tn_verdict(TN_NO, "rc");
+    }
+    if cfg.is_subagent {
+        return tn_decide_worker(cfg);
+    }
+    return tn_decide_main(cfg);
 }
 
 // 该不该续（纯判据；自测直接断言它）。
 export fn turn_end_should_nudge(cfg: &const Config, rc: i32) bool {
     return tn_decide(cfg, rc) == TN_YES;
+}
+
+// 判决码 → 事件里的机器名（`turn/nudge` 的 decision 字段）。
+fn tn_decision_name(d: i32) &const byte {
+    if d == TN_YES {
+        return "yes" as &const byte;
+    }
+    if d == TN_SPENT {
+        return "spent" as &const byte;
+    }
+    return "no" as &const byte;
+}
+
+// A：判决进会话日志（`turn/nudge`）。resume / 事后排障看的就是它。
+// 形状与 `turn/retry` 同族：decision / gate / cnt / max / unfinished。
+// `cnt` = 这份指纹下**已续**的次数（decision=yes 时含这一次）。
+fn tn_log(cfg: &const Config, d: i32) void {
+    if !g_sess.save {
+        return;
+    }
+    var ev: Buf = buf_new(320);
+    defer { buf_free(&ev); }
+    if !sess_begin(&g_sess, "turn/nudge", &ev) {
+        return;
+    }
+    const dec: &const byte = tn_decision_name(d);
+    _ = buf_append_cstr(&ev, "{\"decision\":");
+    _ = jw_str_into(&ev, dec, bufx_cstr_len(dec));
+    _ = buf_append_cstr(&ev, ",\"gate\":");
+    _ = jw_str_into(&ev, g_nudge_gate, bufx_cstr_len(g_nudge_gate));
+    _ = buf_append_cstr(&ev, ",\"cnt\":");
+    _ = buf_append_i64(&ev, g_nudge_cnt as i64);
+    _ = buf_append_cstr(&ev, ",\"max\":");
+    _ = buf_append_i64(&ev, tn_max_for(cfg) as i64);
+    _ = buf_append_cstr(&ev, ",\"unfinished\":");
+    _ = buf_append_i64(&ev, tn_unfinished() as i64);
+    _ = buf_append_cstr(&ev, "}");
+    _ = sess_end(&g_sess, &ev);
 }
 
 // 屏幕上那一行（转录 + TUI 通知条）。p 不要求 NUL 结尾，靠 n。
@@ -176,8 +339,60 @@ fn tn_say(cfg: &const Config, p: &const byte, n: usize) void {
     }
 }
 
-// 往历史尾部压一条提醒：未完成项逐行列出（每项按字符边界截断）。
-// 旧的同类提醒先撤（历史里只留一条）。
+// 工人的「已停」那一行进**交付通道**：`deleg_headless_child` 把工人的
+// fd 1/2 掐到 /dev/null（`deleg_tui.uya`），stderr 那一行等于丢进黑洞。
+// 工人的交付通道是**终答** —— `deleg_headless_sub` 把 `agent_last_answer()`
+// 写进 `<dir>/result` 与管道，父进程的 `subagent_output` / 完成通知 / 面板
+// 读的就是它。所以这一行直接缀在终答后面（人看得到，下一轮读终答的也看得到）。
+fn tn_note_delivery(p: &const byte, n: usize) void {
+    if !buf_valid(&g_last_answer) {
+        g_last_answer = buf_new(256);
+        if !buf_valid(&g_last_answer) {
+            return;
+        }
+    }
+    _ = buf_append_byte(&g_last_answer, 10);
+    _ = buf_append(&g_last_answer, p, n);
+}
+
+// 额度用尽：屏幕一行（同一份清单只说一次）+ 工人写进交付通道。
+fn tn_spent_side(cfg: &const Config) void {
+    if g_nudge_noted {
+        return;
+    }
+    g_nudge_noted = true;
+    if !cfg.is_subagent {
+        tn_say(cfg, TN_MSG_SPENT, bufx_cstr_len(TN_MSG_SPENT));
+        return;
+    }
+    tn_say(cfg, TN_WMSG_SPENT, bufx_cstr_len(TN_WMSG_SPENT));
+    tn_note_delivery(TN_WMSG_SPENT, bufx_cstr_len(TN_WMSG_SPENT));
+}
+
+// 未完成项逐行列出（每项按字符边界截断）。交互与工人两份提醒共用。
+fn tn_list_items(m: &Buf) bool {
+    var ok: bool = true;
+    var i: usize = 0;
+    while i < g_todos.n && i < TODO_MAX {
+        const it: &const TodoItem = &g_todos.items[i];
+        if it.status != TD_COMPLETED {
+            if it.status == TD_INPROGRESS {
+                ok = ok && buf_append_cstr(m, "- [in_progress] ");
+            } else {
+                ok = ok && buf_append_cstr(m, "- [pending] ");
+            }
+            const p: &const byte = it.content.ptr as &const byte;
+            const cb: usize =
+                bufx_utf8_prefix_bytes(p, it.content.len, TN_CLIP_CPS);
+            ok = ok && buf_append(m, p, cb);
+            ok = ok && buf_append_cstr(m, "\n");
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+// 交互版提醒：往历史尾部压一条通用 todo 提醒（旧的同类先撤，只留一条）。
 fn tn_inject(h: &History) bool {
     var m: Buf = buf_new(4096);
     if !buf_valid(&m) {
@@ -188,23 +403,7 @@ fn tn_inject(h: &History) bool {
     ok = ok && buf_append_u64(&m, tn_unfinished() as u64);
     ok = ok && buf_append_cstr(&m, " todo item(s) are still unfinished");
     ok = ok && buf_append_cstr(&m, " but your turn ended:\n");
-    var i: usize = 0;
-    while i < g_todos.n && i < TODO_MAX {
-        const it: &const TodoItem = &g_todos.items[i];
-        if it.status != TD_COMPLETED {
-            if it.status == TD_INPROGRESS {
-                ok = ok && buf_append_cstr(&m, "- [in_progress] ");
-            } else {
-                ok = ok && buf_append_cstr(&m, "- [pending] ");
-            }
-            const p: &const byte = it.content.ptr as &const byte;
-            const cb: usize =
-                bufx_utf8_prefix_bytes(p, it.content.len, TN_CLIP_CPS);
-            ok = ok && buf_append(&m, p, cb);
-            ok = ok && buf_append_cstr(&m, "\n");
-        }
-        i = i + 1;
-    }
+    ok = ok && tn_list_items(&m);
     ok = ok && buf_append_cstr(&m, "Keep working on them. If one is");
     ok = ok && buf_append_cstr(&m, " already done or no longer needed,");
     ok = ok && buf_append_cstr(&m, " call todo_write with the COMPLETE");
@@ -218,33 +417,122 @@ fn tn_inject(h: &History) bool {
     return hist_push(h, ROLE_USER, m.ptr as &const byte, m.len);
 }
 
+// 工人版提醒：交付契约（不是交互那份通用 todo 提醒）。说清三件事：
+// 「你还没交付（终答里没有 STATUS: DONE）」「todo 还有 N 项未完成：…」
+// 「做完再收尾；确实做不完就在终答里写 REMAINING: … 并说明卡在哪」。
+fn tn_inject_worker(h: &History, last: bool) bool {
+    var m: Buf = buf_new(4096);
+    if !buf_valid(&m) {
+        return false;
+    }
+    defer { buf_free(&m); }
+    var ok: bool = buf_append_cstr(&m, TN_WTAG);
+    ok = ok && buf_append_cstr(&m, "you have not delivered: your final");
+    ok = ok && buf_append_cstr(&m, " message has no `STATUS: DONE`, and ");
+    ok = ok && buf_append_u64(&m, tn_unfinished() as u64);
+    ok = ok && buf_append_cstr(&m, " todo item(s) are still unfinished:\n");
+    ok = ok && tn_list_items(&m);
+    ok = ok && buf_append_cstr(&m, "Keep working on them, then end your");
+    ok = ok && buf_append_cstr(&m, " final message with `STATUS: DONE`");
+    ok = ok && buf_append_cstr(&m, " (plus the CHANGED / VERIFIED lines");
+    ok = ok && buf_append_cstr(&m, " your task asks for). If you cannot");
+    ok = ok && buf_append_cstr(&m, " finish, do not stop silently: write");
+    ok = ok && buf_append_cstr(&m, " `REMAINING: <what is left>` and say");
+    ok = ok && buf_append_cstr(&m, " exactly what blocks you.\n");
+    if last {
+        ok = ok && buf_append_cstr(&m, "This is your last automatic");
+        ok = ok && buf_append_cstr(&m, " continuation: deliver now, or");
+        ok = ok && buf_append_cstr(&m, " report REMAINING.\n");
+    }
+    ok = ok && buf_append_cstr(&m, "</system-reminder>");
+    if !ok {
+        return false;
+    }
+    const tag_n: usize = bufx_cstr_len(TN_WTAG);
+    _ = hist_drop_user_prefix(h, TN_WTAG, tag_n);
+    return hist_push(h, ROLE_USER, m.ptr as &const byte, m.len);
+}
+
+// 工人版提醒（**没有未完成清单项**那一档）：只说「你没收尾」，给两条出口。
+// 这一档额度只有 1 次 —— 大多数工人不写清单，把它们也续三次是把「查一句
+// 话」那种一次性工人变成烧钱机器。
+fn tn_inject_worker_deliver(h: &History) bool {
+    var m: Buf = buf_new(1024);
+    if !buf_valid(&m) {
+        return false;
+    }
+    defer { buf_free(&m); }
+    var ok: bool = buf_append_cstr(&m, TN_WTAG);
+    ok = ok && buf_append_cstr(&m, "your turn ended without a delivery");
+    ok = ok && buf_append_cstr(&m, " line (`STATUS: DONE`, `STATUS:");
+    ok = ok && buf_append_cstr(&m, " PARTIAL` or `STATUS: BLOCKED`), and");
+    ok = ok && buf_append_cstr(&m, " there is no unfinished todo item to");
+    ok = ok && buf_append_cstr(&m, " point at.\n");
+    ok = ok && buf_append_cstr(&m, "If the work is done, end your final");
+    ok = ok && buf_append_cstr(&m, " message with `STATUS: DONE`. If it");
+    ok = ok && buf_append_cstr(&m, " is not, write `REMAINING: <what is");
+    ok = ok && buf_append_cstr(&m, " left>` and say what blocks you.\n");
+    ok = ok && buf_append_cstr(&m, "This is your only automatic");
+    ok = ok && buf_append_cstr(&m, " continuation.\n</system-reminder>");
+    if !ok {
+        return false;
+    }
+    const tag_n: usize = bufx_cstr_len(TN_WTAG);
+    _ = hist_drop_user_prefix(h, TN_WTAG, tag_n);
+    return hist_push(h, ROLE_USER, m.ptr as &const byte, m.len);
+}
+
+// 按「交互 / 工人」选提醒文案。工人分两档：有未完成清单项走
+// `tn_inject_worker`（列清单项 + 最后一次换「现在就交付」的口径），没有走
+// `tn_inject_worker_deliver`（只说没收尾，额度只有一次）。
+fn tn_inject_turn(cfg: &const Config, h: &History) bool {
+    if !cfg.is_subagent {
+        return tn_inject(h);
+    }
+    if tn_unfinished() == 0 {
+        return tn_inject_worker_deliver(h);
+    }
+    const last: bool = (g_nudge_cnt +| (1 as i32)) >= tn_max_for(cfg);
+    return tn_inject_worker(h, last);
+}
+
+// 续跑那一行（转录 + TUI 通知条）。工人的 stderr 在 headless 下是
+// /dev/null，但 TUI 模式的工人有自己的 PTY，这一行照样有人看得到。
+fn tn_say_nth(cfg: &const Config) void {
+    var b: Buf = buf_new(160);
+    if !buf_valid(&b) {
+        return;
+    }
+    defer { buf_free(&b); }
+    _ = buf_append_cstr(&b, "[turn-nudge] todo 未完成，自动续一回合（第 ");
+    _ = buf_append_u64(&b, g_nudge_cnt as u64);
+    _ = buf_append_cstr(&b, "/");
+    _ = buf_append_u64(&b, tn_max_for(cfg) as u64);
+    _ = buf_append_cstr(&b, " 次）");
+    tn_say(cfg, b.ptr as &const byte, b.len);
+}
+
 // 回合收尾检查点（`agent_turn_loop` 调）：返回 true = 已注入提醒，调用方再开一回合。
 export fn turn_nudge_go(cfg: &const Config, h: &History, rc: i32) bool {
     const d: i32 = tn_decide(cfg, rc);
     if d == TN_SPENT {
-        if !g_nudge_noted {
-            g_nudge_noted = true;
-            tn_say(cfg, TN_MSG_SPENT, bufx_cstr_len(TN_MSG_SPENT));
-        }
+        tn_spent_side(cfg);
+        tn_log(cfg, d);
         return false;
     }
     if d != TN_YES {
+        tn_log(cfg, d);
         return false;
     }
-    if !tn_inject(h) {
-        return false;   // 压不进历史：认账，不续（交回人手）
+    if !tn_inject_turn(cfg, h) {
+        // 压不进历史：认账，不续（交回人手）；事件里说清是被这一步挡的
+        g_nudge_gate = "inject-failed";
+        tn_log(cfg, TN_NO);
+        return false;
     }
     g_nudge_cnt = g_nudge_cnt +| (1 as i32);
     todo_keep_next_turn();
-    var b: Buf = buf_new(160);
-    if buf_valid(&b) {
-        _ = buf_append_cstr(&b, "[turn-nudge] todo 未完成，自动续一回合（第 ");
-        _ = buf_append_u64(&b, g_nudge_cnt as u64);
-        _ = buf_append_cstr(&b, "/");
-        _ = buf_append_u64(&b, g_nudge_max as u64);
-        _ = buf_append_cstr(&b, " 次）");
-        tn_say(cfg, b.ptr as &const byte, b.len);
-        buf_free(&b);
-    }
+    tn_say_nth(cfg);
+    tn_log(cfg, d);
     return true;
 }
