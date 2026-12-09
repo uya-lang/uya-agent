@@ -1,0 +1,425 @@
+// src/selftest/st_goal.uya — P141：monitor 会话打开时的自动续跑授权 + idle 门号
+//
+// 本文件：`goal-rearm` 轮 —— 用户报的「**监工也会莫名其妙停止，要人工继续**」那条判据。
+// 不变量：以下五条，每条一腿。
+//   ① monitor + 盘上 active+armed + 没有别的进程 ⇒ 会话打开后的**第一拍**就自动续跑：
+//      驱动器真开一轮（历史里出现 `<goal_round>`、盘上 round+1、日志里有 `goal/rearm`）；
+//   ② 这条自动恢复**每条会话只做一次**：第二拍不再开轮，门号 `no-local-arm`；
+//   ③ esc 叫停（`TUI_ABORT_TURN` → `goal_disarm`）之后**不**自动翻回来（连「重启」也不），
+//      只有人的下一条输入（`goal_rearm_on_human`）能翻；
+//   ④ 非 monitor 模式一个字节都不变：同一夹具下门号仍是 `no-local-arm`、没有 `goal/rearm`；
+//   ⑤ `phase` 终态 / 轮次用尽 ⇒ 不恢复，门号 `phase` / `rounds`；
+//      有别的活进程占着这条会话 ⇒ 不恢复，门号 `no-local-arm`（「判不准就不恢复」）。
+// 为什么要独立一轮：这五条全是**驱动器本体**的行为（门号、一次性记账、esc 之后的方向），
+// `goal_round_admit` 的纯函数腿证不到 —— 它连「谁授权了」都不看。
+//
+// 依赖：见锚点 selftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：本文件私有小工具统一 `grw_` 前缀，轮次入口 `goal_rearm_round`。
+//
+// 夹具口径：每条腿都**新开一条真会话**（`agent_session_create`，会话日志落在夹具 home
+// 底下），于是 goal.json 跟着换到新会话目录、一次性记账（按会话散列）也自然重来 ——
+// 这正是真机上「进程重启 / `--resume` 到另一条会话」的形状。
+// 网络：驱动器真开一轮会走到 `agent_turn_loop`，夹具的 base_url 故意指向
+// `127.0.0.1:1`（连接被拒、秒回）—— 这一轮**注定失败**，但「开了一轮」的判据
+// （历史 / 记账 / 事件）在发请求之前就已经成立。stderr 上那几行异常回执是预期的。
+
+// 新开一条会话，并把进程本地那份授权清掉（= `--resume` 之后的形状）。
+fn grw_open(c: &const Config, tag: &const byte, ok: &bool) bool {
+    agent_session_close();
+    if !agent_session_create(c) {
+        ty_fail(tag, "开不出会话（agent_session_create 失败）", ok);
+        return false;
+    }
+    g_goal_armed = false;
+    g_goal_gate = GOAL_GATE_NONE;
+    return true;
+}
+
+// 装一份 goal.json 夹具（写进**当前会话目录**）。
+fn grw_goal(c: &const Config, phase: &const byte, armed: bool, round: i32,
+            maxr: i32, tag: &const byte, ok: &bool) void {
+    var g: Goal = goal_empty();
+    defer { goal_free(&g); }
+    g.phase = buf_new(16);
+    g.objective = buf_new(96);
+    g.blocker = buf_new(16);
+    g.active_state = true;
+    g.id = 1;
+    g.revision = 1;
+    g.round = round;
+    g.max_rounds = maxr;
+    g.armed = armed;
+    _ = buf_append_cstr(&g.phase, phase);
+    _ = buf_append_cstr(&g.objective, "P141 监工自动续跑这条腿" as &const byte);
+    if !goal_save(c, &g) {
+        ty_fail(tag, "装不上 goal.json 夹具", ok);
+    }
+}
+
+// 盘上现在的目标（没有就返回 false，并把 g 清成零值）。
+fn grw_peek(c: &const Config, g: &Goal) bool {
+    goal_free(g);
+    g[0] = goal_empty();
+    return goal_load(c, g);
+}
+
+// 会话日志全文（读不到返回 false）。
+fn grw_log(out: &Buf) bool {
+    buf_reset(out);
+    if g_sess.path.len == 0 {
+        return false;
+    }
+    var pz: Buf = buf_new(g_sess.path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, g_sess.path.ptr, g_sess.path.len);
+    _ = buf_append_byte(&pz, 0);
+    return fs_read_file_all(pz.ptr as &const byte, out, 1 << 20);
+}
+
+// 会话日志里出现过这一串吗（事件名 / 门号都靠它认）。
+fn grw_log_has(lit: &const byte) bool {
+    var t: Buf = buf_new(4096);
+    defer { buf_free(&t); }
+    if !grw_log(&t) {
+        return false;
+    }
+    return contains(&t, lit);
+}
+
+// 历史里有没有以这一串开头的 user 消息（`<goal_round>` 信封靠它认）。
+fn grw_hist_has(h: &const History, lit: &const byte) bool {
+    const n: usize = bufx_cstr_len(lit);
+    var i: usize = 0;
+    while i < h.len {
+        const m: &const Msg = msg_at(h, i);
+        if m.role == ROLE_USER && m.text_len >= n
+            && bufx_mem_eq(m.text as &const byte, lit, n) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 父进程 pid（拿来扮「另一个还活着的进程」）：读 `/proc/self/stat` 的 ppid 字段。
+// 为什么不 fork 一个：跑完还得收尸、还可能把子进程挂在那里；父进程一定活着，
+// 而且一定不是我们自己（`goal_owner_alive` 对自己恒 false，正是为了这一条）。
+fn grw_ppid() i32 {
+    var raw: Buf = buf_new(1024);
+    defer { buf_free(&raw); }
+    if !fs_read_file_all("/proc/self/stat" as &const byte, &raw, 1024) {
+        return 0;
+    }
+    var comm: Buf = buf_new(64);
+    defer { buf_free(&comm); }
+    var ticks: i64 = 0;
+    var ppid: i32 = 0;
+    if !procx_parse_stat(raw.ptr[0: raw.len], &comm, &ticks, &ppid) {
+        return 0;
+    }
+    return ppid;
+}
+
+// 在会话目录里摆一份 `goal.owner`（内容 `<pid> <ticks>\n`，与生产端同格式）。
+fn grw_owner(c: &const Config, pid: i32, ticks: u64, tag: &const byte,
+             ok: &bool) void {
+    var pz: Buf = buf_new(1200);
+    defer { buf_free(&pz); }
+    if !goal_owner_path(c, &pz) {
+        ty_fail(tag, "拼不出 goal.owner 的路径", ok);
+        return;
+    }
+    var rec: Buf = buf_new(64);
+    defer { buf_free(&rec); }
+    _ = buf_append_i64(&rec, pid as i64);
+    _ = buf_append_byte(&rec, 32);
+    _ = buf_append_u64(&rec, ticks);
+    _ = buf_append_byte(&rec, 10);
+    const fd: i32 = sys_open(pz.ptr as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 384) catch { -1; };
+    if fd < 0 {
+        ty_fail(tag, "写不了 goal.owner 夹具", ok);
+        return;
+    }
+    if !write_all_fd(fd, rec.ptr as &const byte, rec.len) {
+        ty_fail(tag, "goal.owner 夹具没写完", ok);
+    }
+    _ = sys_close(fd) catch {};
+}
+
+// 绿 1 + 一次性：monitor + active+armed ⇒ 第一拍自动续跑；第二拍不再开。
+fn grw_leg_rearm(c: &const Config, tag: &const byte, ok: &bool) void {
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    agent_mode_force(MODE_MONITOR);
+    grw_goal(c, "active" as &const byte, true, 0, 256, tag, ok);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿1：monitor + 盘上 active+armed 却没自动续跑", ok);
+        return;
+    }
+    if !grw_hist_has(&h, "<goal_round>" as &const byte) {
+        ty_fail(tag, "绿1：自动续跑那一轮没进历史", ok);
+    }
+    var g: Goal = goal_empty();
+    defer { goal_free(&g); }
+    if !grw_peek(c, &g) {
+        ty_fail(tag, "绿1：开了轮却没留下 goal.json", ok);
+    } else if g.round != 1 {
+        ty_fail(tag, "绿1：开了轮但盘上 round 不是 1", ok);
+    }
+    if !grw_log_has("goal/rearm" as &const byte) {
+        ty_fail(tag, "绿1：没有 goal/rearm 会话事件", ok);
+    }
+    if !grw_log_has("\"why\":\"resume-monitor\"" as &const byte) {
+        ty_fail(tag, "绿1：goal/rearm 事件里没有 why=resume-monitor", ok);
+    }
+    // ② 第二拍：同一会话**不再**自动恢复（一次性）。那一轮的异常收场已经收掉了
+    // 本地授权，所以这里正好是「授权没了、但也不许自己翻回来」的形状。
+    g_goal_armed = false;
+    var h2: History = hist_init();
+    defer { hist_free(&h2); }
+    if agent_goal_drive(c, &h2) {
+        ty_fail(tag, "一次性：同一会话的第二拍又自动开轮了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_NO_ARM {
+        ty_fail(tag, "一次性：第二拍的门号不是 no-local-arm", ok);
+    }
+}
+
+// 绿 2：终态 / 轮次用尽 ⇒ 不恢复，门号分别是 phase / rounds。
+fn grw_leg_terminal(c: &const Config, tag: &const byte, ok: &bool) void {
+    // phase=complete（人/模型写下的终态）
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    agent_mode_force(MODE_MONITOR);
+    grw_goal(c, "complete" as &const byte, true, 0, 256, tag, ok);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿2：complete 的目标被自动续跑了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_PHASE {
+        ty_fail(tag, "绿2：complete 的门号不是 phase", ok);
+    }
+    if grw_log_has("goal/rearm" as &const byte) {
+        ty_fail(tag, "绿2：complete 的目标也写了 goal/rearm", ok);
+    }
+    // phase=paused
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    grw_goal(c, "paused" as &const byte, true, 0, 256, tag, ok);
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿2：paused 的目标被自动续跑了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_PHASE {
+        ty_fail(tag, "绿2：paused 的门号不是 phase", ok);
+    }
+    // 轮次用尽
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    grw_goal(c, "active" as &const byte, true, 3, 3, tag, ok);
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿2：轮次用尽还是开了新轮", ok);
+    }
+    if g_goal_gate != GOAL_GATE_ROUNDS {
+        ty_fail(tag, "绿2：轮次用尽的门号不是 rounds", ok);
+    }
+    var g: Goal = goal_empty();
+    defer { goal_free(&g); }
+    if grw_peek(c, &g) && g.round != 3 {
+        ty_fail(tag, "绿2：轮次用尽之后轮号还被推进了", ok);
+    }
+}
+
+// 绿 3：esc 叫停之后不自动翻回来（连「重启」也不），人的输入才翻。
+fn grw_leg_esc(c: &const Config, tag: &const byte, ok: &bool) void {
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    agent_mode_force(MODE_MONITOR);
+    grw_goal(c, "active" as &const byte, true, 0, 256, tag, ok);
+    // 先让自动恢复发生（只调它本体：这一腿要看的是「之后的 esc 方向」，
+    // 真开一轮会把本地授权在异常收场里收掉，就看不出 esc 那一手了）。
+    if goal_rearm_monitor(c) != GOAL_REARM_DONE {
+        ty_fail(tag, "绿3：自动恢复没有发生（这一段等于没测到）", ok);
+        return;
+    }
+    if !g_goal_armed {
+        ty_fail(tag, "绿3：自动恢复没打开本地授权", ok);
+    }
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    g_interactive = true;
+    tui_abort_note_scroll(TUI_ABORT_TURN);       // 模拟人按了 esc
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿3：esc 之后驱动器还是开了一轮", ok);
+    }
+    if g_goal_gate != GOAL_GATE_ABORT {
+        ty_fail(tag, "绿3：esc 那一拍的门号不是 abort", ok);
+    }
+    if g_goal_armed {
+        ty_fail(tag, "绿3：esc 之后本地授权没被收掉", ok);
+    }
+    var g: Goal = goal_empty();
+    defer { goal_free(&g); }
+    if !grw_peek(c, &g) || g.armed {
+        ty_fail(tag, "绿3：esc 之后盘上 armed 还开着（重启也会翻回来）", ok);
+    }
+    // 下一拍：不许自己翻回来
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿3：esc 之后的下一拍又自动开轮了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_NO_ARM {
+        ty_fail(tag, "绿3：esc 之后的门号不是 no-local-arm", ok);
+    }
+    // 「重启」：把一次性记账清掉（模拟新进程），盘上目标不动 ⇒ 仍然不恢复。
+    g_goal_mon_tried = false;
+    g_goal_mon_sess = 0;
+    if goal_rearm_monitor(c) != GOAL_REARM_REFUSED {
+        ty_fail(tag, "绿3：重启之后把 esc 叫停的目标又恢复了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_NO_ARM {
+        ty_fail(tag, "绿3：重启之后的门号不是 no-local-arm", ok);
+    }
+    // 人的下一条输入 = 重新授权（P121 的既有口径）
+    if !goal_rearm_on_human(c) {
+        ty_fail(tag, "绿3：人的新输入没有把授权翻回来", ok);
+    }
+    if !g_goal_armed {
+        ty_fail(tag, "绿3：人的新输入之后本地授权还是关着", ok);
+    }
+    var body: Buf = buf_new(4096);
+    defer { buf_free(&body); }
+    if goal_round_admit_gate(c, &body) != GOAL_GATE_NONE {
+        ty_fail(tag, "绿3：人授权之后驱动器依然开不动", ok);
+    }
+    tui_interrupt_clear();
+}
+
+// 绿 4：非 monitor 模式一个字节都不变（同一夹具下门号仍是 no-local-arm、无事件）。
+fn grw_leg_mode(c: &const Config, tag: &const byte, ok: &bool) void {
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    agent_mode_force(MODE_BUILD);
+    grw_goal(c, "active" as &const byte, true, 0, 256, tag, ok);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "绿4：build 模式里目标被自动续跑了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_NO_ARM {
+        ty_fail(tag, "绿4：build 模式的门号不是 no-local-arm", ok);
+    }
+    if g_goal_armed {
+        ty_fail(tag, "绿4：build 模式里本地授权被翻开了", ok);
+    }
+    if grw_log_has("goal/rearm" as &const byte) {
+        ty_fail(tag, "绿4：build 模式也写了 goal/rearm", ok);
+    }
+    // 门号事件（`goal/idle`）同样只在 monitor 里写
+    goal_idle_gate_note(c);
+    if grw_log_has("goal/idle" as &const byte) {
+        ty_fail(tag, "绿4：build 模式写了 goal/idle 会话事件", ok);
+    }
+    agent_mode_force(MODE_MONITOR);
+}
+
+// 守卫 ⑥：有别的活进程占着这条会话 ⇒ 不恢复（判不准也不恢复）。
+fn grw_leg_owner(c: &const Config, tag: &const byte, ok: &bool) void {
+    if wincon_target() {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（Windows 上 kill(pid,0) 走不通：探活那两腿跳过）\n");
+        return;
+    }
+    // ① 活进程占着（拿**父进程**当那个「另一个进程」：它一定活着，且不是我们自己）
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    agent_mode_force(MODE_MONITOR);
+    grw_goal(c, "active" as &const byte, true, 0, 256, tag, ok);
+    const ppid: i32 = grw_ppid();
+    if ppid <= 0 {
+        ty_fail(tag, "守卫⑥：拿不到父进程 pid（这一腿等于没测到）", ok);
+        return;
+    }
+    grw_owner(c, ppid, deleg_pid_start_ticks(ppid), tag, ok);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if agent_goal_drive(c, &h) {
+        ty_fail(tag, "守卫⑥：另一个进程在跑时也自动续跑了", ok);
+    }
+    if g_goal_gate != GOAL_GATE_NO_ARM {
+        ty_fail(tag, "守卫⑥：被占时的门号不是 no-local-arm", ok);
+    }
+    if g_goal_armed {
+        ty_fail(tag, "守卫⑥：被占时本地授权被翻开了", ok);
+    }
+    // ② 占着的那位**已经死了**（pid 高到不存在）⇒ 接管、正常恢复
+    if !grw_open(c, tag, ok) {
+        return;
+    }
+    grw_goal(c, "active" as &const byte, true, 0, 256, tag, ok);
+    grw_owner(c, 2147483647, 1, tag, ok);
+    if goal_rearm_monitor(c) != GOAL_REARM_DONE {
+        ty_fail(tag, "守卫⑥：占有者已经死了却没接管", ok);
+    }
+    if !g_goal_armed {
+        ty_fail(tag, "守卫⑥：接管之后本地授权没打开", ok);
+    }
+}
+
+// `goal-rearm` 轮：P141 的自动续跑授权与 idle 门号。
+fn goal_rearm_round(tag: &const byte) bool {
+    var ok: bool = true;
+    const home: &const byte = "build/selftest_goal_rearm_home" as &const byte;
+    const ws: &const byte = "build/selftest_goal_rearm_ws" as &const byte;
+    _ = sess_mkdir_p(home);
+    _ = sess_mkdir_p(ws);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    c.agent_home = buf_new(96);
+    _ = buf_append_cstr(&c.agent_home, home);
+    c.workspace = buf_new(96);
+    _ = buf_append_cstr(&c.workspace, ws);
+    c.model = buf_new(32);
+    _ = buf_append_cstr(&c.model, "selftest-model");
+    c.api_key = buf_new(32);
+    _ = buf_append_cstr(&c.api_key, "selftest-key");
+    // 故意指向一个必然连不上的端口：驱动器真开的那一轮会失败，但「开了一轮」
+    // 的三条判据（历史 / 记账 / 事件）在发请求之前就成立了（见文件头）。
+    c.base_url = buf_new(64);
+    _ = buf_append_cstr(&c.base_url, "http://127.0.0.1:1/v1");
+    cfg_pin_api(&c, LLM_STYLE_CHAT);
+    c.sandbox = SAN_OFF;
+    c.stream = true;
+    c.allow_shell = false;
+    c.verify = HC_VERIFY_NONE;
+    c.max_steps = 1;
+    c.timeout_ms = 1000;
+    c.quiet = true;
+    g_interactive = true;
+    defer { g_interactive = false; }
+    defer { g_goal_armed = false; }
+    defer { agent_session_close(); }
+    grw_leg_rearm(&c, tag, &ok);
+    grw_leg_terminal(&c, tag, &ok);
+    grw_leg_esc(&c, tag, &ok);
+    grw_leg_mode(&c, tag, &ok);
+    grw_leg_owner(&c, tag, &ok);
+    g_goal_armed = false;
+    agent_mode_force(MODE_MONITOR);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（monitor 自动续跑 + 一次性 + esc/终态/轮次/非 monitor/独占）\n");
+    }
+    return ok;
+}
