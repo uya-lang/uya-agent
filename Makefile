@@ -37,21 +37,30 @@
 # 0.10 文档里的 `LINK_MODE=static` 对本路径**无效**（实测产物仍是 PIE 动态，那个变量
 # 是编译器自身构建脚本 compile.sh 用的）。
 
-# 编译器：用本仓的 ./uya/bin/uya（0.10.4，含下面三处「固定表」修复）。
+# 编译器：用本仓的 ./uya/bin/uya（`--version` = v0.11.0，含下面四条「固定表」修复）。
 # 历史：0.10.3 时它指向 /home/winger/uya/uya；现在工具链随仓走，换机不用再装。
 # 为什么不用 /home/winger/uya-0.10（0.10.1）：
 #   ① 0.10.1 的**显式输入文件数硬上限是 64**（第 65 个报「收集模块依赖失败: <编译器路径>」，
-#      报错指不到根因）。本仓拆完 17937/12957/11583 三个大文件后有 **90 个构建文件**，
+#      报错指不到根因）。本仓拆完 17937/12957/11583 三个大文件后有 **264 个构建文件**，
 #      0.10.1 直接编不动；
 #   ② 0.10.1 的 checker 函数表与 codegen `reachable_function_decls`（4096 槽）都是**定长表**，
 #      满了就**静默丢函数**（定义与原型都不发射、调用点还在 ⇒ 宿主 C 报 implicit declaration
 #      + invalid initializer / 链接期 undefined reference）。本仓 3600+ 个函数正好踩在边界上。
-# 这三处都已在 0.10.4 修掉（提交：`fc577783` checker 五张定长表改动态哈希表、
-# `7c49de57` 输入文件表可增长、`1267dbc6` reachable 函数表按实际条数分配）。
-# 换别的编译器时请先确认这三条都已修，否则 build 会以看不懂的方式失败。
+# 这四条都已在 0.11.0 修掉（`fc577783` checker 五张定长表改动态哈希表、`7c49de57`
+# 输入文件表可增长、`1267dbc6` reachable 函数表按实际条数分配）。第四条是**回移**：
+# checker 的 root/reachable 表（8192 定长）满时先报「顶层函数 reachable 集合已满」再
+# **提前 return**（闭包只算一半）⇒ 链接期一屏 `undefined reference` 指向你没改过的函数
+# （`jpeg_*`、`hs_p_hash_sha256`、selftest 的 helper），错误行号落在无关文件的 `(` 上
+# （示例：`src/web/whost.uya:(NNNN:1)`）；`UYA_DEBUG_REACHABILITY=1` 打出
+# `roots=/reachable=/edges=`。修法即上游 `393e711d`（合入 main `0b3a81c9`：两张表与 BFS
+# 队列按需倍增），回移落在 uya 分支 `dsh/u1-backport-011` / `46cfe4e4`。不直接取 main
+# 是因为它已是 0.14 语义，0.14 编译器会把本仓报出几十条新安全证明错误。
+# 四条约束的完整表见 DESIGN.md §2.3。
+# 换别的编译器时请先确认这四条都已修，否则 build 会以看不懂的方式失败。
 # 工具链现在就在本仓（`uya/`），**自包含**：`uya/bin/uya` 是启动器脚本（找库、钉版本），
-# `uya/bin/uya-real` 是 0.10.4 真二进制，标准库源码在 `uya/stdlib/lib/`。
-# UYA_ROOT 指 `uya/stdlib` —— 0.10.4 的编译器按这个布局找库（`$UYA_ROOT/lib/...`），
+# `uya/bin/uya-real` 是 0.11.0 + 上面那条回移的真二进制（ELF 静态），标准库源码在
+# `uya/stdlib/lib/`。
+# UYA_ROOT 指 `uya/stdlib` —— 0.11.0 的编译器按这个布局找库（`$UYA_ROOT/lib/...`），
 # 指 `uya/lib` 那种老布局会报「链接失败」（实测）。
 # 为什么不要 `uya/lib`：那是上一版工具链留下的**生成物**（.c + .o，3.3 MB，无源），
 # 编译器自己会把它从 `uya/stdlib/lib/*.uya` 重新生成到 `build/uyacache`。见 CODING.md §6。
@@ -162,15 +171,16 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
        src/plugin/mcpcfg.uya src/plugin/mcprun.uya src/plugin/mcp.uya src/plugin/mcptool.uya \
        src/session/dshcfg.uya src/session/dshcred.uya src/session/dshdoc.uya src/session/dshfile.uya src/session/dshsave.uya src/session/dshsess.uya src/session/inbox.uya src/session/provcfg.uya src/session/modelx.uya src/session/procx.uya src/session/sessred.uya src/session/session.uya src/session/sessidx.uya src/session/sigx.uya src/session/stats.uya src/session/resprobe.uya \
-       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
+       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
        src/pm/pm_repo.uya src/pm/pm_store.uya src/pm/pm_ingest.uya src/pm/pm_seed.uya src/pm/pm_digest.uya \
-       src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya src/vcs/tmpsweep.uya \
+       src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtworker.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya src/vcs/tmpsweep.uya \
        src/web/dshauth.uya src/web/dshget.uya src/web/webui.uya src/web/wsess.uya src/web/dwhchild.uya src/web/dwhmodel.uya src/web/dwhschema.uya src/web/dwhset.uya src/web/whost.uya src/web/websrv.uya src/web/webhttp.uya src/web/webpump.uya \
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya src/media/clipkind.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya src/selftest/st_par_cap.uya src/selftest/st_resprobe.uya \
        src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/st_sess_compact.uya src/selftest/st_sess_prefix.uya \
+       src/selftest/st_wt_worker.uya \
        src/selftest/st_redact_bgn.uya \
        src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_tabs.uya src/selftest/tuis_pane.uya src/selftest/tuis_user.uya src/selftest/tuis_panein.uya src/selftest/tuis_ptytab.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya src/selftest/tuis_input_wrap.uya src/selftest/tuis_pane_scroll.uya src/selftest/emu_vt.uya \
        src/selftest/tuis_overlay_wheel.uya \

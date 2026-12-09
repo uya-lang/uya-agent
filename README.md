@@ -137,7 +137,7 @@ make install        # 装到 ~/.local/bin/uya-agent（装完直接能跑）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 ```
 
-需要一个 Uya 编译器 —— **仓库里已经带了一个**（`uya/bin/uya`，0.10.4），
+需要一个 Uya 编译器 —— **仓库里已经带了一个**（`uya/bin/uya`，0.11.0），
 `make` 默认就用它；想换别的编译器见 §3 的 `UYA=` / `UYA_ROOT=`。
 
 ### 1.0 常用 make 目标
@@ -1386,9 +1386,12 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   （AGENTS.md 与运行时上下文会补推）。
 * **Git worktree**：**是工具层栅栏，不是内核边界**（写闸门只拦 `write` / `edit` 的目标路径与
   bash 里**认得出**的 git 变更子命令；`g=git; $g commit` 认不出来，与 DSH 的 `GIT_MUTATION`
-  同一分界，要更硬就配 `read-only`）；不含内核沙箱（bwrap 档仍是那套）；**一个会话一个
-  worktree**（不支持并行/嵌套，`finish`/`discard` 只认本会话建的那个，`finish` 后要再来一轮得
-  重新 `worktree start`）；**合并策略只有 `merge`（`--no-ff`）**，preset 的 `squash` 没做，
+  同一分界，要更硬就配 `read-only`）；不含内核沙箱（bwrap 档仍是那套）；**顶层会话
+  一棵、每个工人（子代理）再各一棵**（工人树是 `<slug(sid)>` 的独立分支，基是监工
+  当前 HEAD；收尾只由监工做 —— `worktree` 工具的 `workers` / `worker-finish` /
+  `worker-discard`，子代理自己不许 finish/discard，ralph 多轮仍共享父的树；
+  `finish`/`discard` 只认自己那棵，`finish` 后要再来一轮得重新 `worktree start`）；
+  **合并策略只有 `merge`（`--no-ff`）**，preset 的 `squash` 没做，
   合并失败按 `MERGE_HEAD` 分流：**只有真冲突才 abort 并恢复主干**，非冲突失败
   （共享 checkout 有未提交/未跟踪文件、身份缺失等）原样带出 git 报错并给修法、**不 abort**、
   不做自动冲突解决；**`--resume` 不重建 worktree**（按最后一条
