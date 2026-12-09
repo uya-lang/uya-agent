@@ -1027,6 +1027,10 @@ fn agent_step_stream(cfg: &Config, style: u8, url: &const Buf, hdrs: &const Buf,
         if !api_may_negotiate(cfg, style, status) {
             dump_stream_error(cfg, status, &o.err_text);
         }
+        // P175：把这次协议错的现场（状态码 + body 前缀）留给回合级那一层 ——
+        // 同一签名连续 3 次就该落闸（见 `ag_turn_retry.uya::turn_retry_gate`）。
+        turn_retry_note_proto_fail(status, o.err_text.ptr as &const byte,
+                                   o.err_text.len);
         return AGENT_PROTO;
     }
     out_status[0] = status;
@@ -1747,6 +1751,9 @@ fn agent_turn_loop(cfg: &Config, h: &History) i32 {
         turn_retry_clear();
         const rc: i32 = agent_turn_loop_once(cfg, h);
         if !tr_should(rc, attempt) {
+            // P175：这一回合不再续（跑完了 / 人叫停 / 预算关着）⇒ 同签名计数清零：
+            // 「连续」被一次成功（或人叫停）打断了，下一回合从头数。
+            turn_retry_sig_reset();
             // AGENT_OK 收尾但 todo 未完：自动续一回合（ag_turn_nudge.uya）
             if turn_nudge_go(cfg, h, rc) {
                 continue;
@@ -1754,6 +1761,12 @@ fn agent_turn_loop(cfg: &Config, h: &History) i32 {
             return rc;
         }
         attempt = attempt + 1;
+        // P175：**最后一道**窄闸门 —— 同一签名的协议错连续 3 次就停（诊断与记账都在
+        // `ag_turn_retry` 里）。网络错 / 传输错 / 截断 / 空响应不受影响，照旧无限续；
+        // 而历史形状坏了的那一档根本走不到这里（第 1 条在发请求前就修掉了）。
+        if turn_retry_gate(h, rc, attempt) {
+            return rc;
+        }
         const go: i32 = turn_retry_after(cfg, h, attempt, rc);
         if go == RTX_GO_RETRY {
             continue;
@@ -1768,6 +1781,8 @@ fn agent_turn_loop(cfg: &Config, h: &History) i32 {
 // 一次 turn 的 step 循环：history 里已经包含 system 与本轮的 user 消息
 fn agent_turn_loop_once(cfg: &Config, h: &History) i32 {
     g_turn = g_turn +% 1;
+    // P175：「一个回合内同类只打一次」按回合算，所以这两道闸门在回合入口复位。
+    hist_heal_begin_turn();
     agent_log_turn_start();
     // P46：自动起标题 —— **回合一开始就挂待办**，第一次机会在第一个 step 跑完的边界
     // （agent_title_auto_turn_tick），这样用户的第一次提示词在同一个回合里就换来模型标题。
@@ -1782,22 +1797,15 @@ fn agent_turn_loop_once(cfg: &Config, h: &History) i32 {
         const tail_role: u8 = msg_at(h, h.len - 1).role;
         if tail_role == ROLE_TOOL || tail_role == ROLE_ASSISTANT_CALLS {
             const repaired: usize = hist_trim_incomplete_tail(h);
-            if repaired > 0 {
-                out_err("[history] 丢弃了 ");
-                out_err_dec(repaired);
-                out_err(" 条「未完成一轮」的尾部消息\n");
-            }
+            hist_heal_note(0, repaired);
         }
         // P89：上面那条只看结尾，而半组**不一定在结尾**（回合收尾时后面可能已经有
         // 一条 user —— 比如运行中敲进来的 steer）。扫全段的这道闸门兜住它：**这是在
         // 自己这边发现形状坏了**，比让端点回一个 400 再让人猜好得多。
-        // 它同时是「本回合收尾必然留下合法历史」这条不变量的**唯一**出口检查。
+        // 它同时是「本回合收尾必然留下合法历史」这条不变量的出口检查（P175 之后，
+        // 发请求之前也会调同一个函数 —— 但「收尾一定干净」这条只由这里担保）。
         const unpaired: usize = hist_repair_pairing(h);
-        if unpaired > 0 {
-            out_err("[history] 丢弃了 ");
-            out_err_dec(unpaired);
-            out_err(" 条「悬空工具调用」消息（半组）\n");
-        }
+        hist_heal_note(1, unpaired);
     }
     if rc == AGENT_INTERRUPTED {
         agent_log_turn_end("aborted");
@@ -1916,6 +1924,9 @@ fn agent_step_plain(cfg: &const Config, style: u8, url: &const Buf, hdrs: &const
         if !api_may_negotiate(cfg, style, resp.status) {
             dump_http_error(resp.status, &resp.body);
         }
+        // P175：与流式那条路同一处留档（回合级闸门要靠它判「同一签名」）
+        turn_retry_note_proto_fail(resp.status,
+                                   resp.body.ptr as &const byte, resp.body.len);
         resp_free(&resp);
         return AGENT_PROTO;
     }
@@ -2185,6 +2196,11 @@ fn agent_turn_loop_inner(cfg: &Config, h: &History) i32 {
                 agent_bound_step_end(cfg, h, step);
                 return AGENT_PROTO;
             }
+            // P175：**发请求之前**把历史形状修好（尾部 + 全段配对）。坏形状只会在
+            // 自己这边产生，而端点收到它只会回 400；回合级「自动继续」又会把同一个
+            // 坏请求原样再发一遍 ⇒ 永远不自愈。修复是幂等的（修完再跑返回 0），
+            // 所以内层循环重发时调它也不会改动请求体。
+            _ = hist_heal(h);
             if !build_model_request(cfg, h, &req, style) {
                 buf_free(&req);
                 buf_free(&url);
@@ -2380,6 +2396,69 @@ export fn hist_pairing_ok(h: &const History) bool {
         i = i + 1;
     }
     return true;
+}
+
+// ============================================================
+// P175：**发请求之前**先把自己这边的历史形状修好
+//
+// 为什么必须提前到「发请求之前」，而不是只在回合收尾修：半组（悬空的 tool_calls）
+// 一旦留在历史里，端点只会回一句 400（OpenRouter 的
+// `Upstream request failed: [validation_error] input/7/output`），
+// 而回合级的「自动继续」把同一个坏请求**原样再发一遍** —— 重试永远不自愈。
+// 用户报的「agent 莫名其妙停下来」就是这条链：5 次重发之后闸门落下来，屏幕上只剩
+// 一句「本回合异常结束」。收尾那次仍然保留（它是「本回合必然留下合法历史」的
+// 唯一出口检查），这里只是把同一件事提前做一遍。
+//
+// 幂等：同一份历史连跑两次，第二次 0 修复（两个修复函数本身只在真不配对时动手），
+// 所以它可以每个 step 都调 —— step 循环每步都会重建请求。
+// ============================================================
+
+// 本回合「丢弃了 N 条…」这两类各自已经说过了吗。step 循环每步都会调修复，
+// 不设闸门的话，一个坏形状会在每一步再打一行同样的账（刷屏，而且没有新信息）。
+var g_hist_tail_noted: bool = false;
+var g_hist_pair_noted: bool = false;
+
+// 回合入口复位这两道闸门（「一个回合内同类只打一次」是按回合算的）。
+fn hist_heal_begin_turn() void {
+    g_hist_tail_noted = false;
+    g_hist_pair_noted = false;
+}
+
+// 说一句「修掉了 N 条」。kind 0 = 尾部不完整的一轮，1 = 悬空的半组。
+// 一个回合内同一类只打一次：第二处发现的是**同一笔账**，再打一遍只会让人以为
+// 历史一直在坏。
+fn hist_heal_note(kind: i32, n: usize) void {
+    if n == 0 {
+        return;
+    }
+    if kind == 0 {
+        if g_hist_tail_noted {
+            return;
+        }
+        g_hist_tail_noted = true;
+        out_err("[history] 丢弃了 ");
+        out_err_dec(n);
+        out_err(" 条「未完成一轮」的尾部消息\n");
+        return;
+    }
+    if g_hist_pair_noted {
+        return;
+    }
+    g_hist_pair_noted = true;
+    out_err("[history] 丢弃了 ");
+    out_err_dec(n);
+    out_err(" 条「悬空工具调用」消息（半组）\n");
+}
+
+// 修一遍历史形状（尾部 + 全段）并记账，返回修掉的总条数。
+// 两个修复都要跑：尾部那道只看结尾，而半组**不一定在结尾**（回合收尾时后面可能
+// 已经有一条 user —— 比如运行中敲进来的 steer，见 §19.11）。
+export fn hist_heal(h: &History) usize {
+    const tail: usize = hist_trim_incomplete_tail(h);
+    hist_heal_note(0, tail);
+    const pair: usize = hist_repair_pairing(h);
+    hist_heal_note(1, pair);
+    return tail + pair;
 }
 
 // 去掉结尾「不完整的一轮」：悬空的 tool 结果，以及应答不全（或压根没有应答）的
