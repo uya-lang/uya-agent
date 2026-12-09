@@ -299,18 +299,25 @@ var g_trc_body: [byte: 256] = [0: 256];
 var g_trc_body_len: usize = 0;
 
 // 会话日志里 `turn/retry` 的账（按 `outcome` 分组）+ 回合数。
+// P176 又加了 `turn/heal` 那一组：修了几次、修的是哪一条、用哪种修法。
 struct TrcTally {
     retry: i32,
     interrupted: i32,
     giveup: i32,
     no_heal: i32,
     starts: i32,
+    healed: i32,        // `outcome=healed` 的 turn/retry 条数
+    heals: i32,         // `turn/heal` 事件条数
+    heal_item: i64,     // 最后一条 turn/heal 的 `item`（-1 = 没有 / 没这个字段）
+    heal_coerce: i32,   // `how=coerce`
+    heal_drop: i32,     // `how=drop`
 }
 
 // 一本空账（`trc_log_tally` 只写它读到的项，所以起点必须显式清零）。
 fn trc_tally_empty() TrcTally {
     return TrcTally{ retry: 0, interrupted: 0, giveup: 0, no_heal: 0,
-        starts: 0 };
+        starts: 0, healed: 0, heals: 0, heal_item: -1, heal_coerce: 0,
+        heal_drop: 0 };
 }
 
 // 把错误体装进 `g_trc_body`（子进程要发它）。
@@ -473,7 +480,9 @@ fn trc_start_mock(kind: i32, port: &i32) i32 {
     };
     if pid64 == 0 {
         var mrc: i32 = 0;
-        if kind == TRC_KIND_HEAL {
+        if kind >= TRH_KIND_COERCE {
+            mrc = trh_mock(kind, lfd);
+        } else if kind == TRC_KIND_HEAL {
             mrc = trc_mock_heal(lfd);
         } else {
             mrc = trc_mock_fails(lfd);
@@ -561,13 +570,30 @@ fn trc_log_tally(home: &const byte, ws: &const byte, t: &TrcTally) bool {
     var give: i32 = 0;
     var heal: i32 = 0;
     var starts: i32 = 0;
+    var hcount: i32 = 0;
+    var hcoerce: i32 = 0;
+    var hdrop: i32 = 0;
+    var hout: i32 = 0;
+    var hitem: i64 = -1;
     while sess_next(&r, &line) {
         buf_reset(&typ);
         if !sess_line_type(&line, &typ) {
             continue;
         }
+        const view: &[byte] = line.ptr[0: line.len];
         if sv_eq_cstr(&typ, "turn/start") {
             starts = starts + 1;
+            continue;
+        }
+        // P176：`turn/heal` —— 修了哪一条、用哪种修法。
+        if sv_eq_cstr(&typ, "turn/heal") {
+            hcount = hcount + 1;
+            hitem = sess_json_i64(view, "item" as &const byte);
+            if contains(&line, "\"how\":\"coerce\"") {
+                hcoerce = hcoerce + 1;
+            } else if contains(&line, "\"how\":\"drop\"") {
+                hdrop = hdrop + 1;
+            }
             continue;
         }
         if !sv_eq_cstr(&typ, "turn/retry") {
@@ -579,6 +605,8 @@ fn trc_log_tally(home: &const byte, ws: &const byte, t: &TrcTally) bool {
             give = give + 1;
         } else if contains(&line, "\"outcome\":\"no-self-heal\"") {
             heal = heal + 1;
+        } else if contains(&line, "\"outcome\":\"healed\"") {
+            hout = hout + 1;
         } else if contains(&line, "\"outcome\":\"retry\"") {
             retry = retry + 1;
         }
@@ -588,6 +616,11 @@ fn trc_log_tally(home: &const byte, ws: &const byte, t: &TrcTally) bool {
     t.giveup = give;
     t.no_heal = heal;
     t.starts = starts;
+    t.healed = hout;
+    t.heals = hcount;
+    t.heal_item = hitem;
+    t.heal_coerce = hcoerce;
+    t.heal_drop = hdrop;
     return true;
 }
 
@@ -817,6 +850,549 @@ export fn turnretry_gate_check(tag: &const byte, ok: &bool) bool {
     out_err("selftest[");
     out_err(tag);
     out_err("] P175 ");
+    if pass {
+        out_err("ok\n");
+    } else {
+        out_err("FAIL\n");
+        ok[0] = false;
+    }
+    // P176：按上游路径定向修一次 —— 四条腿自成一体（自带假网关 + 转录捕获），
+    // 与上面三条共用同一个调度入口（理由同上：不往轮次表加 mode）。
+    if !turnretry_heal_check(tag, &pass) {
+        pass = false;
+    }
+    return pass;
+}
+
+// ============================================================
+// P176：上游按**路径**点名某一项（`input/<N>/<field>`）⇒ 定向修一次再发
+//
+// 为什么必须端到端：要咬住的是「同一个坏请求被原样重发」这条链。只有让假网关
+// **亲眼看第二发的请求体**，才分得清「修了才发」与「修在发出去之后」——
+// 纯函数腿（`tr_path_parse` / `req_item_map`）证明不了第二发真的变干净了。
+//
+// 假网关的下标是**它自己数出来的**（`trh_item_index_of` 扫真请求体）：真上游就是
+// 这样按位置报错的，夹具不许替它猜一个写死的数字（历史里有多少注入消息会变）。
+//
+// 四条绿腿：
+//   ① coerce：工具结果被点名 ⇒ 换成合法字符串，第二发一回就过（退出码 0）；
+//   ② body  ：路径指向正文条目 ⇒ **不修**，走原有 3 次闸门；
+//   ③ drop   ：function_call 被点名 ⇒ 整条丢掉（配对一起收），且**只修一次**
+//              （同一路径第二次起不再修，第三次落闸）；
+//   ④ nopath：zod 那套不给路径 ⇒ 与加这个功能之前逐字节相同（不修、3 次后停）。
+// ============================================================
+
+// 几条腿的编号（≥10 ⇒ `trc_start_mock` 走 `trh_mock`，不与 P175 那三条撞号）。
+const TRH_KIND_COERCE: i32 = 10;
+const TRH_KIND_BODY: i32 = 11;
+const TRH_KIND_DROP_IDEM: i32 = 12;
+const TRH_KIND_NOPATH: i32 = 13;
+
+// 夹具里那条工具结果的正文（= 假网关点名的那个坏值）。
+const TRH_BAD_OUT: &const byte = "TRH-BAD-OUT" as &const byte;
+// 它的 call_id（喂 `hist_push_tool`，必须与下面 tool_calls 里的 id 一字不差）。
+const TRH_CALL_ID: &const byte = "TRH-CALL-1" as &const byte;
+// coerce 之后请求体里该出现的替身文本（生产常量里的那半句）。
+const TRH_HEAL_MARK: &const byte = "output removed" as &const byte;
+// 只在 function_call item 里出现的标记：`call_id` 两个 item 都有，不能当判据。
+const TRH_CALL_MARK: &const byte = "\"name\":\"TRHTOOL\"" as &const byte;
+// 行宽豁免：tool_calls 数组是一段不可断的 JSON 字面量（拆开就不是合法 JSON）
+const TRH_CALLS: &const byte = "[{\"id\":\"TRH-CALL-1\",\"type\":\"function\",\"function\":{\"name\":\"TRHTOOL\",\"arguments\":\"{}\"}}]";
+// zod 那套：`invalid_prompt`，**不给路径**（绿腿 ④ 的失败源）。
+// 行宽豁免：错误体是一段不可断的 JSON 字面量
+const TRH_BODY_ZOD: &const byte = "{\"error\":{\"message\":\"Upstream request failed: [invalid_prompt] invalid prompt: could not parse\",\"type\":\"invalid_request_error\",\"code\":\"invalid_prompt\"}}" as &const byte;
+
+// 在序列化后的请求体里找 marker 所在的**顶层 input item** 的下标。
+// 纯字节扫描（与生产侧那个解析器同一条路子）：字符串里的括号不算；depth 0
+// （就在 input 数组里）每遇到一个 `{` 就是新 item 的开始。返回 -1 = 没找到。
+fn trh_item_index_of(p: &const byte, n: usize, marker: &const byte,
+                     mn: usize) i32 {
+    const head: &const byte = "\"input\":[" as &const byte;
+    const at0: isize = find_from(p, n, head, 9, 0);
+    const mat: isize = find_from(p, n, marker, mn, 0);
+    if at0 < 0 || mat < 0 {
+        return -1;
+    }
+    const stop: usize = mat as usize;
+    var i: usize = (at0 as usize) + 9;
+    var depth: i32 = 0;
+    var cur: i32 = 0;
+    while i < stop && i < n {
+        const cv: i32 = p[i] as i32;
+        if cv == 34 {
+            // 跳过整段字符串（`\` 后面的那个字节不算收尾）
+            i = i + 1;
+            while i < stop && i < n {
+                const vv: i32 = p[i] as i32;
+                if vv == 92 {
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+                if vv == 34 {
+                    break;
+                }
+            }
+            continue;
+        }
+        if cv == 123 || cv == 91 {
+            if cv == 123 && depth == 0 {
+                cur = cur + 1;
+            }
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if cv == 125 || cv == 93 {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    if cur == 0 {
+        return -1;
+    }
+    return cur - 1;
+}
+
+// 拼上游那份错误体。路径按腿决定：
+//   COERCE → `input/<N>/output: must be string`（真机那句在 anyOf 的三个分支里各
+//            出现一次，照抄成三连，别只发一条）；
+//   BODY   → `input/0/content`（0 号 item 在 responses 里恒是 system 正文）；
+//   DROP   → `input/<N>/arguments`（function_call 的字段）；
+//   NOPATH → 整份都不带路径。
+fn trh_error_body(kind: i32, idx: i32, out: &Buf) bool {
+    if kind == TRH_KIND_NOPATH {
+        return buf_append_cstr(out, TRH_BODY_ZOD);
+    }
+    // 行宽豁免：错误体是一段不可断的 JSON 字面量（拆开就不是合法 JSON 了）
+    if !buf_append_cstr(out, "{\"error\":{\"message\":\"Upstream request failed: [validation_error] Validation failed: input/") {
+        return false;
+    }
+    if kind == TRH_KIND_BODY {
+        if !buf_append_cstr(out, "0") {
+            return false;
+        }
+    } else if !buf_append_u64(out, idx as u64) {
+        return false;
+    }
+    if kind == TRH_KIND_COERCE {
+        if !buf_append_cstr(out, "/output: must be string; input/") {
+            return false;
+        }
+        if !buf_append_u64(out, idx as u64) {
+            return false;
+        }
+        if !buf_append_cstr(out, "/output: must be array; input/") {
+            return false;
+        }
+        if !buf_append_u64(out, idx as u64) {
+            return false;
+        }
+        if !buf_append_cstr(out, "/output: must match a schema in anyOf") {
+            return false;
+        }
+    } else if kind == TRH_KIND_DROP_IDEM {
+        if !buf_append_cstr(out, "/arguments: must be string") {
+            return false;
+        }
+    } else if !buf_append_cstr(out, "/content: must be string") {
+        return false;
+    }
+    return buf_append_cstr(out,
+        "\",\"type\":\"server_error\",\"code\":\"validation_error\"}}");
+}
+
+// 回一发 Responses 的纯文本流（终答 = TRH-OK）。
+// `response.completed` 是 `agent_finish_step` 认的唯一收尾帧，正文由 delta 落。
+fn trh_send_ok(cfd: i32) bool {
+    var text: Buf = buf_new(4096);
+    defer { buf_free(&text); }
+    // 行宽豁免：这几行是 SSE 帧，拆开就不是一帧了
+    if !buf_append_cstr(&text, "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m_trh\",\"role\":\"assistant\",\"content\":[]}}\n\n") {
+        return false;
+    }
+    if !buf_append_cstr(&text, "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"TRH-OK\"}\n\n") {
+        return false;
+    }
+    if !buf_append_cstr(&text, "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m_trh\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"TRH-OK\"}]}}\n\n") {
+        return false;
+    }
+    if !buf_append_cstr(&text, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_trh\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n") {
+        return false;
+    }
+    var head: Buf = buf_new(256);
+    defer { buf_free(&head); }
+    _ = buf_append_cstr(&head, "HTTP/1.1 200 OK\r\n");
+    _ = buf_append_cstr(&head, "Content-Type: text/event-stream\r\n");
+    _ = buf_append_cstr(&head, "Transfer-Encoding: chunked\r\n");
+    _ = buf_append_cstr(&head, "Connection: close\r\n\r\n");
+    _ = buf_append_u64_hex(&head, text.len);
+    _ = buf_append_cstr(&head, "\r\n");
+    _ = buf_append(&head, text.ptr, text.len);
+    _ = buf_append_cstr(&head, "\r\n0\r\n\r\n");
+    https_write_all(cfd, &head.ptr[0] as &const byte, head.len) catch {
+        return false;
+    };
+    return true;
+}
+
+// 第一发：接一个连接、按路径回 400。`body` 收下那份错误体（后面几发要复用）。
+// 返回 0 = 发出去了；`idx` 是这次点名用的下标。
+fn trh_first_400(kind: i32, lfd: i32, body: &Buf, idx: &i32) i32 {
+    idx[0] = 0;
+    const cfd: i32 = trc_accept_wait(lfd);
+    if cfd < 0 {
+        return 61;
+    }
+    var rx: Buf = buf_new(65536);
+    defer { buf_free(&rx); }
+    if !mock_read_request(cfd, &rx) {
+        _ = sys_close(cfd) catch {};
+        return 62;
+    }
+    if kind == TRH_KIND_COERCE {
+        idx[0] = trh_item_index_of(rx.ptr as &const byte, rx.len, TRH_BAD_OUT,
+                                   bufx_cstr_len(TRH_BAD_OUT));
+        if idx[0] < 0 {
+            _ = sys_close(cfd) catch {};
+            return 63;
+        }
+    } else if kind == TRH_KIND_DROP_IDEM {
+        idx[0] = trh_item_index_of(rx.ptr as &const byte, rx.len,
+                                   TRH_CALL_MARK,
+                                   bufx_cstr_len(TRH_CALL_MARK));
+        if idx[0] < 0 {
+            _ = sys_close(cfd) catch {};
+            return 64;
+        }
+    }
+    var verdict: i32 = 0;
+    if !trh_error_body(kind, idx[0], body) {
+        verdict = 65;
+    } else if !trc_send_status(cfd, 400, body.ptr as &const byte, body.len) {
+        verdict = 66;
+    }
+    _ = sys_close(cfd) catch {};
+    return verdict;
+}
+
+// 假网关：P176 四条腿共用。
+//   COERCE：第 1 发必 400；之后**检查请求体**——修好了回 200（绿），还是同一个坏
+//           请求就再回 400（红对照走这条，判定码 75）。
+//   其余：连回 3 发同一份 400（正好喂到「3 次闸门」）。
+fn trh_mock(kind: i32, lfd: i32) i32 {
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+    var idx: i32 = 0;
+    const v0: i32 = trh_first_400(kind, lfd, &body, &idx);
+    if v0 != 0 {
+        _ = sys_close(lfd) catch {};
+        return v0;
+    }
+    var verdict: i32 = 0;
+    if kind != TRH_KIND_COERCE {
+        var k: i32 = 0;
+        while k < 2 {
+            const c2: i32 = trc_accept_wait(lfd);
+            if c2 < 0 {
+                verdict = 67;
+                break;
+            }
+            var r2: Buf = buf_new(65536);
+            const got: bool = mock_read_request(c2, &r2);
+            buf_free(&r2);
+            if !got {
+                verdict = 68;
+            } else if !trc_send_status(c2, 400, body.ptr as &const byte,
+                                       body.len) {
+                verdict = 69;
+            }
+            _ = sys_close(c2) catch {};
+            if verdict != 0 {
+                break;
+            }
+            k = k + 1;
+        }
+        _ = sys_close(lfd) catch {};
+        return verdict;
+    }
+    var healed: bool = false;
+    var k: i32 = 0;
+    while k < 2 {
+        const c2: i32 = trc_accept_wait(lfd);
+        if c2 < 0 {
+            verdict = 70;
+            break;
+        }
+        var r2: Buf = buf_new(65536);
+        const got: bool = mock_read_request(c2, &r2);
+        if !got {
+            verdict = 71;
+        } else if contains(&r2, TRH_BAD_OUT) {
+            // 同一个坏请求又被原样发了一遍（这条腿要抓的那件事）
+            if !trc_send_status(c2, 400, body.ptr as &const byte, body.len) {
+                verdict = 72;
+            }
+        } else if !contains(&r2, TRH_HEAL_MARK) {
+            verdict = 73;
+        } else if !trh_send_ok(c2) {
+            verdict = 74;
+        } else {
+            healed = true;
+        }
+        buf_free(&r2);
+        _ = sys_close(c2) catch {};
+        if verdict != 0 || healed {
+            break;
+        }
+        k = k + 1;
+    }
+    _ = sys_close(lfd) catch {};
+    if verdict == 0 && !healed {
+        return 75;
+    }
+    return verdict;
+}
+
+// 新腿的回合驱动：**responses** 协议 + 一份「一条工具结果」的历史 ——
+// 工具结果就是「坏 output」的载体，也是定向修复唯一该动的东西。
+fn trh_run_turn(ws: &const byte, port: i32, h: &History) i32 {
+    var c: Config = cfg_default();
+    c.build = true;
+    // 与真机那条报障配置同一条线协议（`UYA_AGENT_API=openai-responses`）：
+    // `input/<N>` 这个路径只在这个协议里有意义。
+    cfg_pin_api(&c, LLM_STYLE_RESPONSES);
+    c.base_url = buf_new(64);
+    _ = buf_append_cstr(&c.base_url, "http://127.0.0.1:");
+    _ = buf_append_u64(&c.base_url, port as u64);
+    _ = buf_append_cstr(&c.base_url, "/v1");
+    c.model = buf_new(32);
+    _ = buf_append_cstr(&c.model, "selftest-model");
+    c.api_key = buf_new(32);
+    _ = buf_append_cstr(&c.api_key, "selftest-key");
+    c.workspace = buf_new(strlen(ws) + 8);
+    _ = buf_append_cstr(&c.workspace, ws);
+    c.task = buf_new(64);
+    _ = buf_append_cstr(&c.task, TRC_KEEP);
+    c.verify = HC_VERIFY_NONE;
+    c.allow_shell = false;
+    c.stream = true;
+    c.sandbox = SAN_OFF;
+    c.max_steps = 4;
+    c.timeout_ms = 15000;
+    c.quiet = true;
+    // 自动起标题会在回合收尾再发一个请求（假网关已经退出）⇒ 白白多一条「连不上」
+    c.title = false;
+    c.title_auto = false;
+    c.agent_home = buf_new(64);
+    _ = buf_append_cstr(&c.agent_home, "build/selftest_agent_home");
+    var task: Buf = buf_new(64);
+    _ = buf_append_cstr(&task, TRC_KEEP);
+    var rc: i32 = AGENT_PROTO;
+    if !agent_history_begin(&c, h, &task) {
+        out_err("selftest: P176 轮建不出历史\n");
+    } else if !hist_push_calls(h, TRH_CALLS)
+        || !hist_push_tool(h, TRH_CALL_ID, TRH_BAD_OUT)
+        || !hist_push_text(h, ROLE_USER, TRC_KEEP) {
+        out_err("selftest: P176 轮拼不出夹具\n");
+    } else {
+        rc = agent_turn_loop(&c, h);
+    }
+    agent_session_close();
+    buf_free(&task);
+    cfg_free(&c);
+    return rc;
+}
+
+// 从转录里那一行 `[turn-retry] 上游点名 input/<N>` 读回 N。
+// 为什么要读：账上的 `item` 与屏幕上说的下标必须**同一个**（两端都来自上游 body 的
+// 那条路径），只对一边的话「账记对了、话说错了」也能骗过去。
+fn trh_index_from_cap(cap: &const Buf) i32 {
+    const lit: &const byte = "上游点名 input/" as &const byte;
+    const ln: usize = bufx_cstr_len(lit);
+    const at: isize = find_from(cap.ptr as &const byte, cap.len, lit, ln, 0);
+    if at < 0 {
+        return -1;
+    }
+    var i: usize = (at as usize) + ln;
+    var v: i32 = 0;
+    var d: i32 = 0;
+    while i < cap.len && d < 4 && is_digit(cap.ptr[i]) {
+        const cv: i32 = cap.ptr[i] as i32;
+        v = v *% 10 +% (cv -% 48);
+        d = d + 1;
+        i = i + 1;
+    }
+    if d == 0 {
+        return -1;
+    }
+    return v;
+}
+
+// 绿 1（coerce）：修一次 → 第二发**真的**发出去了 → 一回就过。
+fn trh_assert_coerce(tag: &const byte, rc: i32, t: &const TrcTally,
+                     cap: &const Buf, pass: &bool) bool {
+    if rc != AGENT_OK {
+        ty_fail(tag, "腿 heal-coerce：修完重发没跑完（退出码不是 0）", pass);
+    }
+    if t.heals != 1 || t.healed != 1 {
+        ty_fail(tag, "腿 heal-coerce：不是「修一次 + outcome=healed 一条」",
+            pass);
+    }
+    if t.heal_coerce != 1 || t.heal_drop != 0 {
+        ty_fail(tag, "腿 heal-coerce：how 不是 coerce（工具结果该换字符串）",
+            pass);
+    }
+    if t.starts != 2 {
+        ty_fail(tag, "腿 heal-coerce：回合数不是 2（修完只该再发一次）", pass);
+    }
+    if t.retry != 0 || t.no_heal != 0 {
+        ty_fail(tag, "腿 heal-coerce：混进了「原样重发」或「闸门落下」", pass);
+    }
+    if t.heal_item < 0 {
+        ty_fail(tag, "腿 heal-coerce：turn/heal 里没有 item 字段", pass);
+    }
+    const said: i32 = trh_index_from_cap(cap);
+    if said < 0 {
+        ty_fail(tag, "腿 heal-coerce：转录里没有「上游点名 input/<N>」那行",
+            pass);
+    } else if (said as i64) != t.heal_item {
+        ty_fail(tag, "腿 heal-coerce：屏幕上的下标与账上的 item 不一致", pass);
+    }
+    if !contains(cap, "定向修掉这一条") {
+        ty_fail(tag, "腿 heal-coerce：屏幕上没说「修了请求才成功」", pass);
+    }
+    return pass[0];
+}
+
+// 绿 2 / 绿 4：不修 ⇒ 走原有的 3 次闸门（差别只在「有没有路径」，账必须一样）。
+fn trh_assert_no_heal(tag: &const byte, rc: i32, t: &const TrcTally,
+                      cap: &const Buf, pass: &bool) bool {
+    if rc != AGENT_PROTO {
+        ty_fail(tag, "P176 轮：最后一次不是按协议错收口（闸门没落下？）", pass);
+    }
+    if t.heals != 0 || t.healed != 0 {
+        ty_fail(tag, "P176 轮：不该修却修了（turn/heal 或 outcome=healed）",
+            pass);
+    }
+    if t.starts != 3 || t.retry != 2 || t.no_heal != 1 {
+        ty_fail(tag, "P176 轮：账不对（该是 3 回合 = 2 retry + 1 闸门）", pass);
+    }
+    if !contains(cap, "停止自动继续") {
+        ty_fail(tag, "P176 轮：闸门落下时没有那行可执行诊断", pass);
+    }
+    if contains(cap, "定向修掉这一条") {
+        ty_fail(tag, "P176 轮：说了「定向修掉」却没有对应的账（话与账不符）",
+            pass);
+    }
+    return pass[0];
+}
+
+// 绿 3（drop + 幂等）：只修一次；第二次起不再修；第三次落闸。
+fn trh_assert_drop(tag: &const byte, rc: i32, t: &const TrcTally,
+                   pass: &bool) bool {
+    if rc != AGENT_PROTO {
+        ty_fail(tag, "腿 heal-drop：第 3 次失败之后没落闸", pass);
+    }
+    if t.heals != 1 {
+        ty_fail(tag, "腿 heal-drop：修的次数不是 1（幂等防线没生效？）", pass);
+    }
+    if t.heal_drop != 1 || t.heal_coerce != 0 {
+        ty_fail(tag, "腿 heal-drop：how 不是 drop（function_call 只能整条丢）",
+            pass);
+    }
+    if t.healed != 1 || t.retry != 1 || t.no_heal != 1 {
+        ty_fail(tag, "腿 heal-drop：账不对（该是 1 healed + 1 retry + 1 闸门）",
+            pass);
+    }
+    if t.starts != 3 {
+        ty_fail(tag, "腿 heal-drop：回合数不是 3", pass);
+    }
+    return pass[0];
+}
+
+// 一条腿的全流程：准备夹具 → 起假网关 → 跑一个回合 → 收账 → 断言。
+fn trh_leg(kind: i32, tag: &const byte, ws: &const byte, ok: &bool) bool {
+    // 预算：**必须有限**。出厂是「不限次数」，判据红了就会整轮挂住；4 足够走到
+    // 「修一次 + 第 3 次落闸」，红的时候也能自己收口。
+    turn_retry_set_max(4);
+    // 传输层预算钉 0：假网关退出之后的「连不上」不许无限重发（见 P175 那条注释）。
+    rtx_set_max(0);
+    tui_interrupt_clear();
+    if !ws_prepare(ws) {
+        ty_fail(tag, "P176 轮：准备不了工作区", ok);
+        return false;
+    }
+    var port: i32 = 0;
+    const pid: i32 = trc_start_mock(kind, &port);
+    if pid < 0 {
+        ty_fail(tag, "P176 轮：起不来假网关（socket / fork 失败）", ok);
+        return false;
+    }
+    var cap_path: [byte: 64] = "build/selftest_trh_stderr.txt";
+    var cfd: i32 = -1;
+    const saved: i32 = vw_cap_on(&cap_path[0] as &const byte, &cfd);
+    var h: History = hist_init();
+    const rc: i32 = trh_run_turn(ws, port, &h);
+    hist_free(&h);
+    var cap: Buf = buf_new(32768);
+    defer { buf_free(&cap); }
+    vw_cap_off(&cap_path[0] as &const byte, saved, cfd, &cap);
+    const mock_rc: i32 = wait_child(pid);
+    var t: TrcTally = trc_tally_empty();
+    const got: bool = trc_log_tally(
+        "build/selftest_agent_home" as &const byte, ws, &t);
+    var pass: bool = true;
+    if mock_rc != 0 {
+        ty_fail(tag, "P176 轮：假网关判定码非 0（请求形状 / 次数与期望不符）",
+            &pass);
+    }
+    if !got {
+        ty_fail(tag, "P176 轮：会话日志读不出来（turn/heal 的账没法验）",
+            &pass);
+    }
+    if kind == TRH_KIND_COERCE {
+        _ = trh_assert_coerce(tag, rc, &t, &cap, &pass);
+    } else if kind == TRH_KIND_DROP_IDEM {
+        _ = trh_assert_drop(tag, rc, &t, &pass);
+    } else {
+        _ = trh_assert_no_heal(tag, rc, &t, &cap, &pass);
+    }
+    if !pass {
+        ok[0] = false;
+    }
+    return pass;
+}
+
+// P176 的总入口（挂在 `turnretry_gate_check` 之后跑）。返回 false = 有腿红了。
+export fn turnretry_heal_check(tag: &const byte, ok: &bool) bool {
+    // Windows：四条腿都要 fork 一个假网关（`sys_fork` 在编译器桥里返回 ENOSYS）。
+    if wincon_target() {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（Windows 没有 fork：P176 那四条腿要起假网关）\n");
+        return true;
+    }
+    var pass: bool = true;
+    // 四条都跑（不提前返回）：一次跑完能一眼看全，红的时候不用来回跑四遍。
+    _ = trh_leg(TRH_KIND_COERCE, tag,
+        "build/selftest_ws_trh_coerce" as &const byte, &pass);
+    _ = trh_leg(TRH_KIND_BODY, tag,
+        "build/selftest_ws_trh_body" as &const byte, &pass);
+    _ = trh_leg(TRH_KIND_DROP_IDEM, tag,
+        "build/selftest_ws_trh_drop" as &const byte, &pass);
+    _ = trh_leg(TRH_KIND_NOPATH, tag,
+        "build/selftest_ws_trh_nopath" as &const byte, &pass);
+    // 跑完把闸门关回去（后面的轮次靠「一次都不自动继续」fail fast）。
+    turn_retry_set_max(0);
+    tui_interrupt_clear();
+    out_err("selftest[");
+    out_err(tag);
+    out_err("] P176 ");
     if pass {
         out_err("ok\n");
         return true;
