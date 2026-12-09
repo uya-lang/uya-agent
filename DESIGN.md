@@ -122,13 +122,17 @@ uya-agent 是一个**纯 Uya 源码**实现的命令行编程 agent：给它一�
 | **文件顺序有意义** | `if c { CONST_A } else { CONST_B }` 里常量所在文件排在后面时，报「期望类型 u8，推断为 void」 | **唯一仍然有效的一条**：`SRC` 里 `term/tui/` 与 `diff/` 两块是**按依赖序**排的，不是字母序（实测：把 `style.uya` 排到使用者之后，三处当场红） |
 | **函数表是定长表**（`FUNCTION_TABLE_SIZE`，无开关） | 报「函数表容量不足，请增大 FUNCTION_TABLE_SIZE」，**报错点落在标准库里** | **已修**（`fc577783`：checker 的五张定长表改成通用动态哈希表）：本仓实测「净增 50 个函数 + 清缓存重编」通过 ⇒ 「净增 0」那条纪律**不再需要**（当时的写法：合并语义同族函数、就地展开只调一两处的转发、删零调用死函数） |
 | **codegen 的 reachable 函数表**（`C99_MAX_REACHABLE_FUNCTIONS`，0.10.x 是 4096） | 超过 4096 个可达函数时**静默丢函数**：定义与原型都不发射、调用点还在 ⇒ 宿主 C 报 `implicit declaration` + `invalid initializer`，报错点指向调用处 | **已修**（`1267dbc6`：按 checker 的实际条数分配 + 满时 2 倍扩容）；踩这条边界时本仓有 3600+ 个函数（现 2789，口径见 `make lint-size-all`） |
+| **checker 的 root / reachable 函数表**（v0.11.0 仍是 `MAX_FN_ROOTS` / `MAX_REACHABLE_FN_DECLS` = 8192 定长） | 满了报「**顶层函数 reachable 集合已满**」就**提前 return**（闭包只算了一半）⇒ 链接期一屏 `undefined reference` 指向你根本没改过的函数（jpeg_*、tls 的 `hs_p_hash_sha256`、selftest 的 helper），错误行号落在某个无关文件的 `(` 上；`UYA_DEBUG_REACHABILITY=1` 能打出 `roots=/reachable=/edges=` 的实际数 | **已修**（uya `393e711d`，合入 main 为 `0b3a81c9`：两张表与 BFS 队列都改成按需倍增；本仓随仓二进制是**回移到 v0.11.0** 的那一版，uya 分支 `dsh/u1-backport-011` / `46cfe4e4`）。踩到它时本仓 `roots=3062, reachable=8235, edges=40571` —— 只差 30 来个可达函数就到顶 |
 
-> 编译器**随仓自带**：`./uya/bin/uya`（启动器，`git describe` = `v0.10.4`；真二进制是同目录的
+> 编译器**随仓自带**：`./uya/bin/uya`（启动器，`--version` = `v0.11.0`；真二进制是同目录的
 > `uya-real`，标准库源码在 `uya/stdlib/lib/`），本仓 `Makefile` 的 `UYA` / `UYA_ROOT`
-> 默认就指向它（`UYA_ROOT=./uya/stdlib/`）。老版的 `uya/lib/`（生成的 .c/.o）已删，
-> 见 CODING.md §6。换/降编译器前请确认上表三条「已修」都还在 ——
-> 否则 build 会以看不懂的方式失败：一个是「收集模块依赖失败: **<编译器路径>**」，
-> 一个是宿主 C 的 `invalid initializer`（报错点在调用处，根因在可达函数表满）。
+> 默认就指向它（`UYA_ROOT=./uya/stdlib/`）。`uya-real` 不是上游 0.11.0 的原样二进制：
+> 它是**回移了 checker 表扩容修复**的 0.11.0（uya 分支 `dsh/u1-backport-011`，
+> `46cfe4e4`），因为上游 main 已经是 0.14 语义、直接用会把本仓报出几十条新安全证明错误。
+> 老版的 `uya/lib/`（生成的 .c/.o）已删，见 CODING.md §6。换/降编译器前请确认上表
+> 四条「已修」都还在 —— 否则 build 会以看不懂的方式失败：一个是「收集模块依赖失败:
+> **<编译器路径>**」，一个是宿主 C 的 `invalid initializer`（报错点在调用处，根因在可达
+> 函数表满），还有一个是「顶层函数 reachable 集合已满」+ 链接期 `undefined reference`。
 
 `uya 0.10.3` 的 tag 本身**编不过本仓**（`lib/std/thread.uya` 的 `thread_worker_set_nonblock`
 定义没被发射而调用点还在，在**未改动的 main** 检出上同样复现）—— 根因就是上表最后一行那条
@@ -1321,7 +1325,7 @@ schema 真值，不会两边漂移。
 | `ralph` | `objective` | `maxRounds` | `[round N] <answer>` 逐轮 |
 | `create_goal` / `get_goal` / `update_goal` | 见 §9.3 | | |
 | `workflow` | `meta` `script` | `args` | 见 §9.4 |
-| `worktree` | `action` | `message` `keepWorktree` | 见 §10 |
+| `worktree` | `action` | `message` `keepWorktree` `worker` | 见 §10 |
 | `set_title` | `title` | — | 见 §11.7 |
 
 **统一约定**：工具内部任何失败**都不抛错**，一律写成 `error: ...` / `Error: ...` 文本回给模型，
@@ -2379,7 +2383,11 @@ chip，零历史改动），快照仍由 step 边界补推 —— 见 §19.42。
 `off` 挪到浮层最后一行当**逃生口**（非 git 目录 / CI / 只想动主检出）。`wt_src`
 跟着只剩两档：`0` = 出厂默认（开着）、`3` = 这个会话里有人显式碰过它。
 
-**子代理共享父的 worktree**；非仓库/无 git ⇒ `phase = skipped` **照常干活**（fail soft）。
+**工人（子代理）各有一棵自己的 worktree**（§10.8）：路径/分支按 sid 现算，
+基是父进程当前 HEAD；收尾只由根会话（监工）做（`worktree` 的
+`worker-finish` / `worker-discard`）。**ralph 多轮例外**（同一任务跨轮要留
+未提交改动，仍共享父的树）。非仓库/无 git ⇒ `phase = skipped` **照常干活**
+（fail soft）。
 
 > **踩坑（P111）**：默认值翻转之后，自测里的 `wt_set_on(false)` 从「挡真机 DSH preset」
 > 变成了「挡出厂默认本身」—— 它是**自测唯一的护栏**，删掉的话每个 fork 出去跑一轮的
@@ -2395,7 +2403,7 @@ NONE ──wt_adopt──▶ READY
       （P147：恢复 / 重启之后工作区已经在自己的 worktree 里，按磁盘事实认回来）
 
 NONE ──wt_provision──▶
-     ├─ 子代理 / deleg_depth > 0            → SKIPPED(SUBAGENT)
+     ├─ 子代理：没认到自己的树（§10.8）     → SKIPPED(SUBAGENT，在父的树里干活)
      ├─ wt_adopt 认领成功                    → READY（P147，先认再建）
      ├─ rev-parse --show-toplevel 失败      → SKIPPED(NO_REPO)
      ├─ git 不可用 / 超时                    → FAILED
@@ -2494,7 +2502,9 @@ READY ──wt_finish──▶ FINISHED
 
 **会话退出回收 `wt_reclaim_own`**：**必须排在 `sess_close` 之前** —— 回收结果要落一条
 `session/worktree` 日志事件。注释明确「**不在这里自动 finish**：没验完的活不该被自动合并」。
-`reclaim` 动作对**子代理直接拒**（子代理共享父的 worktree，不许它来清）。
+`reclaim` 动作对**子代理直接拒**：工人只认自己那棵树的 `WtState`，收尾与清扫
+归监工（§10.8）。残留判据不放松 —— 工人树上**有改动 / 有提交**的不算垃圾，
+留给监工 `worker-finish` 或 `worker-discard` 处理。
 
 ### 10.6 恢复 / 重启：认领已有 worktree（P147）
 
@@ -2598,6 +2608,71 @@ sid 认回后 finish 成功；认不回来时 note 是人话）+ `make e2e-workt
 
 总教训：清扫这类「在别人的机器上跑、还带文件系统副作用」的代码，本地绿不算
 绿 —— `macos.yml` 那两个 observe 档才是判据。
+
+### 10.8 工人各有一棵自己的 worktree（本轮）
+
+**为什么**：§10.1 原来写「子代理共享父的 worktree」—— 那在**串行**派活时够用，
+但 monitor 协议要求「尽量并行派发、最多 20 个 worker」：同时改同一棵树，
+写文件互相覆盖、`git status` 里分不清谁的改动，验收也无从谈起。改成**每个
+subagent / subagent_fork 一棵自己的树 + 自己的分支**，并行才真的成立。
+
+**谁建、建在哪**（`agent/deleg_tui.uya` + `vcs/worktreex.uya`）：
+
+* 子进程**自己**建：`deleg_headless_child` / `deleg_tui_child` 里已经有一份
+  可变 `Config c`（`deleg_clone_cfg`）和自己的 sid，开跑前调
+  `wt_worker_provision_ws` 再 `deleg_cfg_set(&c.workspace, …)`。父侧
+  （`deleg_spawn`）拿到的是 `&const Config`，改签名会牵动 3 个文件 5 个调用点，
+  不值得。
+* 路径/分支**确定性**：`<主工作树>/.git/dsh-worktrees/<slug(sid)>` +
+  `dsh/<slug(sid)>`（与顶层会话同一套 `wt_slug`）。于是**谁都不必记盘**：
+  `/watch`、面板、`worktree workers` 都按 sid 现算（`wt_worker_find_ws`）。
+* **基 = 父进程当前 HEAD 的提交**（不是 `main`）：监工已经提交的东西必须在工人
+  的起步树里；合并方向也是「工人分支 → 监工当前分支」。
+* **ralph 例外**：ralph 是同一任务跨轮迭代，逐轮换树会把上一轮的未提交改动丢掉
+  ⇒ 它仍共享父的树（判据在 `deleg_worker_wt_want`，一处定义）。
+* **失败软化**：非 git 仓 / git 不可用 / `worktree add` 失败 ⇒ 留在父的
+  workspace 跑（今天的形状），不报错、不卡住工人。
+
+**认领（D4）**：子进程的 `cfg.workspace` 已经是自己的树，
+`agent_worktree_begin` 对子代理改走 `wt_adopt(cfg, force_session_id)`
+（`wt_adopt` 放开了「子代理一律不认」那条；四条校验里「目录名 ==
+`wt_slug(sid)`」保证绝不认到别人的树）。于是**文件写闸门 / bash 闸门 /
+`worktree status` 天然只针对工人自己的树**：写父的树、写共享 checkout 一样被拒。
+`phase == READY` 时 `wt_adopt` 先比对 `worktree_path == cfg.workspace` ——
+fork 继承来的父状态不许冒充工人的状态。认不到就什么都不做，继承来的父状态原样
+留着（共享退路）。
+
+**收尾只由根会话做（D5/D7）**：`worktree` 工具新增三条动作（实现在
+`agent/ag_wt_worker.uya`，**搬出去是因为 `ag_workspace_model.uya` 已越过 2000
+行硬线**）。三个 worktreex 侧接口里，建/查在 `vcs/worktreex.uya`，收尾/状态行/
+工人提示词段在**新文件 `vcs/wtworker.uya`**（同一个理由：worktreex 也贴着
+2000 行）：
+
+| 动作 | 语义 |
+|---|---|
+| `workers` | 列出每个工人树 `<path>  <branch>  clean\|dirty  ahead N`，在跑的标 `(running)` |
+| `worker-finish` | 提交工人树待提交改动 → `git -C <监工工作区> merge --no-ff` 工人分支 → `worktree remove --force` + `branch -D` |
+| `worker-discard` | 不合并，直接 `worktree remove --force` + `branch -D` |
+
+子代理调这三条一律硬拒；槽位还在 `DELEG_RUNNING` 时也拒（`worktree remove`
+会连它正在用的工作目录一起删）；合并失败语义照抄 `wt_finish`：**只有真冲突
+（`MERGE_HEAD` 在）才 abort**，非冲突保留 git 原文 + 可执行提示。合并目标是
+**监工自己的工作区里当前分支**（`git -C <ws>`），不是共享 checkout 的 base ——
+否则监工自己的分支提交会丢。
+
+**监工协议（配合 `SEC_MONITOR`）**：验收要**在工人那棵树里**做（bash 的
+`workdir` 指过去；只读/构建命令不触发 bash 闸门），验收通过再 `worker-finish`
+或 `worker-discard`，**不许把工人树留在地上**。这样「合进去的行都验过」这条
+不变量仍然成立。
+
+**回收的关系**：§10.5 的判据一个字不改（干净 + 零提交 + 没人用 + 只碰 `dsh/`），
+所以**工人树上有改动 / 有提交时不会被当垃圾清掉**，留给监工收尾；`reclaim`
+对子代理仍直接拒。
+
+**测试**：`selftest[wt-worker]`（新建 `src/selftest/st_wt_worker.uya`，真 git
+fixture：建/幂等/认领/闸门/`worker-finish` 合并后文件进监工分支/
+`worker-discard` 不合并/没有树时的回执），单轮入口
+`UYA_SELFTEST_WTW_ONLY=1`。
 
 ---
 
@@ -9492,7 +9567,7 @@ dsh 有压缩/剪枝），这既解释了本仓更高的单请求成本，也解
 还带着 **64 个显式输入文件的上限**（CODING.md §1.2.1 记的就是这条）——本仓现在 **113 个**
 构建文件，用它 `check`/`build` 只会报 `收集模块依赖失败: <编译器路径>`，
 **报错指不到根因、看起来像编译器坏了**。实测 60 个文件过、70 个就炸，正是那条上限。
-可用的编译器是 **v0.10.4，随仓自带**：`./uya/bin/uya`
+可用的编译器是 **v0.11.0（+ checker 表扩容回移），随仓自带**：`./uya/bin/uya`
 （启动器，自己把 `UYA_ROOT` 钉到 `uya/stdlib`；真二进制是 `uya-real`）。
 ⇒ 换机/重装后第一步先 `./uya/bin/uya --version` 认版本，别把这条当代码 bug 查。
 

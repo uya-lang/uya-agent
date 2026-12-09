@@ -171,9 +171,16 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
   base 分支 / 别人的提交，任务验收前后各整合一次。
 * 工作区里别人的未提交改动：先 stash（含未跟踪）；本任务
   提交后 pop。pop 冲突就是阻塞，问人，不硬塞。
-* 分支：worktree 会话把 base 分支 merge 进来；worker 在
-  自己分支上的提交，由监工 merge / cherry-pick 进来。
-  优先 merge，不为了好看强行 rebase 别人的提交。
+* 分支：worktree 会话把 base 分支 merge 进来；**每个工人
+  有自己的 worktree + 分支**（基 = 监工当前 HEAD），worker 不
+  提交、不 merge，监工**验收通过之后**用 `worktree` 的
+  `worker-finish` 把工人分支合进自己的分支（工具里做的也是
+  `merge`，`--no-ff`），或 `worker-discard` 丢掉。优先 merge，
+  不为了好看强行 rebase 别人的提交。
+* **验收在工人那棵树里做**：`worktree workers` 看路径，bash 的
+  `workdir` 指过去跑验收命令；验收命令写进 worker 的任务里，
+  worker 的自测不作数。收工前 `worktree workers` 必须是空的
+  （没有一棵工人树留在盘上）。
 * 远端：有 remote 就 fetch；fetch 失败（离线 / 认证）不
   算阻塞，本地继续，但在报告里记一笔。
 * **合并只由监工做，而且串行**：同一时刻只整合一个来源
