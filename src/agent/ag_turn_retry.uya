@@ -30,6 +30,10 @@
 // P175（用户报的「agent 莫名其妙停下来」）：这一段还负责**给每次自动继续留痕**（`turn/retry`
 // 的 `outcome` 字段）与**最后一道窄闸门**（同一签名连续 3 次就停）。两件事的来龙去脉写在
 // 本文件末尾那一段的 banner 上。
+//
+// P176：闸门之前再加一手 —— 上游按**路径**点名某一项（`input/<N>/<field>`）时，
+// 先修掉那一条再发一次（`turn_retry_try_heal`），修不动才走 3 次闸门。为什么值得：
+// 「同一个坏请求原样重发」不会自愈，而修一次就有机会过去。四条硬边界写在文件末尾。
 
 // 出厂预算 = **不限次数**（与传输层重试同一个值）。理由见文件头 ②：任何固定次数都只是把
 // 「人还得再敲一次继续」往后挪几格。
@@ -271,6 +275,9 @@ fn tr_outcome_name(o: i32) &const byte {
     if o == TR_OUT_NO_HEAL {
         return "no-self-heal" as &const byte;
     }
+    if o == TR_OUT_HEALED {
+        return "healed" as &const byte;
+    }
     return "retry" as &const byte;
 }
 
@@ -346,6 +353,13 @@ export fn turn_retry_sig_reset() void {
     g_tr_sig_status = 0;
     g_tr_sig_hist = 0;
     g_tr_sig_code_len = 0;
+    // P176：「定向修过一次」的记忆跟着「连续」一起清零 —— 一次成功（或人叫停）之后，
+    // 下一个回合再撞上同一个路径是**新的一轮**，该修还是要修。**不能**放在
+    // `turn_retry_clear` 里：那个函数每一发自动继续都跑，放那里等于每回合都允许再修
+    // 一次，同一颗钉子会被锤成死循环。
+    g_tr_heal_used = false;
+    g_tr_heal_item = 0;
+    g_tr_heal_field_len = 0;
 }
 
 // 历史的**真实**条数：把尾部由本机制注入的「继续」剥掉再数。
@@ -511,4 +525,312 @@ export fn turn_retry_after(cfg: &const Config, h: &History, attempt: i32,
         return RTX_GO_GIVEUP;
     }
     return RTX_GO_RETRY;
+}
+
+// ============================================================
+// P176：按上游给的那条**路径**定向修一次（`input/<N>/<field>`）
+//
+// 现场：上游把同一个请求拒了 7 次，body 永远是
+// `[validation_error] input/7/output: must be string`。原样重发不会自愈 —— 先修掉
+// 那一条再发才有意义。做法：从 body 的前 1 KiB 里认出 N 与字段名，按构建请求时
+// 记下的「序列化下标 ↔ 历史条目」（`ag_tools_schema.uya` 的 `req_item_map`）把
+// **那一个** item 修掉，然后立刻重发这一次请求（不退避、不压「继续」：历史不需要
+// 模型接着说话，需要的是把这一发修好）。
+//
+// 四条硬边界（少一条就会把「救一次」变成「另一种死循环」）：
+//   ① 只修**一个** item、只修**一次**：同一个路径第二次出现就不再修，交给下面的
+//      3 次闸门（它才是「别无限烧钱」那道）；
+//   ② **绝不动正文条目**（system / user / assistant 的正文与思考）：路径指到那里
+//      说明我们判断错了位置，静默丢用户内容比停一次坏得多 ⇒ 放弃定向修复；
+//   ③ 只处理「协议错 + 真拿到了 HTTP 状态码」那一档（与闸门同一条判据
+//      `tr_sig_eligible`）：网络错 / 截断 / 空响应没有路径可言，一次都不修；
+//   ④ 修完把闸门的签名基数**接上**（`tr_sig_rebase`）：修一次不是「清零重来」，
+//      同一处失败的三次账要连着数。
+// ============================================================
+
+// `turn/retry` 的 `outcome`：这一次是「修了请求才接着发」。
+const TR_OUT_HEALED: i32 = 4;
+
+// 路径里的字段名留多少字节（`output` / `arguments` / `call_id` 都在这之内）。
+const TR_HEAL_FIELD_MAX: usize = 16;
+
+// coerce 用的替身正文：**一定是合法字符串**、而且短（上游那句就是「必须是字符串」）。
+// 为什么不保留原文：原文本来就是 `jw_str` 序列化出来的 JSON 字符串了，上游仍然拒
+// —— 再说「再序列化一次」也不会变出别的字节。换成一句人话：模型看得懂（这条工具
+// 结果被上游拒收、本轮丢了），上游也一定收得下。
+// 行宽豁免：这句是替代正文的字面量，拆开就成了两段不同的文本
+const TR_HEAL_OUTPUT_TEXT: &const byte = "(output removed: upstream rejected this item)";
+
+// 这一次自动继续序列里「已经定向修过哪个 item 的哪个字段」（路径相同就不再修）。
+// **不在 `turn_retry_clear` 里清**：那个函数每一发都跑（理由见闸门计数那条注释）。
+var g_tr_heal_used: bool = false;
+var g_tr_heal_item: usize = 0;
+var g_tr_heal_field: [byte: TR_HEAL_FIELD_MAX] = [0: TR_HEAL_FIELD_MAX];
+var g_tr_heal_field_len: usize = 0;
+
+// 在 p[0:n] 里从 from 起找一段字节（`bufx_mem_eq` 之上的薄包装：`find_sub` 吃切片，
+// 而这里的入参是 `&const byte` —— 与自测里那个 `find_from` 同一个形状）。
+fn tr_find(p: &const byte, n: usize, lit: &const byte, ln: usize,
+           from: usize) isize {
+    if ln == 0 || ln > n || from >= n {
+        return -1 as isize;
+    }
+    var i: usize = from;
+    while i + ln <= n {
+        if bufx_mem_eq(&p[i], lit, ln) {
+            return i as isize;
+        }
+        i = i + 1;
+    }
+    return -1 as isize;
+}
+
+// 从上游 body 里认出 `input/<N>` 与紧随其后的字段名。**纯字节扫描**（不加依赖）。
+// 认两种形状：
+//   * `[validation_error] Validation failed: input/7/output: must be string; …`
+//     （Google 那套；同一条路径在 `anyOf` 的三个分支里各出现一次 —— 取第一次就够）
+//   * 只有 `input/7` 没有字段名（有的网关只给下标）⇒ field 为空，仍算认出来了
+// 认不出来（OpenRouter/zod 的 `invalid_prompt` 不给路径）⇒ 返回 false，调用方走
+// 原有的诊断路径 —— 那条路的行为与加这个功能之前**逐字节相同**。
+fn tr_path_parse(p: &const byte, n: usize, idx: &usize, field: &byte,
+                 flen: &usize) bool {
+    flen[0] = 0;
+    idx[0] = 0;
+    const lit: &const byte = "input/" as &const byte;
+    const ln: usize = 6;
+    var pos: usize = 0;
+    while pos + ln < n {
+        const at: isize = tr_find(p, n, lit, ln, pos);
+        if at < 0 {
+            return false;
+        }
+        var i: usize = (at as usize) + ln;
+        // 下标：1..6 位数字（再长就不是下标了，按解析不出来处理）
+        var v: i32 = 0;
+        var digits: i32 = 0;
+        while i < n && digits < 6 && is_digit(p[i]) {
+            const cv: i32 = p[i] as i32;
+            const vv: i32 = v *% 10;
+            v = vv +% (cv -% 48);
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if digits == 0 || v < 0 {
+            pos = (at as usize) + ln;
+            continue;
+        }
+        idx[0] = v as usize;
+        if i < n && p[i] == 47 as byte {
+            // 字段名只认 `[A-Za-z_]`：认出来的字节因此**必定是 ASCII 标识符**，
+            // 可以直接上屏（P19 那条「外来字节不许以原文进转录」不必再走 out_diag）。
+            var f: usize = i + 1;
+            var fl: usize = 0;
+            while f < n && fl < TR_HEAL_FIELD_MAX {
+                const fc: i32 = p[f] as i32;
+                const is_low: bool = fc >= 97 && fc <= 122;
+                const is_up: bool = fc >= 65 && fc <= 90;
+                const is_us: bool = fc == 95;
+                if !is_low && !is_up && !is_us {
+                    break;
+                }
+                field[fl] = p[f];
+                fl = fl + 1;
+                f = f + 1;
+            }
+            flen[0] = fl;
+        }
+        return true;
+    }
+    return false;
+}
+
+// 这次的路径与「已经修过的那一条」是不是同一个（下标 + 字段名）。
+fn tr_heal_same(n: usize, p: &const byte, flen: usize) bool {
+    if !g_tr_heal_used || n != g_tr_heal_item {
+        return false;
+    }
+    if flen != g_tr_heal_field_len {
+        return false;
+    }
+    if flen == 0 {
+        return true;
+    }
+    return bufx_mem_eq(p, &g_tr_heal_field[0] as &const byte, flen);
+}
+
+// 把「修过哪一条」记下来（下一个失败拿它比）。
+fn tr_heal_mark(n: usize, p: &const byte, flen: usize) void {
+    g_tr_heal_used = true;
+    g_tr_heal_item = n;
+    var i: usize = 0;
+    while i < flen && i < TR_HEAL_FIELD_MAX {
+        g_tr_heal_field[i] = p[i];
+        i = i + 1;
+    }
+    g_tr_heal_field_len = i;
+}
+
+// 就地重写一条历史的正文（`h.bytes` 同步记账）。
+// 为什么自己在 `ag_turn_retry` 里做这一手：`hist_dup` / `msg_free_one` 是
+// `ag_config` 的私有实现，而「换一段文本」这件事**只该有一份真值** —— 这里只做最小
+// 的一套：分配、拷贝、释放旧的、按长度改账（`h.bytes` 漏减一份会让压缩的保留量
+// 单调偏大，见踩坑 162）。
+fn tr_msg_set_text(h: &History, i: usize, p: &const byte, n: usize) bool {
+    if i >= h.len || n == 0 {
+        return false;
+    }
+    const t: &byte = malloc(n) as &byte;
+    if (t as usize) == 0 {
+        return false;
+    }
+    _ = mem_copy(t, p, n);
+    const m: &Msg = msg_at_mut(h, i);
+    h.bytes = h.bytes - m.text_len;
+    if (m.text as usize) != 0 {
+        free(m.text as &void);
+    }
+    m.text = t;
+    m.text_len = n;
+    h.bytes = h.bytes + n;
+    return true;
+}
+
+// coerce：把这条工具结果的正文换成一句**必定合法**的短字符串（item 保留 ⇒ 配对不破）。
+fn tr_heal_coerce(h: &History, hi: usize) bool {
+    const t: &const byte = TR_HEAL_OUTPUT_TEXT;
+    return tr_msg_set_text(h, hi, t, bufx_cstr_len(t));
+}
+
+// drop：整条丢掉（字段是 `arguments`/`name` 那类时唯一的出路 —— 换它们要重写
+// tool_calls 原文，二次序列化的风险比收益大）。丢完立刻把配对修回来。
+fn tr_heal_drop(h: &History, hi: usize) bool {
+    if !hist_remove_one(h, hi) {
+        return false;
+    }
+    // 丢掉一条工具结果会留下悬空的调用组（形状照样非法）⇒ 立刻把配对修回来。
+    // 这一步与「发请求之前」那道 `hist_heal` 是**同一个函数**，于是「修完的形状」
+    // 就是下一发请求的形状（不会被下一道闸门改第二次，闸门的签名也就稳得住）。
+    _ = hist_heal(h);
+    return true;
+}
+
+// `how` 的机器名（`turn/heal` 的字段）与给人看的那半句。
+fn tr_heal_how_name(how: i32) &const byte {
+    if how == 0 {
+        return "coerce" as &const byte;
+    }
+    return "drop" as &const byte;
+}
+
+// 给人看的那半句（与上面那个机器名一一对应：一个进日志、一个上屏）。
+fn tr_heal_how_text(how: i32) &const byte {
+    if how == 0 {
+        return "换成合法字符串" as &const byte;
+    }
+    return "整条丢弃（工具结果）" as &const byte;
+}
+
+// 屏幕上那一行：人得知道「这次是修了请求才发出去的」。
+// 它同时是判据的两端：`input/<N>` 与字段名都从上游 body 来（见 `tr_path_parse`
+// 那条注释：字段名已被过滤成 ASCII 标识符），数字是本进程解析出来的。
+fn tr_heal_note(n: usize, p: &const byte, flen: usize, how: i32) void {
+    out_err("[turn-retry] 上游点名 input/");
+    out_err_dec(n);
+    if flen > 0 {
+        out_err("/");
+        out_err_bytes(p, flen);
+    }
+    out_err(" 非法 ⇒ 定向修掉这一条（");
+    out_err(tr_heal_how_text(how));
+    out_err("）后重发这一次\n");
+}
+
+// 同一条账进会话日志（`turn/heal`）。形状与 `turn/retry` 同族：
+//   {"turn":n,"item":7,"field":"output","how":"drop|coerce","reason":"upstream-path"}
+fn tr_heal_log(item: usize, how: i32) void {
+    if !g_sess.save {
+        return;
+    }
+    var ev: Buf = buf_new(256);
+    defer { buf_free(&ev); }
+    if !sess_begin(&g_sess, "turn/heal", &ev) {
+        return;
+    }
+    _ = buf_append_cstr(&ev, "{\"turn\":");
+    _ = buf_append_i64(&ev, g_turn as i64);
+    _ = buf_append_cstr(&ev, ",\"item\":");
+    _ = buf_append_u64(&ev, item as u64);
+    _ = buf_append_cstr(&ev, ",\"field\":");
+    _ = jw_str_into(&ev, &g_tr_heal_field[0] as &const byte,
+                    g_tr_heal_field_len);
+    _ = buf_append_cstr(&ev, ",\"how\":");
+    const hn: &const byte = tr_heal_how_name(how);
+    _ = jw_str_into(&ev, hn, bufx_cstr_len(hn));
+    _ = buf_append_cstr(&ev, ",\"reason\":");
+    const rs: &const byte = "upstream-path" as &const byte;
+    _ = jw_str_into(&ev, rs, bufx_cstr_len(rs));
+    _ = buf_append_cstr(&ev, "}");
+    _ = sess_end(&g_sess, &ev);
+}
+
+// 修完之后把闸门的「历史长度」这一项接到修完的形状上。
+// 不接的话：drop 改了历史长度 ⇒ 下一个失败的签名与上一个不同 ⇒ 计数永远回到 1，
+// 同一处失败可以无限修下去（正是这条闸门要防的事）。coerce 不动长度，这里是无操作。
+fn tr_sig_rebase(h: &const History) void {
+    if g_tr_sig_n <= 0 {
+        return;
+    }
+    g_tr_sig_hist = tr_hist_real_len(h);
+}
+
+// 定向修一次的**唯一**入口（`agent_turn_loop` 在闸门之后、自动继续之前调）。
+// 返回 true = 修好了、这一发请求重发（调用方 `continue`，不退避、不压「继续」）。
+// 返回 false = 不修（没路径 / 修过 / 路径指向正文 / 修不动），调用方走原有诊断路径。
+export fn turn_retry_try_heal(h: &History, rc: i32, attempt: i32) bool {
+    if !tr_sig_eligible(rc) {
+        return false;   // 网络错 / 截断 / 空响应：没有路径可言（边界③）
+    }
+    var n: usize = 0;
+    var field: [byte: TR_HEAL_FIELD_MAX] = [0: TR_HEAL_FIELD_MAX];
+    var flen: usize = 0;
+    if !tr_path_parse(&g_tr_fail_body[0] as &const byte, g_tr_fail_body_len,
+                      &n, &field[0], &flen) {
+        return false;   // 没有 `input/<N>`：与改动前的行为逐字节相同
+    }
+    if tr_heal_same(n, &field[0] as &const byte, flen) {
+        return false;   // 同一个路径修过一次了（边界①：别把同一颗钉子锤死）
+    }
+    var hi: usize = 0;
+    const kind: u8 = req_item_map(h, n, &hi);
+    if kind == REQ_ITEM_NONE || kind == REQ_ITEM_BODY
+        || kind == REQ_ITEM_REASONING {
+        // 没有映射 / 下标越界 / 路径指向正文：放弃定向修复（边界②）。
+        return false;
+    }
+    if hi >= h.len {
+        return false;
+    }
+    // 工具结果 ⇒ 先 coerce（保住 item、配对不破）；其余（function_call 那些）
+    // 或者 coerce 失败 ⇒ drop。
+    var how: i32 = 1;
+    var ok: bool = false;
+    if kind == REQ_ITEM_OUTPUT {
+        how = 0;
+        ok = tr_heal_coerce(h, hi);
+    }
+    if !ok {
+        how = 1;
+        ok = tr_heal_drop(h, hi);
+    }
+    if !ok {
+        return false;   // 修不动：一次都没修，账也不记，退回原有路径
+    }
+    tr_heal_mark(n, &field[0] as &const byte, flen);
+    tr_sig_rebase(h);
+    tr_heal_note(n, &field[0] as &const byte, flen, how);
+    tr_heal_log(n, how);
+    // 这一次自动继续的 `outcome` 用新名字（`healed`）：事后分得清「修了才成」与
+    // 「原样再发」。`attempt` 与 `backoffMs=0` 与闸门那条同口径（没退避）。
+    tr_log(attempt, 0, rc, TR_OUT_HEALED);
+    return true;
 }

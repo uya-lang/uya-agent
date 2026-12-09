@@ -529,6 +529,9 @@ fn agent_push_user_with_imgs(h: &History, line: &const Buf, att_out: &Buf, have_
 fn build_chat_request(cfg: &const Config, h: &const History, out: &Buf) bool {
     var w: JsonWriter = JsonWriter{ buf: null, cap: 0, used: 0, overflow: false };
     jw_init(&w, out.ptr, out.cap);
+    // P176：chat 侧没有 `input` 数组 ⇒ 上一次 responses 构建的下标表必须作废，
+    // 否则上游那句 `input/<N>` 会按旧下标去动这一次的历史。
+    req_map_clear();
     jw_byte(&w, 123);
     jw_key(&w, "model");
     jw_str(&w, cfg.model.ptr, cfg.model.len);
@@ -978,11 +981,87 @@ fn resp_emit_assistant_text(w: &JsonWriter, p: &byte, n: usize) void {
     jw_byte(w, 125);
 }
 
+// ============================================================
+// P176：序列化下标 ↔ 历史条目（「按上游路径定向修一次」的唯一真值）
+//
+// 上游的 validation_error 给的是 `input/<N>/<field>` —— N 是**序列化之后** input
+// 数组的下标。历史里一条消息不一定对应一个 item（assistant 的正文与思考各占一个，
+// 带 tool_calls 的那条至多占三个），所以「N 换算成历史下标」只有在构建请求的那
+// 一刻知道。于是构建时就地记一份 idx → (kind, 历史下标)，不猜、不重算。
+//
+// 生命周期：这张表描述的是**最近一次** responses 请求（`build_chat_request` 会把它
+// 清空，因为 chat 没有 `input` 数组）。表里还记着那次构建用的 `History` 指针，
+// 取用时比一次 —— 指针不符（标题侧路那类临时历史）就当没有映射，绝不按错的下标
+// 去动真历史。
+// ============================================================
+
+// item 类别。正文 item **一律不许定向修**：丢正文等于静默丢用户内容。
+const REQ_ITEM_BODY: u8 = 0;
+const REQ_ITEM_REASONING: u8 = 1;
+const REQ_ITEM_CALL: u8 = 2;
+const REQ_ITEM_OUTPUT: u8 = 3;
+// 查不到映射（没这张表 / 下标越界 / 表不是这份历史的）。
+const REQ_ITEM_NONE: u8 = 255;
+
+// 最多记多少个 item。超出的不记（取用时查不到 ⇒ 走原有诊断路径），不报错：
+// 512 个 input item 已经是几百条消息的历史，那种长度上优先压上下文而不是修一条。
+const REQ_ITEM_MAP_MAX: usize = 512;
+
+var g_req_kind: [u8: REQ_ITEM_MAP_MAX] = [REQ_ITEM_BODY: REQ_ITEM_MAP_MAX];
+var g_req_hist: [usize: REQ_ITEM_MAP_MAX] = [0: REQ_ITEM_MAP_MAX];
+var g_req_n: usize = 0;
+// 这次构建用的历史对象地址（取用时比对）。
+var g_req_hp: usize = 0;
+
+// 建 responses 请求之前清空，并把这份历史的地址记下。
+fn req_map_reset(h: &const History) void {
+    g_req_n = 0;
+    g_req_hp = @usize_from_ptr(h as &const void);
+}
+
+// 非 responses 请求 ⇒ 没有映射可用（否则会拿着上一次的下标去动这一次的历史）。
+fn req_map_clear() void {
+    g_req_n = 0;
+    g_req_hp = 0;
+}
+
+// 记一个 item 并返回「下一个 item 的序号」。`hi` 是它的历史下标。
+fn req_map_add(items: usize, kind: u8, hi: usize) usize {
+    if items >= REQ_ITEM_MAP_MAX {
+        return items + 1;
+    }
+    g_req_kind[items] = kind;
+    g_req_hist[items] = hi;
+    if g_req_n < items + 1 {
+        g_req_n = items + 1;
+    }
+    return items + 1;
+}
+
+// 第 n 个序列化 item 的类别；`hist_out` 收它的历史下标。
+// 返回 `REQ_ITEM_NONE` = 这条路径不能定向修（没有映射 / 越界 / 历史对不上）。
+export fn req_item_map(h: &const History, n: usize,
+                       hist_out: &usize) u8 {
+    if n >= REQ_ITEM_MAP_MAX {
+        return REQ_ITEM_NONE;
+    }
+    if g_req_n == 0 || n >= g_req_n {
+        return REQ_ITEM_NONE;
+    }
+    if g_req_hp == 0 || g_req_hp != @usize_from_ptr(h as &const void) {
+        return REQ_ITEM_NONE;
+    }
+    hist_out[0] = g_req_hist[n];
+    return g_req_kind[n];
+}
+
 // 构 `/v1/responses` 请求体：工具 schema 走 flat 形状、推理强度走 `reasoning.effort`、
 // 图片走 `input_image`。与 chat 侧共用同一个历史，只是线上形状不同（§4.5）。
 fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) bool {
     var w: JsonWriter = JsonWriter{ buf: null, cap: 0, used: 0, overflow: false };
     jw_init(&w, out.ptr, out.cap);
+    // P176：这一次的「序列化下标 ↔ 历史条目」从这里开始记（见上面那一节）。
+    req_map_reset(h);
     jw_byte(&w, 123);
     jw_key(&w, "model");
     jw_str(&w, cfg.model.ptr, cfg.model.len);
@@ -1036,7 +1115,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
             // pi-ai 同形：system/developer 的 content 是普通字符串
             jw_str(&w, m_txt, m_txt_len);
             jw_byte(&w, 125);
-            items = items + 1;
+            items = req_map_add(items, REQ_ITEM_BODY, i);
         } else if role == ROLE_USER {
             if items > 0 {
                 jw_byte(&w, 44);
@@ -1059,14 +1138,14 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
             _ = agent_emit_images_json(&w, msg_at(h, i).extra as &const byte, msg_at(h, i).extra_len, true);
             jw_byte(&w, 93);
             jw_byte(&w, 125);
-            items = items + 1;
+            items = req_map_add(items, REQ_ITEM_BODY, i);
         } else if role == ROLE_ASSISTANT {
             if m_txt_len > 0 {
                 if items > 0 {
                     jw_byte(&w, 44);
                 }
                 resp_emit_assistant_text(&w, m_txt, m_txt_len);
-                items = items + 1;
+                items = req_map_add(items, REQ_ITEM_BODY, i);
             }
             if msg_at(h, i).reasoning_len > 0 {
                 if items > 0 {
@@ -1074,7 +1153,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
                 }
                 resp_emit_reasoning(&w, msg_at(h, i).reasoning as &const byte,
                                     msg_at(h, i).reasoning_len);
-                items = items + 1;
+                items = req_map_add(items, REQ_ITEM_REASONING, i);
             }
         } else if role == ROLE_ASSISTANT_CALLS {
             if m_txt_len > 0 {
@@ -1082,7 +1161,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
                     jw_byte(&w, 44);
                 }
                 resp_emit_assistant_text(&w, m_txt, m_txt_len);
-                items = items + 1;
+                items = req_map_add(items, REQ_ITEM_BODY, i);
             }
             // 思考内容按协议是一个独立的 `reasoning` item，必须排在它产出的
             // function_call 之前 —— 顺序反了上游会认不出「这段思考属于这次调用」。
@@ -1092,7 +1171,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
                 }
                 resp_emit_reasoning(&w, msg_at(h, i).reasoning as &const byte,
                                     msg_at(h, i).reasoning_len);
-                items = items + 1;
+                items = req_map_add(items, REQ_ITEM_REASONING, i);
             }
             if msg_at(h, i).extra_len > 0 {
                 if items > 0 {
@@ -1102,7 +1181,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
                     out_err("error: cannot parse tool_calls while building the responses request\n");
                     return false;
                 }
-                items = items + 1;
+                items = req_map_add(items, REQ_ITEM_CALL, i);
             }
         } else if role == ROLE_TOOL {
             if items > 0 {
@@ -1133,7 +1212,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
                 jw_str_cstr(&w, "(no output)");
             }
             jw_byte(&w, 125);
-            items = items + 1;
+            items = req_map_add(items, REQ_ITEM_OUTPUT, i);
         }
         i = i + 1;
     }
