@@ -108,6 +108,12 @@ export struct Deleg {
     // P6：/proc/<pid>/stat 的 starttime（tick）。resume 探活时用它区分
     // 「同一个进程」与「pid 被复用」；读不到（非 Linux）为 0，退化成只看 pid。
     start_ticks: u64,
+    // 卡死阈值（毫秒，由 cfg 推导，见 deleg_stuck_ms_of）；0 = 不判卡死。
+    // spawn 时落位、resume 认领时按当前 cfg 重算 —— 旧日志里没有这个字段。
+    stuck_ms: u64,
+    // 上次解析日志路径判卡死的时间（节流）：路径解析带 worktree 查询，
+    // 不能每次 poll 都扫；60s 一次足够（阈值本就是分钟级）。
+    quiet_checked_ms: u64,
     ended_noted: bool, // 终态结算通知只打一次
     // P104：这一轮结束时要不要给父代理发一条**异步完成通知**（bg_notes）。
     // 后台起的子代理为真；前台（`run_in_background=false`，工具调用自己阻塞等）
@@ -155,6 +161,8 @@ fn deleg_empty() Deleg {
         read_off: 0,
         started_ms: 0,
         start_ticks: 0,
+        stuck_ms: 0,
+        quiet_checked_ms: 0,
         ended_noted: false,
         notify_bg: false,
     };
@@ -1123,6 +1131,9 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
     }
     d.objective = buf_empty();
     d.start_ticks = deleg_pid_start_ticks(d.pid);
+    // 卡死阈值在 spawn 时从当前 cfg 推导并存进槽位（2*(模型超时+shell
+    // 超时)，默认 480s）—— 认领后 `deleg_check` 没有 cfg，只能读这个。
+    d.stuck_ms = deleg_stuck_ms_of(src);
     // P6：父会话日志留一条 start，`--resume` 重放时据此重建槽位
     deleg_parent_event(d, "subagent/start" as &const byte);
     deleg_agents_refresh();     // 新窗口立刻出现在面板上
@@ -1219,22 +1230,51 @@ export fn deleg_check(t: &DelegTable, idx: usize) void {
             // worker 早退出却永远停在 RUNNING，完成通知不发、槽位不回收。
             // worker 退出前原子写的 `<dir>/result` 才是可靠终态信号。
             if !deleg_result_ready(d) {
-                // 有界兜底：只管认领的 SUB（ralph 可合法跑数小时），且日志
-                // 缺 starttime、已远超默认 2 分钟超时（10 分钟）。
+                // 有界兜底：只管认领的 SUB（ralph 可合法跑数小时）。
+                // ① 探活不可信（缺 start_ticks）沿用旧口径：已远超默认
+                //    2 分钟超时（10 分钟）直接结算，进程不归我们所以不杀；
+                // ② start_ticks 在场但明显卡死：日志静默超阈值（spawn
+                //    时按 cfg 推导存进 stuck_ms，默认 480s），结算前先
+                //    复验 pid+starttime 仍是同一进程、整树杀掉并等它真
+                //    退出 —— 绝不留下无主的同 sid 写者。
                 const now: u64 = ua_now_ms();
-                const aged: bool = d.kind == DELEG_KIND_SUB
+                const untrusted: bool = d.kind == DELEG_KIND_SUB
                     && d.start_ticks == 0 && d.started_ms > 0
                     && now > d.started_ms
                     && now - d.started_ms > 600000;
-                if !aged {
+                if untrusted {
+                    d.reaped = true;
+                    d.status = DELEG_FAILED;
+                    d.code = 1;
+                    out_err("[monitor] 认领 worker 探活不可信，" as &const byte);
+                    out_err("超时兜底结算\n" as &const byte);
+                    deleg_settled(t, idx);
                     return;
                 }
-                d.reaped = true;
-                d.status = DELEG_FAILED;
-                d.code = 1;
-                out_err("[monitor] 认领 worker 探活不可信，超时兜底结算\n"
-                    as &const byte);
-                deleg_settled(t, idx);
+                if d.kind == DELEG_KIND_SUB && d.stuck_ms > 0
+                    && g_live_have
+                    && (d.quiet_checked_ms == 0
+                        || now > d.quiet_checked_ms
+                        && now - d.quiet_checked_ms > 60000) {
+                    d.quiet_checked_ms = now;
+                    var pp: Buf = buf_new(1200);
+                    defer { buf_free(&pp); }
+                    if deleg_watch_path_parts(&g_live_home, &g_live_ws,
+                            t, idx, &pp)
+                        && deleg_path_quiet_ms(&pp) > d.stuck_ms
+                        && deleg_claimed_alive(d) {
+                        if !deleg_kill_claimed_stuck(d) {
+                            return;     // 没杀死：保活槽，下拍再试
+                        }
+                        out_err("[monitor] 认领 worker 静默卡死，" as &const byte);
+                        out_err("已整树杀掉\n" as &const byte);
+                        d.reaped = true;
+                        d.status = DELEG_KILLED;
+                        d.code = 137;
+                        deleg_settled(t, idx);
+                        return;
+                    }
+                }
                 return;
             }
         }

@@ -21,6 +21,9 @@
 //   ⑥ F2 自动续跑只在 monitor + 顶层进程、探活确认已死、同 sid 无活写者时做；
 //   一条链只续一次（`subagent/handoff` + 老 id `subagent/end` 双保险），老槽位
 //   收口但**不发**完成通知（半截输出不是完成）。
+//   ⑦ 卡死认领：日志静默超 `d.stuck_ms`、无 result 的活 SUB（非 ralph），
+//   先 `deleg_claimed_alive` 复验同一进程再杀整棵树、走既有已死分支；
+//   杀不死就仍按活槽认领，不留双写者。阈值口径见 `deleg_stuck_ms_of`。
 // 依赖：session/session（日志读写、`jw_str_into` 转义）、agent/deleg（槽位表）、
 //   agent/ag_config（`g_sess`）、agent/plan（模式）、tools/redact（`redact_buf`）。
 // 命名：函数沿用 `deleg_*`（本文件是 deleg 的持久化分片）；事件类型 `subagent/*`；
@@ -157,6 +160,64 @@ export fn deleg_claimed_alive(d: &const Deleg) bool {
         return true;
     }
     return cur == d.start_ticks;
+}
+
+// 卡死阈值（毫秒）：`2 * (timeout_ms + shell_timeout_ms)`，由 cfg 推导、
+// 不拍新魔数。一次「模型请求 + 长工具」最坏占 timeout+shell 两段超时，
+// 再叠同量级的一轮往返仍在阈值内 ⇒ 正常长跑不会被误杀；默认 120s+120s
+// ⇒ 480s。任一为 0（不限时）则返回 0 = 不判卡死（保守不杀）。
+export fn deleg_stuck_ms_of(cfg: &const Config) u64 {
+    const t1: u64 = cfg.timeout_ms as u64;
+    const t2: u64 = cfg.shell_timeout_ms as u64;
+    if t1 == 0 || t2 == 0 {
+        return 0;
+    }
+    return (t1 +% t2) *% 2;
+}
+
+// 路径自上次写入以来的静默毫秒；文件不存在 / mtime 异常返回 0（unknown，
+// 调用方当「没超阈值」处理 —— 拿不到证据就不杀）。
+fn deleg_path_quiet_ms(path: &const Buf) u64 {
+    if path.len == 0 {
+        return 0;
+    }
+    var pz: Buf = buf_new(path.len + 1);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, path.ptr, path.len);
+    _ = buf_append_byte(&pz, 0);
+    var st: FsStat = FsStat{ exists: false, is_dir: false,
+        size: 0, mtime: 0, mtime_nsec: 0 };
+    _ = fs_stat(pz.ptr as &const byte, &st);
+    if !st.exists || st.mtime <= 0 {
+        return 0;
+    }
+    const now_s: i64 = (ua_now_ms() / 1000) as i64;
+    if now_s <= st.mtime {
+        return 0;
+    }
+    return ((now_s - st.mtime) as u64) *% 1000;
+}
+
+// 杀掉已确认为「同一进程的」卡死认领 worker 并有界等它真退出（~2s）。
+// 返回 true = 已死（或 pid 已不是同一进程）可走既有已死分支；杀不死返回
+// false，调用方保留活槽认领、后续 poll 再试 —— 绝不留同 sid 双写者。
+export fn deleg_kill_claimed_stuck(d: &const Deleg) bool {
+    if d.pid <= 0 {
+        return false;
+    }
+    if !deleg_claimed_alive(d) {
+        return true;
+    }
+    sh_kill_tree(d.pid);
+    var k: i32 = 0;
+    while k < 20 {
+        if !deleg_claimed_alive(d) {
+            return true;
+        }
+        deleg_wait_slice(100);
+        k = k +% 1;
+    }
+    return !deleg_claimed_alive(d);
 }
 
 // 只读判据：claimed 槽位的终答文件是否已落地且非空。worker 退出前原子写
@@ -627,6 +688,27 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
         }
         buf_reset(&sb);
         d.buf = buf_new(4096);
+        d.stuck_ms = deleg_stuck_ms_of(cfg);
+        if alive && d.kind == DELEG_KIND_SUB && d.stuck_ms > 0
+            && !deleg_result_ready(d) {
+            // 卡死认领：日志静默超阈值且无 result。先复验 pid+starttime
+            // 仍是同一个进程（helper 内含），杀不死就保留活槽认领，
+            // 绝不在原写者还活着时续跑（单写者④）。
+            var pp: Buf = buf_new(1200);
+            defer { buf_free(&pp); }
+            if deleg_watch_path(cfg, t, si, &pp)
+                && deleg_path_quiet_ms(&pp) > d.stuck_ms
+                && deleg_claimed_alive(d) {
+                if deleg_kill_claimed_stuck(d) {
+                    alive = false;
+                    d.reaped = true;
+                    d.status = DELEG_DONE;
+                    d.ended_noted = true;
+                    out_err("[monitor] 认领 worker 静默卡死，已整树杀掉\n"
+                        as &const byte);
+                }
+            }
+        }
         if alive {
             // §7.2-3：仍在跑的补发一条「已认领」，免得监工回来第一眼看不见
             var note: Buf = buf_new(256);
@@ -690,7 +772,7 @@ export const DELEG_RESUME_AUTO_MAX: i32 = 3;
 // `<dir>/result` 分类
 export const DELEG_RES_MISSING: u8 = 0;   // 没有文件（或读不出来）
 export const DELEG_RES_EMPTY: u8 = 1;     // 文件在、0 字节
-export const DELEG_RES_NODONE: u8 = 2;    // 有正文、全文没有 `STATUS: DONE`
+export const DELEG_RES_NODONE: u8 = 2;    // 有正文、尾部没有行锚定 DONE 行
 export const DELEG_RES_DONE: u8 = 3;      // 报告契约说这单收口了
 
 // 判定结果（0 = 续，其余都是「不续」的原因）
@@ -702,13 +784,16 @@ export const DELEG_RSM_RALPH: u8 = 4;     // ralph 每轮全新
 export const DELEG_RSM_NOSID: u8 = 5;     // 没有可续的会话 id
 export const DELEG_RSM_BUSY: u8 = 6;      // 同 sid 已有活着的写者
 export const DELEG_RSM_BUDGET: u8 = 7;    // 本轮额度用完 / 留不出空槽
-export const DELEG_RSM_DONE: u8 = 8;      // result 里有 STATUS: DONE
+export const DELEG_RSM_DONE: u8 = 8;      // result 尾部契约区有 STATUS: DONE
 
 // `<dir>/result` 的分类（DELEG_RES_*）。`have` 来自 `deleg_result_into` 的
 // 返回值：false = 文件缺失或 0 字节（此时 `buf` 里可能是会话日志兜底，
 // **不许**拿来判）。为什么只认 result：`deleg_answer_from_log` 读的是 worker
 // 会话日志的最后一条 assistant 正文，多轮续跑过的 worker 那上面可能是
 // **上一轮**的 `STATUS: DONE`。
+// DONE 只认**终答尾部报告契约区**（最后 8 个非空行）内、行首（容忍前导
+// 空白）`STATUS: DONE`、行尾容忍空白/CR 的整行。正文里引用契约原文、
+// 逐项列举或行内提及同字串都不算数 —— 子串命中会把没做完的单误杀。
 fn deleg_result_state(buf: &const Buf, have: bool) u8 {
     if !have {
         return DELEG_RES_MISSING;
@@ -716,7 +801,64 @@ fn deleg_result_state(buf: &const Buf, have: bool) u8 {
     if buf.len == 0 {
         return DELEG_RES_EMPTY;
     }
-    if bufx_contains(buf, "STATUS: DONE" as &const byte) {
+    // 收最后 8 个非空行的行首偏移（满了左移一格；8 很小，直移最省事）。
+    var starts: [usize: 8] = [0: 8];
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < buf.len {
+        if i == 0 || buf.ptr[i - 1] == 10 as byte {
+            var e: usize = i;
+            var blank: bool = true;
+            while e < buf.len && buf.ptr[e] != 10 as byte {
+                const c: byte = buf.ptr[e];
+                if c != 32 as byte && c != 9 as byte && c != 13 as byte {
+                    blank = false;
+                }
+                e = e + 1;
+            }
+            if !blank {
+                if n < 8 {
+                    starts[n] = i;
+                    n = n + 1;
+                } else {
+                    var j: usize = 1;
+                    while j < 8 {
+                        starts[j - 1] = starts[j];
+                        j = j + 1;
+                    }
+                    starts[7] = i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    // 窗内最后一个 `STATUS:` 行说了算：正文引用的旧 DONE 行之后若还有
+    // 尾部的 `STATUS: PARTIAL`，以尾部那行为准，不许被引用行带偏。
+    var last_done: bool = false;
+    var k: usize = 0;
+    while k < n {
+        var s: usize = starts[k];
+        var e: usize = s;
+        while e < buf.len && buf.ptr[e] != 10 as byte {
+            e = e + 1;
+        }
+        while s < e && (buf.ptr[s] == 32 as byte
+            || buf.ptr[s] == 9 as byte) {
+            s = s + 1;
+        }
+        while e > s && (buf.ptr[e - 1] == 32 as byte
+            || buf.ptr[e - 1] == 9 as byte
+            || buf.ptr[e - 1] == 13 as byte) {
+            e = e - 1;
+        }
+        if e - s >= 7 && bufx_mem_eq(buf.ptr + s,
+            "STATUS:" as &const byte, 7) {
+            last_done = e - s == 12 && bufx_mem_eq(buf.ptr + s,
+                "STATUS: DONE" as &const byte, 12);
+        }
+        k = k + 1;
+    }
+    if last_done {
         return DELEG_RES_DONE;
     }
     return DELEG_RES_NODONE;
