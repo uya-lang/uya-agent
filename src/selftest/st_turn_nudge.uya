@@ -9,6 +9,16 @@
 //   红（各自不得续，历史一个字节都不许动）：清单全 completed / 有运行中 job /
 //     有运行中 worker / 队列里有完成通知（worker 刚结束）/ steer 有货 / 输入行
 //     有字 / 回合被中断 / 子代理 / 回合不是 AGENT_OK / 额度 0。
+// 工人那一路（`cfg.is_subagent`，C 块）：终答没交付 + 清单未完 ⇒ 续，且注入的是
+//   **交付契约**提醒（含 STATUS: DONE / REMAINING: / 未完成项）；终答里有
+//   STATUS: DONE ⇒ 不续；自己还有在跑的 job ⇒ 不续；额度 TN_WORKER_MAX 用尽 ⇒
+//   停，且「已停」那一行**只写一次**、写进交付通道（终答 `g_last_answer`）。
+// 已结算未收尸（B 块）：`used / status=DELEG_DONE / reaped=false / pid=本进程 /
+//   start_ticks=0` 的槽位**不许**再挡住判决（`deleg_claimed_alive` 在
+//   start_ticks==0 时保守返回 true，旧判据会永久让路）；同一格改成
+//   `DELEG_RUNNING` ⇒ 合法让路。
+// 可观测（A 块）：`turn/nudge` 真写进会话日志，两条事件的字段逐字节对上
+//   （decision / gate / cnt / max / unfinished）。
 // 不变量：① 判据只落在可观测的东西上：返回值、历史条数与内容、清单条数；
 //   ② 每条腿自己把全局摆好再断言，跑完一律恢复：模式 / 额度 / 通知开关 / 队列 /
 //   steer / 清单 / 借来的 job 与 worker 槽位 / 输入行 / 中断意图；
@@ -123,22 +133,30 @@ fn tnt_job_off() void {
     g_tnt_job = TNT_NONE;
 }
 
-// 借一个空闲 worker 槽位摆成「运行中」（没有真进程，pid = -1）。
-fn tnt_deleg_on() bool {
+// 借一个空闲 worker 槽位摆成指定状态（pid 与 start_ticks 由调用方给）。
+// reaped 一律先置假：绿 5 那条腿要的正是「已结算但还没收尸」的形状。
+fn tnt_deleg_set(st: u8, pid: i32) bool {
     var i: usize = 0;
     while i < DELEG_MAX {
         const d: &Deleg = &g_deleg.items[i];
         if !d.used {
             d.used = true;
-            d.status = DELEG_RUNNING;
+            d.status = st;
             d.reaped = false;
-            d.pid = -1;
+            d.pid = pid;
+            d.fd = -1;
+            d.start_ticks = 0;
             g_tnt_deleg = i;
             return true;
         }
         i = i + 1;
     }
     return false;
+}
+
+// 借一个空闲 worker 槽位摆成「运行中」（没有真进程，pid = -1）。
+fn tnt_deleg_on() bool {
+    return tnt_deleg_set(DELEG_RUNNING, -1);
 }
 
 // 还回 tnt_deleg_on 借的 worker 槽位。顺手把 reaped 置真：万一有别的路径
@@ -314,7 +332,7 @@ fn tnt_reds_b(tag: &const byte, c: &const Config, ok: &bool) void {
     var cs: Config = cfg_default();
     defer { cfg_free(&cs); }
     cs.is_subagent = true;
-    tnt_red(tag, "子代理却续了", &cs, &h, AGENT_OK, ok);
+    tnt_answer(TNT_PROGRESS);
     tnt_red(tag, "回合以 AGENT_INTERRUPTED 收尾却续了", c, &h,
         AGENT_INTERRUPTED, ok);
     tnt_red(tag, "回合以 AGENT_NET 收尾却被 nudge 续了", c, &h,
@@ -324,10 +342,366 @@ fn tnt_reds_b(tag: &const byte, c: &const Config, ok: &bool) void {
     const saved_max: i32 = turn_nudge_max();
     turn_nudge_set_max(0);
     tnt_red(tag, "额度 0（关）却续了", c, &h, AGENT_OK, ok);
+    // 工人：显式关掉（额度 0）⇒ 不续。旧语义「子代理一律不续」已经改了 ——
+    // 工人现在按**交付态**续，见本文件的 tnt_worker_* 三条腿。
+    tnt_red(tag, "工人显式关掉（额度 0）却续了", &cs, &h, AGENT_OK, ok);
     turn_nudge_set_max(saved_max);
 }
 
-// 入口：绿 → 额度 → 红 A → 红 B → 收尾对照（夹具恢复后判据又说续）。
+// ============================================================
+// 工人（子代理）那一路 + 已结算槽位 + 事件（C / B / A 块）
+// ============================================================
+
+// 一条进度句（没有交付契约）——「工人中途退出」的现场就是它。
+const TNT_PROGRESS: &const byte = "进度：看了三个文件，还没改完";
+// 交付了的终答（报告契约的收口行）：四种交付行各一份，且互不包含 ——
+// 只认 `STATUS: DONE` 的实现会在后三种上露馅。
+const TNT_DELIVERED: &const byte = "改完了。\n\nSTATUS: DONE\n";
+const TNT_PARTIAL: &const byte = "改了一半。\n\nSTATUS: PARTIAL\n";
+const TNT_BLOCKED: &const byte = "卡住了。\n\nSTATUS: BLOCKED\n";
+const TNT_REMAIN: &const byte = "做不完。\n\nREMAINING: 缺一个 API key\n";
+// 事件腿：一份真会话（临时 home）+ 期望的两条 `turn/nudge` 原文。
+// 字段顺序 = `tn_log` 的写序，拼成一整段是为了把「哪个事件的哪个字段」
+// 一起钉住（只查 "cnt":1 会漏掉字段串台）。两拍的 cnt 都是 1：第一拍续了
+// 一次（含这一次），第二拍被 job 挡住、账没动。
+const TNT_WS: &const byte = "build/selftest_turn_nudge_ws";
+const TNT_SID: &const byte = "tnt-selftest-000000000000000000";
+const TNT_EV_YES: &const byte =
+    "\"decision\":\"yes\",\"gate\":\"none\"";
+const TNT_EV_NO: &const byte = "\"decision\":\"no\",\"gate\":\"wait-job\"";
+const TNT_EV_TAIL: &const byte = ",\"cnt\":1,\"max\":2,\"unfinished\":3}";
+
+// 工人的终答（`g_last_answer`）就是它的**交付通道**：判据读它，父进程的
+// `subagent_output` / `<dir>/result` 也读它。装一份假的进来。
+fn tnt_answer(s: &const byte) void {
+    buf_free(&g_last_answer);
+    g_last_answer = buf_new(256);
+    _ = buf_append_cstr(&g_last_answer, s);
+}
+
+// 这一拍的判决被哪道门挡住（`g_nudge_gate` 是判据的副作用，A 块的可观测
+// 口径）。自测直接钉门名，比只看「续没续」更能抓出判据走错分支。
+fn tnt_gate_is(lit: &const byte) bool {
+    return bufx_eq_cstr(g_nudge_gate, bufx_cstr_len(g_nudge_gate), lit);
+}
+
+// 绿 1：工人回合 AGENT_OK + 终答没交付 + 清单未完 ⇒ 判据续，
+// `turn_nudge_go` 真注入**恰好一条**交付契约提醒（历史 +1）。
+fn tnt_worker_green(tag: &const byte, cw: &const Config, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    tnt_answer(TNT_PROGRESS);
+    if tn_max_for(cw) != TN_WORKER_MAX {
+        ty_fail(tag, "有未完成清单项时工人的额度不是 TN_WORKER_MAX", ok);
+    }
+    if !turn_end_should_nudge(cw, AGENT_OK) {
+        ty_fail(tag, "工人：终答没交付 + todo 未完，判据却没续", ok);
+        return;
+    }
+    if !turn_nudge_go(cw, &h, AGENT_OK) {
+        ty_fail(tag, "工人：判据说续，turn_nudge_go 却没注入提醒", ok);
+        return;
+    }
+    if h.len != 2 {
+        ty_fail(tag, "工人：历史应当是 system + 恰好一条提醒", ok);
+        return;
+    }
+    if !tnt_msg_has(&h, "STATUS: DONE" as &const byte, 12) {
+        ty_fail(tag, "工人提醒没写交付契约（STATUS: DONE）", ok);
+    }
+    if !tnt_msg_has(&h, "REMAINING" as &const byte, 9) {
+        ty_fail(tag, "工人提醒没给「做不完怎么办」的出口（REMAINING:）", ok);
+    }
+    if !tnt_msg_has(&h, "item-a" as &const byte, 6)
+        || !tnt_msg_has(&h, "item-b" as &const byte, 6) {
+        ty_fail(tag, "工人提醒没列全未完成项", ok);
+    }
+}
+
+// 绿 1b：**没有清单**的工人（现场大多数：压根不写清单）+ 终答没有交付
+// 行 ⇒ 续，但只续 **1** 次（`TN_WORKER_ONCE`）：第 2 次判 TN_SPENT（门是
+// budget）、历史不再长；文案换成「你这一回合没有以 STATUS 收尾」那一版
+// （不再列清单项）。两条腿分开写：一条红不连累另一条。
+fn tnt_worker_once_nolist(tag: &const byte, cw: &const Config,
+                          ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_quiet();
+    tnt_answer(TNT_PROGRESS);
+    if tn_max_for(cw) != TN_WORKER_ONCE {
+        ty_fail(tag, "没有清单时工人的额度不是 1", ok);
+    }
+    if !turn_nudge_go(cw, &h, AGENT_OK) || h.len != 2 {
+        ty_fail(tag, "没有清单 + 没交付却没续（或提醒没压进去）", ok);
+        return;
+    }
+    if !tnt_msg_has(&h, "no unfinished todo item" as &const byte, 23) {
+        ty_fail(tag, "没有清单那一档没换成「你没收尾」的文案", ok);
+    }
+    const n1: usize = h.len;
+    if turn_nudge_go(cw, &h, AGENT_OK) || h.len != n1 {
+        ty_fail(tag, "没有清单那一档续了不止一次", ok);
+    }
+    if !tnt_gate_is("budget" as &const byte) {
+        ty_fail(tag, "没有清单那一档第 2 次不是 TN_SPENT", ok);
+    }
+}
+
+// 绿 1c：清单**全绿**（同样是「没有未完成项」）+ 终答没有交付行 ⇒ 同上。
+fn tnt_worker_once_green(tag: &const byte, cw: &const Config,
+                         ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_CO, TNT_CO, TNT_CO, ok);
+    tnt_answer(TNT_PROGRESS);
+    if tn_max_for(cw) != TN_WORKER_ONCE {
+        ty_fail(tag, "清单全绿时工人的额度不是 1", ok);
+    }
+    if !turn_nudge_go(cw, &h, AGENT_OK) || h.len != 2 {
+        ty_fail(tag, "清单全绿 + 没交付却没续（或提醒没压进去）", ok);
+        return;
+    }
+    if turn_end_should_nudge(cw, AGENT_OK) {
+        ty_fail(tag, "清单全绿那一档续了不止一次", ok);
+    }
+}
+
+// 绿 2：终答里已经有交付行（四种任一）⇒ 不续，且门是 "delivered"。
+fn tnt_delivered_red(tag: &const byte, cw: &const Config,
+                     ans: &const byte, what: &const byte, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    tnt_answer(ans);
+    tnt_red(tag, what, cw, &h, AGENT_OK, ok);
+    if !tnt_gate_is("delivered" as &const byte) {
+        ty_fail(tag, "交付态那一档的门不是 delivered", ok);
+    }
+}
+
+// 绿 2 / 绿 3：交付态优先（终答里有交付行 ⇒ 不续）；工人自己还有在跑的
+// job ⇒ 不续（续一回合只是空转，job 的完成通知在工人进程内没人收）。
+fn tnt_worker_reds(tag: &const byte, cw: &const Config, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_delivered_red(tag, cw, TNT_DELIVERED,
+        "工人终答里有 STATUS: DONE 却续了", ok);
+    tnt_delivered_red(tag, cw, TNT_PARTIAL,
+        "工人终答里有 STATUS: PARTIAL 却续了", ok);
+    tnt_delivered_red(tag, cw, TNT_BLOCKED,
+        "工人终答里有 STATUS: BLOCKED 却续了", ok);
+    tnt_delivered_red(tag, cw, TNT_REMAIN,
+        "工人终答里有 REMAINING: 却续了", ok);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    tnt_answer(TNT_PROGRESS);
+    if tnt_job_on() {
+        tnt_red(tag, "工人自己还有在跑的 job 却续了（空转）", cw, &h,
+            AGENT_OK, ok);
+    } else {
+        ty_fail(tag, "夹具：没有空闲的 job 槽位", ok);
+    }
+    tnt_job_off();
+    // 绿 2b（假绿陷阱，反方向）：历史里躺着**上一轮**的 STATUS: DONE，而本回合
+    // 终答没有 ⇒ 必须续。扫全历史找 STATUS: DONE 的实现会在这里停手，把活
+    // 丢在半路（`deleg_persist.uya` 的 `deleg_result_state` 踩过同一个坑）。
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    tnt_answer(TNT_PROGRESS);
+    _ = hist_push(&h, ROLE_ASSISTANT, TNT_DELIVERED,
+        bufx_cstr_len(TNT_DELIVERED));
+    const n2: usize = h.len;
+    if !turn_end_should_nudge(cw, AGENT_OK)
+        || !turn_nudge_go(cw, &h, AGENT_OK) {
+        ty_fail(tag, "历史里有上一轮的 STATUS: DONE 就不续了（扫了全历史）",
+            ok);
+    }
+    if h.len != n2 + 1 {
+        ty_fail(tag, "2b：提醒没压进历史", ok);
+    }
+}
+
+// 绿 4：工人的额度是**独立一份**（TN_WORKER_MAX）。指纹不变连调到顶 ⇒
+// 之后 SPENT；「已停」那一行只写一次，且落在交付通道（终答）上 ——
+// 工人的 stderr 在 headless 下被掐到 /dev/null，光打 stderr 等于没写。
+fn tnt_worker_budget(tag: &const byte, cw: &const Config, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    tnt_answer(TNT_PROGRESS);
+    var k: i32 = 0;
+    while k < TN_WORKER_MAX {
+        if !turn_nudge_go(cw, &h, AGENT_OK) {
+            ty_fail(tag, "工人额度内就停了（没续满 TN_WORKER_MAX）", ok);
+            return;
+        }
+        if h.len != 2 {
+            ty_fail(tag, "工人历史里提醒不止一条", ok);
+            return;
+        }
+        k = k + 1;
+    }
+    if turn_end_should_nudge(cw, AGENT_OK) {
+        ty_fail(tag, "工人额度用尽却还说续（会死循环）", ok);
+    }
+    const n0: usize = g_last_answer.len;
+    if turn_nudge_go(cw, &h, AGENT_OK) {
+        ty_fail(tag, "工人额度用尽却还注入了一回合", ok);
+    }
+    if g_last_answer.len <= n0 {
+        ty_fail(tag, "额度用尽没把「已停」写进交付通道（终答）", ok);
+        return;
+    }
+    if !bufx_contains(&g_last_answer, "已停" as &const byte) {
+        ty_fail(tag, "交付通道里那一行不是「已停」", ok);
+    }
+    const n1: usize = g_last_answer.len;
+    _ = turn_nudge_go(cw, &h, AGENT_OK);
+    if g_last_answer.len != n1 {
+        ty_fail(tag, "「已停」那一行写了不止一次", ok);
+    }
+}
+
+// 绿 5：**已结算未收尸**的槽位不许再挡住判决（B 的回归腿）。
+// `deleg_claimed_alive` 在 `start_ticks == 0` 时保守返回 true —— 旧判据
+// （`!d.reaped && deleg_claimed_alive(d)`）因此把一个 status=DONE 的槽位
+// 当成「还活着」，把 nudge 永久钉成不续。同一格改成 RUNNING 则必须让路。
+fn tnt_settled_slot(tag: &const byte, c: &const Config, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    const me: i32 = (sys_getpid() catch { 0 as i64; }) as i32;
+    if !tnt_deleg_set(DELEG_DONE, me) {
+        ty_fail(tag, "夹具：没有空闲的 worker 槽位", ok);
+        return;
+    }
+    if !turn_end_should_nudge(c, AGENT_OK) {
+        ty_fail(tag, "「已结算未收尸」的槽位把 nudge 永久钉成不续", ok);
+    }
+    if g_tnt_deleg < DELEG_MAX {
+        g_deleg.items[g_tnt_deleg].status = DELEG_RUNNING;
+    }
+    if turn_end_should_nudge(c, AGENT_OK) {
+        ty_fail(tag, "在跑的 worker 却续了（抢了唤醒源）", ok);
+    }
+    tnt_deleg_off();
+}
+
+// 夹具根：**绝对路径**（`/tmp/selftest_turn_nudge_<pid>`）—— 整轮 selftest
+// 里前面几轮会真的 chdir（见 st_redact_log.uya 顶部那条教训），相对路径会在
+// 别处建目录、甚至建不出来。收尾补一个 NUL：home.ptr 会被当 C 串交给 sys_open。
+fn tnt_home(out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, "/tmp/selftest_turn_nudge_" as &const byte);
+    const pid: i64 = sys_getpid() catch { 0 as i64; };
+    _ = buf_append_i64(out, pid);
+    const n: usize = out.len;
+    _ = buf_append_byte(out, 0);
+    buf_truncate(out, n);
+}
+
+// 把 g_sess 的现场抄进 dst。**字段读是拷贝**，整个结构体的读是「移动」
+// （编译器报「变量已被移动」），所以这里逐字段来。
+fn tnt_sess_save(dst: &SessionLog) void {
+    dst.id = g_sess.id;
+    dst.path = g_sess.path;
+    dst.cwd = g_sess.cwd;
+    dst.model = g_sess.model;
+    dst.fd = g_sess.fd;
+    dst.seq = g_sess.seq;
+    dst.events = g_sess.events;
+    dst.save = g_sess.save;
+    dst.title = g_sess.title;
+    dst.turns = g_sess.turns;
+    dst.deleg_depth = g_sess.deleg_depth;
+    dst.idx_ms = g_sess.idx_ms;
+}
+
+// 反向：把现场还回 g_sess。中间那份临时日志的 Buf 由 `sess_log_free` 释放，
+// 这里只搬字段，不释放任何东西（两边的所有权是分开的）。
+fn tnt_sess_restore(src: &const SessionLog) void {
+    g_sess.id = src.id;
+    g_sess.path = src.path;
+    g_sess.cwd = src.cwd;
+    g_sess.model = src.model;
+    g_sess.fd = src.fd;
+    g_sess.seq = src.seq;
+    g_sess.events = src.events;
+    g_sess.save = src.save;
+    g_sess.title = src.title;
+    g_sess.turns = src.turns;
+    g_sess.deleg_depth = src.deleg_depth;
+    g_sess.idx_ms = src.idx_ms;
+}
+
+// 绿 6（A 块）：`turn/nudge` 真的写进会话日志，字段逐字节对上。
+// 开一份**真会话**（临时 home）跑两拍判决：一续（yes / none）一挡
+// （no / wait-job），读盘断言两条事件的原文。跑完把 g_sess 还回去 ——
+// 这一腿之外的代码都当「这个进程没开会话」。
+fn tnt_event_leg(tag: &const byte, c: &const Config, ok: &bool) void {
+    var home: Buf = buf_new(96);
+    defer { buf_free(&home); }
+    tnt_home(&home);
+    var old: SessionLog = sess_log_empty();
+    defer { tnt_sess_restore(&old); }
+    tnt_sess_save(&old);
+    g_sess = sess_log_empty();
+    if !sess_open(&g_sess, home.ptr as &const byte, TNT_WS as &const byte,
+        "selftest-model" as &const byte, "uya-agent" as &const byte,
+        TNT_SID as &const byte, true, 0 as i64, true) || !g_sess.save {
+        ty_fail(tag, "事件腿：会话没能真落盘（建目录 / 开盘失败）", ok);
+        sess_log_free(&g_sess);
+        return;
+    }
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
+    tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, ok);
+    _ = turn_nudge_go(c, &h, AGENT_OK);
+    if tnt_job_on() {
+        _ = turn_nudge_go(c, &h, AGENT_OK);
+        tnt_job_off();
+    } else {
+        ty_fail(tag, "夹具：没有空闲的 job 槽位", ok);
+    }
+    var got: Buf = buf_new(8192);
+    defer { buf_free(&got); }
+    var pz: Buf = buf_new(g_sess.path.len + 2);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, g_sess.path.ptr, g_sess.path.len);
+    _ = buf_append_byte(&pz, 0);
+    const st: i32 = dshd_read_file(pz.ptr as &const byte, &got);
+    sess_close(&g_sess, home.ptr as &const byte);
+    sess_log_free(&g_sess);
+    g_sess = sess_log_empty();
+    if st != DSHD_OK || got.len == 0 {
+        ty_fail(tag, "事件腿：会话日志读不出来", ok);
+        return;
+    }
+    const view: &[byte] = got.ptr[0: got.len];
+    if !sess_has_cstr(view, "\"type\":\"turn/nudge\"" as &const byte) {
+        ty_fail(tag, "turn/nudge 事件一条都没写（事后还是查不到）", ok);
+        return;
+    }
+    if !sess_has_cstr(view, TNT_EV_YES)
+        || !sess_has_cstr(view, TNT_EV_TAIL) {
+        ty_fail(tag, "续那一拍的 turn/nudge 字段不对", ok);
+    }
+    if !sess_has_cstr(view, TNT_EV_NO)
+        || !sess_has_cstr(view, TNT_EV_TAIL) {
+        ty_fail(tag, "被挡那一拍的 turn/nudge 字段不对（gate 没记下来？）",
+            ok);
+    }
+}
+
+// 入口：绿 → 额度 → 红 A → 红 B → 工人三腿 → 已结算槽位 → 事件 →
+// 收尾对照（夹具恢复后判据又说续）。
 export fn turn_nudge_rounds(tag: &const byte) bool {
     var ok: bool = true;
     const saved_mode: u8 = g_plan.mode;
@@ -338,6 +712,9 @@ export fn turn_nudge_rounds(tag: &const byte) bool {
     bg_notify_set(false);
     var c: Config = cfg_default();
     defer { cfg_free(&c); }
+    var cw: Config = cfg_default();
+    defer { cfg_free(&cw); }
+    cw.is_subagent = true;
     var h: History = hist_init();
     defer { hist_free(&h); }
     _ = hist_push(&h, ROLE_SYSTEM, "sys" as &const byte, 3);
@@ -345,13 +722,24 @@ export fn turn_nudge_rounds(tag: &const byte) bool {
     tnt_quota(tag, &c, &h, &ok);
     tnt_reds_a(tag, &c, &ok);
     tnt_reds_b(tag, &c, &ok);
+    tnt_worker_green(tag, &cw, &ok);
+    tnt_worker_once_nolist(tag, &cw, &ok);
+    tnt_worker_once_green(tag, &cw, &ok);
+    tnt_worker_reds(tag, &cw, &ok);
+    tnt_worker_budget(tag, &cw, &ok);
+    tnt_settled_slot(tag, &c, &ok);
+    tnt_event_leg(tag, &c, &ok);
     // 红对照把夹具都还回去了吗：同一份清单，判据应当又说续
     tnt_arm(tag, TNT_IP, TNT_PE, TNT_PE, &ok);
     if !turn_end_should_nudge(&c, AGENT_OK) {
         ty_fail(tag, "红对照收尾后夹具没有恢复（判据仍说不续）", &ok);
     }
-    // 恢复现场：清单 / 账 / 队列 / steer / 中断 / 模式 / 额度 / 通知开关
+    // 恢复现场：清单 / 账 / 队列 / steer / 中断 / 模式 / 额度 / 通知开关 / 终答
     tnt_quiet();
+    // 终答是全局（工人的交付通道）：本文件往里装过假终答，收尾置回初态
+    // 「没有终答」。不存原值 —— 整个结构体的读是**移动**，编译器不许。
+    buf_free(&g_last_answer);
+    g_last_answer = Buf{ ptr: null, len: 0, cap: 0 };
     mode_set(&g_plan, saved_mode);
     turn_nudge_set_max(saved_max);
     bg_notify_set(false);
@@ -359,8 +747,12 @@ export fn turn_nudge_rounds(tag: &const byte) bool {
         out_err("selftest[");
         out_err(tag);
         out_err("] ok（绿 1 + 额度 + 红对照 14 条：全 completed / job / ");
-        out_err("worker / 通知在队 / steer / 输入行 / 中断 / 退出 / 子代理 / ");
-        out_err("非 OK 三种 / 额度 0 / 额度用尽）\n");
+        out_err("worker / 通知在队 / steer / 输入行 / 中断 / 退出 / ");
+        out_err("非 OK 三种 / 额度 0 / 额度用尽；工人：续 + 已交付 / ");
+        out_err("job / 旧 STATUS 不算交付 / 额度用尽 + 已停只一次 / ");
+        out_err("无清单或全绿只续一次（额度 1）；");
+        out_err("已结算槽位不挡；turn/nudge 两条事件）\n");
     }
     return ok;
 }
+
