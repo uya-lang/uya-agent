@@ -1,0 +1,520 @@
+// src/vcs/wtworker.uya — 工人 worktree 的收尾层
+//
+// 本文件：监工替工人收工的三件事 —— `wt_worker_settle_ws`（提交工人树里的改动 →
+//   合入监工当前分支 → 删树与分支；merge=false 则只删）、`wt_worker_line_ws`
+//   （`worktree workers` 的一行状态）、`wt_section_worker_into`（工人进程看到的
+//   worktree 纪律段）。
+// 不变量：① 收尾只由根会话做（docs/worker-worktree-design.md D5）：这里删的是
+//   **工人**的树，`g_wt` / `g_wt_on` 一个字节都不动（那是监工自己的状态）；
+//   ② 合并方向固定是「工人分支 → `<ws>` 当前分支」（D6），目标不是共享 checkout
+//   的 base 分支；③ 真冲突只在 `MERGE_HEAD` 存在时才 abort，且 abort 之后要
+//   **复核**它真的没了才敢说「已 abort」；④ 工人树的路径/分支按 sid 现算（D2），
+//   本文件不记盘；⑤ 删树/删分支的麻烦只写 note、不改成功语义 —— 合并已经发生，
+//   回滚不了。
+// 依赖：vcs/worktreex（`wt_worker_find_ws` / `wt_main_worktree` / `wt_nul_copy` /
+//   `wt_git` / `wt_git_line` / `wt_err_is_identity_missing_in` /
+//   `wt_identity_hint` / `g_wt` / `g_wt_err` / `WT_PHASE_READY`）、
+//   foundation/bufx（`Buf` / `bufx_*`）。本片与 worktreex 同处合并命名空间，
+//   **不写本地 use**（CODING.md §1.2）：那些私有辅助跨文件直接调是既有形状。
+// 命名：对外沿用 worktreex 的 `wt_worker_*` / `wt_section_worker_into`（别的文件
+//   已经按这两个名字调），本文件私有辅助 `wts_*`，常量 `WTS_*`。
+
+// 调用方没给 message 时的提交说明（与 wt_finish 的 checkpoint 同一语气）。
+const WTS_CHECKPOINT: &const byte = "chore: worker checkpoint" as &const byte;
+
+// ============================================================
+// git 调用的薄包装（argv 是 NUL 结尾的 C 字符串数组）
+// ============================================================
+
+// 把「指针 + 长度」抄成**尾 NUL 的 C 字符串**（out 由调用方 buf_new 好并释放）。
+// 为什么每条 git argv 都要这一遍：见 worktreex 文件头③ —— 少了尾 NUL，参数会
+// 多读到后面半截堆字节。
+fn wts_z(p: &const byte, n: usize, out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append(out, p, n);
+    _ = buf_append_byte(out, 0);
+}
+
+// 把最近一条 git 的 stderr（`g_wt_err`）抄进 out。**必须在下一次 git 调用之前**
+// 抄：gitx_run 每次开头都会 buf_reset(err)。
+fn wts_err_into(out: &Buf) void {
+    _ = buf_append(out, g_wt_err.ptr as &const byte, g_wt_err.len);
+}
+
+// 把提交说明规整成**带尾 NUL 的 C 串**：空串用 `chore: worker checkpoint`。
+// 调用方给的是 C 串口径（ag_wt_worker 自己补过 NUL），这里按 bufx_cstr_len 读
+// 长度再自己补一次 —— 契约在本函数收口，别指望每一个调用点都记得（P48）。
+fn wts_msg(msg: &const byte, out: &Buf) void {
+    buf_reset(out);
+    if bufx_cstr_len(msg) > 0 {
+        _ = buf_append_cstr(out, msg);
+    } else {
+        _ = buf_append_cstr(out, WTS_CHECKPOINT);
+    }
+    _ = buf_append_byte(out, 0);
+}
+
+// `git -C <dir> status --porcelain`：有输出 = 有未提交改动（含未跟踪）。
+// 返回 git 的退出码（0 = 命令跑成功，不代表树干净）。
+fn wts_status(dir_z: &const byte, out: &Buf) i32 {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "status" as &const byte, "--porcelain" as &const byte,
+        null as &const byte, null as &const byte, null as &const byte];
+    return wt_git(&av[0], out);
+}
+
+// `git -C <dir> add -A`：连未跟踪文件一起入暂存区（工人的树由我们代提交）。
+fn wts_add(dir_z: &const byte, out: &Buf) i32 {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "add" as &const byte, "-A" as &const byte,
+        null as &const byte, null as &const byte, null as &const byte];
+    return wt_git(&av[0], out);
+}
+
+// `git -C <dir> commit -m <mz>`（mz 必须是带尾 NUL 的 C 串）。
+fn wts_commit(dir_z: &const byte, mz: &const byte, out: &Buf) i32 {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "commit" as &const byte, "-m" as &const byte, mz,
+        null as &const byte, null as &const byte];
+    return wt_git(&av[0], out);
+}
+
+// `MERGE_HEAD` 还在吗？走 rev-parse 而不是读 .git 目录：linked worktree 的
+// gitdir 可能是一个文件。判据与 worktreex 的 wt_merge_head_present 逐字同义。
+fn wts_merge_head(dir_z: &const byte) bool {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "rev-parse" as &const byte, "--verify" as &const byte,
+        "--quiet" as &const byte, "MERGE_HEAD" as &const byte,
+        null as &const byte];
+    var o: Buf = buf_new(256);
+    defer { buf_free(&o); }
+    return wt_git_line(&av[0], &o) == 0 && o.len > 0;
+}
+
+// `<dir>` 的当前分支名（`rev-parse --abbrev-ref HEAD`），失败返回非零。
+// 回执里要写「合进了哪条分支」，所以在合并**之前**先问一遍。
+fn wts_branch_of(dir_z: &const byte, out: &Buf) i32 {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "rev-parse" as &const byte, "--abbrev-ref" as &const byte,
+        "HEAD" as &const byte, null as &const byte, null as &const byte];
+    return wt_git_line(&av[0], out);
+}
+
+// `git -C <dir> merge --no-ff --no-edit -m <mz> <branch_z>`：把工人分支合进
+// `<dir>` 的当前分支。--no-ff 保住「这一行是一个工人合并进来的」这个事实。
+fn wts_merge(dir_z: &const byte, mz: &const byte, branch_z: &const byte,
+        out: &Buf) i32 {
+    var av: [&const byte: 10] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "merge" as &const byte, "--no-ff" as &const byte,
+        "--no-edit" as &const byte, "-m" as &const byte, mz, branch_z,
+        null as &const byte];
+    return wt_git(&av[0], out);
+}
+
+// `git -C <dir> merge --abort`：只对**真冲突**用（判据是 MERGE_HEAD）。
+fn wts_merge_abort(dir_z: &const byte, out: &Buf) i32 {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "merge" as &const byte, "--abort" as &const byte,
+        null as &const byte, null as &const byte, null as &const byte];
+    return wt_git(&av[0], out);
+}
+
+// `<dir>` 的 HEAD 里还没有的、工人分支上的提交数（`rev-list --count HEAD..<b>`）。
+// 范围串要带尾 NUL：它同样是 git 的 argv 元素。
+fn wts_count(dir_z: &const byte, branch: &const Buf, out: &Buf) i32 {
+    var rng: Buf = buf_new(branch.len + 8);
+    defer { buf_free(&rng); }
+    _ = buf_append_cstr(&rng, "HEAD..");
+    _ = buf_append(&rng, branch.ptr as &const byte, branch.len);
+    _ = buf_append_byte(&rng, 0);
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        dir_z, "rev-list" as &const byte, "--count" as &const byte,
+        rng.ptr as &const byte, null as &const byte, null as &const byte];
+    return wt_git_line(&av[0], out);
+}
+
+// 删工人树：先 `worktree remove --force`；失败就 `worktree prune` 摘掉注册。
+// 目录可能已经被人手工删了 —— 那 prune 会成功，回执里说明；prune 也失败就
+// 如实说「可能要手工清理」。**不改成功语义**（见文件头⑤）。
+fn wts_remove_tree(main_z: &const byte, path_z: &const byte, out: &Buf) void {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        main_z, "worktree" as &const byte, "remove" as &const byte,
+        "--force" as &const byte, path_z, null as &const byte];
+    var o: Buf = buf_new(4096);
+    defer { buf_free(&o); }
+    if wt_git(&av[0], &o) == 0 {
+        return;
+    }
+    var avp: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        main_z, "worktree" as &const byte, "prune" as &const byte,
+        null as &const byte, null as &const byte, null as &const byte];
+    var op: Buf = buf_new(4096);
+    defer { buf_free(&op); }
+    if wt_git(&avp[0], &op) != 0 {
+        _ = buf_append_cstr(out,
+            "note: git worktree remove failed (the directory " as &const byte);
+        _ = buf_append_cstr(out, "may need manual cleanup)\n" as &const byte);
+        return;
+    }
+    _ = buf_append_cstr(out,
+        "note: the worker worktree directory was already " as &const byte);
+    _ = buf_append_cstr(out,
+        "gone; its registration was pruned\n" as &const byte);
+}
+
+// 删工人分支：`branch -D`（强制 —— 这些提交要么已合入、要么本来就该丢）。
+fn wts_delete_branch(main_z: &const byte, branch_z: &const byte,
+        out: &Buf) void {
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        main_z, "branch" as &const byte, "-D" as &const byte, branch_z,
+        null as &const byte, null as &const byte];
+    var o: Buf = buf_new(2048);
+    defer { buf_free(&o); }
+    if wt_git(&av[0], &o) != 0 {
+        _ = buf_append_cstr(out, "note: branch delete failed:\n");
+        wts_err_into(out);
+    }
+}
+
+// ============================================================
+// worker-finish / worker-discard
+// ============================================================
+
+// 提交工人树里待提交的改动（工人自己不许 git，这一步由监工代做）。0 = 成功。
+// 干净就跳过；身份缺失（新机器 / CI 的默认状态）时补一句可执行的话。
+fn wts_commit_worker(path_z: &const byte, mz: &const byte, out: &Buf) i32 {
+    var st: Buf = buf_new(8192);
+    defer { buf_free(&st); }
+    if wts_status(path_z, &st) != 0 {
+        _ = buf_append_cstr(out,
+            "error: git status failed in the worker tree:\n" as &const byte);
+        wts_err_into(out);
+        return 1;
+    }
+    if st.len == 0 {
+        return 0;   // 干净：没有要提交的
+    }
+    var o: Buf = buf_new(2048);
+    defer { buf_free(&o); }
+    if wts_add(path_z, &o) != 0 {
+        _ = buf_append_cstr(out,
+            "error: git add -A failed in the worker tree:\n" as &const byte);
+        wts_err_into(out);
+        return 1;
+    }
+    if wts_commit(path_z, mz, &o) != 0 {
+        _ = buf_append_cstr(out,
+            "error: git commit failed in the worker tree:\n" as &const byte);
+        wts_err_into(out);
+        // 只加一句指导，不改失败语义；g_wt_err 在这里还留着 commit 的 stderr
+        if g_wt_err.len > 0 &&
+                wt_err_is_identity_missing_in(g_wt_err.ptr[0: g_wt_err.len]) {
+            wt_identity_hint(out);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// 非冲突失败的回执：git 原文原样带上，再说「没有冲突」和一条可执行的修法。
+// 这里绝不能出现 "conflicted" / "aborted" —— 对这类失败那是假的指导（P113）。
+fn wts_noconflict_receipt(ws: &const byte, wsn: usize, wp: &const Buf,
+        wb: &const Buf, e: &const Buf, out: &Buf) i32 {
+    _ = buf_append_cstr(out, "error: merging " as &const byte);
+    _ = buf_append(out, wb.ptr as &const byte, wb.len);
+    _ = buf_append_cstr(out, " into " as &const byte);
+    _ = buf_append(out, ws, wsn);
+    _ = buf_append_cstr(out, " failed: no merge conflict; " as &const byte);
+    _ = buf_append(out, ws, wsn);
+    _ = buf_append_cstr(out, " is unchanged.\ngit said:\n" as &const byte);
+    _ = buf_append(out, e.ptr as &const byte, e.len);
+    if e.len == 0 || e.ptr[e.len - 1] != 10 as byte {
+        _ = buf_append_byte(out, 10);
+    }
+    _ = buf_append_cstr(out,
+        "hint: fix the git error above in " as &const byte);
+    _ = buf_append(out, ws, wsn);
+    _ = buf_append_cstr(out, " or inside the worker tree " as &const byte);
+    _ = buf_append(out, wp.ptr as &const byte, wp.len);
+    _ = buf_append_cstr(out, ", then retry worker-finish.\n" as &const byte);
+    return 1;
+}
+
+// 真冲突的回执：先 abort，再**复核** MERGE_HEAD 真的没了才敢说「已 abort」；
+// 清不干净就如实说「可能还在 merge 状态」，绝不谎报。返回 1（冲突不能吞）。
+fn wts_conflict_receipt(wsz: &const byte, ws: &const byte, wsn: usize,
+        wsb: &const Buf, wp: &const Buf, wb: &const Buf, out: &Buf) i32 {
+    var oa: Buf = buf_new(4096);
+    defer { buf_free(&oa); }
+    if wts_merge_abort(wsz, &oa) != 0 {
+        // 先抄 stderr：下面的 MERGE_HEAD 探测会重置 g_wt_err
+        var ea: Buf = buf_new(4096);
+        defer { buf_free(&ea); }
+        wts_err_into(&ea);
+        _ = buf_append_cstr(out,
+            "error: git merge --abort failed:\n" as &const byte);
+        _ = buf_append(out, ea.ptr as &const byte, ea.len);
+        if ea.len == 0 || ea.ptr[ea.len - 1] != 10 as byte {
+            _ = buf_append_byte(out, 10);
+        }
+        _ = buf_append_cstr(out,
+            "note: the merge may still be in " as &const byte);
+        _ = buf_append_cstr(out, "progress in " as &const byte);
+        _ = buf_append(out, ws, wsn);
+        _ = buf_append_cstr(out,
+            "; check git status there before retrying.\n" as &const byte);
+        return 1;
+    }
+    if wts_merge_head(wsz) {
+        _ = buf_append_cstr(out,
+            "note: MERGE_HEAD is still present after git " as &const byte);
+        _ = buf_append_cstr(out, "merge --abort\n" as &const byte);
+        _ = buf_append_cstr(out, "error: the merge in " as &const byte);
+        _ = buf_append(out, ws, wsn);
+        _ = buf_append_cstr(out,
+            " could not be rolled back; check git " as &const byte);
+        _ = buf_append_cstr(out,
+            "status there before retrying worker-finish.\n" as &const byte);
+        return 1;
+    }
+    _ = buf_append_cstr(out, "error: merging " as &const byte);
+    _ = buf_append(out, wb.ptr as &const byte, wb.len);
+    _ = buf_append_cstr(out, " into " as &const byte);
+    _ = buf_append(out, ws, wsn);
+    _ = buf_append_cstr(out, " (" as &const byte);
+    _ = buf_append(out, wsb.ptr as &const byte, wsb.len);
+    _ = buf_append_cstr(out,
+        ") conflicted; the merge was aborted and " as &const byte);
+    _ = buf_append(out, ws, wsn);
+    _ = buf_append_cstr(out, " is unchanged.\n" as &const byte);
+    _ = buf_append_cstr(out, "Resolve inside the worker tree " as &const byte);
+    _ = buf_append(out, wp.ptr as &const byte, wp.len);
+    _ = buf_append_cstr(out, ": merge " as &const byte);
+    _ = buf_append(out, wsb.ptr as &const byte, wsb.len);
+    _ = buf_append_cstr(out,
+        " into your worker branch there, fix the conflicts, " as &const byte);
+    _ = buf_append_cstr(out, "then retry worker-finish.\n" as &const byte);
+    return 1;
+}
+
+// 把工人分支合进 `<ws>` 的**当前**分支（D6：目标是监工自己的工作区，不是共享
+// checkout 的 base 分支）。0 = 合并成功，1 = 失败（回执都写进 out）。
+fn wts_merge_worker(ws: &const byte, wsn: usize, wp: &const Buf,
+        wb: &const Buf, mz: &const byte, out: &Buf) i32 {
+    var wsz: Buf = buf_new(wsn + 1);
+    defer { buf_free(&wsz); }
+    wts_z(ws, wsn, &wsz);
+    const wsc: &const byte = wsz.ptr as &const byte;
+    // 监工工作区里已经有一次合并没收尾：动它就是替别人 abort（那是别人的活）
+    if wts_merge_head(wsc) {
+        _ = buf_append_cstr(out, "error: " as &const byte);
+        _ = buf_append(out, ws, wsn);
+        _ = buf_append_cstr(out,
+            " already has a merge in progress " as &const byte);
+        _ = buf_append_cstr(out,
+            "(MERGE_HEAD present); finish or abort it " as &const byte);
+        _ = buf_append_cstr(out,
+            "there first. Nothing was aborted by this call.\n" as &const byte);
+        return 1;
+    }
+    var wsb: Buf = buf_new(160);
+    defer { buf_free(&wsb); }
+    if wts_branch_of(wsc, &wsb) != 0 || wsb.len == 0 {
+        _ = buf_append_cstr(out,
+            "error: cannot read the current branch of " as &const byte);
+        _ = buf_append(out, ws, wsn);
+        _ = buf_append_cstr(out, ":\n" as &const byte);
+        wts_err_into(out);
+        return 1;
+    }
+    var wbz: Buf = buf_new(wb.len + 1);
+    defer { buf_free(&wbz); }
+    wt_nul_copy(wb, &wbz);
+    var o: Buf = buf_new(8192);
+    defer { buf_free(&o); }
+    if wts_merge(wsc, mz, wbz.ptr as &const byte, &o) != 0 {
+        // 先抄 stderr：MERGE_HEAD 探测会把它重置（gitx_run 每次重置 err）
+        var emsg: Buf = buf_new(8192);
+        defer { buf_free(&emsg); }
+        wts_err_into(&emsg);
+        if wts_merge_head(wsc) {
+            return wts_conflict_receipt(wsc, ws, wsn, &wsb, wp, wb, out);
+        }
+        return wts_noconflict_receipt(ws, wsn, wp, wb, &emsg, out);
+    }
+    _ = buf_append_cstr(out, "merged " as &const byte);
+    _ = buf_append(out, wb.ptr as &const byte, wb.len);
+    _ = buf_append_cstr(out, " into " as &const byte);
+    _ = buf_append(out, wsb.ptr as &const byte, wsb.len);
+    _ = buf_append_byte(out, 10);
+    return 0;
+}
+
+// ============================================================
+// 对外三个入口
+// ============================================================
+
+// 收尾一个工人的树。merge=true ⇒ 提交工人树里的改动 → 合进 `<ws>` 当前分支 →
+// 删树与分支；merge=false ⇒ 不合并、直接删。0 = 成功，1 = 失败（回执写 out）。
+// **不碰 g_wt / g_wt_on**：那是监工自己的状态，工人树是另一个进程的。
+export fn wt_worker_settle_ws(ws: &const byte, wsn: usize, sid: &const byte,
+        sidn: usize, msg: &const byte, merge: bool, out: &Buf) i32 {
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    var wb: Buf = buf_new(160);
+    defer { buf_free(&wb); }
+    if !wt_worker_find_ws(ws, wsn, sid, sidn, &wp, &wb) {
+        _ = buf_append_cstr(out,
+            "error: no worktree is registered for that " as &const byte);
+        _ = buf_append_cstr(out,
+            "worker (it never got one, or it was " as &const byte);
+        _ = buf_append_cstr(out, "already cleaned up)\n" as &const byte);
+        return 1;
+    }
+    var main: Buf = buf_new(1200);
+    defer { buf_free(&main); }
+    if wt_main_worktree(ws, wsn, &main) != WT_E_NONE || main.len == 0 {
+        _ = buf_append_cstr(out,
+            "error: cannot resolve the repository's main " as &const byte);
+        _ = buf_append_cstr(out, "worktree\n" as &const byte);
+        return 1;
+    }
+    var mz: Buf = buf_new(512);
+    defer { buf_free(&mz); }
+    wts_msg(msg, &mz);
+    var wpz: Buf = buf_new(wp.len + 1);
+    defer { buf_free(&wpz); }
+    wt_nul_copy(&wp, &wpz);
+    var mainz: Buf = buf_new(main.len + 1);
+    defer { buf_free(&mainz); }
+    wt_nul_copy(&main, &mainz);
+    var wbz: Buf = buf_new(wb.len + 1);
+    defer { buf_free(&wbz); }
+    wt_nul_copy(&wb, &wbz);
+    if merge {
+        if wts_commit_worker(wpz.ptr as &const byte,
+                mz.ptr as &const byte, out) != 0 {
+            return 1;
+        }
+        if wts_merge_worker(ws, wsn, &wp, &wb,
+                mz.ptr as &const byte, out) != 0 {
+            return 1;
+        }
+    }
+    wts_remove_tree(mainz.ptr as &const byte, wpz.ptr as &const byte, out);
+    wts_delete_branch(mainz.ptr as &const byte, wbz.ptr as &const byte, out);
+    if merge {
+        _ = buf_append_cstr(out, "removed worktree " as &const byte);
+        _ = buf_append(out, wp.ptr as &const byte, wp.len);
+        _ = buf_append_cstr(out, " and deleted branch " as &const byte);
+        _ = buf_append(out, wb.ptr as &const byte, wb.len);
+        _ = buf_append_byte(out, 10);
+    } else {
+        _ = buf_append_cstr(out, "discarded worktree " as &const byte);
+        _ = buf_append(out, wp.ptr as &const byte, wp.len);
+        _ = buf_append_cstr(out,
+            " and deleted its branch (nothing was merged)\n" as &const byte);
+    }
+    return 0;
+}
+
+// `worktree workers` 的一行：`<path>  <branch>  clean|dirty  ahead N`。
+// 磁盘上没有这棵树的注册时**一个字都不写** —— 调用方自己印「从没建过」的话。
+// 返回 void：状态行不承担失败语义（读不出来写 `ahead ?`），别把它当判据。
+export fn wt_worker_line_ws(ws: &const byte, wsn: usize, sid: &const byte,
+        sidn: usize, out: &Buf) void {
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    var wb: Buf = buf_new(160);
+    defer { buf_free(&wb); }
+    if !wt_worker_find_ws(ws, wsn, sid, sidn, &wp, &wb) {
+        return;
+    }
+    var wpz: Buf = buf_new(wp.len + 1);
+    defer { buf_free(&wpz); }
+    wt_nul_copy(&wp, &wpz);
+    var wsz: Buf = buf_new(wsn + 1);
+    defer { buf_free(&wsz); }
+    wts_z(ws, wsn, &wsz);
+    var st: Buf = buf_new(8192);
+    defer { buf_free(&st); }
+    const dirty: bool = wts_status(wpz.ptr as &const byte, &st) == 0 &&
+        st.len > 0;
+    var cnt: Buf = buf_new(128);
+    defer { buf_free(&cnt); }
+    const okc: bool = wts_count(wsz.ptr as &const byte, &wb, &cnt) == 0 &&
+        cnt.len > 0;
+    _ = buf_append(out, wp.ptr as &const byte, wp.len);
+    _ = buf_append_cstr(out, "  " as &const byte);
+    _ = buf_append(out, wb.ptr as &const byte, wb.len);
+    _ = buf_append_cstr(out, "  " as &const byte);
+    if dirty {
+        _ = buf_append_cstr(out, "dirty" as &const byte);
+    } else {
+        _ = buf_append_cstr(out, "clean" as &const byte);
+    }
+    _ = buf_append_cstr(out, "  ahead " as &const byte);
+    if okc {
+        _ = buf_append(out, cnt.ptr as &const byte, cnt.len);
+    } else {
+        _ = buf_append_cstr(out, "?" as &const byte);
+    }
+}
+
+// 工人进程的 worktree 纪律段（`wt_section_into` 的工人口径）：只在自己的树里
+// 改、绝不 git、干完报改了什么；合并与清理全归监工（设计 D5）。**不碰 g_wt**。
+export fn wt_section_worker_into(out: &Buf) void {
+    buf_reset(out);
+    if g_wt.phase != WT_PHASE_READY {
+        _ = buf_append_cstr(out,
+            "# Git worktree discipline\n\n" as &const byte);
+        _ = buf_append_cstr(out,
+            "no separate worktree was provisioned; " as &const byte);
+        _ = buf_append_cstr(out,
+            "you work in the parent's workspace. " as &const byte);
+        _ = buf_append_cstr(out,
+            "Never run git (the monitor commits and merges).\n" as &const byte);
+        return;
+    }
+    _ = buf_append_cstr(out, "# Git worktree discipline\n\n" as &const byte);
+    _ = buf_append_cstr(out,
+        "You are a worker; this is your own Git worktree:\n" as &const byte);
+    _ = buf_append_cstr(out, "\n- worktree: " as &const byte);
+    _ = buf_append(out, g_wt.worktree_path.ptr as &const byte,
+        g_wt.worktree_path.len);
+    _ = buf_append_cstr(out, "\n- branch: " as &const byte);
+    _ = buf_append(out, g_wt.branch.ptr as &const byte, g_wt.branch.len);
+    _ = buf_append_cstr(out, " (based on " as &const byte);
+    _ = buf_append(out, g_wt.base.ptr as &const byte, g_wt.base.len);
+    _ = buf_append_cstr(out, ")\n\n" as &const byte);
+    _ = buf_append_cstr(out,
+        "The parent session (the monitor) shares " as &const byte);
+    _ = buf_append_cstr(out,
+        "the repository. Work only inside your worktree: " as &const byte);
+    _ = buf_append_cstr(out,
+        "writes into the shared checkout or another " as &const byte);
+    _ = buf_append_cstr(out,
+        "session's worktree are refused.\n" as &const byte);
+    _ = buf_append_cstr(out,
+        "Bash runs with your worktree as its working " as &const byte);
+    _ = buf_append_cstr(out,
+        "directory, and read / write / edit / glob / grep " as &const byte);
+    _ = buf_append_cstr(out, "resolve against it.\n\n" as &const byte);
+    _ = buf_append_cstr(out,
+        "Never run git: no commit, merge, rebase, " as &const byte);
+    _ = buf_append_cstr(out,
+        "cherry-pick or stash. The monitor commits, " as &const byte);
+    _ = buf_append_cstr(out,
+        "merges your branch into its own, and removes " as &const byte);
+    _ = buf_append_cstr(out,
+        "your worktree after verifying it. Do not commit, " as &const byte);
+    _ = buf_append_cstr(out,
+        "format or generate files in the shared checkout.\n\n" as &const byte);
+    _ = buf_append_cstr(out,
+        "Do not call the `worktree` tool's finish, discard " as &const byte);
+    _ = buf_append_cstr(out,
+        "or reclaim actions: the monitor owns them.\n\n" as &const byte);
+    _ = buf_append_cstr(out,
+        "When done, list the files you changed in your " as &const byte);
+    _ = buf_append_cstr(out, "final answer.\n" as &const byte);
+}

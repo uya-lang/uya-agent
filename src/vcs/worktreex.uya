@@ -4,6 +4,7 @@
 //   合并收工（`wt_finish` → `wt_commit_pending`/`wt_do_commit`/`wt_merge_into_base`）、
 //   丢弃（`wt_discard`）、删除（`wt_remove`）、三道写闸门（`wt_guard_path_crosses` /
 //   `wt_guard_bash_crosses` / `wt_has_git_mutation`）、提示词段（`wt_section_into`）、
+//   工人树（`wt_worker_find_ws` / `wt_worker_provision_ws` 等，见文件末尾那一节）、
 //   工具与命令入口（`wt_cmd_run`）。
 // 不变量：① `WT_ROOT = ".git/dsh-worktrees"` —— 放 `.git` 下的理由是 glob/grep 会剪掉 `.git`
 //   子树，于是每个文件不会被搜出两遍；② 分支 `dsh/<slug>`，slug 只留 `[A-Za-z0-9]`、截到
@@ -21,7 +22,11 @@
 //   * 默认值：baseBranch=''（探测 main→master→HEAD）、branchPrefix='dsh/'、
 //     worktreeRoot='.git/dsh-worktrees'、mergeStrategy='merge'、commitOnFinish=true、
 //     guardMainCheckout=true；
-//   * 子代理**共享父的** worktree（不另建），也不许自己 finish/discard；
+//   * 每个工人（子代理 / subagent_fork）在**自己的** worktree + 自己的分支上干活：
+//     `<主工作树>/.git/dsh-worktrees/<slug(sid)>`、分支 `dsh/<slug>`、基 = 父进程
+//     当前 HEAD（见本文件末尾的工人树一节）；工人**仍然不许**自己 finish/discard/
+//     合并 —— 收尾由根会话（监工）做（`worktree` 的 worker-finish / worker-discard）；
+//   * ralph 多轮仍共享父的 worktree（同一任务跨轮要留未提交改动，逐轮另开树会丢）；
 //   * 不是 git 仓库 / 找不到 git ⇒ phase=skipped，照常在原工作区干活（fail soft，同 DSH）。
 //
 // 与 DSH 的一处**有意的偏离**：DSH 让模型显式调 `worktree start`；这里在会话开始时
@@ -45,7 +50,7 @@ const WT_DELETED_LEN: usize = 10;   // strlen(" (deleted)")
 export const WT_SKIP_NONE: u8 = 0;      // 还没试过
 export const WT_SKIP_NO_REPO: u8 = 1;   // 工作区不在 git 仓库里
 export const WT_SKIP_NO_GIT: u8 = 2;    // PATH 里找不到 git
-export const WT_SKIP_SUBAGENT: u8 = 3;  // 子代理共享父的 worktree
+export const WT_SKIP_SUBAGENT: u8 = 3;  // 子代理没认到自己的树（共享父的 worktree）
 
 export const WT_E_NONE: i32 = 0;
 export const WT_E_SPAWN: i32 = -1;      // fork/pipe 失败
@@ -682,11 +687,20 @@ export fn wt_adopt(cfg: &const Config, sid: &const byte, sidn: usize) bool {
     if !g_wt_on {
         return false;
     }
-    if cfg.is_subagent || cfg.deleg_depth > 0 {
-        return false;
-    }
+    // 工人（子代理）现在也有自己的树，必须能认回来（D4）；认不到别人的树由校验
+    // ③ 条保证：目录名必须逐字节等于 `wt_slug(sid)`，所以不会认错会话。
     if g_wt.phase == WT_PHASE_READY {
-        return true;
+        // 只认「磁盘上的路径就是当前工作区」的那种 READY。fork 出来的子进程会
+        // **继承父的 READY 状态**（worktree_path 是父的树），不能让它冒充成工人
+        // 自己的状态 —— 不同就落到下面按磁盘事实重新解析（失败就 false，调用方
+        // 退回原来的路，不会更糟）。
+        const same: bool = cfg.workspace.len > 0 &&
+            cfg.workspace.len == g_wt.worktree_path.len &&
+            bufx_mem_eq(g_wt.worktree_path.ptr as &const byte,
+                cfg.workspace.ptr as &const byte, cfg.workspace.len);
+        if same {
+            return true;
+        }
     }
     const wsn: usize = cfg.workspace.len;
     if wsn == 0 {
@@ -725,6 +739,204 @@ export fn wt_foreign_worktree(cfg: &const Config) bool {
     return wt_adopt_resolve(cfg, "" as &const byte, 0, &main, &br, &base);
 }
 
+// ============================================================
+// 工人 worktree：子代理 / subagent_fork 各自一棵树、一条分支
+// ============================================================
+// 路径与分支名都是**确定性**的（主工作树 + `wt_slug(sid)`），于是谁都不用落盘
+// 记「会话 → worktree」的映射：父进程按 sid 现算（`wt_worker_find_ws`），重启
+// 之后也照样算得出来。基提交取**父/监工当前的 HEAD**（不是 main）—— 监工已经
+// 提交的东西就该在工人的起步树里；合并方向同样是「工人分支 → 监工当前分支」。
+// 这一节全部**不碰 g_wt / g_wt_on**：工人树是另一个进程的状态，父进程只是替它
+// 算路径、建树、看它还在不在 —— 动 g_wt 会覆盖父自己的状态。
+
+// 主工作树（共享 checkout）的路径，写进 out；成功时 out **带尾 NUL**（len 不含，
+// 与 wt_repo_of 同口径 —— 调用方多半马上把它当 git 的 `-C` 参数）。
+// `git worktree list --porcelain` 的第一块永远是主工作树，而认领那套解析
+// （wt_adopt_parse）正好先填 main：这里直接复用它，ws 的分支接进临时缓冲。
+fn wt_main_worktree(ws: &const byte, wsn: usize, out: &Buf) i32 {
+    buf_reset(out);
+    var wsc: Buf = buf_new(wsn + 1);
+    defer { buf_free(&wsc); }
+    _ = buf_append(&wsc, ws, wsn);
+    // git 的 argv 是 C 字符串：不补尾 NUL 会多读到后面半截路径（文件头 ③）
+    _ = buf_append_byte(&wsc, 0);
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        wsc.ptr as &const byte, "worktree" as &const byte,
+        "list" as &const byte, "--porcelain" as &const byte,
+        null as &const byte, null as &const byte];
+    var o: Buf = buf_new(16384);
+    defer { buf_free(&o); }
+    const rc: i32 = wt_git(&av[0], &o);
+    if rc == WT_E_SPAWN || rc == WT_E_TIMEOUT {
+        return rc;
+    }
+    if rc != 0 {
+        return WT_E_ADD;
+    }
+    var brs: Buf = buf_new(128);
+    defer { buf_free(&brs); }
+    // 解析返回 true ⇒ 主工作树与 ws 那块的分支都拿到，out 已经补过 NUL；
+    // 返回 false 也可能是「main 填了、只是 ws 那块没有 branch 行」（ws 就是
+    // 主工作树本身，或它是 detached HEAD）—— 这时自己补，别补第二遍。
+    if !wt_adopt_parse(&o, ws, wsn, out, &brs) {
+        if out.len == 0 {
+            return WT_E_ADD;
+        }
+        wt_nul(out);
+    }
+    return WT_E_NONE;
+}
+
+// 把 b 复制成**尾 NUL 的 C 字符串**版本（out 由调用方 buf_new 好并负责释放）。
+// git 的每个 argv 元素都必须是 C 字符串，为什么见文件头 ③。
+fn wt_nul_copy(b: &const Buf, out: &Buf) void {
+    _ = buf_append(out, b.ptr as &const byte, b.len);
+    _ = buf_append_byte(out, 0);
+}
+
+// 工人的确定性路径 / 分支（**不碰磁盘状态、不碰 g_wt**）：
+//   `<主工作树>/.git/dsh-worktrees/<slug>`、`dsh/<slug>`（WT_ROOT 自带那段前缀）。
+// 输出**不带尾 NUL**（与 g_wt 的约定一致，用的时候再过 wt_nul_copy）。
+// 主工作树都解析不出来（非 git 仓库 / git 挂掉）⇒ false，两个输出都清空。
+fn wt_worker_names(ws: &const byte, wsn: usize, sid: &const byte,
+        sidn: usize, out_path: &Buf, out_branch: &Buf) bool {
+    buf_reset(out_path);
+    buf_reset(out_branch);
+    var main: Buf = buf_new(1200);
+    defer { buf_free(&main); }
+    if wt_main_worktree(ws, wsn, &main) != WT_E_NONE {
+        return false;
+    }
+    var slug: Buf = buf_new(64);
+    defer { buf_free(&slug); }
+    wt_slug(sid, sidn, &slug);
+    _ = buf_append(out_path, main.ptr as &const byte, main.len);
+    _ = buf_append_byte(out_path, WT_SEP);
+    _ = buf_append_cstr(out_path, WT_ROOT);
+    _ = buf_append_byte(out_path, WT_SEP);
+    _ = buf_append(out_path, slug.ptr as &const byte, slug.len);
+    _ = buf_append_cstr(out_branch, WT_BRANCH_PREFIX);
+    _ = buf_append(out_branch, slug.ptr as &const byte, slug.len);
+    return out_path.len != 0 && out_branch.len != 0;
+}
+
+// 磁盘上有没有这个工人的 worktree？（分支在 **且** 已经注册）
+// true = 有，out_path / out_branch 填好（不带尾 NUL）。**不碰 g_wt**。
+export fn wt_worker_find_ws(ws: &const byte, wsn: usize, sid: &const byte,
+        sidn: usize, out_path: &Buf, out_branch: &Buf) bool {
+    if !wt_worker_names(ws, wsn, sid, sidn, out_path, out_branch) {
+        return false;
+    }
+    // 下面两问要带尾 NUL 的主工作树：再问一次（一次性动作，不省这点开销）
+    var main: Buf = buf_new(1200);
+    defer { buf_free(&main); }
+    if wt_main_worktree(ws, wsn, &main) != WT_E_NONE {
+        return false;
+    }
+    var pz: Buf = buf_new(out_path.len + 1);
+    defer { buf_free(&pz); }
+    wt_nul_copy(out_path, &pz);
+    var brz: Buf = buf_new(out_branch.len + 1);
+    defer { buf_free(&brz); }
+    wt_nul_copy(out_branch, &brz);
+    const mp: &const byte = main.ptr as &const byte;
+    if !wt_branch_exists(mp, brz.ptr as &const byte) {
+        return false;
+    }
+    return wt_registered(mp, pz.ptr as &const byte);
+}
+
+// 写一句「给人看、能照着做」的失败说明。**不碰 g_wt**（那是父进程自己的 note）：
+// 调用方给的缓冲没分配就替它分配，然后照 wt_set_note 的覆盖语义写。
+fn wt_worker_note(note: &Buf, s: &const byte) void {
+    if !buf_valid(note) {
+        *note = buf_new(256);
+    }
+    buf_reset(note);
+    _ = buf_append_cstr(note, s);
+}
+
+// 建工人 worktree（幂等：磁盘上已有就只填输出返回 0）。基 = **ws 当前 HEAD**。
+// 成功 0、填 out_path / out_branch（不带尾 NUL）；失败 WT_E_*，两个输出清空、
+// note 写一句话。**不碰 g_wt / g_wt_on**（父进程替工人建树，别动自己的状态）。
+export fn wt_worker_provision_ws(ws: &const byte, wsn: usize,
+        sid: &const byte, sidn: usize, out_path: &Buf,
+        out_branch: &Buf, note: &Buf) i32 {
+    if wt_worker_find_ws(ws, wsn, sid, sidn, out_path, out_branch) {
+        return WT_E_NONE;
+    }
+    var main: Buf = buf_new(1200);
+    defer { buf_free(&main); }
+    const okm: bool = wt_main_worktree(ws, wsn, &main) == WT_E_NONE;
+    if !okm || !wt_worker_names(ws, wsn, sid, sidn, out_path, out_branch) {
+        wt_worker_note(note, "cannot resolve the main worktree");
+        buf_reset(out_path);
+        buf_reset(out_branch);
+        return WT_E_ADD;
+    }
+    const mp: &const byte = main.ptr as &const byte;
+    // 基提交 = ws 当前 HEAD：工人起步就是监工最新的树，不是 main 的旧样子。
+    var wsc: Buf = buf_new(wsn + 1);
+    defer { buf_free(&wsc); }
+    _ = buf_append(&wsc, ws, wsn);
+    _ = buf_append_byte(&wsc, 0);
+    var base: Buf = buf_new(128);
+    defer { buf_free(&base); }
+    var av: [&const byte: 8] = ["git" as &const byte, "-C" as &const byte,
+        wsc.ptr as &const byte, "rev-parse" as &const byte,
+        "HEAD" as &const byte, null as &const byte, null as &const byte,
+        null as &const byte];
+    if wt_git_line(&av[0], &base) != 0 || base.len == 0 {
+        wt_worker_note(note, "cannot read the current commit");
+        buf_reset(out_path);
+        buf_reset(out_branch);
+        return WT_E_ADD;
+    }
+    // 每个 argv 元素都得是 NUL 结尾的 C 字符串（文件头 ③），先各建一份
+    var pz: Buf = buf_new(out_path.len + 1);
+    defer { buf_free(&pz); }
+    wt_nul_copy(out_path, &pz);
+    var brz: Buf = buf_new(out_branch.len + 1);
+    defer { buf_free(&brz); }
+    wt_nul_copy(out_branch, &brz);
+    var basez: Buf = buf_new(base.len + 1);
+    defer { buf_free(&basez); }
+    wt_nul_copy(&base, &basez);
+    // git worktree add [-b <branch>] <path> [<base>|<branch>]
+    var av2: [&const byte: 10] = ["git" as &const byte, "-C" as &const byte,
+        mp, "worktree" as &const byte, "add" as &const byte,
+        null as &const byte, null as &const byte, null as &const byte,
+        null as &const byte, null as &const byte];
+    // 分支已在、只是没有注册（上一次 add 半途失败）⇒ 不带 -b，挂到那条分支上
+    const have_branch: bool = wt_branch_exists(mp,
+        brz.ptr as &const byte);
+    if !have_branch {
+        av2[5] = "-b" as &const byte; av2[6] = brz.ptr as &const byte;
+        av2[7] = pz.ptr as &const byte; av2[8] = basez.ptr as &const byte;
+        av2[9] = null as &const byte;
+    } else {
+        av2[5] = pz.ptr as &const byte; av2[6] = brz.ptr as &const byte;
+        av2[7] = null as &const byte;
+    }
+    var o: Buf = buf_new(8192);
+    defer { buf_free(&o); }
+    const rc: i32 = wt_git(&av2[0], &o);
+    if rc != 0 {
+        if rc == WT_E_TIMEOUT {
+            wt_worker_note(note, "git worktree add timed out");
+        } else {
+            wt_worker_note(note, "git worktree add failed");
+        }
+        buf_reset(out_path);
+        buf_reset(out_branch);
+        if rc == WT_E_SPAWN || rc == WT_E_TIMEOUT {
+            return rc;      // 传输层的错误码原样上抛（都是负值）
+        }
+        return WT_E_ADD;
+    }
+    return WT_E_NONE;
+}
+
 // 建这个会话的 worktree + 分支（幂等：已注册就直接认）。返回 WT_E_*（0 = 成功）。
 // session_id 空时用 "session" 兜底（子代理/自测会给确定的值）。
 export fn wt_provision(cfg: &const Config, ws: &const byte, wsn: usize, session_id: &const byte, sidn: usize) i32 {
@@ -737,13 +949,20 @@ export fn wt_provision(cfg: &const Config, ws: &const byte, wsn: usize, session_
     }
     // 子代理共享父的 worktree（父已经把工作区切过去了，这里什么都不做）
     if cfg.is_subagent || cfg.deleg_depth > 0 {
+        // 工人已经认到**自己的**树（wt_adopt 填好 READY）时，别让一句
+        // `worktree start` 把它覆盖成 SKIPPED：树是它的，状态也得是它的
+        // （设计 D4：认领优先于新建）。上面那条早退是同一个口径，这里再挡一次。
+        if g_wt.phase == WT_PHASE_READY {
+            return WT_E_NONE;
+        }
         g_wt.phase = WT_PHASE_SKIPPED;
         g_wt.skip = WT_SKIP_SUBAGENT;
         if !buf_valid(&g_wt.note) {
             g_wt.note = buf_new(64);
         }
         buf_reset(&g_wt.note);
-        _ = buf_append_cstr(&g_wt.note, "subagent shares its parent's worktree");
+        _ = buf_append_cstr(&g_wt.note,
+            "subagent has no separate worktree; it shares its parent's");
         return WT_E_NONE;
     }
     // P147：新进程的**第一次** provision 先认领 —— 工作区已经在这个会话的
