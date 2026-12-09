@@ -1,13 +1,14 @@
 // src/session/stats.uya — 会话统计折叠 + 上下文占用（P18，对齐 DSH sessionStats + tokenUsage + contextPressure）
 //
-// 本文件：模块级 `g_stats`（`Stats`）与折叠边界 `st_reset`/`st_step_start`/`st_first_token`/
-//   `st_assistant_message`/`st_tool_call`/`st_tool_result`/`st_step_end`/`st_turn_end`、
+// 本文件：模块级 `g_stats`（`Stats`）与折叠边界 `st_reset`/`st_step_start`/
+//   `st_first_token`/`st_assistant_message`/`st_assistant_est`/
+//   `st_tool_call`/`st_tool_result`/`st_step_end`/`st_turn_end`、
 //   回放入口 `st_fold_line`、一组读数 getter（`st_turns` … `st_have_pressure`）、
 //   全部格式化（`st_fmt_duration`/`st_fmt_tokens`/`st_fmt_tps`/`st_fmt_cache_hit`/
 //   `st_line`/`st_line_tree`）
 //   与上下文占用（`st_ctx_percent`/`st_ctx_projected`/`st_fmt_figures`/`st_ctx_detail`/
 //   `st_stats_detail`）。私有辅助一律 `st_*` 前缀（`st_clamp0`、`st_round_div`、
-//   `st_put_tenths`、`st_put_bar` …）。
+//   `st_put_tenths`、`st_put_bar`、`st_put_eff`、`st_est_tokens` …）。
 // 不变量：① 实时折叠（agent 在边界上直接调 `st_*`）与回放（resume 时逐行 `st_fold_line`）
 //   **共享同一份状态机**，事件时间由调用方传入且必须**逐位相同**，所以两条路径的数字必须
 //   逐位相等（自测 `stats-fold` 钉这一条）；② 数字是**整个会话**口径，压缩/分页不改变它；
@@ -17,6 +18,11 @@
 //   缓存写 = last_pressure`；`out_tokens <= 0` 视为提供方没上报 ⇒ 不记 decode；
 //   ⑤b 窗口 < `ST_DECODE_MIN_MS` 也 ⇒ 不记 decode（另计一步 `decode_short_steps`，见 §4.6：
 //   假流式网关下那个窗口只有 0–1 ms，记下去只会得到一个天文数字的 tok/s）；
+//   ⑤c **屏幕上只显示一个 tok/s 数**：端到端有效吞吐 `eff_tokens / llm_ms`（体感口径，
+//   含首 token 等待与预填）。它不要求首 token、不设窗口下限、不做短窗口排除 —— 流式与
+//   非流式同一个公式，所以非流式会话也有数。分子缺 usage 时由 `st_assistant_est` 补一份
+//   本地估算（`st_est_tokens`，±10~20%），估算出来的速率带 `~` 前缀。decode 那条
+//   「纯生成速度」只留在 /status 的底账里（报 tok 与 ms，不报速率）；
 //   ⑥ 时间/比率一律经 `st_clamp0` 钳 0（时钟回退、负增量不许污染累计值）。
 // 依赖：foundation/bufx（Buf、`bufx_mem_eq`、`bufx_eq_cstr`）；本仓 session/session
 //   （`st_fold_line` 用 `sess_line_type`/`sess_json_i64`/`sess_json_str` 解析日志行）。
@@ -83,6 +89,21 @@ export struct Stats {
     // 必须如实计数并显示：跳过是为了不报假数，不是为了把「没有读数」藏起来
     // —— 与命中率的「未拆分 N 步」同一条纪律（踩坑 123）。
     decode_short_steps: i64,
+    // 端到端有效吞吐（体感口径）的分子：每步的输出 token —— 有 usage 用真值，
+    // 没有就由 `st_assistant_est` 补一份本地估算。分母是 `llm_ms`（每步「步起点 →
+    // 消息组装」的墙钟，含首 token 等待与 prompt 预填），所以它和屏幕上那一列
+    // `LLM Xs` 是**同一个量**，两者永远对得上。
+    //
+    // 为什么要有它：`decode_ms/decode_tokens` 那条口径要求「有首 token + 窗口够长 +
+    // 提供方报了输出 token」，非流式/假流式三条全不满足 ⇒ 那种会话一个 tok/s 都没有。
+    // 而用户感受到的速度一直都在：输出 token ÷ 端到端墙钟。
+    eff_tokens: i64,
+    // 上面这份分子里有多少来自**本地估算**（提供方没上报 usage）。> 0 时界面给速率
+    // 加 `~` 前缀 —— 估算有 ±10~20% 的误差，不许和 usage 真值长得一样。
+    eff_est_tokens: i64,
+    // 估算槽：`st_assistant_message` 收尾那一步 out_tokens == 0 时置上，紧随其后的
+    // `st_assistant_est` 才能补一份估算分子（不让估算落到别的步头上）。
+    est_open: bool,
     // token 账目（DSH 的 tokenUsage 投影：互不重叠的输入桶 + 输出）
     in_uncached: i64,
     cache_read: i64,
@@ -121,6 +142,9 @@ var g_stats: Stats = Stats{
     decode_ms: 0,
     decode_tokens: 0,
     decode_short_steps: 0,
+    eff_tokens: 0,
+    eff_est_tokens: 0,
+    est_open: false,
     in_uncached: 0,
     cache_read: 0,
     cache_write: 0,
@@ -189,6 +213,9 @@ export fn st_reset() void {
     g_stats.decode_ms = 0;
     g_stats.decode_tokens = 0;
     g_stats.decode_short_steps = 0;
+    g_stats.eff_tokens = 0;
+    g_stats.eff_est_tokens = 0;
+    g_stats.est_open = false;
     g_stats.in_uncached = 0;
     g_stats.cache_read = 0;
     g_stats.cache_write = 0;
@@ -218,6 +245,7 @@ export fn st_step_start(turn: i64, step: i64, ms: u64) void {
     g_stats.open_step = step;
     g_stats.open_ms = ms as i64;
     g_stats.first_token_ms = 0;
+    g_stats.est_open = false;   // 新的一步开了：上一笔估算槽作废
 }
 
 // 首 token 边界：只有匹配当前打开的步、且本步还没记过时才生效（DSH 同）
@@ -248,6 +276,8 @@ export fn st_assistant_message(turn: i64, step: i64, ms: u64, in_uncached: i64,
     const cr: i64 = st_clamp0(cache_read);
     const cw: i64 = st_clamp0(cache_write);
     const ot: i64 = st_clamp0(out_tokens);
+    // 估算槽先关掉：只有「这一步真的收尾了」才可能被 st_assistant_est 填上
+    g_stats.est_open = false;
     g_stats.in_uncached = g_stats.in_uncached +% iu;
     g_stats.cache_read = g_stats.cache_read +% cr;
     g_stats.cache_write = g_stats.cache_write +% cw;
@@ -273,6 +303,15 @@ export fn st_assistant_message(turn: i64, step: i64, ms: u64, in_uncached: i64,
     }
     const t: i64 = ms as i64;
     g_stats.llm_ms = g_stats.llm_ms +% st_clamp0(t - g_stats.open_ms);
+    // 端到端有效吞吐（体感口径）：分子是本步的输出 token，分母就是上面刚加的
+    // llm_ms。**不要求首 token、不设窗口下限、不做短窗口排除** —— 那三道门槛是
+    // decode 口径的（它要回答「纯生成多快」），而体感速度在非流式下照样存在。
+    if ot > 0 {
+        g_stats.eff_tokens = g_stats.eff_tokens +% ot;
+    } else {
+        // 分子还空着：紧随其后的 st_assistant_est 可以补一份本地估算
+        g_stats.est_open = true;
+    }
     if g_stats.first_token_ms > 0 {
         const ft: i64 = st_clamp0(g_stats.first_token_ms -% g_stats.open_ms);
         g_stats.ttft_ms = g_stats.ttft_ms +% ft;
@@ -291,6 +330,109 @@ export fn st_assistant_message(turn: i64, step: i64, ms: u64, in_uncached: i64,
         }
     }
     g_stats.have_open = false;
+}
+
+// 紧随 `st_assistant_message` 之后调用：给「提供方没上报输出 token」的那一步补一份
+// **本地估算**的分子（`st_est_tokens` 的返回值）。
+//
+// 为什么需要它：非流式 / 网关吞了 usage 的会话里 `out_tokens` 恒 0，于是端到端有效
+// 吞吐的分子永远是 0 —— 屏幕上还是不出数。而那种会话恰恰是用户最常抱怨「看不出快慢」
+// 的那种。
+//
+// 契约：**只在刚收尾的那一步 `out_tokens == 0` 时生效**（`est_open` 由
+// `st_assistant_message` 置上、这里消费掉）。有 usage 时这里什么都不做 —— usage 真值
+// 永远优先于估算，界面靠 `eff_est_tokens` 区分两者（估算带 `~`）。
+//
+// 已知的不对称（刻意）：估算只活在**实时**路径上。会话日志里没有「估算」这个字段，
+// 所以 resume 回放出来的 `eff_tokens` 会比实时少掉那几笔估算（`stats-fold` 的签名
+// 不含 eff_tokens，就是不去钉一条本来就不成立的东西）。要消掉它得往 `assistant/message`
+// 事件里加字段，那是另一轮的事。
+export fn st_assistant_est(est_tokens: i64) void {
+    if !g_stats.est_open {
+        return;
+    }
+    g_stats.est_open = false;
+    const e: i64 = st_clamp0(est_tokens);
+    if e <= 0 {
+        return;
+    }
+    g_stats.eff_tokens = g_stats.eff_tokens +% e;
+    g_stats.eff_est_tokens = g_stats.eff_est_tokens +% e;
+}
+
+// 本地估算一段 UTF-8 文本的 token 数（提供方没上报 usage 时的兜底分子）。
+//
+// **这是估算，不是读数**：口径刻意简单，实测误差 ±10~20% —— 体感速度不需要小数点后
+// 两位，需要的是「非流式下也能看出快慢」。三条规则：
+//   * ASCII（字母/数字/标点/空白）≈ 4 字节 1 token ⇒ 每字节 0.25 token；
+//   * CJK（U+4E00..U+9FFF 汉字 + U+3400..U+4DBF 扩展 A + U+3000..U+303F 标点 +
+//     U+FF01..U+FF60 全角形式 + U+FFE0..U+FFE6 全角符号）≈ 1 字符 1 token；
+//   * 其余非 ASCII 码点（emoji、拉丁扩展、假名…）≈ 1 字符 0.5 token。
+// 累加走 1/4 token 的整数单位（不碰浮点），最后四舍五入到整数 token；0 字节 ⇒ 0。
+// 无效/截断字节按 bufx_utf8_step 的宽进规则各算 1 个字节（不会越界，也不会死循环）。
+export fn st_est_tokens(p: &const byte, n: usize) i64 {
+    if n == 0 || (p as usize) == 0 {
+        return 0;
+    }
+    var q: i64 = 0;                     // 1/4 token 单位
+    var i: usize = 0;
+    while i < n {
+        const step: usize = bufx_utf8_step(p, n, i);
+        if step == 0 {
+            break;
+        }
+        const b0: i32 = (p[i] as i32) & 255;
+        if b0 < 128 {
+            q = q +% 1;                 // ASCII：0.25 token
+        } else if st_is_cjk(st_utf8_cp(p, i, step)) {
+            q = q +% 4;                 // CJK：1 token
+        } else {
+            q = q +% 2;                 // 其余：0.5 token
+        }
+        i = i + step;
+    }
+    return (q +% 2) / 4;                // 四舍五入到整数 token
+}
+
+// 解出 p[i] 处一个 UTF-8 码点（step 由 bufx_utf8_step 给，保证 i+step <= n）
+fn st_utf8_cp(p: &const byte, i: usize, step: usize) i32 {
+    const b0: i32 = (p[i] as i32) & 255;
+    if step == 2 {
+        const b1: i32 = (p[i + 1] as i32) & 63;
+        return ((b0 & 31) << 6) | b1;
+    }
+    if step == 3 {
+        const b1: i32 = (p[i + 1] as i32) & 63;
+        const b2: i32 = (p[i + 2] as i32) & 63;
+        return ((b0 & 15) << 12) | (b1 << 6) | b2;
+    }
+    if step == 4 {
+        const b1: i32 = (p[i + 1] as i32) & 63;
+        const b2: i32 = (p[i + 2] as i32) & 63;
+        const b3: i32 = (p[i + 3] as i32) & 63;
+        return ((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3;
+    }
+    return b0;
+}
+
+// 是不是「一个字符约等于一个 token」的 CJK 区段（见 st_est_tokens 的口径）
+fn st_is_cjk(cp: i32) bool {
+    if cp >= 0x4E00 && cp <= 0x9FFF {
+        return true;
+    }
+    if cp >= 0x3400 && cp <= 0x4DBF {
+        return true;
+    }
+    if cp >= 0x3000 && cp <= 0x303F {
+        return true;
+    }
+    if cp >= 0xFF01 && cp <= 0xFF60 {
+        return true;
+    }
+    if cp >= 0xFFE0 && cp <= 0xFFE6 {
+        return true;
+    }
+    return false;
 }
 
 // 开一次工具调用计时：按 callId 入 pending（同 id 重复则后者覆盖）。
@@ -511,6 +653,14 @@ export fn st_decode_short_steps() i64 { return g_stats.decode_short_steps; }
 // 解码窗口的测量下限（毫秒）。导出是为了让自测的边界判据绑在**这个值**上，
 // 而不是抄一个会漂移的魔数（改常量就该同时改掉那两处断言）。
 export fn st_decode_min_ms() i64 { return ST_DECODE_MIN_MS; }
+// 端到端有效吞吐的分子（体感口径）：每步的输出 token，有 usage 用真值、没有就估算。
+export fn st_eff_tokens() i64 { return g_stats.eff_tokens; }
+// 上面这份分子里来自**本地估算**的部分（> 0 ⇒ 界面给速率加 `~`）。
+export fn st_eff_est_tokens() i64 { return g_stats.eff_est_tokens; }
+// 端到端有效吞吐的分母（毫秒）：就是 `st_llm_ms()` —— 每步「步起点 → 消息组装」的
+// 墙钟之和（含首 token 等待与 prompt 预填）。两者是同一个量，所以屏幕上的
+// `LLM Xs` 与 `有效 X tok/s` 永远对得上，不会出现「速率和旁边的时长算不回去」。
+export fn st_eff_ms() i64 { return g_stats.llm_ms; }
 // 计费输入 = 未缓存 + 缓存读 + 缓存写（三个互不重叠的桶；DSH 的 billedInput）
 export fn st_billed_input() i64 {
     const cr0: i64 = g_stats.in_uncached +% g_stats.cache_read;
@@ -708,13 +858,37 @@ fn st_line_sep(out: &Buf) void {
     }
 }
 
+// 有效吞吐的数值部分：`[~]N tok/s`（**不带标签**，标签由调用方给 —— 脚注那一行要
+// 「有效 」前缀，/status 的明细块是列对齐的，两边形状不同）。
+//
+// 体感口径：输出 token ÷ 端到端墙钟（= 同一行的 `LLM Xs`，含首 token 等待与 prompt
+// 预填）。**流式与非流式同一个公式**，所以非流式也出数。
+//
+// 分子是估算时带 `~` 前缀（提供方没上报 usage，见 st_est_tokens 的 ±10~20%）；
+// usage 真值时不带 —— 两个来源必须在屏幕上分得开。
+// 返回 false = 还没有可显示的读数（分子或分母为 0），调用方整组不显示。
+fn st_put_eff(out: &Buf) bool {
+    const tokens: i64 = g_stats.eff_tokens;
+    const ms: i64 = g_stats.llm_ms;
+    if tokens <= 0 || ms <= 0 {
+        return false;
+    }
+    if g_stats.eff_est_tokens > 0 {
+        _ = buf_append_byte(out, 126);                      // '~'
+    }
+    st_fmt_tps(out, tokens, ms);
+    _ = buf_append_cstr(out, " tok/s");
+    return true;
+}
+
 // 返回值：是否写出了非空统计行（false = 脚注右半区退回版本号）
 //
 // extra_in/extra_out = 别的会话（子代理）已用的 token，按 `+%` 并进「输入/输出」两项。
 // 显示口径的输入 = 非缓存 + 缓存读 + 缓存写（与 `st_billed_input` 同口径）。
-// 其余指标（轮/步、LLM/工具时长、首 token、tok/s、缓存命中）仍是**父会话**口径：
+// 其余指标（轮/步、LLM/工具时长、首 token、有效 tok/s、缓存命中）仍是**父会话**口径：
 // 它们没有跨会话可加的定义（步数与时长是时钟量，命中率的分母只收有缓存明细的步）。
-// extra 全 0 时与老 `st_line` 逐字节相同（`--tui-demo` 快照靠这条不动）。
+// 速度组**只有「有效 X tok/s」一个数**（体感口径，流式/非流式同一个公式）；decode
+// 那条「纯生成速度」只留在 /status 的明细块里，不上这一行。
 export fn st_line_tree(out: &Buf, extra_in: i64, extra_out: i64) bool {
     buf_reset(out);
     if g_stats.steps > 0 {
@@ -743,27 +917,25 @@ export fn st_line_tree(out: &Buf, extra_in: i64, extra_out: i64) bool {
 
         var spd: Buf = buf_new(128);
         defer { buf_free(&spd); }
+        // 组内顺序沿用历史：先「首 token 平均」，再速度。速度那一格**只有**端到端
+        // 有效吞吐（体感口径，流式/非流式同一个公式、同一个标签），所以非流式会话
+        // 也有数 —— decode 口径在那种会话里永远空，它已不上这一行。
         if g_stats.ttft_steps > 0 {
             _ = buf_append_cstr(&spd, "首 token 平均 ");
             st_fmt_duration_avg(&spd, g_stats.ttft_ms, g_stats.ttft_steps);
         }
-        if g_stats.decode_ms > 0 {
+        var eff: Buf = buf_new(64);
+        defer { buf_free(&eff); }
+        if st_put_eff(&eff) {
             if spd.len > 0 {
                 _ = buf_append_cstr(&spd, " · ");
             }
-            st_fmt_tps(&spd, g_stats.decode_tokens, g_stats.decode_ms);
-            _ = buf_append_cstr(&spd, " tok/s");
+            _ = buf_append_cstr(&spd, "有效 ");
+            _ = buf_append(&spd, eff.ptr, eff.len);
         }
-        // 被排除在解码账之外的步（窗口太短）：如实标出来，否则「没有 tok/s」会被读成
-        // 「网关慢」或「压根没跑」，而真相是「这一路的流攒成一坨、速率量不出来」（§4.6）。
-        if g_stats.decode_short_steps > 0 {
-            if spd.len > 0 {
-                _ = buf_append_cstr(&spd, " · ");
-            }
-            _ = buf_append_cstr(&spd, "短窗口 ");
-            _ = buf_append_i64(&spd, g_stats.decode_short_steps);
-            _ = buf_append_cstr(&spd, " 步");
-        }
+        // decode 口径（首 token → 消息组装）与「短窗口 N 步」**不再上这一行**：
+        // 它是「纯生成多快」的内部账，与用户感受到的速度是两个问题，两个数并排
+        // 摆着只会让人拿错那个做判断。需要它时看 /status 的明细块。
         if spd.len > 0 {
             st_line_sep(out);
             _ = buf_append(out, spd.ptr, spd.len);
@@ -946,6 +1118,10 @@ export fn st_ctx_detail(out: &Buf, used: i64, capacity: i64, sys_t: i64, tools_t
 }
 
 // /status 的统计明细（逐字段，脚注那一行放不下时看这里）
+//
+// 速度在这里也只有**一个** tok/s 数（有效，与脚注同一口径）。decode 那条内部账只报
+// 原始的「多少 tok / 多少 ms」—— 它不是速度读数，是「纯生成那一段量了多长」的底账，
+// 摆成一个 tok/s 就会被拿去和有效速率比，然后被比出错误的结论。
 export fn st_stats_detail(out: &Buf) void {
     _ = buf_append_cstr(out, "轮/步         ");
     _ = buf_append_i64(out, g_stats.turns);
@@ -961,27 +1137,26 @@ export fn st_stats_detail(out: &Buf) void {
     } else {
         _ = buf_append_cstr(out, "-");
     }
+    // 端到端有效吞吐（体感口径）。分母就是上面那行 LLM 墙钟，两行永远对得上。
+    _ = buf_append_cstr(out, "\n有效          ");
+    if !st_put_eff(out) {
+        _ = buf_append_cstr(out, "-");
+    }
     _ = buf_append_cstr(out, "\n解码          ");
     if g_stats.decode_ms > 0 {
-        st_fmt_tps(out, g_stats.decode_tokens, g_stats.decode_ms);
-        _ = buf_append_cstr(out, " tok/s · ");
         st_fmt_tokens(out, g_stats.decode_tokens);
         _ = buf_append_cstr(out, " tok / ");
         st_fmt_duration(out, g_stats.decode_ms);
     } else if g_stats.decode_short_steps > 0 {
         // 不写死具体毫秒数：下限是 ST_DECODE_MIN_MS，改它不该让这句话变成谎话
-        _ = buf_append_cstr(out, "-（窗口太短，速率量不出来）");
+        _ = buf_append_cstr(out, "-（窗口太短，量不出来）");
     } else {
         _ = buf_append_cstr(out, "-");
     }
-    if g_stats.decode_short_steps > 0 && g_stats.decode_ms > 0 {
+    if g_stats.decode_short_steps > 0 {
         _ = buf_append_cstr(out, " · 短窗口 ");
         _ = buf_append_i64(out, g_stats.decode_short_steps);
         _ = buf_append_cstr(out, " 步未计入");
-    } else if g_stats.decode_short_steps > 0 {
-        _ = buf_append_cstr(out, " · ");
-        _ = buf_append_i64(out, g_stats.decode_short_steps);
-        _ = buf_append_cstr(out, " 步被排除");
     }
     _ = buf_append_cstr(out, "\n缓存命中      ");
     var ch: Buf = buf_new(32);
