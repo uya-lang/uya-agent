@@ -33,7 +33,10 @@
    * 命中率的分母只收「上游给了缓存明细」的步（P72 踩坑 123），而 worker 日志里
      没有 `cacheSplitKnown` 的解析，并进来会凭空拉低命中率；
    * 子代理 token 依旧**不并进** `st_pressure`（`ae85e88` 的死法，见
-     [ctx-statusbar-consistency-design.md](ctx-statusbar-consistency-design.md)）。
+     [ctx-statusbar-consistency-design.md](ctx-statusbar-consistency-design.md)）；
+   * tok/s 的**速度**取最近一次调用（P187，见 DESIGN.md §4.6.2）：「父会话」这条
+     不变 —— 最近一次调用也是本会话自己的调用；子代理的速度不并进来（时钟量不能
+     跨会话相加）。
 5. 已知限制：
    * 递归发现按 1 Hz 拍逐层展开（新子日志从偏移 0 起、单拍每份最多读 64 KB），
      深树要几拍才齐；
