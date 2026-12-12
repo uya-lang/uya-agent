@@ -8,7 +8,8 @@
 //   `st_line`/`st_line_tree`）
 //   与上下文占用（`st_ctx_percent`/`st_ctx_projected`/`st_fmt_figures`/`st_ctx_detail`/
 //   `st_stats_detail`）。私有辅助一律 `st_*` 前缀（`st_clamp0`、`st_round_div`、
-//   `st_put_tenths`、`st_put_bar`、`st_put_eff`、`st_est_tokens` …）。
+//   `st_put_tenths`、`st_put_bar`、`st_put_eff`、`st_put_eff_avg`、
+//   `st_est_tokens` …）。
 // 不变量：① 实时折叠（agent 在边界上直接调 `st_*`）与回放（resume 时逐行 `st_fold_line`）
 //   **共享同一份状态机**，事件时间由调用方传入且必须**逐位相同**，所以两条路径的数字必须
 //   逐位相等（自测 `stats-fold` 钉这一条）；② 数字是**整个会话**口径，压缩/分页不改变它；
@@ -18,11 +19,16 @@
 //   缓存写 = last_pressure`；`out_tokens <= 0` 视为提供方没上报 ⇒ 不记 decode；
 //   ⑤b 窗口 < `ST_DECODE_MIN_MS` 也 ⇒ 不记 decode（另计一步 `decode_short_steps`，见 §4.6：
 //   假流式网关下那个窗口只有 0–1 ms，记下去只会得到一个天文数字的 tok/s）；
-//   ⑤c **屏幕上只显示一个 tok/s 数**：端到端有效吞吐 `eff_tokens / llm_ms`（体感口径，
-//   含首 token 等待与预填）。它不要求首 token、不设窗口下限、不做短窗口排除 —— 流式与
-//   非流式同一个公式，所以非流式会话也有数。分子缺 usage 时由 `st_assistant_est` 补一份
-//   本地估算（`st_est_tokens`，±10~20%），估算出来的速率带 `~` 前缀。decode 那条
-//   「纯生成速度」只留在 /status 的底账里（报 tok 与 ms，不报速率）；
+//   ⑤c 脚注那一格报的是**最近一次调用**的端到端有效吞吐（单步 token ÷ 单步墙钟，
+//   含首 token 等待与预填；流式与非流式同一个公式），**不是整会话平均** ——
+//   「刚才那一步多快」是体感读数，平均值会被整段历史摊平，换了网关也看不出来。
+//   整会话累计（`eff_tokens / llm_ms`）降级成 `/status` 的 `会话平均` 一行底账。
+//   分子缺 usage 时由 `st_assistant_est` 补一份本地估算（`st_est_tokens`，
+//   ±10~20%），估算出来的速率带 `~` 前缀。decode 那条「纯生成速度」只留在
+//   /status 的底账里（报 tok 与 ms，不报速率）；
+//   ⑤d 读数有一道**新鲜度**门槛：一步的墙钟 < `ST_DECODE_MIN_MS` 时**不更新**
+//   `last_*`（保留上一次可读数），因为分母塌了会算出天文数字（同 ⑤b、§4.6.1
+//   与踩坑 159）；这道门槛只管脚注读数，**不影响**累计底账 `eff_tokens`；
 //   ⑥ 时间/比率一律经 `st_clamp0` 钳 0（时钟回退、负增量不许污染累计值）。
 // 依赖：foundation/bufx（Buf、`bufx_mem_eq`、`bufx_eq_cstr`）；本仓 session/session
 //   （`st_fold_line` 用 `sess_line_type`/`sess_json_i64`/`sess_json_str` 解析日志行）。
@@ -104,6 +110,19 @@ export struct Stats {
     // 估算槽：`st_assistant_message` 收尾那一步 out_tokens == 0 时置上，紧随其后的
     // `st_assistant_est` 才能补一份估算分子（不让估算落到别的步头上）。
     est_open: bool,
+    // ===== 最近一次**可测量**调用的读数（脚注那一格 / `/status` 的 `最近一次`）=====
+    // 为什么不是整会话平均：用户问的是「刚才那一步多快」。平均值被前面几十步摊平，
+    // 换了网关、开了缓存，那一格几乎不动 —— 它回答不了任何当下的问题。
+    // 0 = 还没有任何可测量的调用（脚注那一组整组不显示）。
+    last_tokens: i64,
+    // 那一次调用的端到端墙钟（步起点 → 消息组装，含首 token 等待与 prompt 预填），
+    // 就是 last_tokens 的分母。两者是**同一步**的量，能互相除回去。
+    last_ms: i64,
+    // 那份 token 来自本地估算（提供方没上报 usage）⇒ 界面加 `~`，与 usage 真值分开。
+    last_est: bool,
+    // 估算槽那一步的端到端墙钟。`st_assistant_est` 比 `st_assistant_message` 晚一步
+    // 才拿到分子，分母只能在这里先存下来，否则估算配不上分母。
+    est_ms: i64,
     // token 账目（DSH 的 tokenUsage 投影：互不重叠的输入桶 + 输出）
     in_uncached: i64,
     cache_read: i64,
@@ -145,6 +164,10 @@ var g_stats: Stats = Stats{
     eff_tokens: 0,
     eff_est_tokens: 0,
     est_open: false,
+    last_tokens: 0,
+    last_ms: 0,
+    last_est: false,
+    est_ms: 0,
     in_uncached: 0,
     cache_read: 0,
     cache_write: 0,
@@ -216,6 +239,10 @@ export fn st_reset() void {
     g_stats.eff_tokens = 0;
     g_stats.eff_est_tokens = 0;
     g_stats.est_open = false;
+    g_stats.last_tokens = 0;
+    g_stats.last_ms = 0;
+    g_stats.last_est = false;
+    g_stats.est_ms = 0;
     g_stats.in_uncached = 0;
     g_stats.cache_read = 0;
     g_stats.cache_write = 0;
@@ -302,15 +329,30 @@ export fn st_assistant_message(turn: i64, step: i64, ms: u64, in_uncached: i64,
         return;
     }
     const t: i64 = ms as i64;
-    g_stats.llm_ms = g_stats.llm_ms +% st_clamp0(t - g_stats.open_ms);
-    // 端到端有效吞吐（体感口径）：分子是本步的输出 token，分母就是上面刚加的
-    // llm_ms。**不要求首 token、不设窗口下限、不做短窗口排除** —— 那三道门槛是
+    // 本步的端到端墙钟：它既是 `llm_ms` 的增量，也是「最近一次调用」读数的分母。
+    // `-%` + `st_clamp0` 与下面 ttft 那笔同写法（时钟回退/极端时间戳钳成 0）。
+    const step_ms: i64 = st_clamp0(t -% g_stats.open_ms);
+    g_stats.llm_ms = g_stats.llm_ms +% step_ms;
+    // 端到端有效吞吐：分子是本步的输出 token。**不要求首 token** —— 那三道门槛是
     // decode 口径的（它要回答「纯生成多快」），而体感速度在非流式下照样存在。
+    // 累计那份（eff_tokens / llm_ms）是 /status 的会话底账，什么步都算进来；
+    // 脚注那一格只看**这一步**（见下面 last_*）。
     if ot > 0 {
         g_stats.eff_tokens = g_stats.eff_tokens +% ot;
+        // 读数只在墙钟够长的那一步更新。分母塌了（极短步 / 假流式网关一次收完整段
+        // 生成）时 ot / step_ms 是个天文数字（实测 2969 tok / 1 ms ≈ 297 万），
+        // 与 decode 的 100 ms 下限是同一条纪律（DESIGN §4.6.1、踩坑 159）——
+        // 那种步**不动 last_***，屏幕上继续留上一次真正量到的读数。
+        if step_ms >= ST_DECODE_MIN_MS {
+            g_stats.last_tokens = ot;
+            g_stats.last_ms = step_ms;
+            g_stats.last_est = false;
+        }
     } else {
-        // 分子还空着：紧随其后的 st_assistant_est 可以补一份本地估算
+        // 分子还空着：紧随其后的 st_assistant_est 可以补一份本地估算。
+        // 分母（这一步的墙钟）现在就得存下，est 晚一步再来时无处可取。
         g_stats.est_open = true;
+        g_stats.est_ms = step_ms;
     }
     if g_stats.first_token_ms > 0 {
         const ft: i64 = st_clamp0(g_stats.first_token_ms -% g_stats.open_ms);
@@ -339,14 +381,15 @@ export fn st_assistant_message(turn: i64, step: i64, ms: u64, in_uncached: i64,
 // 吞吐的分子永远是 0 —— 屏幕上还是不出数。而那种会话恰恰是用户最常抱怨「看不出快慢」
 // 的那种。
 //
-// 契约：**只在刚收尾的那一步 `out_tokens == 0` 时生效**（`est_open` 由
+// 契约：**只在刚收尾的那一步 `out_tokens == 0` 时生效**（`est_open` / `est_ms` 由
 // `st_assistant_message` 置上、这里消费掉）。有 usage 时这里什么都不做 —— usage 真值
-// 永远优先于估算，界面靠 `eff_est_tokens` 区分两者（估算带 `~`）。
+// 永远优先于估算，界面靠 `last_est`（脚注那一格）与 `eff_est_tokens`（累计底账）
+// 区分两者（估算带 `~`）。
 //
 // 已知的不对称（刻意）：估算只活在**实时**路径上。会话日志里没有「估算」这个字段，
-// 所以 resume 回放出来的 `eff_tokens` 会比实时少掉那几笔估算（`stats-fold` 的签名
-// 不含 eff_tokens，就是不去钉一条本来就不成立的东西）。要消掉它得往 `assistant/message`
-// 事件里加字段，那是另一轮的事。
+// 所以 resume 回放出来的 `eff_tokens` 会比实时少掉那几笔估算，脚注那一格也会退回
+// 最后一个**有 usage** 的步（`stats-fold` 的签名不含 eff_tokens，就是不去钉一条
+// 本来就不成立的东西）。要消掉它得往 `assistant/message` 事件里加字段，那是另一轮的事。
 export fn st_assistant_est(est_tokens: i64) void {
     if !g_stats.est_open {
         return;
@@ -358,6 +401,14 @@ export fn st_assistant_est(est_tokens: i64) void {
     }
     g_stats.eff_tokens = g_stats.eff_tokens +% e;
     g_stats.eff_est_tokens = g_stats.eff_est_tokens +% e;
+    // 脚注那一格也吃这份估算（e > 0 已由上面保证，est_open 已由入口保证），但分母
+    // 用的是这一步存下来的 `est_ms`，并标 `last_est` —— 估算有 ±10~20% 误差，
+    // 屏幕上必须和 usage 真值长得不一样。墙钟太短同样不出读数（同上一条纪律）。
+    if g_stats.est_ms >= ST_DECODE_MIN_MS {
+        g_stats.last_tokens = e;
+        g_stats.last_ms = g_stats.est_ms;
+        g_stats.last_est = true;
+    }
 }
 
 // 本地估算一段 UTF-8 文本的 token 数（提供方没上报 usage 时的兜底分子）。
@@ -653,14 +704,21 @@ export fn st_decode_short_steps() i64 { return g_stats.decode_short_steps; }
 // 解码窗口的测量下限（毫秒）。导出是为了让自测的边界判据绑在**这个值**上，
 // 而不是抄一个会漂移的魔数（改常量就该同时改掉那两处断言）。
 export fn st_decode_min_ms() i64 { return ST_DECODE_MIN_MS; }
-// 端到端有效吞吐的分子（体感口径）：每步的输出 token，有 usage 用真值、没有就估算。
+// 会话累计底账的分子（`/status` 的 `会话平均` 用）：每步的输出 token 之和，
+// 有 usage 用真值、没有就估算。脚注那一格**不读它**（读 last_tokens）。
 export fn st_eff_tokens() i64 { return g_stats.eff_tokens; }
-// 上面这份分子里来自**本地估算**的部分（> 0 ⇒ 界面给速率加 `~`）。
+// 上面这份分子里来自**本地估算**的部分（> 0 ⇒ `/status` 的平均行加 `~`）。
 export fn st_eff_est_tokens() i64 { return g_stats.eff_est_tokens; }
-// 端到端有效吞吐的分母（毫秒）：就是 `st_llm_ms()` —— 每步「步起点 → 消息组装」的
-// 墙钟之和（含首 token 等待与 prompt 预填）。两者是同一个量，所以屏幕上的
-// `LLM Xs` 与 `有效 X tok/s` 永远对得上，不会出现「速率和旁边的时长算不回去」。
+// 会话累计底账的分母（毫秒）：就是 `st_llm_ms()` —— 每步「步起点 → 消息组装」的
+// 墙钟之和（含首 token 等待与 prompt 预填）。所以 `会话平均` 与同一块的
+// `LLM Xs` 永远对得上，不会出现「速率和旁边的时长算不回去」。
 export fn st_eff_ms() i64 { return g_stats.llm_ms; }
+// 最近一次**可测量**调用的输出 token（脚注那一格的分子）；0 = 还没有读数。
+export fn st_eff_last_tokens() i64 { return g_stats.last_tokens; }
+// 那一次调用的端到端墙钟（毫秒）—— 与 st_eff_last_tokens 同源同步更新。
+export fn st_eff_last_ms() i64 { return g_stats.last_ms; }
+// 那份 token 是不是本地估算出来的（true ⇒ 界面前缀 `~`）。
+export fn st_eff_last_est() bool { return g_stats.last_est; }
 // 计费输入 = 未缓存 + 缓存读 + 缓存写（三个互不重叠的桶；DSH 的 billedInput）
 export fn st_billed_input() i64 {
     const cr0: i64 = g_stats.in_uncached +% g_stats.cache_read;
@@ -858,16 +916,37 @@ fn st_line_sep(out: &Buf) void {
     }
 }
 
-// 有效吞吐的数值部分：`[~]N tok/s`（**不带标签**，标签由调用方给 —— 脚注那一行要
-// 「有效 」前缀，/status 的明细块是列对齐的，两边形状不同）。
+// **最近一次调用**的速度：`[~]N tok/s`（**不带标签**，标签由调用方给 —— 脚注那一行要
+// 「最近 」前缀，/status 的明细块是列对齐的，两边形状不同）。
+// 它回答的是「**刚才那一步**有多快」：单步输出 token ÷ 单步端到端墙钟（含首 token
+// 等待与 prompt 预填），**流式与非流式同一个公式**，所以非流式也出数。
 //
-// 体感口径：输出 token ÷ 端到端墙钟（= 同一行的 `LLM Xs`，含首 token 等待与 prompt
-// 预填）。**流式与非流式同一个公式**，所以非流式也出数。
-//
+// 读数只来自墙钟够长（≥ `ST_DECODE_MIN_MS`）的那一步：分母塌了会算出天文数字，
+// 那种步不更新读数（见 st_assistant_message）—— 屏幕上留下的永远是上一次真量到的。
 // 分子是估算时带 `~` 前缀（提供方没上报 usage，见 st_est_tokens 的 ±10~20%）；
 // usage 真值时不带 —— 两个来源必须在屏幕上分得开。
 // 返回 false = 还没有可显示的读数（分子或分母为 0），调用方整组不显示。
 fn st_put_eff(out: &Buf) bool {
+    const tokens: i64 = g_stats.last_tokens;
+    const ms: i64 = g_stats.last_ms;
+    if tokens <= 0 || ms <= 0 {
+        return false;
+    }
+    if g_stats.last_est {
+        _ = buf_append_byte(out, 126);                      // '~'
+    }
+    st_fmt_tps(out, tokens, ms);
+    _ = buf_append_cstr(out, " tok/s");
+    return true;
+}
+
+// **整会话平均**的速度：`[~]N tok/s`（同样不带标签，标签由调用方给）。
+// 它回答的是「**这一路跑下来**平均多快」：累计输出 token ÷ 累计 LLM 墙钟
+// （`eff_tokens / llm_ms`，什么步都算进来，不做短步排除）。只上 `/status` 的
+// `会话平均` 那一行作底账，不上脚注 —— 脚注那一格要的是当下的速度。
+// 分子里掺过任何一笔本地估算就带 `~`（累计量估算与真值混在一起，只能整体标估）。
+// 返回 false = 累计量还是空的。
+fn st_put_eff_avg(out: &Buf) bool {
     const tokens: i64 = g_stats.eff_tokens;
     const ms: i64 = g_stats.llm_ms;
     if tokens <= 0 || ms <= 0 {
@@ -885,10 +964,10 @@ fn st_put_eff(out: &Buf) bool {
 //
 // extra_in/extra_out = 别的会话（子代理）已用的 token，按 `+%` 并进「输入/输出」两项。
 // 显示口径的输入 = 非缓存 + 缓存读 + 缓存写（与 `st_billed_input` 同口径）。
-// 其余指标（轮/步、LLM/工具时长、首 token、有效 tok/s、缓存命中）仍是**父会话**口径：
+// 其余指标（轮/步、LLM/工具时长、首 token、最近 tok/s、缓存命中）仍是**父会话**口径：
 // 它们没有跨会话可加的定义（步数与时长是时钟量，命中率的分母只收有缓存明细的步）。
-// 速度组**只有「有效 X tok/s」一个数**（体感口径，流式/非流式同一个公式）；decode
-// 那条「纯生成速度」只留在 /status 的明细块里，不上这一行。
+// 速度组**只有「最近 X tok/s」一个数**（最近一次调用的端到端吞吐，流式与非流式
+// 同一个公式）；整会话平均与 decode 那条「纯生成速度」都只在 /status 的明细块里。
 export fn st_line_tree(out: &Buf, extra_in: i64, extra_out: i64) bool {
     buf_reset(out);
     if g_stats.steps > 0 {
@@ -917,9 +996,9 @@ export fn st_line_tree(out: &Buf, extra_in: i64, extra_out: i64) bool {
 
         var spd: Buf = buf_new(128);
         defer { buf_free(&spd); }
-        // 组内顺序沿用历史：先「首 token 平均」，再速度。速度那一格**只有**端到端
-        // 有效吞吐（体感口径，流式/非流式同一个公式、同一个标签），所以非流式会话
-        // 也有数 —— decode 口径在那种会话里永远空，它已不上这一行。
+        // 组内顺序沿用历史：先「首 token 平均」，再速度。速度那一格是**最近一次
+        // 调用**的端到端有效吞吐（单步 token ÷ 单步墙钟，流式/非流式同一个公式），
+        // 所以非流式会话也有数；整会话平均只进 /status 的底账。
         if g_stats.ttft_steps > 0 {
             _ = buf_append_cstr(&spd, "首 token 平均 ");
             st_fmt_duration_avg(&spd, g_stats.ttft_ms, g_stats.ttft_steps);
@@ -930,7 +1009,7 @@ export fn st_line_tree(out: &Buf, extra_in: i64, extra_out: i64) bool {
             if spd.len > 0 {
                 _ = buf_append_cstr(&spd, " · ");
             }
-            _ = buf_append_cstr(&spd, "有效 ");
+            _ = buf_append_cstr(&spd, "最近 ");
             _ = buf_append(&spd, eff.ptr, eff.len);
         }
         // decode 口径（首 token → 消息组装）与「短窗口 N 步」**不再上这一行**：
@@ -1119,9 +1198,11 @@ export fn st_ctx_detail(out: &Buf, used: i64, capacity: i64, sys_t: i64, tools_t
 
 // /status 的统计明细（逐字段，脚注那一行放不下时看这里）
 //
-// 速度在这里也只有**一个** tok/s 数（有效，与脚注同一口径）。decode 那条内部账只报
-// 原始的「多少 tok / 多少 ms」—— 它不是速度读数，是「纯生成那一段量了多长」的底账，
-// 摆成一个 tok/s 就会被拿去和有效速率比，然后被比出错误的结论。
+// 速度这里有**两行** tok/s：`最近一次`（与脚注同一个数 —— 刚才那一步多快）和
+// `会话平均`（累计 eff_tokens / llm_ms —— 整段会话摊平下来的底账）。两行并排才看得
+// 出速度在变；只给平均那一个数会被前面的历史摊平，手上这次调用换了网关也纹丝不动。
+// decode 那条内部账仍只报原始的「多少 tok / 多少 ms」—— 它不是速度读数，是「纯生成
+// 那一段量了多长」的底账，摆成一个 tok/s 就会被拿去和上面两个比，然后比出错的结论。
 export fn st_stats_detail(out: &Buf) void {
     _ = buf_append_cstr(out, "轮/步         ");
     _ = buf_append_i64(out, g_stats.turns);
@@ -1137,9 +1218,14 @@ export fn st_stats_detail(out: &Buf) void {
     } else {
         _ = buf_append_cstr(out, "-");
     }
-    // 端到端有效吞吐（体感口径）。分母就是上面那行 LLM 墙钟，两行永远对得上。
-    _ = buf_append_cstr(out, "\n有效          ");
+    // 最近一次调用的端到端吞吐：与脚注那一格**同一个数**（单步 token ÷ 单步墙钟）。
+    _ = buf_append_cstr(out, "\n最近一次      ");
     if !st_put_eff(out) {
+        _ = buf_append_cstr(out, "-");
+    }
+    // 整会话累计底账：eff_tokens / llm_ms。分母就是上面那行 LLM 墙钟，两行对得上。
+    _ = buf_append_cstr(out, "\n会话平均      ");
+    if !st_put_eff_avg(out) {
         _ = buf_append_cstr(out, "-");
     }
     _ = buf_append_cstr(out, "\n解码          ");
