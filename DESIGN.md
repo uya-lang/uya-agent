@@ -1319,7 +1319,7 @@ front-matter = `---` 包起来的 YAML，必填 `name`（kebab-case，`[a-z0-9-]
 
 ### 6.1 工具目录：固定顺序
 
-30 个工具按**固定顺序**拼进请求（`tools_json`，`src/agent/ag_tools_schema.uya`）。
+32 个工具按**固定顺序**拼进请求（`tools_json`，`src/agent/ag_tools_schema.uya`）。
 顺序**恒定**是关键设计：工具目录跨模式稳定 ⇒ 前缀缓存不会因为「模式变了」而失效。
 
 | 组 | 工具 | 条件 |
@@ -1332,11 +1332,14 @@ front-matter = `---` 包起来的 YAML，必填 `name`（kebab-case，`[a-z0-9-]
 | 子代理 | `subagent` `subagent_fork` `list_agents` `subagent_output` `send_message` `interrupt_agent` `ralph` | 总是 |
 | 目标 | `create_goal` `get_goal` `update_goal` | 总是 |
 | 编排 | `workflow` | 总是 |
+| 模型（P188） | `switch_model` | 总是（只切本会话的路线；`source=model`，不写回设置） |
 | 插件（P70） | `mcp`（元工具）；每个 MCP 插件自己报的工具 | **配了 MCP server 时才出现**（没配时工具表逐字节不变，见 §21） |
 
 schema 文本是 `TOOL_*` 常量（`src/agent/ag_tools_schema.uya`），逐字对齐 DSH v0.1.1-rc.2 的
-standard preset。**例外**是本仓自有的三个：`uya_notes`（P63，速查表）、`compact`
-（P120，模型主动压缩，见 §5.3.3）与 `run_shell`（死常量，未被 `tools_json` 引用）。
+standard preset。**例外**是本仓自有的四个：`uya_notes`（P63，速查表）、`compact`
+（P120，模型主动压缩，见 §5.3.3）、`switch_model`（P188，模型/提供方自切，见
+[docs/model-self-switch-design.md](docs/model-self-switch-design.md)）与 `run_shell`
+（死常量，未被 `tools_json` 引用）。
 
 **两种协议的 schema 差异只用文本变换实现**：`TOOL_FLAT_STRIP`（31 字节）去掉
 `{"type":"function","function":{` 前缀 + 去掉尾部大括号 → Responses 形状。这样**只有一份**
@@ -1379,6 +1382,7 @@ schema 真值，不会两边漂移。
 | `workflow` | `meta` `script` | `args` | 见 §9.4 |
 | `worktree` | `action` | `message` `keepWorktree` `worker` | 见 §10 |
 | `set_title` | `title` | — | 见 §11.7 |
+| `switch_model` | — | `model` `provider` | 无参 = 当前模型 + 目录报告；带 `model` = 切（仅本会话，`source=model`，不写回设置；目录外 / 显式提供方没发布 ⇒ `error: …` 并回报目录） |
 
 **统一约定**：工具内部任何失败**都不抛错**，一律写成 `error: ...` / `Error: ...` 文本回给模型，
 让它自己纠正。只有「必须中断回合」的才走错误码。
@@ -1876,7 +1880,7 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 | 项 | 本仓（`session/dshsave.uya`） |
 |---|---|
 | 触发 | 只有人：滚动模式 `/model <名字>`、`/effort <档位>`、TUI 浮层里选中（三条入口共用 `agent_model_save_default`） |
-| 不触发 | `--model` / `--effort`（CLI 一次性，DSH 的 entry-point 同口径）、`--resume` 的会话记录、`--exec-effort` 自动降档 |
+| 不触发 | `--model` / `--effort`（CLI 一次性，DSH 的 entry-point 同口径）、`--resume` 的会话记录、`--exec-effort` 自动降档、模型的 `switch_model`（只切本会话，落 `source=model` 的 `session/model`，不碰设置） |
 | 写什么 | **完整选择**：`provider` + `model` + `reasoningEffort` 一起。理由与 DSH 的注释一致 —— 「下一个模型没有档位时，只有一次完整的选择才能把 effort 清掉」 |
 | 改多少 | 只有那个节里的目标行；注释 / `!!js` 行 / 块标量 / 兄弟节**逐字节不变**，行数都不变 |
 | 提交 | `<file>.lock` 独占创建（0600）→ **重读** → 改 → `<file>.<pid>-<ms>.tmp` → `rename`；与 DSH 的 `dsh-atomic-write` 同一协议 |

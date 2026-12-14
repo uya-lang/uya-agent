@@ -60,6 +60,15 @@ prompt cache 才稳定）。本期的口径因此是：
 实测（本轮）：22506 → **13863 B**，降幅 **38.4%**（`st_prompt_budget` 每轮
 把 `tools=NNNNN B` 打印出来，涨了就在那里红）。
 
+### 3.1 P188：第 32 条（`switch_model`）之后
+
+`switch_model`（P188，模型自己切模型/提供方，见
+[model-self-switch-design.md](model-self-switch-design.md)）按本文件 §4 的口径上线：
+新增 **397 B** 的 schema，同时压掉 17 处重复/教程式 `description` 文字（−397 B），
+于是 `tools_json` 全量仍是 **13895 B**（32 条；目标 14000 / 闸门 15000 **没动**）。
+条数不变量从 31 变成 32；`st_prompt_budget` 的 `PBM_TOOLS_COUNT` /
+`PBM_TOOL_NAMES` 同步 +1，两个预算数字一个都没改。
+
 ## 4. 改写口径（谁的约束留在哪儿）
 
 单一真相的分工，本期写死：
@@ -83,13 +92,13 @@ prompt cache 才稳定）。本期的口径因此是：
 **不许动的结构**：每条常量必须以 `{"type":"function","function":{`
 （31 字节，`TOOL_FLAT_STRIP`）开头 —— Responses 形状靠这个前缀做文本变换，
 改前缀等于把两条 API 的 schema 拆成两份真值。工具名、参数名、类型、
-`required`、枚举值、工具顺序与条数（31）一律不变。
+`required`、枚举值、工具顺序与条数一律不变（本期 31 条；P188 之后 32 条，见 §3.1）。
 
 ## 5. 验收
 
 1. `st_prompt_budget`（第一期那轮）扩一段：调 `tools_json(&buf, true, false)`
-   打印字节数，断言目标与闸门；再断言工具条数 = 31、名字顺序未变
-   （按固定 31 个名字逐个比对）。
+   打印字节数，断言目标与闸门；再断言工具条数与名字顺序（P188 起 = 32，
+   按固定名字逐个比对）。
 2. `make build`、`make wire-schema`（DSH zod schema 仍认这份形状）。
 3. 相关轮全绿：`RSN`（Responses 形状变换在 `st_responses`）、`TUI`、
    `NOTIFY`、`SESS`，最后 `make selftest`（宿主 `UYA_AGENT_*` 先摘掉，

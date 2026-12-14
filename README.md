@@ -682,7 +682,7 @@ SKIP / 0 FAIL）。依赖 `fork` / `execve` / `/proc` / 伪终端的 93 轮逐�
 
 ## 2. 工具
 
-模型可调用的 30 个工具（顺序固定，跨模式恒定可见）：
+模型可调用的 32 个工具（顺序固定，跨模式恒定可见；MCP 插件工具另算）：
 
 | 组 | 工具 |
 |---|---|
@@ -700,7 +700,14 @@ read-only 与 plan 模式下照常可用。
 | 子代理 | `subagent` `subagent_fork` `list_agents` `subagent_output` `send_message` `interrupt_agent` `ralph` |
 | 目标 | `create_goal` `get_goal` `update_goal` |
 | 编排 | `workflow` |
+| 模型（P188） | `switch_model`（模型/提供方自切；只影响本会话，不写回设置） |
 | 插件（P70） | `mcp`（元工具：看/重载插件状态）+ 每个 MCP 插件自己的工具（配了才出现） |
+
+`switch_model`（P188）让**模型自己**切模型/提供方：切的是**本会话**的路线 —— 落一条
+`source=model` 的 `session/model`，`--resume` 跟着它走；**不写回** `settings.yaml`
+（人的默认选择得由人改）。目录外的名字一律拒绝并回报可选清单；不带 `model` 参数 =
+报告当前 + 目录。它与 `/model` 共用同一个收口（`agent_model_apply`），所以端点 / 凭据 /
+上下文窗口 / 收图能力 / 推理档位回落与人的切换逐项同口径。
 
 每个工具的参数与结果形状见 [DESIGN.md §6.2](DESIGN.md)；
 实现要点（路径守卫、版本守卫、bash 的进程与标记、glob/grep 的上限）见
@@ -1231,7 +1238,9 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   错误原样透出。写全集等于给用户几个必然失败的选项（见 [DESIGN.md §16 踩坑 112](DESIGN.md)）。
   **切模型不做上下文迁移**：历史原样保留，`{{model}}` 是建会话时求值的，所以 persona 里仍是旧
   模型名。选择进会话日志（`session/model`）但不进索引独立字段；子代理继承父的
-  provider/model/强度，但**不能自己切**。
+  provider/model/强度，但也能用 `switch_model` 切**自己**（各进程自有配置；父仍可用
+  `profile=` 指定工人的起点路线）。模型的切换**不写回** `settings.yaml` —— 写回只对
+  「人改默认」有意义。
 * **上下文窗口**（P81）：压缩与剪枝的判定基准，四档来源从高到低 ——
 
   | 档 | 来源 | 写法 | `--print-config` 的 source |
