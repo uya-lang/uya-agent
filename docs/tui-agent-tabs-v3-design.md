@@ -111,7 +111,8 @@ RALPH 在同一 TUI 里一轮一轮跑（新会话 + `tui_add_notice("── Rou
   （再 SIGKILL 兜底）+ 收尸 + 关 master + `emu_free`。**用户终端是用户自己的
   进程，关标签就是杀它**。窗口条每格右侧的 `×` 已做（P156，点它直接关那一格，
   见 [tab-close-button-design.md](tab-close-button-design.md)）；窗口**列表行**
-  上的 `×` / 鼠标点行仍未做（浮层目前不吃鼠标）。
+  上的鼠标点行已由 P189 落地（`TUI_OVK_TABS` 浮层接受鼠标点击选中），`×`
+  仍缺（只画在窗口条上）。
 * 退出：shell `exit` / EOF ⇒ 自动关标签（若活动则回 main 或下一个 pane）。
 * 改名：`/tab rename <新名字>` 改**活动窗口**（main 不改；`tty-*`/`sub-*` 都行，
   空名字 = 恢复默认 `tty-N` / `sub-N`）。名字只影响显示层（窗口条 + 列表），
@@ -160,9 +161,13 @@ pane 活动时（AGENT 或 USER 一样）：
   字符都不影响解析。
 * **改名**：`/tab rename <名字>` 改活动窗口；窗口条与列表都显示新名字，
   列表行仍以 `tty-N` / `sub-N` 开头（解析口径不靠显示名）。
+* **溢出紧凑模式（P189）**：窗口条总宽超过终端列数时收成 `main` + 活动格 +
+  最右 `▾`（最多 2 格）；鼠标点 `▾` 或既有快捷键（`Ctrl+B g` / `Ctrl+B w` /
+  裸 `/tab`）都走既有 `TUI_OVK_TABS` 窗口列表，列表内鼠标点行选中后即替换
+  活动标签（`main` 留在第一格）。非溢出时窗口条逐字节不变。
 * 列表打开期间 pane 继续 drain/渲染；Esc 取消留在 main（回原 pane 的记账
-  留 E3）。列表里的 `×`/鼠标点行、`c` 新建仍是增强项，不在本轮（窗口条的 `×`
-  已在 P156 落地，列表行不吃鼠标所以仍缺）。
+  留 E3）。列表行的 `×`、`c` 新建仍是增强项，不在本轮（窗口条的 `×` 已在
+  P156 落地；列表内鼠标点行已由 P189 落地，`×` 仍缺）。
 
 ## 8. 几何 / resize / 生命周期
 
@@ -221,7 +226,8 @@ pane 活动时（AGENT 或 USER 一样）：
    * 列表：多窗口时 `g` 全量列表、↑↓/Enter/Esc、`＋ 新建终端`、自动收口后行
      消失且选中不越界。**与旧计划的偏差**：列表里不绑 `x`（用前缀 `x` 关活动
      窗口）；Esc 取消后留在 main（恢复原 pane 的 `g_pi_prev` 留 E3）；列表选项
-     本身不接鼠标（通用浮层只认键盘），但**浮层打开时鼠标坐标照样按事件消费**
+     本身不接鼠标（通用浮层只认键盘；P189 起 `TUI_OVK_TABS` 列表例外，接受
+     鼠标点行），但**浮层打开时鼠标坐标照样按事件消费**
      ——漏读一个，关掉浮层后的标签点选就整体错位（P155 修的就是这个）。这是
      刻意的范围收敛，不是漏测。
 4. ⚠️ 全屏程序冒烟（vim/htop）：**本轮没做**。E1/E2 的向量已覆盖 `~` 行、
@@ -274,6 +280,7 @@ pane 活动时（AGENT 或 USER 一样）：
 | V4 | `c49b1be` + 本提交 | `tui-ptytab` 端到端 + 本文/DESIGN/README 收口 |
 | P156 | 本轮 | 窗口条 `×` 关闭按钮：点哪格关哪格（几何/命中/hook 派发/`atabs_close_id` + 自测），另见 [tab-close-button-design.md](tab-close-button-design.md) |
 | P157 | 本轮 | 结束即收：终态日志标签宽限一拍后自动关、EOF 收口记 closed 防重建、`/tab close done` 同一判据，另见 [tab-auto-close-design.md](tab-auto-close-design.md) |
+| P189 | 本轮 | 标签条溢出紧凑模式（`main` + 活动格 + `▾`）+ 下拉点开 `TUI_OVK_TABS` + 列表内鼠标点行替换最后一格，见 [tab-bar-overflow-dropdown-design.md](tab-bar-overflow-dropdown-design.md) |
 
 V3 提交前的验收（监工独立重跑）：`make build`、`make lint-size`、
 `make tui-selftest`（含 `selftest[tui-panein] ok`）、`make panel-selftest`、

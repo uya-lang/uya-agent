@@ -2,7 +2,7 @@
 //
 // 本文件：按键事件派发到行为（提交 / 中断 / 退出 / 滚动 / 浮层）、阻塞型工作开始前的
 //   「现在要不要停」判定（P28）、fd 0 非阻塞读取、清转录（P39，运行时换会话用）、自测用的
-//   状态复位，以及启动 / 收尾 / 每帧 tick。
+//   状态复位、认领工人的 TUI 接管（reattach，见 `tui_reattach_try`），以及启动 / 收尾 / 每帧 tick。
 // 不变量：每帧 tick 只做「读键 → 派发 → 画脏帧」；自测复位必须把所有状态清回初值
 //   （轮次之间不许互相污染）。会话模式新会话默认 monitor（P152）；tab 顺序
 //   monitor → chat → build → plan → monitor 只在 status.tui_mode_next 定义一次。
@@ -419,6 +419,14 @@ fn tui_handle_one(ev: i32) void {
         tui_nsel_clear();
     }
     if g_tui_ov != TUI_OV_NONE {
+        // P189：窗口列表浮层吃鼠标点行（坐标上面已取过，这里不重复取）。
+        // 点框外/标题/边框返回 false，仍旧落回 tui_ov_key（鼠标对它无动作）。
+        if ev == TUI_K_MOUSE_PRESS
+            && tui_overlay_kind() == TUI_OVK_TABS {
+            if tui_ov_tabs_click(mrow, mcol) {
+                return;
+            }
+        }
         tui_ov_key(ev);      // 浮层不吃鼠标：坐标上面已经取过，这里不重复取
         return;
     }
@@ -429,6 +437,12 @@ fn tui_handle_one(ev: i32) void {
     // 抬起时**当场把文本抓好**（g_tui_sel_buf）：那一刻选区还是用户看到的那一片，
     // 等主循环来消费时他可能已经滚过屏了。
     if ev == TUI_K_MOUSE_PRESS {
+        // P189：紧凑条最右边的 `▾` 下拉图标 —— 点它弹窗口列表（与 Ctrl+B g 同
+        // 一张浮层）。必须排在 tabsbar_hit / pane 活动早退之前：pane 活动时也能点。
+        if tabsbar_dd_hit(mrow, mcol) {
+            atabs_ov_open();
+            return;
+        }
         // B1：标签条优先于拖选 —— 命中标签条就切标签并早退，**不**启动选区
         //（tui_sel_* 自带 !drag 闸门，这里不起头就不会误起选区）。
         if tabsbar_hit(mrow, mcol) {
@@ -791,6 +805,150 @@ fn tui_keys_dead_wait(ms: i32) void {
 }
 
 // ============================================================
+// 认领工人 TUI 接管（reattach）
+//
+// 现场：父进程 `--resume` 认领回一个**还活着**的 detach 工人（不重新 spawn，见
+// deleg_persist.uya 的 `deleg_resume_scan`），可工人原来那块 PTY 的 master 已经
+// 跟着旧父进程一起没了 ⇒ 工人这边 `g_tui_keys_dead`（F1）既不画帧、也不再 poll
+// fd 0，而新父进程手里没有 master ⇒ 标签只能停在日志级（ATAB_K_LOG）。
+//
+// 修法：新父进程另开一对 PTY，把**从设备路径**写进 `<worker 目录>/attach` 这个
+// 文件会合点（`deleg_claim_reattach_write`）；工人这一侧在每拍读键前试一次
+// `tui_reattach_try`：读到路径 → open 从设备（带 O_NOCTTY）→ dup2 到 0/1/2 →
+// 重进 TUI。父层把新 master 存进槽位 `d.pty`，ag_tabs 就会自动建出
+// `ATAB_K_AGENT` 的 pane。不杀工人、不重放会话。
+//
+// 只有 TUI 工人子进程（`deleg_tui_child`）会设这个目录：主进程 / headless 恒空
+// = 功能关闭（一次 open 都不发）。
+// ============================================================
+
+var g_tui_reattach_dir: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+var g_tui_reattach_ms: u64 = 0;
+
+// 会合文件的轮询节流（毫秒）：`tui_poll_keys` 每帧都调，文件不在时不该每帧 open。
+const TUI_REATTACH_MS: u64 = 100;
+// 会合文件里的路径上限（从设备路径 `/dev/pts/N` 远远够）。
+const TUI_REATTACH_PATH_MAX: usize = 255;
+
+// 设会合目录（幂等：先释放旧 buf 再拷 `p[0..n)`；n==0 即清空 = 关掉功能）。
+// 只有 `deleg_tui_child` 调它（位置在 `agent_tui_start` 之后 —— 那里的
+// `tui_begin_session` 会清一次性状态，提前置等于没置）。
+export fn tui_reattach_dir_set(p: &const byte, n: usize) void {
+    if buf_valid(&g_tui_reattach_dir) {
+        buf_free(&g_tui_reattach_dir);
+    }
+    g_tui_reattach_dir = buf_empty();
+    g_tui_reattach_ms = 0;
+    if n == 0 || (p as usize) == 0 {
+        return;
+    }
+    g_tui_reattach_dir = buf_new(n + 8);
+    if buf_valid(&g_tui_reattach_dir) {
+        _ = buf_append(&g_tui_reattach_dir, p, n);
+    }
+}
+
+// 读 `<会合目录>/attach` 里的从设备路径（去掉尾部 '\n' / '\r' / NUL，写进 out）。
+// **无论成败都把会合文件 unlink 掉**：不删的话节流到点又会读到同一个路径，工人
+// 已经接管过了，再 open 一次就是多一份没人收的从设备句柄。
+// 返回 false = 文件不在 / 空路径。
+fn tui_reattach_read(out: &Buf) bool {
+    var pz: Buf = buf_new(g_tui_reattach_dir.len + 16);
+    defer { buf_free(&pz); }
+    _ = buf_append(&pz, g_tui_reattach_dir.ptr, g_tui_reattach_dir.len);
+    _ = buf_append_cstr(&pz, "/attach");
+    _ = buf_append_byte(&pz, 0);
+    var tmp: [byte: 256] = [0: 256];
+    var n: isize = 0;
+    const fd: i32 = sys_open(pz.ptr as *const byte, O_RDONLY as i32, 0)
+        catch { -1; };
+    if fd >= 0 {
+        n = sys_read(fd, &tmp[0], TUI_REATTACH_PATH_MAX) catch { 0 as isize; };
+        _ = sys_close(fd) catch {};
+    }
+    _ = sys_unlink(pz.ptr as *const byte) catch {};
+    if n <= 0 {
+        return false;
+    }
+    buf_reset(out);
+    if !buf_append(out, &tmp[0], n as usize) {
+        return false;
+    }
+    // 去掉尾部 '\n' / '\r' / NUL（指针式反向扫描：与 pm_trim_slash 同一个写法，
+    // 固定数组的反向下标过不了数组证明器）
+    var k: usize = out.len;
+    while k > 0 && (out.ptr[k - 1] == 10 as byte
+            || out.ptr[k - 1] == 13 as byte
+            || out.ptr[k - 1] == 0 as byte) {
+        k = k - 1;
+    }
+    out.len = k;
+    return k > 0;
+}
+
+// 接管的最后一步：把 0/1/2 接到新从设备上、tty 层重来一份、重进备用屏幕。
+// 只由 `tui_reattach_try` 调（nfd 必须是刚 open 出来、还没被别人用过的从设备）。
+fn tui_reattach_enter(nfd: i32) void {
+    // 旧私有帧 fd（`tui_term_enter` 里 dup 出来的那份）指向**死掉的旧 slave**：
+    // 不关就是每认领一次漏一条 fd。
+    if g_tui_out_fd >= 0 && g_tui_out_fd > 2 {
+        _ = sys_close(g_tui_out_fd) catch {};
+    }
+    _ = sys_dup2(nfd, 0) catch {};
+    _ = sys_dup2(nfd, 1) catch {};
+    _ = sys_dup2(nfd, 2) catch {};
+    if nfd > 2 {
+        _ = sys_close(nfd) catch {};
+    }
+    // tty 层跟着新终端重来一份：旧那份 `saved` 是旧 slave 的 termios，拿它去
+    // TCSETS 新终端只会把新终端也写成关回显的样子（旧 slave 已经没人持有了）。
+    tty_free(&tty_ui);
+    tty_init(&tty_ui, 0);
+    tty_refresh_size(&tty_ui);
+    _ = tty_raw_on(&tty_ui, 0);
+    // 帧 fd：从新 fd 1 再 dup 一份私有副本（与 `tui_start` 同一条分工）。
+    const ofd: i32 = sys_dup(1) catch { -1; };
+    if ofd >= 0 {
+        tui_term_enter(ofd);          // 顺带置 g_tui_out_fd / g_tui_on
+    }
+    tui_invalidate();
+    g_tui_key_fd = 0;
+    g_tui_keys_dead = false;
+    g_tui_reattach_ms = 0;
+}
+
+// 试一次接管：读会合点 → open 新从设备 → 换 0/1/2 并重进 TUI。返回 true = 接上了。
+// 前置：只有 worker 态且设过会合目录才做（主进程 / headless 恒 false）。
+// 节流 100ms：`tui_poll_keys` 每帧都调，会合文件不在时不该每帧都去 open 一次。
+fn tui_reattach_try() bool {
+    if !g_tui_worker || g_tui_reattach_dir.len == 0 {
+        return false;
+    }
+    const now: u64 = tui_now_ms();
+    if g_tui_reattach_ms != 0 && now >= g_tui_reattach_ms
+        && now - g_tui_reattach_ms < TUI_REATTACH_MS {
+        return false;
+    }
+    // 时钟倒退（now < 上次）也直接重置重试：宁可多试一次，不许卡在节流里
+    g_tui_reattach_ms = now;
+    var path: Buf = buf_new(256);
+    defer { buf_free(&path); }
+    if !buf_valid(&path) {
+        return false;                      // OOM：下拍再试
+    }
+    if !tui_reattach_read(&path) {
+        return false;
+    }
+    _ = buf_append_byte(&path, 0);         // 尾 NUL：`sys_open` 要 C 串
+    const nfd: i32 = pty_open_slave(path.ptr as &const byte);
+    if nfd < 0 {
+        return false;                      // 从设备没了（父进程又把这块收了）
+    }
+    tui_reattach_enter(nfd);
+    return true;
+}
+
+// ============================================================
 // 读键盘（fd 0，非阻塞；返回读到的字节数）
 // ============================================================
 
@@ -811,9 +969,17 @@ export fn tui_poll_keys(timeout_ms: i32) usize {
     // F1：worker 态下键盘通道已经没了（见上面那一节）。**一次都不许再 poll**：
     // HUP 是水平触发的，poll 每圈立刻返回 ⇒ 这里直接按「没读到键」作答，
     // 但把这次请求的等待时间睡掉（调用方的节拍不变，见 tui_keys_dead_wait）。
+    // 唯一的例外是认领接管（reattach）接上了 —— 那时 fd 0 已经是新从设备，
+    // 这条判据要往下走（见下面那段）。
     if g_tui_keys_dead {
-        tui_keys_dead_wait(timeout_ms);
-        return 0;
+        // 认领接管（见上面「认领工人 TUI 接管」那一节）：键盘通道没了之后每拍试一次
+        // 会合文件，接上了就**继续走下面那条正常读键路径**（读的是新的 fd 0）。
+        // F1 的「不再 poll fd 0」只在**没接上**时成立 —— 那时 fd 0 还是那条 HUP 的
+        // 死通道，poll 它就是 100% CPU 空转（见 tui_keys_dead_wait）。
+        if !tui_reattach_try() {
+            tui_keys_dead_wait(timeout_ms);
+            return 0;
+        }
     }
     // P83：fd 0 被剪贴板等待方借走了（armed 中）就**别去 read** —— 终端应答与用户按键
     // 走同一条 fd 0，两边都读的话先跑的把字节吃掉：实测症状是「能力探测永远超时」，
@@ -1015,6 +1181,13 @@ export fn tui_reset_all() void {
     g_tui_keys_dead = false;
     g_tui_key_fd = 0;
     g_tui_key_reads = 0;
+    // 认领接管的会合目录也清：上一段留下的路径会让下一段的 worker 判据「莫名
+    // 接管上」（判据要的是「没有会合文件就不动」）。
+    if buf_valid(&g_tui_reattach_dir) {
+        buf_free(&g_tui_reattach_dir);
+    }
+    g_tui_reattach_dir = buf_empty();
+    g_tui_reattach_ms = 0;
     g_tui_quit = false;
     g_tui_headless_done = false;
     g_tui_ctrl_c_armed = false;

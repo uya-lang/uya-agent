@@ -1,0 +1,152 @@
+# 认领工人 TUI 接管（P190）设计
+
+用户原话：**「顺便修复，恢复工人会话后，不是tui模式」**。
+
+## 1. 现场与根因
+
+`--continue` / `--resume` / `/resume` 恢复一个监工会话时，`agent_history_begin`
+里的 `deleg_resume_scan`（`src/agent/deleg_persist.uya`）会扫描父会话日志里的
+`subagent/start|detach|end|handoff`，把「还活着」的 detach 工人**认领**回槽位
+（D 腿口径：活着必须认领，不许续跑第二个）。
+
+问题出在认领只重建了记账、没重建**显示通道**：
+
+1. 工人的 TUI 画在派生时那一对 PTY 上（`deleg_spawn` 的 `pty_open` +
+   `dup2(slave, 0/1/2)`），master fd 只活在**旧父进程**里；
+2. 旧父进程退出时 master 被关掉 → 工人 `tui_poll_keys` 读到 HUP → 置
+   `g_tui_keys_dead = true`（F1：worker 不收工、不画帧、不 poll fd 0，把当前
+   回合跑完）；
+3. 新父进程认领时 `d.pty` 只能是 `-1`（旧 master 没了）→
+   `atabs_pane_ensure` 见 `deleg_pty_fd(id) < 0` 直接 return → 标签停在
+   `ATAB_K_LOG`（日志级正文）→ `atabs_pump_active` 读会话日志渲染出
+   `[started]` / `[turn 开始]` / `[step 1]` 那种日志视图，底部还是主代理的
+   `Monitor` chip 与「输入仍发给主代理」提示。
+
+**这就是「恢复工人会话后不是 TUI 模式」**：`/msg` 续跑（空闲 → 新 spawn）与
+F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本来就是 TUI；只有
+**认领活着的工人**这一条路没有 pane。
+
+## 2. 方案：文件会合 + 新 PTY 接管（reattach）
+
+不杀工人、不重放会话、不改 detach / 认领的既有语义（D 腿不变量全部保留），
+只补一条「新父进程把新 PTY 的从设备路径交给工人，工人自己换过去」的通道。
+
+落地位置：父层一半在 `src/agent/deleg_persist.uya`（`deleg_claim_reattach` /
+`deleg_claim_reattach_write`），从设备 fd 的记账与放开在 `Deleg.pty_hold`
+（`src/agent/deleg.uya`）与 `deleg_pty_hold_drop`（`src/agent/deleg_tui.uya`，
+与 `deleg_pty_close_id` 同族），工人一半在 `src/term/tui/hook.uya`
+（`tui_reattach_dir_set` / `tui_reattach_try` / `tui_reattach_enter`），
+`src/term/pty.uya` 补 `pty_open_slave`。
+
+### 2.1 父进程侧（`deleg_persist.uya` 的 `deleg_resume_scan`，alive 分支）
+
+新函数 `deleg_claim_reattach(cfg, t, si, d) bool`（`si` 是 `deleg_resume_scan`
+的循环下标，`d` 是刚认领的槽位）：
+
+- 闸门：`tui_active()` && `tui_cols() >= 32` && `tui_rows() >= 9`
+  （与 `deleg_want_tui` 同一套：滚动模式 / 自测 headless / 太小的终端没有 pane
+  可建，保持现状即可）&& `d.dir.len > 0`；
+- `pty_open(&pm, &ps)` → `pty_slave_path(pm, &spath)`（`src/term/pty.uya` 已有，
+  带尾 NUL，Linux `/dev/pts/N` / Darwin `/dev/ttysNNN`）→
+  `pty_set_winsize(pm, cols, rows - 1)`（与 `deleg_tui_pty` 同一口径）；
+- 原子落盘：写 `<dir>/attach.tmp`（`spath` 去掉尾 NUL + `\n`）→
+  `sys_rename` 成 `<dir>/attach`；
+- **从设备 fd `ps` 先攥在父进程手里**（槽位新字段 `d.pty_hold = ps`）：
+  工人还没 `open` 新从设备之前，master 上一旦「没有从设备打开」就会 poll 出
+  HUP / 读 EIO ⇒ `pane_read` 置 `p.eof` ⇒ 标签当场被收掉（还没接管就死了）。
+  父层第一次从 master 读到字节（工人接管后第一件事就是 `tui_term_enter`
+  写序列）就在 `atabs_drain_pty` 里 `deleg_pty_hold_drop(id)` 关掉它；
+  槽位释放 / `deleg_pty_close_id` / `deleg_close_pty` 也一并关（幂等）；
+- 成功则 `d.pty = pm`、`d.pty_cols = cols`、`d.pty_rows = rows - 1`
+  （`d.fd` 仍是 -1：不是子进程管道，结算走 `deleg_check` 的认领分支）；
+- 任一步失败：关掉已开的 fd，`d.pty` 保持 -1 —— 退化成今天的日志级标签，
+  **不许**因此改成续跑（D 腿「认领而非续跑」的不变量优先）；
+- 「已认领，仍在运行」通知文案**逐字节不变**（D 腿断言 `CLAIM_MARK`）。
+
+父层不需要改 `ag_tabs.uya`：`atabs_drain_pty` 看见 `deleg_pty_fd(id) >= 0` 就会
+`atabs_pane_ensure` 建出 `ATAB_K_AGENT` pane，尺寸走 `deleg_pty_size`。
+
+### 2.2 工人侧（`src/term/tui/hook.uya`）
+
+- 新状态：`g_tui_reattach_dir: Buf`（会合目录）+ 节流时间戳；
+  新口子 `tui_reattach_dir_set(p: &const byte, n: usize)`（幂等，空 = 关掉，
+  `tui_reset_all` 清空）；
+- `deleg_tui_child` 在 `deleg_tui_inherit_reset(wdir)` 之后调
+  `tui_reattach_dir_set(wdir.ptr, wdir.len)`（只有 TUI 工人进程才设，主进程恒空）；
+- `tui_poll_keys` 的 `if g_tui_keys_dead` 分支：先 `tui_reattach_try()`
+  （`g_tui_worker` && 目录非空 && 距上次 ≥100ms 才试）：
+  - 读 `<dir>/attach`（不存在/空/读失败 → false）；**无论成败都 unlink**；
+  - 用 `pty_open_slave(path)`（`src/term/pty.uya` 新增：按平台带 `O_NOCTTY`
+    打开从设备，返回 fd 或 -1）打开；
+  - 成功：关旧 `g_tui_out_fd`（不是 0/1/2 时）→ `dup2(nfd,0/1/2)` → 关多余
+    `nfd` → `tty_free(&tty_ui)` + `tty_init(&tty_ui, 0)` + `tty_refresh_size`
+    + `tty_raw_on(&tty_ui, 0)` → `ofd = sys_dup(1)` → `tui_term_enter(ofd)`
+    → `tui_invalidate()` → `g_tui_key_fd = 0` → `g_tui_keys_dead = false`
+    → 返回 true；
+  - 返回 true 后本次 `tui_poll_keys` **继续走正常路径**（poll 新 fd 0 读键）；
+  - 返回 false：`tui_keys_dead_wait(timeout_ms); return 0;`（与今天逐字节同）；
+- `tui_tick` 的 `if g_tui_keys_dead { return false; }` 不动：接管成功后
+  `keys_dead` 已是 false，下一帧自然恢复画帧。
+
+这样同一条路**可以反复走**：再 detach 一次 → 新 master 又关 → 工人又
+`keys_dead`（F1 照旧不退出、跑完本回合）→ 再 `--continue` 再接管。
+
+## 3. 不变量（不可破）
+
+1. **F1**：detach 后工人不因键盘 HUP 收工，当前回合跑完写 result；
+   `g_tui_keys_dead` 的粘性语义不变（只在接管成功时清）；
+2. **F2 / D 腿**：活着必须认领、不重复 spawn；`handoff_count=0`、
+   `start_count=1`、`resume_reqs=0`、`max_sleeps=1`、`sleep_in_orig`、
+   `new_tree_worker=None`；接管失败只是没有 pane，**不许**触发续跑；
+3. **P163**：工人 pane 裸 Esc 原样转发；中断后等「继续」；
+   headless 工人路径逐字节不变（`tui_reattach_dir` 只在 TUI 工人里设）；
+4. **P189**：标签条 / 溢出下拉 / 零标签 `--tui-demo` 逐字节不变（本改动不碰
+   标签条与浮层）；
+5. **同 sid 单写者**：不新起进程、不换 sid；
+6. 工人换过去之后**没有控制终端**（`O_NOCTTY`，与 `pty.uya` 文件头 ④ 同一条）：
+   不许把新从设备变成工人的 ctty，否则会收父终端那套信号。
+
+## 4. 验收
+
+- 新 selftest（接进现有 round，不新起文件）：
+  - 工人侧：fork 子进程（`tui_worker_mode_on` + `tui_key_fd_set(hup 管道)`）→
+    父建 PTY、写 `<dir>/attach` → 子 `tui_poll_keys` 接管成功 → 子往 fd 1 写
+    字节 → 父从 master 读到同样字节；断言 `tui_keys_dead()` 由真变假、
+    `<dir>/attach` 被消费掉；
+  - 父层：临时目录 + 假槽位调 `deleg_claim_reattach` → `d.pty >= 0`、
+    `attach` 文件内容是以 `/dev/` 开头且尾 `\n` 的路径；
+  - 负向：没有 `attach` 文件 / 路径不存在 → `tui_keys_dead()` 保持 true。
+- `testdata/pty_drive_detach.py` D 腿（`make e2e-sub-detach` 的 `--leg d`）：
+  认领之后切到工人标签（Ctrl+B n），断言屏上是工人自己的 TUI（`Build` chip +
+  `shift+拖选` 提示，不是 `Monitor` / 「输入仍发给主代理」），再切回主标签；
+  其余既有断言逐条不变。
+- 命令：`make build`、`make lint-size`、`UYA_SELFTEST_TUI_ONLY=1 ./build/uya-agent
+  --selftest`、`make e2e-sub-detach`、`make e2e-sub-esc`。
+
+## 5. 风险
+
+- 工人卡在非泵点（不调 `tui_poll_keys`）时接管要等它下一次泵：标签先空着，
+  等工人泵到就出现画面；工人退出则 pane EOF 收口，不会挂死。
+- 旧 `attach` 文件残留：工人每次读完都 unlink；父进程每次认领都重写。
+- 新 PTY 的 slave 在工人 `open` 之前由父进程攥着（`d.pty_hold`），master 不会
+  误报 HUP；工人接管后第一次写字节，父层读到就把 `pty_hold` 关掉。
+- 工人接管后把 `g_tui_key_fd` 复位成 0（生产恒为 0；自测接缝才换别的 fd）。
+
+## 6. 验收实测（本机）
+
+- `make build` rc=0；`make lint-size` 通过；`make doc-cover` 通过。
+- `UYA_SELFTEST_TUI_ONLY=1 ./build/uya-agent --selftest` → `SELFTEST TUI PASS`
+  （新增轮 `selftest[tui-deleg-reattach] ok（认领接管：父层写会合点 / 工人侧
+  接管 / 找不到文件不动）`）。
+- D 腿（`testdata/pty_drive_detach.py --leg d`，真 TUI + 假网关 + PTY 驱动）：
+  `claim_tab_switched=True`、`claim_tab_pane=True`、`claim_tab_hint=True`、
+  `claim_tab_back=True`，同时既有认领不变量全绿（`claim_note=True`、
+  `parent_claim_reqs=1`、`handoff_count=0`、`start_count=1`、`start_id2=False`、
+  `resume_reqs=0`、`max_sleeps=1`、`sleep_in_orig=True`、`new_tree_worker=None`、
+  `parent_done_reqs=1`、`done_note_count=1`、`exit2_code=0`），`VERDICT: PASS`。
+- `make e2e-sub-detach` 全腿（A/B/D）通过。
+- 既有无关失败（**非本次改动引入**）：`make e2e-sub-esc` 报「输入『继续』之后没
+  看到 CHILD-DONE-OK」—— `testdata/mock_gateway_subesc.py` 的终答只有
+  `CHILD-DONE-OK`、没有交付行（STATUS / REMAINING），而 turn-nudge（P 后于 P163
+  落地）会在无交付行时按「续跑额度用尽」收口；两条历史提交先后如此，本次未动
+  这两处。

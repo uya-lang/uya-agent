@@ -409,6 +409,15 @@ sid、同一个 `<dir>/result`，`/watch` 也分不清谁是谁。
 D 腿是等满 deadline 才报红的（不是假挂：每段都有截止时间）。恢复探活后重跑
 `make e2e-sub-detach` ⇒ A/B/C/D 四条腿全绿。
 
+### 8.4 后续（P190）：认领来的工人标签必须是 TUI pane
+
+§8.3 的认领只重建了记账：工人原来那对 PTY 的 master 随旧父进程退出一起没了，
+新父进程 `d.pty = -1` ⇒ 工人标签停在 `ATAB_K_LOG`（读会话日志的日志级正文），
+不是工人自己的 TUI。用户原话：「顺便修复，恢复工人会话后，不是tui模式」。
+修复是「文件会合 + 新 PTY 接管」（工人自己 `open` 新从设备并重新进 TUI），
+设计/不变量/验收见 `docs/worker-claim-tui-reattach-design.md`；D 腿也补了
+「切到工人标签，屏上是工人 TUI（`Build` chip + `shift+拖选` 提示）」的断言。
+
 ## 9. F 段的失败模式（「挂住」改成一定自己收口并报红）
 
 §8.2 那条 F 段原来在自测**主进程**里直接调 `tui_decide_wait`：补丁被撤掉时它
