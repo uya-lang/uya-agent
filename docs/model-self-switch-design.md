@@ -138,24 +138,27 @@ description 文字（−397 B）后 `tools=13895 B`（32 条），两个预算�
 
 ### 6.2 e2e（新目标 `make e2e-model-switch`，真二进制 + 两个假网关）
 
-`testdata/mock_gateway_switch.py <settings-path>`：起 A/B 两个假网关，把各自的
-`PORT-A` / `PORT-B` 打印出来，并按给定路径写一份两提供方的 `settings.yaml`
-（alpha=A、beta=B，各自 `apiKeyEnv`），然后：
+`testdata/mock_gateway_switch.py --log FILE [--port-a N] [--port-b N]`：一个进程
+起两个假网关（端口 0 = 内核挑，首行打印 `PORT-A` / `PORT-B`），请求日志每行
+`GW-<NAME> #N model=… auth=… path=…`。N 是**全局**序号，正常流程里第 1 条在 A、
+第 2 条必须在 B。`settings.yaml` 由 **Makefile** 写（先拿端口再落两提供方：
+alpha=A、beta=B，各自 `apiKeyEnv`；alpha 发布 `alpha-1`、beta 发布 `beta-1`）。
 
 * A 的第 1 条请求 ⇒ 回一条 `switch_model` 的 `tool_calls`
-  （`{"provider":"beta","model":"b-think"}`）；
-* B 的请求 ⇒ 回最终答案 `B-ANSWER`；
-* 每条请求打一行 `GW-A #n model=… auth=… path=…`。
+  （`{"provider":"beta","model":"beta-1"}`）；之后（切换没生效才会来的那些）
+  回 `A-ANSWER`；
+* B 的请求 ⇒ 回普通文本 `B-ANSWER`。
 
-Makefile 目标断言（离线）：
+Makefile 目标断言（离线；`env -i` 清掉宿主导出的 `UYA_AGENT_*`）：
 
-1. A 恰好 1 条、`model=a-think`、`auth=Bearer key-of-prov-a`；
-2. B 至少 1 条、每一条 `model=b-think`、`auth=Bearer key-of-prov-b`，
-   且**没有** prov-a 的 key；
-3. 会话日志里有 `session/model` 且 `"source":"model"`、`"model":"b-think"`；
-4. 最终答复 `B-ANSWER` 出现在输出/日志里；
-5. `settings.yaml` 没被写回（哨兵行还在、`agent-default-model` 仍是 alpha/a-think）。
-6. 加入 `.PHONY` 与 `selftest:` 聚合清单（`selftest` 目标那一行）。
+1. 会话日志里有工具回执 `switched: beta/beta-1`（工具真的被派发并生效）；
+2. 第 2 条请求打到 B：`model=beta-1`、`auth=Bearer key-of-prov-b`、path 是
+   那个端点，且**没有** prov-a 的 key；
+3. A 恰好 1 条、没有 `GW-A #2`（切换没生效的话第二条会回到 A）；
+4. 最终输出是 `B-ANSWER`（这一轮确实是 B 答的）；
+5. `settings.yaml` 前后 `cmp` 逐字节相同（session-only，不写回）；
+6. 会话日志的 `session/model` 事件里 `"source":"model"`、`"model":"beta-1"`；
+7. 加入 `.PHONY` 与 `selftest:` 聚合清单（`selftest` 目标那一行）。
 
 ## 7. 非目标
 
