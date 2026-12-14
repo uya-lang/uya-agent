@@ -15,6 +15,9 @@
 //   reader / input 共用的 `tui_decide_wait`）必须**立刻**按「没人回答」收口
 //   （返回 0、浮层收掉），不许永远等下去 —— 否则 detach 之后走到审批浮层的
 //   worker 就是活僵尸。
+//   G/H/I 三段是本文件的另一半：**认领工人 TUI 接管（reattach）**（轮入口
+//   `tui_deleg_reattach_round`）—— 父层写 `<dir>/attach` 会合点、工人自己 open
+//   新从设备重进 TUI、找不到会合文件时死键状态不许被清掉。
 // 不变量：① 判据只用公开口（`tui_quit_wanted` / `tui_abort_state` /
 //   `tui_keys_dead` / `tui_key_read_count`）加**一条真 HUP 的管道**，不看内部记账；
 //   ② 每段开头 `tuis_dd_reset`：`tui_reset_all` 会把 worker 位 / 测试 fd / 读计数
@@ -364,6 +367,323 @@ export fn tui_deleg_detach_round(tag: &const byte) bool {
     if ok {
         tuis_ok(tag,
             "worker HUP 不收工 / 非 worker 照旧收工 / 不再读 / 浮层收口");
+    }
+    return ok;
+}
+
+// ============================================================
+// 认领工人 TUI 接管（reattach）：父层写会合点 / 工人侧接管 / 负向
+//
+// 现场：父进程 `--resume` 认领回一个**还活着**的 detach 工人（不重新 spawn），
+// 可工人原来那块 PTY 的 master 已经跟着旧父进程一起没了 ⇒ 工人停在 `keys_dead`
+// （F1 上面那一节）、父层手里也没有 master ⇒ 标签只能停在日志级。修法：父层另开
+// 一对 PTY，把从设备路径写进 `<dir>/attach` 这个文件会合点，工人自己 open 回来
+// 重进 TUI（`deleg_claim_reattach_write` / `tui_reattach_try`）。
+//   * G 段（父层写会合点）：落盘内容、槽位字段、`deleg_close_pty` 两个 fd 一起放；
+//   * H 段（工人侧接管）：fork 一个子进程演工人（HUP 的 pipe 当键盘通道 ⇒
+//     keys_dead），它自己读会合点接管、往新 fd 1 写一句 —— 父层从 master 读得到
+//     才算接上（**不能**在 selftest 进程里做：那会改掉自己的 0/1/2）；
+//   * I 段（负向）：worker 态 + HUP 但会合目录里**没有** attach 文件 ⇒
+//     `tui_poll_keys` 仍回 0、`tui_keys_dead` 仍真（找不到文件不许清掉死键状态）。
+// 不变量：只在 `/tmp/uya_dr_*` 里写盘、用完删干净；fork 子进程只交退出码，不打印。
+// ============================================================
+
+// 会合目录前缀（与别的轮次分开，收尾只删自己建的这一层）。
+const TUIS_DR_ROOT: &const byte = "/tmp/uya_dr_";
+
+// H 段父进程读 master 的预算（ms）；子进程等接管的预算（ms）。
+const TUIS_DR_H_MS: i32 = 3000;
+const TUIS_DR_CHILD_MS: i32 = 2000;
+
+// 夹具：建 `/tmp/uya_dr_<suffix><毫秒>` 目录（路径写进 path，不带 NUL）。
+// 目录已存在不算失败（同一毫秒重跑）：判据靠后面的落盘文件。
+fn tuis_dr_mkdir(suffix: &const byte, path: &Buf) void {
+    buf_reset(path);
+    _ = buf_append_cstr(path, TUIS_DR_ROOT);
+    _ = buf_append_cstr(path, suffix);
+    _ = buf_append_i64(path, ua_now_ms() as i64);
+    var z: Buf = buf_new(path.len + 8);
+    defer { buf_free(&z); }
+    _ = buf_append(&z, path.ptr, path.len);
+    _ = buf_append_byte(&z, 0);
+    _ = sys_mkdir(z.ptr as *const byte, 493 as i32) catch {};
+}
+
+// 夹具收尾：删 `<dir>/attach`、`<dir>/attach.tmp` 再删目录本身（尽力而为）。
+fn tuis_dr_cleanup(dir: &const Buf) void {
+    var p: Buf = buf_new(dir.len + 16);
+    defer { buf_free(&p); }
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_cstr(&p, "/attach");
+    _ = buf_append_byte(&p, 0);
+    _ = sys_unlink(p.ptr as *const byte) catch {};
+    buf_reset(&p);
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_cstr(&p, "/attach.tmp");
+    _ = buf_append_byte(&p, 0);
+    _ = sys_unlink(p.ptr as *const byte) catch {};
+    buf_reset(&p);
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_byte(&p, 0);
+    _ = sys_rmdir(p.ptr as *const byte) catch {};
+}
+
+// 夹具：把 `<dir>/attach` 的原始字节读进 out（只读、不删）。false = 打不开。
+fn tuis_dr_read_attach(dir: &const Buf, out: &Buf) bool {
+    var p: Buf = buf_new(dir.len + 16);
+    defer { buf_free(&p); }
+    _ = buf_append(&p, dir.ptr, dir.len);
+    _ = buf_append_cstr(&p, "/attach");
+    _ = buf_append_byte(&p, 0);
+    const fd: i32 = sys_open(p.ptr as *const byte, O_RDONLY as i32, 0)
+        catch { return false; };
+    defer { _ = sys_close(fd) catch {}; }
+    buf_reset(out);
+    var tmp: [byte: 256] = [0: 256];
+    const n: isize = sys_read(fd, &tmp[0], 256) catch { 0 as isize; };
+    if n <= 0 {
+        return false;
+    }
+    return buf_append(out, &tmp[0], n as usize);
+}
+
+// 夹具：把槽位清成零值并让 `dir` 指向临时目录。**局部** Deleg（不碰 `g_deleg`：
+// `tuis_reset` 那一圈会把全局表 deleg_free 掉）。调用方负责 buf_free(&d.dir)。
+fn tuis_dr_slot(d: &Deleg, dir: &const Buf) void {
+    d[0] = deleg_empty();
+    d.dir = buf_new(dir.len + 8);
+    if buf_valid(&d.dir) {
+        _ = buf_append(&d.dir, dir.ptr, dir.len);
+    }
+}
+
+// G 段：父层写会合点 —— 槽位字段、`<dir>/attach` 的内容、路径真能开出从设备、
+// `deleg_close_pty` 把 master 与攥着的从设备一起放掉。
+fn tuis_dr_write_case(tag: &const byte, ok: &bool) void {
+    tuis_dd_reset(100, 30);
+    var dir: Buf = buf_new(128);
+    defer { buf_free(&dir); }
+    tuis_dr_mkdir("g" as &const byte, &dir);
+    defer { tuis_dr_cleanup(&dir); }
+    var d: Deleg = deleg_empty();
+    defer { buf_free(&d.dir); }
+    tuis_dr_slot(&d, &dir);
+    if !deleg_claim_reattach_write(&d, 80, 24) {
+        deleg_close_pty(&d);
+        tuis_fail(tag, "G：父层写会合点失败（判据没有腿）", ok);
+        return;
+    }
+    if d.pty < 0 || d.pty_hold < 0 {
+        tuis_fail(tag, "G：槽位里没记上 master / 攥着的从设备", ok);
+    }
+    if d.pty_cols != 80 as u16 || d.pty_rows != 24 as u16 {
+        tuis_fail(tag, "G：槽位里的正文区尺寸不是 80x24", ok);
+    }
+    var sp: Buf = buf_new(256);
+    defer { buf_free(&sp); }
+    if !tuis_dr_read_attach(&dir, &sp) {
+        tuis_fail(tag, "G：<dir>/attach 没落盘", ok);
+    } else {
+        if sp.len < 6 || !bufx_mem_eq(sp.ptr as &const byte,
+                "/dev/" as &const byte, 5) {
+            tuis_fail(tag, "G：会合文件里的路径不是从设备路径", ok);
+        }
+        // 末字节必须是 '\n'（下标证明放在循环里：固定数组/指针下标都要它）
+        var last: byte = 0;
+        var i: usize = 0;
+        while i < sp.len {
+            last = sp.ptr[i];
+            i = i + 1;
+        }
+        if last != 10 as byte {
+            tuis_fail(tag, "G：会合文件没有以换行结尾", ok);
+        }
+        // 路径本身真能开出从设备（去掉尾 '\n' 之后自己补 NUL）
+        var pz: Buf = buf_new(sp.len + 4);
+        defer { buf_free(&pz); }
+        _ = buf_append(&pz, sp.ptr, sp.len - 1);
+        _ = buf_append_byte(&pz, 0);
+        const sfd: i32 = pty_open_slave(pz.ptr as &const byte);
+        if sfd < 0 {
+            tuis_fail(tag, "G：会合文件里的路径开不出从设备", ok);
+        } else {
+            _ = sys_close(sfd) catch {};
+        }
+    }
+    deleg_close_pty(&d);
+    if d.pty != -1 || d.pty_hold != -1 {
+        tuis_fail(tag, "G：deleg_close_pty 没把两个 fd 一起放掉", ok);
+    }
+}
+
+// H 段子进程体：演一个「键盘通道已死」的工人，读会合点接管，接上之后往新 fd 1
+// 写一句（父层从 master 读得到才算数）。只交退出码，不打印。
+// 返回 0 = 接上了；1 = 没置上 keys_dead；7 = 预算内没接上；9 = 建不出管道。
+fn tuis_dr_child_body(dir: &const Buf) i32 {
+    tui_child_detach();
+    tui_reset_all();
+    tui_set_headless(false);
+    var rfd: i32 = -1;
+    var wfd: i32 = -1;
+    if !tuis_dd_pipe(&rfd, &wfd) {
+        return 9;
+    }
+    tuis_dd_hang_up(wfd);
+    tui_key_fd_set(rfd);
+    tui_worker_mode_on();
+    _ = tui_poll_keys(0);              // 真读一拍，把 keys_dead 置上
+    if !tui_keys_dead() {
+        _ = sys_close(rfd) catch {};
+        return 1;
+    }
+    tui_reattach_dir_set(dir.ptr as &const byte, dir.len);
+    var waited: i32 = 0;
+    while waited < TUIS_DR_CHILD_MS {
+        if !tui_keys_dead() {
+            break;                     // 接上了
+        }
+        _ = tui_poll_keys(0);
+        deleg_wait_slice(20);
+        waited = waited + 20;
+    }
+    if tui_keys_dead() {
+        _ = sys_close(rfd) catch {};
+        return 7;
+    }
+    _ = sys_write(1, "REATTACH-OK\n" as *const byte, 12) catch {};
+    // 不能立刻退：最后一个 slave fd 一关，缓冲里还没被父层读走的字节就没了。
+    deleg_wait_slice(200);
+    return 0;
+}
+
+// 把 H 段子进程的退出码翻回一句人话。
+fn tuis_dr_fail_text(c: i32) &const byte {
+    if c == 1 {
+        return "H：子进程没置上 keys_dead（后面的断言不作数）" as &const byte;
+    }
+    if c == 7 {
+        return "H：2s 内没接上（工人没认出会合文件 / open 从设备失败）"
+            as &const byte;
+    }
+    if c == 9 {
+        return "H：子进程建不出管道（判据没有腿）" as &const byte;
+    }
+    return "H：子进程带着意外的退出码回来了（判据没有作数）" as &const byte;
+}
+
+// H 段：工人侧接管。fork 子进程演工人 —— selftest 自己的 0/1/2 一个字节都不动。
+fn tuis_dr_reattach_case(tag: &const byte, ok: &bool) void {
+    tuis_dd_reset(100, 30);
+    var dir: Buf = buf_new(128);
+    defer { buf_free(&dir); }
+    tuis_dr_mkdir("h" as &const byte, &dir);
+    defer { tuis_dr_cleanup(&dir); }
+    var d: Deleg = deleg_empty();
+    defer { buf_free(&d.dir); }
+    tuis_dr_slot(&d, &dir);
+    if !deleg_claim_reattach_write(&d, 80, 24) {
+        deleg_close_pty(&d);
+        tuis_fail(tag, "H：父层写会合点失败（判据没有腿）", ok);
+        return;
+    }
+    const pid64: i64 = sys_fork() catch { -1 as i64; };
+    if pid64 < 0 {
+        deleg_close_pty(&d);
+        tuis_fail(tag, "H：fork 不出子进程（判据没有腿）", ok);
+        return;
+    }
+    if pid64 == 0 {
+        sys_exit(tuis_dr_child_body(&dir));   // 子进程：只交退出码
+    }
+    const cpid: i32 = i64_to_i32(pid64);
+    var acc: Buf = buf_new(2048);
+    defer { buf_free(&acc); }
+    var waited: i32 = 0;
+    while waited < TUIS_DR_H_MS {
+        var tmp: [byte: 512] = [0: 512];
+        const n: isize = tty_read_stdin(d.pty, &tmp[0], 512, 20);
+        waited = waited + 20;
+        if n > 0 {
+            _ = buf_append(&acc, &tmp[0], n as usize);
+            if bufx_contains(&acc, "REATTACH-OK" as &const byte) {
+                break;
+            }
+        } else if n == -2 {
+            break;                     // 对端关了：不会再有字节
+        }
+    }
+    var st: i32 = 0;
+    var got: i32 = 0;
+    var left: i32 = 0;
+    while left < 1000 {
+        got = sys_waitpid(cpid, &st, 1) catch { 0; };   // 1 = WNOHANG
+        if got == cpid {
+            break;
+        }
+        deleg_wait_slice(10);
+        left = left + 10;
+    }
+    if got != cpid {
+        _ = sys_kill(cpid as i64, 9) catch {};          // 9 = SIGKILL
+        tuis_fail(tag, "H：子进程没退（接管判据不作数）", ok);
+    } else if (st & 127) != 0 {
+        tuis_fail(tag, "H：子进程被信号带走了（判据没有作数）", ok);
+    } else if ((st >> 8) & 255) != 0 {
+        tuis_fail(tag, tuis_dr_fail_text((st >> 8) & 255), ok);
+    }
+    if !bufx_contains(&acc, "REATTACH-OK" as &const byte) {
+        tuis_fail(tag, "H：父层从 master 没读到 REATTACH-OK（没接上）", ok);
+    }
+    deleg_close_pty(&d);
+}
+
+// I 段（负向）：worker 态 + HUP，但会合目录里**没有** attach 文件 ⇒
+// `tui_poll_keys` 仍回 0、`tui_keys_dead` 仍真（找不到会合文件不许清掉死键状态）。
+fn tuis_dr_neg_case(tag: &const byte, ok: &bool) void {
+    tuis_dd_reset(100, 30);
+    var dir: Buf = buf_new(128);
+    defer { buf_free(&dir); }
+    tuis_dr_mkdir("i" as &const byte, &dir);
+    defer { tuis_dr_cleanup(&dir); }
+    tui_reattach_dir_set(dir.ptr as &const byte, dir.len);
+    var rfd: i32 = -1;
+    var wfd: i32 = -1;
+    if !tuis_dd_pipe(&rfd, &wfd) {
+        tui_reattach_dir_set(null as &const byte, 0);
+        tuis_fail(tag, "I：建不出管道（判据没有腿）", ok);
+        return;
+    }
+    tuis_dd_hang_up(wfd);
+    tui_worker_mode_on();
+    tui_key_fd_set(rfd);
+    _ = tui_poll_keys(0);              // 第一拍：真读，把 keys_dead 置上
+    if !tui_keys_dead() {
+        tuis_fail(tag, "I：第一拍没置上 keys_dead（后面的断言不作数）", ok);
+    }
+    const n: usize = tui_poll_keys(0); // 试接管：会合文件不在 ⇒ 什么都不动
+    tui_key_fd_set(0);
+    _ = sys_close(rfd) catch {};
+    if n != 0 {
+        tuis_fail(tag, "I：没有会合文件却回了非 0", ok);
+    }
+    if !tui_keys_dead() {
+        tuis_fail(tag, "I：找不到会合文件就把 keys_dead 清了", ok);
+    }
+    tui_reattach_dir_set(null as &const byte, 0);
+}
+
+// tui-deleg-reattach 轮的入口（父层写会合点 / 工人侧接管 / 负向）。
+// 返回 false = 任一段红。
+export fn tui_deleg_reattach_round(tag: &const byte) bool {
+    var ok: bool = true;
+    tuis_dr_write_case(tag, &ok);
+    tuis_dr_reattach_case(tag, &ok);
+    tuis_dr_neg_case(tag, &ok);
+    tui_key_fd_set(0);
+    tui_reattach_dir_set(null as &const byte, 0);
+    if ok {
+        tuis_ok(tag,
+            "认领接管：父层写会合点 / 工人侧接管 / 找不到文件不动");
     }
     return ok;
 }
