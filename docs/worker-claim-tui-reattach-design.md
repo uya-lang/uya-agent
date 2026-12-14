@@ -127,6 +127,8 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
 
 - 工人卡在非泵点（不调 `tui_poll_keys`）时接管要等它下一次泵：标签先空着，
   等工人泵到就出现画面；工人退出则 pane EOF 收口，不会挂死。
+  **P191 修正**：这段窗口（含老二进制工人永不接管）改为按日志级正文显示，
+  不再整块空白，见 `docs/worker-claim-pending-log-design.md`。
 - 旧 `attach` 文件残留：工人每次读完都 unlink；父进程每次认领都重写。
 - 新 PTY 的 slave 在工人 `open` 之前由父进程攥着（`d.pty_hold`），master 不会
   误报 HUP；工人接管后第一次写字节，父层读到就把 `pty_hold` 关掉。
