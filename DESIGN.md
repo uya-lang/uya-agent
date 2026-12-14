@@ -8941,6 +8941,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `subagent-stop` | P127 人叫停子代理：`/stop` 的三种落点（清单 / 点名 / `all`）+ 空态与非法参数都有回执 + **与 `interrupt_agent` 共用 `deleg_kill`**（工具那条文案逐字不变）+ 命令表里有 `/stop`。全在纯函数层（不 fork），Windows 照跑 |
 | `watch-pick-e2e` | `make e2e-watch-pick`：真终端 + 假网关两条腿 —— ①裸 `/watch` → 清单 → **一次回车**开跟随浮层（`[step …]`/`▸ bash …` 仍在子代理结束之前上屏）；②假网关把父代理的收尾按住 12 s，期间敲 `/watch sub-1` 必须**当场**开浮层（屏幕上还没有 `PARENT-DONE-OK`） |
 | `model-route-e2e` | `make e2e-model-route`：真终端 + **两个**假网关（各自记账模型名与 `Authorization`），两条腿（`--mode text` 带参命令 / `--mode overlay` 浮层）—— 回合被一条慢 bash 撑住时切换模型，断言**回合结束前**信息行就变成新模型/新提供方（实测 102 ms）、之后那条请求打到**新提供方**的网关（旧网关不再收到）、且带的是**新提供方**的密钥（旧密钥不跨提供方），那一轮的答案是新提供方给的。尾判等的是**正面事实** `PROV-B-ANSWER`（以前等「有 `轮 ·` 且没有 `运行中`」，那两半都在回合半途就成立 ⇒ 约 5% 假红，见踩坑 109；基线 104 次红 5 次、修后 104 次全绿，防假绿对照照红）。对照改动前：`VERDICT: FAIL` + 网关记账里 prov-a 收到全部请求（踩坑 96） |
+| `model-switch-e2e` | `make e2e-model-switch`（P188）：真进程 + **两个**假网关，模型在回合里收到 `switch_model` 工具调用并切到另一家 —— ① 会话日志里有回执 `switched: beta/beta-1`（工具真被派发且生效）；② 第 2 条请求打到 B 的端口：`model=beta-1`、`auth` 是 B 的密钥、path 是端点上，且旧提供方的密钥**不跨家**；③ A 只收到第 1 条（切换没生效的话第 2 条会回到 A）；④ 最终答复 `B-ANSWER` 来自 B；⑤ `session/model` 事件 `"source":"model"`、`"model":"beta-1"`；⑥ `settings.yaml` 前后逐字节相同（只切会话，不写回人的默认） |
 | `session-log` | 控制字节按字节往返、半条记录 `dropped_tail`、重建历史 |
 | `json-escape` | `0x00…0x1f` 全转义、无裸控制字节、`jw_key` 同规则 |
 | `ctrl-bytes` / `ctrl-bytes-resp` | mock mode 23：`printf 'A\000B'` 以 `\u0000` 回请求；判定码 240 |
@@ -8965,7 +8966,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 **验证用的 make 目标与快捷入口**
 
 - 总闸门：`make selftest`（离线，含 `p30-check` 与全部轮次，SELFTEST PASS / 退出 0）、`make e2e`（真网关）。
-- 离线配套：`make check`（A1 类型检查）/ `build`（A2 产出 `build/uya-agent`）/ `codegen-audit` / `tui-selftest` / `shell-selftest` / `e2e-config-flags` / `e2e-api` / `e2e-steps` / `e2e-permission` / `e2e-sandbox` / `e2e-tasks` / `e2e-goal` / `e2e-sessions` / `e2e-resume-big` / `e2e-title` / `e2e-model` / `e2e-model-save` / `e2e-model-route` / `e2e-worktree` / `e2e-diff` / `e2e-watch` / `e2e-watch-pick` / `diff-selftest` / `panel-selftest` / `notify-selftest` / `e2e-ws`。
+- 离线配套：`make check`（A1 类型检查）/ `build`（A2 产出 `build/uya-agent`）/ `codegen-audit` / `tui-selftest` / `shell-selftest` / `e2e-config-flags` / `e2e-api` / `e2e-steps` / `e2e-permission` / `e2e-sandbox` / `e2e-tasks` / `e2e-goal` / `e2e-sessions` / `e2e-resume-big` / `e2e-title` / `e2e-model` / `e2e-model-save` / `e2e-model-route` / `e2e-model-switch` / `e2e-worktree` / `e2e-diff` / `e2e-watch` / `e2e-watch-pick` / `diff-selftest` / `panel-selftest` / `notify-selftest` / `e2e-ws`。
 - PTY 场景：`make p30-check`（`testdata/pty_drive.py --suite`，11 个场景；P91 那场 `goal-menu` 是**真按键**那条腿
   —— 输入框的同步采纳路在 headless 里收不到注入的键，只能在真终端里测；P41 那场 `worktree-menu` 走
   两条入口 —— 命令面板里选中 `/worktree` 与裸 `/worktree` —— 到选择框 → ↓ 到 `finish` → 确认框 →
