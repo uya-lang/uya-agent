@@ -116,6 +116,8 @@ C_STATE_SECS = 20.0     # C 腿：等假网关 parent2 / child2 计数器
 D_CLAIM_SECS = 30.0     # D 腿：等「已认领，仍在运行」那条通知被投递 + 认领回话
 D_RESULT_SECS = 40.0    # D 腿：等原工人跑完（那条 sleep 最多 15s）
 D_WAKE_SECS = 40.0      # D 腿：等完成通知叫醒监工（网关 parent_done_reqs）
+D_TAB_PANE_SECS = 3.0   # D 腿：切到工人标签后等它自己的 TUI（`Build` chip）
+D_TAB_BACK_SECS = 5.0   # D 腿：切回主标签后等主屏回来
 
 CSI_RE = re.compile(rb"\x1b\[([0-9;?]*)([A-Za-z])")
 OSC_RE = re.compile(rb"\x1b\]([^\x07\x1b]*)(\x07|\x1b\\)")
@@ -1156,10 +1158,81 @@ def stage_d_detach(fd, scr, dl, v, workspace, raw):
                                v.get("worker_starttime"))
 
 
+def claim_tab_probe(fd, scr, dl, raw, before, budget):
+    """D 腿：Ctrl+B n 之后边等边认「工人标签」——pane 态 / 日志态都算切到了。
+
+    返回 (pane_seen, switched_seen)：pane_seen 要求屏上出现**工人自己的 TUI**
+    （信息行 `Build` chip；主代理那套是 `Monitor`）；switched_seen 只要求屏
+    确实换成了工人标签（日志级正文的 `[started` / `[turn 开始]`，或底部那句
+    「输入仍发给主代理」/ pane 态的 `shift+拖选`）—— 后者在没有 PTY 的老二进制
+    上也能绿，用来把「切标签这个动作」与「标签是不是 TUI pane」分开判。
+    """
+    pane_seen = False
+    switched = False
+    end = time.monotonic() + dl.slice(budget)
+    while time.monotonic() < end:
+        t = scr.text()
+        if t != before:
+            if "Build" in t:
+                pane_seen = True
+            if ("Build" in t or "[started" in t or "[turn 开始]" in t
+                    or "输入仍发给主代理" in t or "shift+拖选" in t):
+                switched = True
+        if pane_seen:
+            break
+        if not pump(fd, scr, 0.1, raw):
+            break
+    return pane_seen, switched
+
+
+def wait_main_tab(fd, scr, budget, dl, raw):
+    """等主标签回来：标签条上 `[main]` 又是活动格，两种子标签提示都消失。
+
+    不能只看 `Monitor`：日志级子标签的底部仍是主代理那套输入区（也有 Monitor
+    chip）。也不能靠「屏上没有 `Build`」：逐行差分重画会留下没被覆写的旧格，
+    所以正判据取活动格的方括号（见 `tabsbar_draw_item`：活动格是 `[名字]`）。
+    """
+    end = time.monotonic() + dl.slice(budget)
+    while time.monotonic() < end:
+        t = scr.text()
+        if ("[main]" in t and "Ask anything" in t
+                and "shift+拖选" not in t
+                and "输入仍发给主代理" not in t):
+            return True
+        if not pump(fd, scr, 0.1, raw):
+            break
+    return False
+
+
+def claim_tab_check(fd2, scr2, dl, v, raw2):
+    """D 腿 ②：认领来的工人标签必须是**工人自己的 TUI pane**，不是日志级正文。
+
+    时机很紧：工人那条 `sleep 15` 还在跑，它一跑完标签就关、活动标签自动回
+    main —— 所以这段放在 `frame2_ok` 之后立刻做，超时给短，失败不抛异常。
+    """
+    before = scr2.text()
+    send(fd2, b"\x02n")                    # Ctrl+B n = 下一个标签（工人）
+    pane, switched = claim_tab_probe(fd2, scr2, dl, raw2, before,
+                                     D_TAB_PANE_SECS)
+    pump(fd2, scr2, 0.25, raw2)            # 让这一帧画完再读底部提示
+    t = scr2.text()
+    v["claim_tab_pane"] = pane
+    v["claim_tab_switched"] = switched
+    # pane 态底部是 `shift+拖选 = 原生选择`；日志级子标签是「输入仍发给主代理」
+    # （文案见 src/term/tui/tabs.uya 的 tabsbar_hint_draw）。
+    v["claim_tab_hint"] = ("shift+拖选" in t
+                           and "输入仍发给主代理" not in t)
+    send(fd2, b"\x02p")                    # Ctrl+B p = 上一个标签（回 main）
+    v["claim_tab_back"] = wait_main_tab(fd2, scr2, D_TAB_BACK_SECS, dl, raw2)
+
+
 def stage_d_claim(fd2, scr2, dl, v, port, workspace, raw2):
     """D 腿 ②：`--continue` 回来 → **认领**原工人，不许续跑出第二个。"""
     pump(fd2, scr2, dl.slice(FRAME_SECS), raw2)
     v["frame2_ok"] = "Ask anything" in scr2.text()
+    # 趁工人还在 `sleep 15` 的窗口里切一趟标签：认领来的工人标签应当是它自己
+    # 的 TUI pane（`Build` chip + pane 态提示），不是日志级正文。
+    claim_tab_check(fd2, scr2, dl, v, raw2)
     st = state_get(port)
     sleep_secs = int(st.get("sleep_secs", 15)) if st else 15
     # 全局扫描用**整条命令**当 needle：本机 / CI 上可能还有别人的 `sleep 15`
@@ -1354,6 +1427,13 @@ def check_leg_d(v):
           "父进程退出那一刻工人已经不在了（D 腿前提不成立：它应该还在跑）")
     # 认领而不是续跑：通知、回合、注册表、网关四条腿。
     check(v.get("frame2_ok"), "第二个 TUI 首帧没画出来")
+    # 认领来的工人标签：得是**工人自己的 TUI pane**，不是日志级正文。
+    check(v.get("claim_tab_pane"),
+          "认领来的工人标签不是 TUI pane（屏上没有 Build chip）")
+    check(v.get("claim_tab_hint"),
+          "认领来的工人标签底部不是 pane 提示（缺 shift+拖选 / "
+          "出现『输入仍发给主代理』）")
+    check(v.get("claim_tab_back"), "切回主标签失败")
     check(v.get("claim_note"),
           "监工上下文没有「已认领，仍在运行」（工人没被认领回来）")
     check(v.get("claim_ok_seen"),
@@ -1426,7 +1506,9 @@ def main():
         keys = ("frame_ok", "gateway_state_ok", "worker_pid", "worker_spawned",
                 "tab_seen", "parent_idle", "alive_before_detach",
                 "exit_code", "detach_line", "detach_event", "alive_at_exit",
-                "frame2_ok", "claim_note", "claim_ok_seen",
+                "frame2_ok", "claim_tab_switched", "claim_tab_pane",
+                "claim_tab_hint", "claim_tab_back",
+                "claim_note", "claim_ok_seen",
                 "parent_claim_reqs", "parent_spawns_d", "start_count",
                 "start_id2", "handoff_count", "sleep_pids", "sleep_count",
                 "max_sleeps", "orig_worker_alive", "sleep_in_orig",
