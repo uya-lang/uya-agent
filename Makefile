@@ -178,7 +178,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya src/media/clipkind.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya src/selftest/st_par_cap.uya src/selftest/st_resprobe.uya \
-       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_goal.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
+       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_model_switch.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_goal.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/st_sess_compact.uya src/selftest/st_sess_prefix.uya \
        src/selftest/st_wt_worker.uya \
        src/selftest/st_redact_bgn.uya \
@@ -207,7 +207,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -561,7 +561,8 @@ lint-size-all:
 #   本仓实测：90 文件树上净增 50 个函数 + `rm -rf build && make build` → 通过（静态链接审计通过）。
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+# 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -1306,6 +1307,128 @@ e2e-model-route: build
 		echo "FAIL: prov-a 的密钥被发到了 prov-b 的主机（凭据泄露）"; exit 1; \
 	fi; \
 	echo "e2e-model-route: 通过（回合运行中切换当场生效 + 请求改打新提供方 + 换用新提供方的密钥）"
+
+# P188：**模型自己切模型/提供方**（`switch_model`，真进程 + 两个假网关，离线）。
+# 工具面在真回合循环里跑：模型收到 A 网关给的 `switch_model` 工具调用，切到 B 家
+# 的模型，下一条请求必须打到 B 的端口并带 B 的密钥。判据全是进程外可观察的事实：
+#   ① 会话日志里有工具回执 `switched: beta/beta-1`（工具真的被派发并生效）；
+#   ② 第 2 条请求打到网关 B：model=beta-1、auth 是 B 的密钥、path 是端点上；
+#   ③ 网关 A 只有第 1 条（切换没生效的话那条会回到 A，日志里当场可判）；
+#   ④ 最终答复是 B 给的（输出里是 B-ANSWER，A 那条只会回 A-ANSWER）；
+#   ⑤ settings.yaml 前后逐字节相同（session-only：模型不替人改下次的默认）；
+#   ⑥ 会话日志的 `session/model` 事件 `source` 是 `model`（不是 human）。
+# 两个网关是同一份脚本（testdata/mock_gateway_switch.py）的两个 listener：
+# A 的第 1 条回 `switch_model` 的 tool_calls，B 回普通文本 B-ANSWER（全局序号
+# 于是「第 2 条必须在 B」是可 grep 的事实）。
+# 宿主 env 一律清掉（`env -i`）：本机导出了 UYA_AGENT_*，不清会把判据搅在一起。
+e2e-model-switch: build
+	@set -e; \
+	ws=build/selftest_p188_switch; rm -rf $$ws; \
+	mkdir -p $$ws/home $$ws/ws; \
+	python3 testdata/mock_gateway_switch.py --log $$ws/gw.log \
+	    > $$ws/ports.txt 2>&1 & \
+	gw=$$!; \
+	trap 'kill $$gw 2>/dev/null || true' EXIT; \
+	i=0; pa=""; pb=""; \
+	while [ $$i -lt 100 ]; do \
+	    pa=$$(sed -n 's/^PORT-A //p' $$ws/ports.txt); \
+	    pb=$$(sed -n 's/^PORT-B //p' $$ws/ports.txt); \
+	    if [ -n "$$pa" ] && [ -n "$$pb" ]; then break; fi; \
+	    i=$$((i+1)); sleep 0.05; \
+	done; \
+	if [ -z "$$pa" ] || [ -z "$$pb" ]; then \
+	    echo "FAIL: 假网关没打印两个端口"; cat $$ws/ports.txt; \
+	    exit 1; \
+	fi; \
+	home=$$ws/home; \
+	printf 'agent-default-model:\n  provider: alpha\n  model: alpha-1\n' \
+	    > $$home/settings.yaml; \
+	printf '%s\n' \
+	    'llm-pi-ai:' \
+	    '  providers:' \
+	    '    {' \
+	    '      alpha:' \
+	    '        {' \
+	    '          api: openai-completions,' \
+	    '          apiKeyEnv: SWITCH_KEY_A,' \
+	    "          baseURL: http://127.0.0.1:$$pa/v1," \
+	    '          models: [ { id: alpha-1, contextWindow: 111000 } ]' \
+	    '        },' \
+	    '      beta:' \
+	    '        {' \
+	    '          api: openai-completions,' \
+	    '          apiKeyEnv: SWITCH_KEY_B,' \
+	    "          baseURL: http://127.0.0.1:$$pb/v1," \
+	    '          models: [ { id: beta-1, contextWindow: 222000 } ]' \
+	    '        }' \
+	    '    }' \
+	    >> $$home/settings.yaml; \
+	cp $$home/settings.yaml $$home/settings.before; \
+	env -i PATH=/usr/bin:/bin HOME="$$HOME" \
+	    SWITCH_KEY_A=key-of-prov-a SWITCH_KEY_B=key-of-prov-b \
+	    $(CURDIR)/$(OUT) --dsh-home $$home \
+	    --agent-home $$home/agent --workspace $$ws/ws \
+	    --no-tui --quiet --no-worktree --no-memory \
+	    --no-title --no-title-auto --max-steps 6 \
+	    "切到 beta 那家回答一下" > $$ws/out.txt 2>&1 || true; \
+	slog=$$(find $$home/agent -name session.jsonl | head -1); \
+	if [ -z "$$slog" ]; then \
+	    echo "FAIL: 一次性回合没写出会话日志"; \
+	    cat $$ws/out.txt; exit 1; \
+	fi; \
+	if ! grep -q 'switched: beta/beta-1' "$$slog"; then \
+	    echo "FAIL: 会话日志里没有 switch_model 的回执"; \
+	    echo "--- out ---"; tail -n 20 $$ws/out.txt; \
+	    echo "--- tool/result ---"; grep '"tool/result"' "$$slog" | tail -n 3; \
+	    exit 1; \
+	fi; \
+	b=$$(grep '^GW-B #' $$ws/gw.log || true); \
+	if ! echo "$$b" | grep -q '^GW-B #2 '; then \
+	    echo "FAIL: 网关 B 没收到第 2 条请求（切换没换到 B）"; \
+	    tail -n 10 $$ws/gw.log; exit 1; \
+	fi; \
+	if ! echo "$$b" | grep -q 'model=beta-1 '; then \
+	    echo "FAIL: 发到 B 的请求 model 不是 beta-1"; echo "$$b"; exit 1; \
+	fi; \
+	if ! echo "$$b" | grep -q 'auth=Bearer key-of-prov-b '; then \
+	    echo "FAIL: 发到 B 的请求没带 B 的密钥"; echo "$$b"; exit 1; \
+	fi; \
+	if echo "$$b" | grep -q 'key-of-prov-a'; then \
+	    echo "FAIL: A 的密钥被发到了 B（凭据跨提供方）"; \
+	    echo "$$b"; exit 1; \
+	fi; \
+	if ! echo "$$b" | grep -q 'path=/v1/chat/completions$$'; then \
+	    echo "FAIL: 发到 B 的请求 path 不是那个端点"; \
+	    echo "$$b"; exit 1; \
+	fi; \
+	a_hits=$$(grep -c '^GW-A #' $$ws/gw.log || true); \
+	if [ "$$a_hits" != "1" ]; then \
+	    echo "FAIL: 网关 A 收到了 $$a_hits 条请求（应当只有第 1 条）"; \
+	    tail -n 10 $$ws/gw.log; exit 1; \
+	fi; \
+	if grep -q '^GW-A #2 ' $$ws/gw.log; then \
+	    echo "FAIL: 网关 A 收到了第 2 条请求（切完还在打旧提供方）"; \
+	    tail -n 10 $$ws/gw.log; exit 1; \
+	fi; \
+	if ! grep -q 'B-ANSWER' $$ws/out.txt; then \
+	    echo "FAIL: 最终答复不是 B 给的（输出里没有 B-ANSWER）"; \
+	    cat $$ws/out.txt; exit 1; \
+	fi; \
+	if ! cmp -s $$home/settings.before $$home/settings.yaml; then \
+	    echo "FAIL: settings.yaml 被写回了（模型不许改人的默认）"; \
+	    diff -u $$home/settings.before $$home/settings.yaml || true; \
+	    exit 1; \
+	fi; \
+	sm=$$(grep '"type":"session/model"' "$$slog" || true); \
+	if ! echo "$$sm" | grep -q '"source":"model"'; then \
+	    echo "FAIL: session/model 的 source 不是 model"; \
+	    echo "$$sm" | tail -n 3; exit 1; \
+	fi; \
+	if ! echo "$$sm" | grep -q '"model":"beta-1"'; then \
+	    echo "FAIL: session/model 里没有新模型 beta-1"; \
+	    echo "$$sm" | tail -n 3; exit 1; \
+	fi; \
+	echo "e2e-model-switch: 通过（回执 + 第 2 条打到 B + 不写回设置 + source=model）"
 
 # P37：Git worktree（离线，真 git）：独立工作区执行 → 合并 → 删除
 #   ① 默认就开（P111：不需要任何参数；以前这里传的是 --worktree）：会话里真的有

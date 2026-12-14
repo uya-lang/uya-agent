@@ -1319,7 +1319,7 @@ front-matter = `---` 包起来的 YAML，必填 `name`（kebab-case，`[a-z0-9-]
 
 ### 6.1 工具目录：固定顺序
 
-30 个工具按**固定顺序**拼进请求（`tools_json`，`src/agent/ag_tools_schema.uya`）。
+32 个工具按**固定顺序**拼进请求（`tools_json`，`src/agent/ag_tools_schema.uya`）。
 顺序**恒定**是关键设计：工具目录跨模式稳定 ⇒ 前缀缓存不会因为「模式变了」而失效。
 
 | 组 | 工具 | 条件 |
@@ -1332,11 +1332,14 @@ front-matter = `---` 包起来的 YAML，必填 `name`（kebab-case，`[a-z0-9-]
 | 子代理 | `subagent` `subagent_fork` `list_agents` `subagent_output` `send_message` `interrupt_agent` `ralph` | 总是 |
 | 目标 | `create_goal` `get_goal` `update_goal` | 总是 |
 | 编排 | `workflow` | 总是 |
+| 模型（P188） | `switch_model` | 总是（只切本会话的路线；`source=model`，不写回设置） |
 | 插件（P70） | `mcp`（元工具）；每个 MCP 插件自己报的工具 | **配了 MCP server 时才出现**（没配时工具表逐字节不变，见 §21） |
 
 schema 文本是 `TOOL_*` 常量（`src/agent/ag_tools_schema.uya`），逐字对齐 DSH v0.1.1-rc.2 的
-standard preset。**例外**是本仓自有的三个：`uya_notes`（P63，速查表）、`compact`
-（P120，模型主动压缩，见 §5.3.3）与 `run_shell`（死常量，未被 `tools_json` 引用）。
+standard preset。**例外**是本仓自有的四个：`uya_notes`（P63，速查表）、`compact`
+（P120，模型主动压缩，见 §5.3.3）、`switch_model`（P188，模型/提供方自切，见
+[docs/model-self-switch-design.md](docs/model-self-switch-design.md)）与 `run_shell`
+（死常量，未被 `tools_json` 引用）。
 
 **两种协议的 schema 差异只用文本变换实现**：`TOOL_FLAT_STRIP`（31 字节）去掉
 `{"type":"function","function":{` 前缀 + 去掉尾部大括号 → Responses 形状。这样**只有一份**
@@ -1379,6 +1382,7 @@ schema 真值，不会两边漂移。
 | `workflow` | `meta` `script` | `args` | 见 §9.4 |
 | `worktree` | `action` | `message` `keepWorktree` `worker` | 见 §10 |
 | `set_title` | `title` | — | 见 §11.7 |
+| `switch_model` | — | `model` `provider` | 无参 = 当前模型 + 目录报告；带 `model` = 切（仅本会话，`source=model`，不写回设置；目录外 / 显式提供方没发布 ⇒ `error: …` 并回报目录） |
 
 **统一约定**：工具内部任何失败**都不抛错**，一律写成 `error: ...` / `Error: ...` 文本回给模型，
 让它自己纠正。只有「必须中断回合」的才走错误码。
@@ -1876,7 +1880,7 @@ P71 补上写回，对齐 DSH 自己的行为：它的 `selectModel` RPC 会调
 | 项 | 本仓（`session/dshsave.uya`） |
 |---|---|
 | 触发 | 只有人：滚动模式 `/model <名字>`、`/effort <档位>`、TUI 浮层里选中（三条入口共用 `agent_model_save_default`） |
-| 不触发 | `--model` / `--effort`（CLI 一次性，DSH 的 entry-point 同口径）、`--resume` 的会话记录、`--exec-effort` 自动降档 |
+| 不触发 | `--model` / `--effort`（CLI 一次性，DSH 的 entry-point 同口径）、`--resume` 的会话记录、`--exec-effort` 自动降档、模型的 `switch_model`（只切本会话，落 `source=model` 的 `session/model`，不碰设置） |
 | 写什么 | **完整选择**：`provider` + `model` + `reasoningEffort` 一起。理由与 DSH 的注释一致 —— 「下一个模型没有档位时，只有一次完整的选择才能把 effort 清掉」 |
 | 改多少 | 只有那个节里的目标行；注释 / `!!js` 行 / 块标量 / 兄弟节**逐字节不变**，行数都不变 |
 | 提交 | `<file>.lock` 独占创建（0600）→ **重读** → 改 → `<file>.<pid>-<ms>.tmp` → `rename`；与 DSH 的 `dsh-atomic-write` 同一协议 |
@@ -8937,6 +8941,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `subagent-stop` | P127 人叫停子代理：`/stop` 的三种落点（清单 / 点名 / `all`）+ 空态与非法参数都有回执 + **与 `interrupt_agent` 共用 `deleg_kill`**（工具那条文案逐字不变）+ 命令表里有 `/stop`。全在纯函数层（不 fork），Windows 照跑 |
 | `watch-pick-e2e` | `make e2e-watch-pick`：真终端 + 假网关两条腿 —— ①裸 `/watch` → 清单 → **一次回车**开跟随浮层（`[step …]`/`▸ bash …` 仍在子代理结束之前上屏）；②假网关把父代理的收尾按住 12 s，期间敲 `/watch sub-1` 必须**当场**开浮层（屏幕上还没有 `PARENT-DONE-OK`） |
 | `model-route-e2e` | `make e2e-model-route`：真终端 + **两个**假网关（各自记账模型名与 `Authorization`），两条腿（`--mode text` 带参命令 / `--mode overlay` 浮层）—— 回合被一条慢 bash 撑住时切换模型，断言**回合结束前**信息行就变成新模型/新提供方（实测 102 ms）、之后那条请求打到**新提供方**的网关（旧网关不再收到）、且带的是**新提供方**的密钥（旧密钥不跨提供方），那一轮的答案是新提供方给的。尾判等的是**正面事实** `PROV-B-ANSWER`（以前等「有 `轮 ·` 且没有 `运行中`」，那两半都在回合半途就成立 ⇒ 约 5% 假红，见踩坑 109；基线 104 次红 5 次、修后 104 次全绿，防假绿对照照红）。对照改动前：`VERDICT: FAIL` + 网关记账里 prov-a 收到全部请求（踩坑 96） |
+| `model-switch-e2e` | `make e2e-model-switch`（P188）：真进程 + **两个**假网关，模型在回合里收到 `switch_model` 工具调用并切到另一家 —— ① 会话日志里有回执 `switched: beta/beta-1`（工具真被派发且生效）；② 第 2 条请求打到 B 的端口：`model=beta-1`、`auth` 是 B 的密钥、path 是端点上，且旧提供方的密钥**不跨家**；③ A 只收到第 1 条（切换没生效的话第 2 条会回到 A）；④ 最终答复 `B-ANSWER` 来自 B；⑤ `session/model` 事件 `"source":"model"`、`"model":"beta-1"`；⑥ `settings.yaml` 前后逐字节相同（只切会话，不写回人的默认） |
 | `session-log` | 控制字节按字节往返、半条记录 `dropped_tail`、重建历史 |
 | `json-escape` | `0x00…0x1f` 全转义、无裸控制字节、`jw_key` 同规则 |
 | `ctrl-bytes` / `ctrl-bytes-resp` | mock mode 23：`printf 'A\000B'` 以 `\u0000` 回请求；判定码 240 |
@@ -8961,7 +8966,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 **验证用的 make 目标与快捷入口**
 
 - 总闸门：`make selftest`（离线，含 `p30-check` 与全部轮次，SELFTEST PASS / 退出 0）、`make e2e`（真网关）。
-- 离线配套：`make check`（A1 类型检查）/ `build`（A2 产出 `build/uya-agent`）/ `codegen-audit` / `tui-selftest` / `shell-selftest` / `e2e-config-flags` / `e2e-api` / `e2e-steps` / `e2e-permission` / `e2e-sandbox` / `e2e-tasks` / `e2e-goal` / `e2e-sessions` / `e2e-resume-big` / `e2e-title` / `e2e-model` / `e2e-model-save` / `e2e-model-route` / `e2e-worktree` / `e2e-diff` / `e2e-watch` / `e2e-watch-pick` / `diff-selftest` / `panel-selftest` / `notify-selftest` / `e2e-ws`。
+- 离线配套：`make check`（A1 类型检查）/ `build`（A2 产出 `build/uya-agent`）/ `codegen-audit` / `tui-selftest` / `shell-selftest` / `e2e-config-flags` / `e2e-api` / `e2e-steps` / `e2e-permission` / `e2e-sandbox` / `e2e-tasks` / `e2e-goal` / `e2e-sessions` / `e2e-resume-big` / `e2e-title` / `e2e-model` / `e2e-model-save` / `e2e-model-route` / `e2e-model-switch` / `e2e-worktree` / `e2e-diff` / `e2e-watch` / `e2e-watch-pick` / `diff-selftest` / `panel-selftest` / `notify-selftest` / `e2e-ws`。
 - PTY 场景：`make p30-check`（`testdata/pty_drive.py --suite`，11 个场景；P91 那场 `goal-menu` 是**真按键**那条腿
   —— 输入框的同步采纳路在 headless 里收不到注入的键，只能在真终端里测；P41 那场 `worktree-menu` 走
   两条入口 —— 命令面板里选中 `/worktree` 与裸 `/worktree` —— 到选择框 → ↓ 到 `finish` → 确认框 →
