@@ -480,6 +480,110 @@ fn deleg_ended_has(set: &const Buf, id: i32) bool {
     return false;
 }
 
+// ============================================================
+// 认领工人 TUI 接管（reattach）：父层这一半
+//
+// 认领回来的工人**还活着**（不重新 spawn，见 `deleg_resume_scan` 的活槽分支），
+// 可它那块 PTY 的 master 已经跟着旧父进程一起没了 ⇒ 它那套 TUI 停在
+// `g_tui_keys_dead`，父层也没有 master ⇒ 标签只能停在日志级（ATAB_K_LOG）。
+//
+// 这里做的是：另开一对 PTY，把**从设备路径**写进 `<dir>/attach` 这个文件会合点，
+// master 存进槽位（`d.pty`），ag_tabs 于是自动建出 `ATAB_K_AGENT` 的 pane；工人
+// 那一侧（term/tui/hook.uya 的 `tui_reattach_try`）读到路径自己 open 从设备 +
+// dup2 到 0/1/2 重进 TUI。**不杀工人、不重放会话、不改通知文案**。
+// ============================================================
+
+// 认领接管失败时把这对 fd 一起放掉（master 与攥着的从设备都不留）。
+fn deleg_claim_pty_drop(pm: i32, ps: i32) void {
+    pty_close(pm);
+    pty_close(ps);
+}
+
+// 纯文件/PTY 那一半（自测直接调它，不必 fork 工人）：
+//   ① 开一对 PTY（尺寸按父画布的正文区 cols × rows）；
+//   ② 从设备路径去掉尾 NUL + 一个 '\n' 写进 `<dir>/attach.tmp`；
+//   ③ 原子 rename 成 `<dir>/attach`（工人要么读不到、要么读到一份完整的路径）；
+//   ④ 成功才落槽位：master 进 `d.pty`、**从设备进 `d.pty_hold` 且不关**。
+// 为什么攥着从设备：工人还没 open 新从设备之前，master 会 poll 出 HUP / 读 EIO，
+// `pane_read` 会置 `p.eof` 把刚建好的标签当场收掉（见 `Deleg.pty_hold` 的注释）。
+// 返回 false = 没接成（调用方保持 `d.pty = -1`，退化成今天的日志级标签）。
+fn deleg_claim_reattach_write(d: &Deleg, cols: usize, rows: usize) bool {
+    if d.dir.len == 0 || d.pty >= 0 {
+        return false;
+    }
+    var pm: i32 = -1;
+    var ps: i32 = -1;
+    if !pty_open(&pm, &ps) {
+        return false;
+    }
+    var spath: Buf = buf_new(128);
+    defer { buf_free(&spath); }
+    if !pty_slave_path(pm, &spath) || spath.len < 2 {
+        deleg_claim_pty_drop(pm, ps);
+        return false;
+    }
+    pty_set_winsize(pm, cols, rows);
+    var tmpz: Buf = buf_new(d.dir.len + 32);
+    defer { buf_free(&tmpz); }
+    _ = buf_append(&tmpz, d.dir.ptr, d.dir.len);
+    _ = buf_append_cstr(&tmpz, "/attach.tmp");
+    _ = buf_append_byte(&tmpz, 0);
+    const wfd: i32 = sys_open(tmpz.ptr as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch { -1; };
+    if wfd < 0 {
+        deleg_claim_pty_drop(pm, ps);
+        return false;
+    }
+    // spath 带尾 NUL（喂 sys_open 用的），写进会合文件时**不带**它
+    const wlen: usize = spath.len - 1;
+    var wok: bool = write_all_fd(wfd, spath.ptr as &const byte, wlen);
+    if wok {
+        wok = write_all_fd(wfd, "\n" as &const byte, 1);
+    }
+    _ = sys_close(wfd) catch {};
+    if !wok {
+        _ = sys_unlink(tmpz.ptr as *const byte) catch {};
+        deleg_claim_pty_drop(pm, ps);
+        return false;
+    }
+    var finz: Buf = buf_new(d.dir.len + 32);
+    defer { buf_free(&finz); }
+    _ = buf_append(&finz, d.dir.ptr, d.dir.len);
+    _ = buf_append_cstr(&finz, "/attach");
+    _ = buf_append_byte(&finz, 0);
+    if (sys_rename(tmpz.ptr as &const byte, finz.ptr as &const byte)
+        catch { -1; }) != 0 {
+        _ = sys_unlink(tmpz.ptr as *const byte) catch {};
+        deleg_claim_pty_drop(pm, ps);
+        return false;
+    }
+    d.pty = pm;
+    d.pty_cols = cols as u16;
+    d.pty_rows = rows as u16;
+    d.pty_hold = ps;               // **不关**：工人接管之后才放开（见字段注释）
+    return true;
+}
+
+// 认领接管的**闸门**：判据与 `deleg_want_tui` 同口径 —— 滚动模式 / headless /
+// 太小的终端（32×9 是 TUI 自己肯画的最小尺寸）没有 pane 可建，接上去也没人画。
+// 失败**不许**改成续跑：`d.pty` 保持 -1，退化成今天的日志级标签（既有行为）。
+fn deleg_claim_reattach(cfg: &const Config, d: &Deleg) bool {
+    if cfg.deleg_depth != 0 {
+        return false;                  // 孙代理不接（同 deleg_want_tui）
+    }
+    if !tui_active() || tui_cols() < 32 || tui_rows() < 9 {
+        return false;
+    }
+    if d.dir.len == 0 || d.pty >= 0 {
+        return false;
+    }
+    const rows: usize = tui_rows() - 1;      // 顶部 1 行留给标签条
+    if rows < 1 {
+        return false;
+    }
+    return deleg_claim_reattach_write(d, tui_cols(), rows);
+}
+
 // `--resume` / `/resume` 后重放父会话日志里的 `subagent/*` 事件：
 // 还活着的（pid 在 + starttime 对得上）重新登记成 RUNNING；已经退出的
 // 登记成终态。同 id / 同 sid 只登记一次，next_id 接着**所有事件**的最大
@@ -710,6 +814,10 @@ export fn deleg_resume_scan(cfg: &const Config, t: &DelegTable) void {
             }
         }
         if alive {
+            // 认领接管（reattach）：给这个还活着的工人另开一对 PTY，把从设备路径
+            // 写进 `<dir>/attach` 交给工人自己 open 重进 TUI。失败就保持
+            // `d.pty = -1`（退化成今天的日志级标签），**绝不**改成续跑。
+            _ = deleg_claim_reattach(cfg, d);
             // §7.2-3：仍在跑的补发一条「已认领」，免得监工回来第一眼看不见
             var note: Buf = buf_new(256);
             defer { buf_free(&note); }
