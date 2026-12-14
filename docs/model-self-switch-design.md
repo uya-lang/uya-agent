@@ -85,9 +85,9 @@
    `export fn agent_model_tool_switch(cfg: &Config, args: &const JsonValue, out: &Buf) void`
    （≤100 行）。流程：
    * 取 `model` / `provider`（`js_obj_get_str_unescaped`，缺省即空）；
+   * 幂等短路（**不依赖目录**，所以放在 ensure 之前）：`model` 等于 `cfg.model`
+     且（`provider` 空或等于 `cfg.provider`）⇒ `already:`；
    * `agent_models_ensure(cfg)`；
-   * 幂等短路：`model` 等于 `cfg.model` 且（`provider` 空或等于 `cfg.provider`）⇒
-     `already:`；
    * 查目录：`mx_find(&g_mc, prov, pn, model, mn)`；`prov` 空时它本身就是跨提供方查。
      查不到时按 `pn > 0` 分成两条错误文案（显式 provider 不回退）；
    * 命中 ⇒ `agent_model_apply(cfg, e.provider…, e.model…, "model", true)`
@@ -127,14 +127,17 @@ description 文字（−397 B）后 `tools=13895 B`（32 条），两个预算�
 | 报告模式 | 空 args ⇒ 输出含 `model`、`可选模型`，`cfg` 一个字节不变 |
 | 同提供方切 | `{"model":"a-two"}` ⇒ provider=alpha、ctx=222000、输出 `switched:` |
 | 跨提供方切 | `{"model":"a-two","provider":"delta"}` ⇒ provider=delta、ctx=333000 |
-| 端点跟随 | 切到 beta/b-plain（beta 有 baseURL）⇒ `cfg.base_url` 跟着换 |
+| 端点跟随 | e2e 断言第 2 条请求打到 B 的端口（自测轮不重复断 `base_url`） |
+| 同名省略 provider | `{"model":"a-two"}` ⇒ 落在目录第一条（alpha/a-two） |
+| 日志来源 | 会话日志的 `session/model` 事件 `"source":"model"`、模型是切换后的那一对 |
 | 幂等 | 再切同一对 ⇒ `already:`，cfg 不变 |
 | 目录外 | `{"model":"nope"}` ⇒ `error:`，cfg 不变 |
 | 显式 provider 钉住 | `{"model":"b-plain","provider":"alpha"}` ⇒ `error:`，cfg 不变（不回退） |
 | 空目录 | 复位目录后调用 ⇒ `error: no model catalog`（不崩） |
 | 不写设置 | fixture `settings.yaml` 前后逐字节相同（工具不碰写回） |
 
-夹具复用 `MX_HOME` / `mx_fixture_write` / `mx_set_home`（`st_tasks_ws.uya` 那套）。
+夹具自建（`build/selftest_p188_home`，六条目录、含 alpha/delta 同名条目）——
+不复用 P37 的 `MX_HOME`：那条 fixture 会随别的轮次长，断言基准必须独立。
 
 ### 6.2 e2e（新目标 `make e2e-model-switch`，真二进制 + 两个假网关）
 
@@ -171,10 +174,11 @@ Makefile 目标断言（离线；`env -i` 清掉宿主导出的 `UYA_AGENT_*`）
 
 * `README.md`：工具分组表加一行；§7「模型、工作区与 worktree」补「模型也能自己切」
   的三条口径（会话内 / 不写回 / 目录外拒绝），并把「子代理…不能自己切」改成新事实。
-* `DESIGN.md`：§6.1 工具目录（30 → 32 的**实际**条数、加一条；工具表说明里的
+* `DESIGN.md`：§6.1 工具目录（31 → 32 的**实际**条数、加一条；工具表说明里的
   「本仓自有」清单加 `switch_model`）、§6.2 契约表加一行、§8.8.1 的「不触发写回」
   清单加「模型的 `switch_model`」。
-* `docs/tool-schema-cost-design.md`：条数 31 → 32、实测字节数更新（测出来再填）、
+* `docs/tool-schema-cost-design.md`：条数 31 → 32、实测字节数更新
+  （`tools=13895 B`）、
   一句话说明「新增一条、按 §4 压回了目标线」。
 * 本文档即设计记录。
 
