@@ -69,6 +69,24 @@ prompt cache 才稳定）。本期的口径因此是：
 条数不变量从 31 变成 32；`st_prompt_budget` 的 `PBM_TOOLS_COUNT` /
 `PBM_TOOL_NAMES` 同步 +1，两个预算数字一个都没改。
 
+### 3.2 派工验收轮：`worktree` 换新分工的措辞
+
+`docs/monitor-dispatch-only-design.md` D6 只换 `TOOL_WORKTREE` 的两段
+文字：结构、字段、顺序、枚举（9 个 action）、条数都不动。
+
+* description 新文本（源码里是一行，这里为排版折行）：
+  `Git worktrees; the shared checkout stays untouched. workers lists
+  worker trees with sid.` 之后说明「**新开的验收工人**验生产者树、
+  验过才用 `worker-finish`（`worker=<producer sid>`）提交 + 合入父
+  分支 + 删树，或用 `worker-discard`」，以及「监工只在清遗留时传
+  `sub-N`；`finish` / `discard` / `reclaim` 仍只根会话」。
+* `worker` 参数描述：`sub-N/N (monitor) or producer sid
+  (acceptance worker).`
+
+`tools_json` 因此从 13895 B 涨到 **13967 B**（+72 B）：目标 ≤14000
+余 33 B、闸门 ≤15000 余 1033 B —— **两个预算数字都没改**。余量已经
+很薄，这条再长就得先压别的工具的描述。
+
 ## 4. 改写口径（谁的约束留在哪儿）
 
 单一真相的分工，本期写死：
@@ -84,7 +102,8 @@ prompt cache 才稳定）。本期的口径因此是：
   - `ralph`：只在人明确点名时用；
   - `workflow`：一次派发很多独立件时才用（编排写成脚本）；
   - `update_goal`：monitor 下 `complete` 必须带 `evidence`（闸门会拒）；
-  - `worktree`：只在验收通过后 `finish`；
+  - `worktree`：验收工人验过生产者的树才 `worker-finish`
+    （点名生产者的 sid）；监工只传 `sub-N` 清遗留树与自己的树。
   - `todo` / `set_title`：什么时候该调、调完有什么效果。
 * **参数描述**：只写「这个字段是什么单位 / 什么形状」，不写教程；
   默认值在顶层描述里说一次就够。

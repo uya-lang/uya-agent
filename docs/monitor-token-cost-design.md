@@ -36,10 +36,15 @@
 它不是长会话变贵的根因。真正随轮次增长的是清单回显与 worker 报告的
 尾部 —— 那是协议本身，不在本次优化范围（见 §7）。
 
-改之后（本轮实测，`st_prompt_budget` 每轮把这三个数打印出来）：
-`SEC_MONITOR` **1297** B（改前 1978）、monitor 运行时段 **238** B（改前 615）、
-两者合计 **1535** B（改前 2593）；§4 的三条预算（≤1300 / ≤300 / ≤1600）全部满足。
-上面「结论」那段说的 2.6 KB 是**改之前**的量。
+改之后（实测，`st_prompt_budget` 每轮把这三个数打印出来）：
+瘦身轮把 `SEC_MONITOR` 压到 **1297** B（改前 1978）、monitor 运行时段
+**238** B（改前 615）、合计 **1535** B。**派工验收轮**再换成新口径
+（监工只分派 + 解阻塞，验收与合并交给新开的验收工人），当前实测
+`SEC_MONITOR` = **1286 B**、monitor 运行时段 = **238 B**、两者合计 =
+**1524 B**；monitor 态 system 全量 **5613 B**（对照 chat 4920 /
+build 4325 / plan 4369）。§4 的三条预算（≤1300 / ≤300 / ≤1600）
+全部满足，**预算常量一个都没改**。上面「结论」那段说的 2.6 KB 是
+**改之前**的量。
 
 ## 3. 浪费在哪：两处说法重复
 
@@ -48,7 +53,8 @@
 
 * 并行派发 / 最多 20 个 worker；
 * 代码改动派 worker、`write`/`edit` 只放行文档、不许用 bash 绕；
-* 唯一整合者与提交者、没有证据不报完成。
+* 只分派 + 解阻塞（验收 / 合并交给新开的验收工人）、没有证据
+  不报完成。
 
 **system 才是规则的家**（它每轮都在）；快照的职责只有一个：告诉模型
 「现在是什么模式、工作区在哪、有哪些 worker profile」。
@@ -69,9 +75,11 @@
 
 `SEC_MONITOR` 的六条硬口径一条都不许丢（见 monitor-design §4.4 与
 `SEC_MONITOR` 上方注释）：① 先设计 + todo 再派发；② 任务自包含 + 报告尾注
-+ 不轮询；③ worker 输出不可信、自己复核；④ 唯一整合者与提交者、无证据
++ 不轮询；③ worker 输出不可信 —— 由**新开的验收工人**在生产者树里复跑
+验收命令、验过才 `worker-finish`（监工自己不验收 / 不合并 / 不提交，
+BLOCKED / PARTIAL / 验收失败则解阻塞或补派修复工人）；④ 没有证据
 不报完成；⑤ 标题归监工；⑥ 不写代码、只写文档与清单。
-压的是**重复表述**，不是规则。
+压的是**重复表述**（与本文件 §3 同一件事），不是规则。
 
 ## 5. 不得破坏的钉子（既有自测逐字断言）
 
@@ -80,7 +88,10 @@
 * system：`You are in monitor mode`（`tuis_title_ask` P145）、
   `You do not write code in monitor mode`（`st_responses` P139）、
   `in parallel whenever possible` + `up to 20 concurrent workers`
-  （`st_bg_notify` 20 槽轮）；
+  （`st_bg_notify` 20 槽轮）、`Cross-project`（跨项目规则）、
+  `[sub-NNN]`（todo 项带工人标识）、
+  `dispatch tasks and unblock workers`（派工验收轮新增，
+  `st_prompt_budget` 的 `PBM_PIN_DISPATCH`）；
 * 运行时快照：`Monitor mode is active`（`tuis_title_ask` P145）、
   `Code edits must go to a worker`（`st_responses` P139）、
   `up to 20 concurrent workers`（`st_bg_notify`）、
@@ -95,6 +106,10 @@
    打印 chat / build / plan / monitor 四态的 system 字节数与 monitor
    运行时段字节数，并断言 §4 的三条预算与 §5 的钉子全部在场。
    预算写成 `const` 常量，抬头指回本文件 —— 涨了就在这里改数，不许静默。
+   派工验收轮之后钉子是**十颗**：system 侧七颗（监工段 / 禁写代码 /
+   并行派发 / 20 槽 / 派发+解阻塞 / 跨项目 / `[sub-NNN]`）+ 快照侧
+   三颗（模式陈述 / `Code edits must go to a worker` / 20 槽）；
+   另加 build 态两处反钉（system 与快照都不许出现监工那句）。
 2. `make build` 通过（编译器 + 链接）。
 3. 相关轮全绿：`RSN`（`st_responses`）、`TUI`（`tuis_title_ask` / `tuis_core`）、
    `NOTIFY`（`st_bg_notify`）、`SESS`（`st_mode_resume`），最后 `make selftest`。
