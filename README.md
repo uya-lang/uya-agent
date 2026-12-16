@@ -1406,8 +1406,11 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   bash 里**认得出**的 git 变更子命令；`g=git; $g commit` 认不出来，与 DSH 的 `GIT_MUTATION`
   同一分界，要更硬就配 `read-only`）；不含内核沙箱（bwrap 档仍是那套）；**顶层会话
   一棵、每个工人（子代理）再各一棵**（工人树是 `<slug(sid)>` 的独立分支，基是监工
-  当前 HEAD；收尾只由监工做 —— `worktree` 工具的 `workers` / `worker-finish` /
-  `worker-discard`，子代理自己不许 finish/discard，ralph 多轮仍共享父的树；
+  当前 HEAD；**实现工人不碰 git、改动留在自己树里不提交**，监工收到 DONE
+  后新开一个**验收工人**去那棵树里验证，验过才由它调 `worktree` 工具的
+  `worker-finish`（`worker=<生产者 sid>`）提交 + 合入父分支 + 删树；
+  `workers` 每行带 `sid <sid>` 供监工点名；子代理不许收自己的口（硬拒），
+  监工只留 `worker=sub-N` 清遗留树与验收工人的空树；ralph 多轮仍共享父的树；
   `finish`/`discard` 只认自己那棵，`finish` 后要再来一轮得重新 `worktree start`）；
   **合并策略只有 `merge`（`--no-ff`）**，preset 的 `squash` 没做，
   合并失败按 `MERGE_HEAD` 分流：**只有真冲突才 abort 并恢复主干**，非冲突失败

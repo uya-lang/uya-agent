@@ -65,7 +65,9 @@ worker / 后台 job 就结束回合，此后 `g_tui_run == IDLE `、状态区 0 
   完成事件会自动唤醒」、运行中主状态优先、agent 侧让路真值表。
 * B：`make build` / `make notify-selftest` / `make lint-size` 全绿；
   `job-peek-notify` 红 / 绿对照成立；`job_output` 的增量语义（`read_off`）不变。
-* 两任务各自一个提交（监工是唯一整合者与提交者）。
+* 两任务各自一次合并（当时的分工：监工整合 + 提交；现已改成
+  监工派验收工人验证并 `worker-finish`，见
+  [monitor-dispatch-only-design.md](monitor-dispatch-only-design.md)）。
 
 ## 5. 风险
 
