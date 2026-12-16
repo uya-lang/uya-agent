@@ -3,15 +3,25 @@
 // 本文件：wt-worker 轮 —— 工人 worktree 的①建（路径 / 分支 / 基 = 父工作区当前
 //   HEAD、第二次幂等、注册不重复）②认领（`wt_adopt` 认得到自己的树、闸门只放行
 //   自己的树）③`worker-finish`（改动进父分支、树与分支消失）④`worker-discard`
-//   （不合并、照样清干净）⑤没有树时 `worker-settle` 的回执说人话。
+//   （不合并、照样清干净）⑤没有树时 `worker-settle` 的回执说人话；派工验收口径
+//   （docs/monitor-dispatch-only-design.md §5）再加四条**走真工具入口**的腿：
+//   ⑥验收工人拿生产者的 sid 调 `worker-finish`（改动进父分支 + 合并提交
+//   subject = message + 树与分支消失 + 回执点名 merged/removed）⑦自收口硬拒
+//   （拿自己的 sid 或不给 `worker`：只报错，什么都不删）⑧没有
+//   `parent_workspace` 时报 no parent workspace、随后同一棵树由带父区的验收工人
+//   `worker-discard` 清掉⑨`worktree workers` 每行末尾带 sid（监工要拿它派工）。
 // 不变量：只在 build/ 下造**一次性**的真 git fixture 仓（绝对路径 + 按 pid 独占，
 //   跑完尽力删掉）；不联网、不起子进程；轮末把 `wt_set_on` 复位成 false ——
 //   出厂默认是 true，整轮套件的其它轮次靠这条初值（见 selftest_main）。
+//   验收腿一律走真工具入口（`wt_tool_worktree` + JSON 参数），不直接调 settle，
+//   否则测不到「子代理必须点名别人的 sid」这道路由；腿⑨临时占一个 `g_deleg`
+//   槽位，跑完原样还回去。
 // 依赖：vcs/worktreex（`wt_worker_*` / `wt_adopt` / `wt_guard_path_crosses`）、
-//   同片的夹具与判定 `wt_fixture_make` / `wt_path_gone` / `wt_branch_gone`
-//   （st_goal_worktree）、`ty_fail` / `write_text_file`（st_tty_sse）、
-//   `stx_num_eq`（st_stats_ctx）、`contains`（st_core）。同一个合并命名空间，
-//   没有本地 use。
+//   agent/ag_workspace_model（`wt_tool_worktree`）、agent/deleg（`g_deleg` /
+//   `DELEG_*`）、同片的夹具与判定 `wt_fixture_make` / `wt_path_gone` /
+//   `wt_branch_gone`（st_goal_worktree）、`ty_fail` / `write_text_file`
+//   （st_tty_sse）、`stx_num_eq`（st_stats_ctx）、`contains`（st_core）。
+//   同一个合并命名空间，没有本地 use。
 // 命名：夹具辅助 `wtw_*`；腿是 `wtw_leg_*`；轮名 `wt_worker_round`。
 
 // 夹具根：<仓库根>/build/selftest_wtw_<pid>。
@@ -441,7 +451,326 @@ fn wtw_leg_unknown(tag: &const byte, ws: &const Buf, ok: &bool) void {
     }
 }
 
-// wt-worker 轮：真 git fixture 上的五条腿（建 / 认领 / 收尾 / 丢弃 / 回执）。
+// 走**真工具入口**调一次 worktree 工具：args 是模型那侧的 JSON 文本（同
+// wt_tool_worktree 的调用形状），回执写 out。false = 连 JSON 都没解出来 ——
+// 那是自测自己的锅，当场 FAIL，别把「没跑到」当成「跑过了」。
+// 为什么非要绕这一圈：`worker` 参数经 `js_obj_get_str_unescaped` 出来是**没有尾
+// NUL** 的（踩坑 57/67 同族），只有走真入口才测得到那条口径。
+fn wtw_tool(tag: &const byte, cfg: &const Config, args: &const Buf,
+        out: &Buf, ok: &bool) bool {
+    var raw: &void = malloc(65536);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "malloc 失败（装工具参数的 arena）", ok);
+        return false;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 65536);
+    var ab: Buf = buf_empty();
+    defer { buf_free(&ab); }
+    _ = buf_append(&ab, args.ptr as &const byte, args.len);
+    var root: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, ab.ptr as &const byte, ab.len, &root) {
+        ty_fail(tag, "自测写的工具参数不是合法 JSON", ok);
+        return false;
+    }
+    wt_tool_worktree(cfg, &root, out);
+    return true;
+}
+
+// 验收工人的配置形状（设计 D2/D3）：子代理、深度 1、**自己的**树是另一条路径
+// （不是父工作区，免得 wt_adopt 把它认成监工的树），sid = verifier-x。
+// has_parent=false 演的是 ralph / 非 git / `/worktree off` 那条回退。
+fn wtw_accept_cfg(cfg: &Config, ws: &const Buf, has_parent: bool) void {
+    cfg.is_subagent = true;
+    cfg.deleg_depth = 1;
+    cfg.force_session_id = buf_new(16);
+    _ = buf_append_cstr(&cfg.force_session_id, "verifier-x");
+    cfg.workspace = buf_new(ws.len + 32);
+    _ = buf_append(&cfg.workspace, ws.ptr as &const byte, ws.len);
+    _ = buf_append_cstr(&cfg.workspace, "/verifier-tree");
+    if !has_parent {
+        return;
+    }
+    cfg.parent_workspace = buf_new(ws.len + 8);
+    _ = buf_append(&cfg.parent_workspace, ws.ptr as &const byte, ws.len);
+}
+
+// 生产者树 + 往里写一个文件（三条验收腿共同的前提）。false = 没建出来。
+// 文件名每条腿各用一个：前面腿合进父工作区的文件会让后面腿的「不该有」判据失真。
+fn wtw_producer_tree(tag: &const byte, ws: &const Buf, sid: &const byte,
+        rel: &const byte, wp: &Buf, ok: &bool) bool {
+    var bp: Buf = buf_new(64);
+    defer { buf_free(&bp); }
+    var note: Buf = buf_new(512);
+    defer { buf_free(&note); }
+    if wt_worker_provision_ws(ws.ptr as &const byte, ws.len,
+            sid, 8, wp, &bp, &note) != 0 {
+        ty_fail(tag, "验收腿的生产者树没建出来", ok);
+        out_err("  note=");
+        out_err_bytes(note.ptr as &const byte, note.len);
+        out_err("\n");
+        return false;
+    }
+    var fp: Buf = buf_new(wp.len + 32);
+    defer { buf_free(&fp); }
+    wtw_join_z(wp, rel, &fp);
+    if !write_text_file(fp.ptr as &const byte,
+            "by the producer\n" as &const byte) {
+        ty_fail(tag, "往生产者树里写文件失败", ok);
+        return false;
+    }
+    return true;
+}
+
+// 腿 ⑥：**验收工人**替生产者调 worker-finish（经真工具入口）—— 改动进父分支
+// 的 HEAD 与 checkout、生产者树与分支消失、合并提交的 subject 就是传进去的
+// message、回执点名「merged」+「removed worktree」（设计 §2 第 4 步）。
+fn wtw_leg_accept_finish(tag: &const byte, ws: &const Buf, ok: &bool) void {
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    if !wtw_producer_tree(tag, ws, "worker-c" as &const byte,
+            "/acc-c.txt" as &const byte, &wp, ok) {
+        return;
+    }
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    wtw_accept_cfg(&cfg, ws, true);
+    var args: Buf = buf_empty();
+    defer { buf_free(&args); }
+    _ = buf_append_cstr(&args,
+        `{"action":"worker-finish","worker":"worker-c",`);
+    _ = buf_append_cstr(&args, `"message":"accept c"}`);
+    var out: Buf = buf_new(8192);
+    defer { buf_free(&out); }
+    if !wtw_tool(tag, &cfg, &args, &out, ok) {
+        return;
+    }
+    if !contains(&out, "merged" as &const byte) {
+        ty_fail(tag, "验收工人 finish 的回执里没说已合并（缺 merged）", ok);
+    }
+    if !contains(&out, "removed worktree" as &const byte) {
+        ty_fail(tag, "验收工人 finish 的回执里没说删了树", ok);
+    }
+    // 改动真的进了**父工作区**：HEAD 树里逐字节对，checkout 上也在
+    var c: Buf = buf_new(4096);
+    defer { buf_free(&c); }
+    var err: Buf = buf_new(2048);
+    defer { buf_free(&err); }
+    if wtw_git(ws, "cat-file" as &const byte, "-p" as &const byte,
+            "HEAD:acc-c.txt" as &const byte, "" as &const byte,
+            &c, &err) != 0 {
+        ty_fail(tag, "合并后父工作区 HEAD 里没有 acc-c.txt", ok);
+    } else if !ty_buf_is(&c, "by the producer\n" as &const byte) {
+        ty_fail(tag, "合并进来的文件内容不对", ok);
+    }
+    var pp: Buf = buf_new(ws.len + 32);
+    defer { buf_free(&pp); }
+    wtw_join_z(ws, "/acc-c.txt" as &const byte, &pp);
+    var stt: FsStat = FsStat{ exists: false, is_dir: false, size: 0,
+        mtime: 0, mtime_nsec: 0 };
+    _ = fs_stat(pp.ptr as &const byte, &stt);
+    if !stt.exists {
+        ty_fail(tag, "合并后父工作区的 checkout 里没有 acc-c.txt", ok);
+    }
+    if !wt_path_gone(&wp) {
+        ty_fail(tag, "验收工人 finish 之后生产者树还在", ok);
+    }
+    if !wt_branch_gone(ws, "worker-c" as &const byte) {
+        ty_fail(tag, "验收工人 finish 之后分支 dsh/worker-c 还在", ok);
+    }
+    // message 必须逐字节落到合并提交上（msg 是 C 串口径，别读到堆尾巴）
+    var subj: Buf = buf_new(512);
+    defer { buf_free(&subj); }
+    if wtw_git(ws, "log" as &const byte, "-1" as &const byte,
+            "--pretty=%s" as &const byte, "" as &const byte,
+            &subj, &err) != 0 {
+        ty_fail(tag, "读不回父工作区最新提交的 subject", ok);
+    } else {
+        wtw_trim_nl(&subj);
+        if !ty_buf_is(&subj, "accept c" as &const byte) {
+            ty_fail(tag, "合并提交的 subject 不是传进去的 message", ok);
+        }
+    }
+}
+
+// 腿 ⑦：**自收口硬拒**（设计 D3）—— 验收工人点名自己的 sid、或干脆不给
+// `worker`，都必须被挡回来，且**生产者树毫发无损**（合并没发生、树没被删）。
+fn wtw_leg_accept_selfreject(tag: &const byte, ws: &const Buf,
+        ok: &bool) void {
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    if !wtw_producer_tree(tag, ws, "worker-e" as &const byte,
+            "/keep-e.txt" as &const byte, &wp, ok) {
+        return;
+    }
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    wtw_accept_cfg(&cfg, ws, true);
+    var args: Buf = buf_empty();
+    defer { buf_free(&args); }
+    var out: Buf = buf_new(4096);
+    defer { buf_free(&out); }
+    // ① 点名自己（worker == cfg.force_session_id）
+    _ = buf_append_cstr(&args,
+        `{"action":"worker-finish","worker":"verifier-x"}`);
+    if !wtw_tool(tag, &cfg, &args, &out, ok) {
+        return;
+    }
+    if !contains(&out, "must not settle its own worktree" as &const byte) {
+        ty_fail(tag, "拿自己的 sid 调 worker-finish 应当被硬拒", ok);
+        out_err("  out=");
+        out_err_bytes(out.ptr as &const byte, out.len);
+        out_err("\n");
+    }
+    // ② 省略 worker（同样不许收自己的口）
+    buf_reset(&args);
+    _ = buf_append_cstr(&args, `{"action":"worker-finish"}`);
+    buf_reset(&out);
+    if !wtw_tool(tag, &cfg, &args, &out, ok) {
+        return;
+    }
+    if !contains(&out, "must not settle its own worktree" as &const byte) {
+        ty_fail(tag, "省略 worker 调 worker-finish 也应当被硬拒", ok);
+    }
+    // 两条都只该**拒绝**：生产者树与分支都还在（没被顺手删掉）
+    if wt_path_gone(&wp) {
+        ty_fail(tag, "硬拒之后生产者树不该消失", ok);
+    }
+    if wt_branch_gone(ws, "worker-e" as &const byte) {
+        ty_fail(tag, "硬拒之后分支 dsh/worker-e 不该消失", ok);
+    }
+}
+
+// 腿 ⑧：**没有 parent_workspace**（ralph / 非 git / `/worktree off` 的回退）⇒
+// 说清「就地验证并报告，别 git 别合并」，并且什么都不删；随后同一棵树由**带父
+// 工作区**的验收工人调 worker-discard 正常收掉（不合并、树与分支消失）。
+fn wtw_leg_accept_discard(tag: &const byte, ws: &const Buf, ok: &bool) void {
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    if !wtw_producer_tree(tag, ws, "worker-d" as &const byte,
+            "/gone-d.txt" as &const byte, &wp, ok) {
+        return;
+    }
+    var args: Buf = buf_empty();
+    defer { buf_free(&args); }
+    var out: Buf = buf_new(4096);
+    defer { buf_free(&out); }
+    var nc: Config = cfg_default();
+    defer { cfg_free(&nc); }
+    wtw_accept_cfg(&nc, ws, false);
+    _ = buf_append_cstr(&args,
+        `{"action":"worker-finish","worker":"worker-d"}`);
+    if !wtw_tool(tag, &nc, &args, &out, ok) {
+        return;
+    }
+    if !contains(&out, "no parent workspace" as &const byte) {
+        ty_fail(tag, "没有父工作区时该回 no parent workspace", ok);
+        out_err("  out=");
+        out_err_bytes(out.ptr as &const byte, out.len);
+        out_err("\n");
+    }
+    if wt_path_gone(&wp) {
+        ty_fail(tag, "回退路径不该删任何树", ok);
+    }
+    // 同一个工人、同一个 sid，这回带上父工作区：discard 应当真的清干净
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    wtw_accept_cfg(&cfg, ws, true);
+    buf_reset(&args);
+    _ = buf_append_cstr(&args,
+        `{"action":"worker-discard","worker":"worker-d"}`);
+    buf_reset(&out);
+    if !wtw_tool(tag, &cfg, &args, &out, ok) {
+        return;
+    }
+    if !contains(&out, "discarded worktree" as &const byte) {
+        ty_fail(tag, "worker-discard 的回执里没说 discarded worktree", ok);
+    }
+    var c: Buf = buf_new(512);
+    defer { buf_free(&c); }
+    var err: Buf = buf_new(2048);
+    defer { buf_free(&err); }
+    if wtw_git(ws, "cat-file" as &const byte, "-e" as &const byte,
+            "HEAD:gone-d.txt" as &const byte, "" as &const byte,
+            &c, &err) == 0 {
+        ty_fail(tag, "discard 不该把生产者的改动合进父工作区", ok);
+    }
+    if !wt_path_gone(&wp) {
+        ty_fail(tag, "worker-discard 之后生产者树还在", ok);
+    }
+    if !wt_branch_gone(ws, "worker-d" as &const byte) {
+        ty_fail(tag, "worker-discard 之后分支 dsh/worker-d 还在", ok);
+    }
+}
+
+// 腿 ⑨：`worktree workers` 的每一行都要带 sid（设计 D4）—— 监工得把生产者的
+// path / branch / sid 原样写进验收工人的任务里，否则它只能去跑 git 猜。
+// 槽位是自己摆的（本轮没有真子进程）：取第一个空槽，跑完原样还回去。
+fn wtw_leg_workers_sid(tag: &const byte, ws: &const Buf, ok: &bool) void {
+    var wp: Buf = buf_new(1200);
+    defer { buf_free(&wp); }
+    var bp: Buf = buf_new(64);
+    defer { buf_free(&bp); }
+    var note: Buf = buf_new(512);
+    defer { buf_free(&note); }
+    if wt_worker_provision_ws(ws.ptr as &const byte, ws.len,
+            "worker-g" as &const byte, 8, &wp, &bp, &note) != 0 {
+        ty_fail(tag, "workers 腿的生产者树没建出来", ok);
+        return;
+    }
+    var slot: usize = DELEG_MAX;
+    var i: usize = 0;
+    while i < DELEG_MAX {
+        if !g_deleg.items[i].used {
+            slot = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if slot >= DELEG_MAX {
+        ty_fail(tag, "槽位表满了，摆不出 workers 腿要的槽位", ok);
+        return;
+    }
+    const d: &Deleg = &g_deleg.items[slot];
+    d.used = true;
+    d.id = 7;
+    d.kind = DELEG_KIND_SUB;
+    d.pid = -1;
+    d.fd = -1;
+    d.reaped = true;
+    d.status = DELEG_DONE;
+    d.sid = buf_new(16);
+    _ = buf_append_cstr(&d.sid, "worker-g");
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.workspace = buf_new(ws.len + 8);
+    _ = buf_append(&cfg.workspace, ws.ptr as &const byte, ws.len);
+    var args: Buf = buf_empty();
+    defer { buf_free(&args); }
+    _ = buf_append_cstr(&args, `{"action":"workers"}`);
+    var out: Buf = buf_new(8192);
+    defer { buf_free(&out); }
+    const listed: bool = wtw_tool(tag, &cfg, &args, &out, ok);
+    if listed {
+        if !contains(&out, "  sid worker-g" as &const byte) {
+            ty_fail(tag, "workers 的行尾没带 sid", ok);
+            out_err("  out=");
+            out_err_bytes(out.ptr as &const byte, out.len);
+            out_err("\n");
+        }
+        if !contains(&out, "ahead " as &const byte) {
+            ty_fail(tag, "workers 的行里没有 ahead 段（sid 要跟在它后面）", ok);
+        }
+    }
+    // 还槽位：本轮之外别的轮次也在这张表上跑
+    buf_free(&d.sid);
+    d.used = false;
+    d.status = 0;
+    d.id = 0;
+}
+
+// wt-worker 轮：真 git fixture 上的九条腿。
 fn wt_worker_round(tag: &const byte) bool {
     var ok: bool = true;
     if !gitx_available() {
@@ -477,6 +806,12 @@ fn wt_worker_round(tag: &const byte) bool {
     }
     wtw_leg_discard(tag, &ws, &ok);
     wtw_leg_unknown(tag, &ws, &ok);
+    // 派工验收的新腿（设计 §5.3）：⑥验收工人 finish ⑦自收口硬拒
+    // ⑧无父工作区回退 + 验收工人 discard ⑨workers 行带 sid
+    wtw_leg_accept_finish(tag, &ws, &ok);
+    wtw_leg_accept_selfreject(tag, &ws, &ok);
+    wtw_leg_accept_discard(tag, &ws, &ok);
+    wtw_leg_workers_sid(tag, &ws, &ok);
     // 复位：整轮套件里其它轮次靠这两个初值（见 selftest_main 的文件头注释）
     wt_reset();
     wt_set_on(false);
@@ -485,7 +820,8 @@ fn wt_worker_round(tag: &const byte) bool {
     if ok {
         out_err("selftest[");
         out_err(tag);
-        out_err("] ok（建 + 认领 + 闸门 + worker-finish + worker-discard + 回执）\n");
+        out_err("] ok（建 + 认领 + 闸门 + 监工收尾 + 验收工人 finish");
+        out_err(" / 自收口硬拒 + 回退 + discard + workers 带 sid）\n");
     }
     return ok;
 }
