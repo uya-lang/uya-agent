@@ -1,147 +1,212 @@
-# 监工只分派、工人自验自合（设计）
+# 监工只分派、新开工人验收（设计）
 
-状态：设计定稿，按本文 §5 分派实现。
+状态：设计定稿（替代早先「工人自收口」草案；该草案的两个 worker 已中断并丢弃，
+本文件是后续实现的唯一依据）。
 
 ## 1. 目标
 
-把 monitor 模式的职责收窄为「分派任务 + 解决工人的阻塞」，把**验证**与**合并**
-交给工人自己：
+把 monitor 模式改成「监工只分工、工人互相验收」：
 
-1. **监工**：写设计 + todo、拆解并派发 worker、回答 / 处理 worker 的 BLOCKED /
-   PARTIAL / 失败报告（必要时补派 worker）。**不再**由监工复跑验收、审阅树、
-   做 `worker-finish` 合并；提示词不再要求「verify yourself / you alone
-   integrate + commit」。
-2. **工人**：在自己的 worktree 里干活、跑任务里的验收命令验证自己、验收通过后
-   自己调 `worktree` 的 `worker-finish`（提交 + 合入父会话当前分支 + 删树与分支）
-   再交最终报告；要放弃则自己 `worker-discard`。
-3. 失败软化：ralph 多轮、非 git 仓库、`/worktree off` 等**没有独立工人树**的
-   情形维持共享父工作区：工人只验证 + 报告，`worker-finish` / `worker-discard`
-   给出可照着做的错误串；不崩、不误删。
+1. **监工**：写设计 + todo、拆解并派发 worker、解决 worker 报上来的阻塞
+   （BLOCKED / PARTIAL / 验收失败）。**不自己验收、不自己合并、不自己提交
+   代码**。收到实现工人的 `DONE` 后，**新开一个验收工人**（fresh subagent）
+   去做验证 + 合并。
+2. **实现工人**：照旧在自己的 worktree 里干活、跑自己的检查、报告；不跑 git
+   提交/合并；不得自收口（`worker-finish` / `worker-discard` 不带目标 sid 或
+   拿自己的 sid 都硬拒）。它的改动留在树里，等新开的验收工人来验、来合。
+3. **验收工人**：由监工新开的另一个 subagent，任务里拿到**生产者**的
+   `path / branch / sid`（来自 `worktree workers` 输出）与验收命令：
+   * 用 `bash` 的 `workdir=<生产者树>` 在生产者树里跑验收命令（只读/构建，
+     不改生产者代码）；
+   * 通过 → 调 `worktree` action `worker-finish`、`worker: "<生产者 sid>"`
+     （可选 `message`）：提交生产者树里的未提交改动 → 把生产者分支合入父
+     工作区（监工当前分支）→ 删生产者树与分支；报告 PASS；
+   * 失败 → 不合并、不改代码，带着命令原文与证据报告 FAIL。
+4. 监工拿到验收报告后：PASS 则更新 todo，并用 `worker-discard`（`worker:
+   <验收工人的 sub-N>`）清掉验收工人自己的空树；FAIL 则解阻塞或补派修复
+   工人，修完再新开验收工人重验。
 
 非目标：
 
-* 不动顶层会话自己的 `finish` / `discard`（根会话收尾仍归根会话；`finish` /
-  `discard` / `reclaim` 对子代理继续硬拒）。
+* 不改顶层会话自己的 `finish` / `discard`（仍只根会话能调）；不改
+  `worker-finish` / `worker-discard` 的合并语义（`--no-ff`、真冲突才 abort、
+  非冲突保留 git 原文）。
 * 不改 `DELEG_MAX` / 面板 / profile / 通知契约 / goal 工具。
-* 不改 `worker-finish` / `worker-discard` 的合并语义（`--no-ff`、真冲突才
-  abort、非冲突保留 git 原文）。
+* 不新增 action 名；`action` enum 保持 9 个。
 
-## 2. 现状（改造前）
+## 2. 流程（时序）
 
-* `SEC_MONITOR` 写着「Worker output is untrusted: verify yourself ... You alone
-  integrate + commit ... Each works in its own worktree, not yours: verify
-  there (bash workdir), then `worktree` worker-finish ...」。
-* `ag_wt_worker.uya` 的 D5 硬拒：`cfg.is_subagent || cfg.deleg_depth > 0` 调
-  `worker-finish` / `worker-discard` 直接报错。
-* 工人提示词段（`wt_section_worker_into`）与 `deleg_spawn` 的报告尾注都要求
-  「Never run git ... the monitor integrates and commits」。
-* `TOOL_WORKTREE` 描述说「the monitor alone calls worker-finish ... Subagents
-  must never call worker-finish/discard」。
+1. 监工：`todo_write` → 派实现工人 `sub-A`（任务 = 目标、边界、验收命令、
+   报告尾注）。
+2. 实现工人：在自己树里改文件、跑检查，报告 `DONE`（改动留树里，未提交）。
+3. 监工：调 `worktree workers` 看到
+   `sub-A  <path>  dsh/<slug>  dirty  ahead 0  sid <sidA>`；新开验收工人
+   `sub-B`（不要自己跑验收命令、不要自己调 `worker-finish`）。
+4. 验收工人 `sub-B`：在 `<path>` 用 `bash workdir=<path>` 跑验收命令；
+   * 通过：`worktree` `worker-finish` `worker=<sidA>` `message=...` → 回执
+     含 `merged dsh/<slug> into <监工分支>` 与 `removed worktree ...`；报告
+     PASS + 命令结果 + 回执。
+   * 失败：不调 `worker-finish`，报告 FAIL + 命令原文。
+5. 监工：PASS → 更新 todo；`worktree` `worker-discard` `worker=<sub-B>`
+   清空树；继续。FAIL → 解阻塞或派修复工人 `sub-C`；修复后重新派新验收工人
+   （不复用 `sub-B`）。
+6. 合并目标始终是**父会话当前分支**（`cfg.parent_workspace` 的当前分支）。
 
 ## 3. 设计决策
 
-**D1 工人的自收口入口不变**：仍是 `worktree` 工具的 `worker-finish` /
-`worker-discard`。区别只在调用者：
-* 子代理（`cfg.is_subagent || cfg.deleg_depth > 0`）调用时**省略 `worker` 参数**
-  （或传什么都以自己为准）：收尾对象是**自己**（`cfg.force_session_id`），合并
-  目标是 `cfg.parent_workspace`（父会话当前工作区）的当前分支。
-* 根会话（监工）带 `worker: "sub-N"` 调用的能力保留，用于清理遗留 / 失联工人树
-  （恢复手段），但正常路径不再由监工验收后合并。
+### D1 监工提示词 SEC_MONITOR
 
-**D2 父工作区怎么传给工人**：`Config` 新增 `parent_workspace: Buf`（默认空）。
-`deleg_worker_ws_provision` 在**真正建出 / 认到**工人自己的 worktree、把
-`c.workspace` 换成工人树**之前**，把原来的 `c.workspace`（父工作区）抄进
-`c.parent_workspace`。这样：
-* 新 spawn、`send_message` / `/msg` 续跑、父进程退出后的 auto-resume 都走同一条
-  `deleg_worker_ws_provision`（父侧 `src.workspace` 就是父工作区）；
-* 孙代理也成立：父是工人时 `c.workspace` 是工人树，孙子的 `parent_workspace`
-  就是工人树，合并方向天然是「孙子 → 工人 → 监工」；
-* ralph 例外 / 建树失败 / `wt_on()` 关：不写 `parent_workspace`，保持空 ——
-  工人共享父工作区，调 `worker-finish` / `worker-discard` 得到明确错误串，
-  只验证 + 报告即可。
+`src/agent/prompt.uya` 的 `SEC_MONITOR` 逐字换成下面文本（**1288 B**，目标
+≤1300 B、闸门 ≤1400 B；既有逐字钉子全保留）：
 
-**D3 收尾复用既有实现**：`wt_worker_tool` 在子代理分支里拿
-`parent_workspace` 与 `force_session_id` 直接调
-`wt_worker_settle_ws(parent_workspace, ..., sid, ..., is_fin, out)`；合并 / 冲突 /
-回执逻辑一个字不抄。`parent_workspace` 为空（或 sid 为空）时回：
-
-```
-error: no separate worker worktree was provisioned for this session;
-you share the parent's workspace. Verify your work and report; do not run
-git. (exact line breaks: keep each source line <= 80 chars)
+```text
+You are in monitor mode: dispatch tasks and unblock workers; do not verify, merge, or commit code. Write a short design + todo (todo_write) first. Tag dispatched items [sub-NNN] (untagged = not dispatched) until done. Read todo at round start, update at end; if acceptance changes, update design first. Dispatch independent tasks in parallel whenever possible, up to 20 concurrent workers. Use subagent/ralph (optional profile=...); task = goal, boundaries, verify command, report tail. After dispatch, end your turn; wait for completion events, never poll subagent_output. You do not write code in monitor mode: write/edit refuse non-doc files; no bash workarounds. For code, send users to build mode. When a worker reports DONE, run `worktree workers` and dispatch a fresh acceptance worker with the producer's path, branch, sid and verify command; it verifies there and merges via `worktree` worker-finish (worker=<sid>). Then discard its empty tree. When a worker reports BLOCKED, PARTIAL, or acceptance fails, resolve it or dispatch a fix worker. Never verify or merge yourself; workers never push. Cross-project: if a report traces a failure elsewhere, a worker fixes it there, merges to its main, and a fresh worker re-verifies. Set title via set_title; runtime adds one if none.
 ```
 
-根会话路径保持不变（`deleg_slot_of` + `DELEG_RUNNING` 检查不变）。
+上面的注入说明（`prompt.uya` 约 89–110 行注释「六条硬口径」等）同步改新口径：
+监工不验收/不合并/不提交、DONE 后新开验收工人、FAIL/BLOCKED 解阻塞或补派。
+`prompt_runtime_context` 的 monitor 快照（`Monitor mode is active ... Code
+edits must go to a worker ...`）原样不动。`st_prompt_budget.uya` 新增一颗
+逐字钉子 `PBM_PIN_DISPATCH = "dispatch tasks and unblock workers"`（其余预算
+常量与既有钉子不动；钉子数量注释 9 → 10）。
 
-**D4 提示词口径**（下面是生效文本）：
+### D2 父工作区记录（机制基础）
 
-* `SEC_MONITOR`（`src/agent/prompt.uya`，目标 ≤1300 B，闸门 ≤1400 B；保留既有的
-  逐字钉子：`You are in monitor mode`、`You do not write code in monitor mode`、
-  `in parallel whenever possible`、`up to 20 concurrent workers`、
-  `Cross-project`、`[sub-NNN]`）：
+* `Config` 新增 `parent_workspace: Buf`（放在 `parent_session` 附近）：
+  `cfg_default()` 里 `buf_empty()`，`cfg_free()` 里 `buf_free`。
+* `src/agent/deleg_tui.uya` 的 `deleg_worker_ws_provision`：在成功建出/认到
+  工人树之后、把 `c.workspace` 换成 `wpath` **之前**，把原 `c.workspace`
+  （父工作区）用 `deleg_cfg_set` 抄进 `c.parent_workspace`；再换
+  `c.workspace`。建树失败 / ralph / `/worktree off` 时不写，保持空（回退
+  路径）。新 spawn、`send_message` / `/msg` 续跑、auto-resume 都走这条函数。
+* 孙代理成立：父是工人时 `c.workspace` 是工人树，孙子的 `parent_workspace`
+  就是工人树，合并方向逐级向上。
 
-  ```text
-  You are in monitor mode: dispatch tasks and unblock workers; do not execute, verify, or merge. Write a short design + todo (todo_write) first. Tag dispatched items [sub-NNN] (untagged = not dispatched) until done. Read todo at round start, update at end; if acceptance changes, update design first. Dispatch independent tasks in parallel whenever possible, up to 20 concurrent workers. Use subagent/ralph (optional profile=...); task = goal, boundaries, verify command, report tail. After dispatch, end your turn; wait for completion events, never poll subagent_output. You do not write code in monitor mode: write/edit refuse non-doc files; no bash workarounds. For code, send users to build mode. Workers verify their own work and merge their own branch with `worktree` worker-finish before reporting; do not re-verify, merge, or run git for them. When a worker reports BLOCKED, PARTIAL, or a failing verify, resolve the blocker: answer it or dispatch the next worker. Cross-project: if a worker reports a failure elsewhere, a worker fixes it there and merges to its main, then resume. Never work around it, push unless asked, or fix more than blocks the goal. Set title via set_title; runtime adds one if none.
-  ```
+### D3 收尾入口：子代理必须显式点名**别人的** sid
 
-  实测 1213 B（旧 1265 B）。`src/agent/prompt.uya` 上方注释的「六条硬口径」
-  同步改写（③④ 两条换成新口径）。
+`src/agent/ag_wt_worker.uya` 的 `wt_worker_tool`：
 
-* 工人 worktree 段 `wt_section_worker_into`（`src/vcs/wtworker.uya`）：
-  * `READY`：still 列出 `worktree` / `branch` / `base`；写明——
-    只在你的树里改；在这里**自己跑验收命令**；可以在自己的树里跑 git（可以
-    解冲突），不许 push、不许碰共享 checkout；**验收通过后**调 `worktree`
-    `action: "worker-finish"`（可选 `message`）提交并合入父分支、删树与分支；
-    放弃调 `worker-discard`；`worker-finish` 成功后树已删，只写最终报告、别再
-    调工具；最终答复列出改过的文件与验收命令 + 结果。
-  * 非 `READY`（没建出独立树）：沿用「shared parent workspace」，改成
-    「验证你的改动并报告；不要跑 git」。
+* 根会话（`!(cfg.is_subagent || cfg.deleg_depth > 0)`）路径**保持原样**：
+  `worker` 认 `sub-N` / `N`（`deleg_id_parse` + `deleg_slot_of`），`D7`
+  `DELEG_RUNNING` 检查不变；用于清理遗留/空树。
+* 子代理路径（`cfg.is_subagent || cfg.deleg_depth > 0`）：
+  * 把 `worker` 参数当**目标工人 sid 字符串**读（不补 NUL 给 sid：按
+    `ptr/len` 传）；
+  * 缺 `worker` 或为空 → 回
+    `error: a worker must not settle its own worktree; pass the target worker's sid (a fresh acceptance worker verifies and merges it).`
+    （按 ≤80 码点拆成多条 `buf_append_cstr`）；
+  * `worker == cfg.force_session_id` → 回
+    `error: a worker must not settle its own worktree; a fresh acceptance worker verifies and merges it.`
+    （硬拒自收口）；
+  * `cfg.parent_workspace.len == 0`（ralph / 非 git / 无独立树）→ 回
+    `error: no parent workspace is available (shared workspace fallback); verify in place and report; do not merge or run git.`
+  * 否则：`wt_worker_settle_ws(cfg.parent_workspace.ptr, len, sid.ptr, sid.len, msg, is_fin, out)`；
+    `msg` 仍按既有约定补尾 NUL（discard 为空 C 串）；不碰 `g_wt`。
+   未知 sid 由 `wt_worker_settle_ws` 现有「no worktree is registered for that
+   worker」回执兜底。
+* 函数长度 ≤100 行：`wt_worker_tool` 现在已约 99 行，新增逻辑前先拆 helper
+  （例如把「解析 worker 参数 + 子代理分支」提成新函数），不靠豁免。
+* 文件头不变量 / D5 注释改成新口径：收尾可由**另一个工人**（验收工人）对
+  生产者树做；根会话仍可带 `worker=sub-N` 清理；自收口硬拒。
+* 验收工人自己的空树由监工用根会话路径 `worker-discard`（`worker=sub-N`）
+  清理。
 
-* `deleg_spawn` 的 monitor 报告尾注（`src/agent/deleg.uya`）：保留
-  `STATUS/CHANGED/VERIFIED/REMAINING/COMMIT` 五行，把最后那句
-  `Never run git ... the monitor integrates and commits after acceptance.`
-  换成：`Verify in your worktree, then call \`worktree\` action "worker-finish"
-  to commit and merge your branch before your final report. Never push or run
-  git in the shared checkout; if no worktree was provisioned, just verify and
-  report.`（wrapped buffer 的余量要够：现在 `prompt.len + 512`，新尾注约 400 B，
-  保持足够余量 / 按需调整但别截断）。
+### D4 `worktree workers` 输出带 sid
 
-* `TOOL_WORKTREE` 的 `description`（`src/agent/ag_tools_schema.uya`）：结构与
-  action 表不动，只换 description，长度与原描述基本持平（`tools_json` 目标
-  ≤14000 B，现 13895 B，新描述 +15 B → 约 13910 B）：
+`ag_wt_worker.uya` 的 `is_list` 分支：每行在现有
+`sub-N  <path>  <branch>  clean|dirty  ahead K` 之后追加 `  sid <sid>`
+（`(running)` 仍在最后）。监工无需跑 git、无需读内部状态就能把生产者
+`path/branch/sid` 写进验收工人的任务里。`st_wt_worker.uya` 若断言行格式需同步；
+测试里至少覆盖行含 sid（可测 `wt_worker_line_ws` 之外的拼接逻辑，或直接测
+`wt_worker_tool` 的 workers 分支并填 `g_deleg`，可行即可）。
 
-  ```text
-  Git worktrees; the shared checkout stays untouched. workers lists worker trees. A worker verifies its own work, then calls worker-finish (omit worker: commit + merge into the parent's branch + remove its tree) or worker-discard. The monitor may pass worker=sub-N to clean up; finish/discard/reclaim stay root-only.
-  ```
+### D5 工人系统段与报告尾注
 
-**D5 注释 / 文档同步**：`ag_wt_worker.uya`、`wtworker.uya`、`worktreex.uya`、
-`deleg_tui.uya`、`ag_title_prompt.uya` 的 D5 注释改新口径；docs 由后续任务更新。
+`src/vcs/wtworker.uya` 的 `wt_section_worker_into` 改成（每行源码 ≤80 码点，
+英文句子拆多条 `buf_append_cstr`；函数 ≤100 行）：
 
-**D6 监工运行时快照不变**：`Monitor mode is active ... Code edits must go to a
-worker ...` 保留（既有钉子与预算不动）。
+READY：
+
+```text
+# Git worktree discipline
+
+Worktree: <path> (branch <branch>, base <base>)
+The parent session shares the repository. Edit only inside your worktree: writes into the shared checkout or another session's worktree are refused. Bash runs with your worktree as its working directory; read / write / edit / glob / grep resolve against it.
+
+Implementation work: edit in your worktree and run your checks, then report. Never run git commit/merge/rebase/cherry-pick/stash and never push. The monitor never verifies or merges; it dispatches a fresh acceptance worker to verify your worktree and merge your branch. Do not call `worktree` worker-finish or worker-discard on your own tree.
+
+Acceptance work: when the task gives another worker's worktree path and sid, inspect and verify in that tree with bash workdir=<path> (do not edit it). If verification passes, call `worktree` action "worker-finish" with worker=<producer sid> (optional message): it commits pending changes, merges that branch into your parent's branch, and removes that worktree and branch. If verification fails, do not merge; report what failed with the exact command output. Never merge with bash git, and never settle your own sid.
+
+Finish with the changed paths, verify command + result, and PASS or FAIL when you were the acceptance worker.
+```
+
+（`<path>/<branch>/<base>` 仍是运行时拼接的三行头，与现有实现一致。）
+
+非 READY 回退：
+
+```text
+# Git worktree discipline
+
+No separate worktree was provisioned; you work in the parent's workspace. Verify your work there and report; do not run git or merge.
+```
+
+`src/agent/deleg.uya` `deleg_spawn` 的 monitor 模式报告尾注（保留
+`STATUS/CHANGED/VERIFIED/REMAINING/COMMIT` 五行；wrapped 缓冲容量从
+`prompt.len + 512` 调到 `prompt.len + 640` 留余量，按 ≤80 码点折行）：
+
+```text
+Never push or run git commit/merge/rebase/cherry-pick/stash. Implementation workers: leave changes uncommitted in your worktree for a fresh acceptance worker to verify and merge. Acceptance workers: verify in the producer's tree (bash workdir) and, only if it passes, call `worktree` worker-finish with worker=<producer sid>.
+```
+
+### D6 工具 schema（`src/agent/ag_tools_schema.uya`）
+
+`TOOL_WORKTREE` 只换 `description` 与 `worker` 参数描述，其余字段/顺序不变；
+`tools_json` 目标 ≤14000 B（旧 13895 B，新约 13967 B）：
+
+* description：
+  `Git worktrees; the shared checkout stays untouched. workers lists worker trees with sid. A fresh acceptance worker verifies the producer's tree, then calls worker-finish with worker=<producer sid> (commit + merge into parent's branch + remove) or worker-discard. Monitor passes sub-N for leftover cleanup; finish/discard/reclaim root-only.`
+* `worker` 参数 description：
+  `sub-N/N (monitor) or producer sid (acceptance worker).`
+
+### D7 回退路径（ralph / 非 git / `/worktree off`）
+
+这些情形没有独立工人树：实现工人共享父工作区，照常验证并报告；验收工人
+没有生产者 sid/树可点名，验收命令可在父工作区跑，但合并/提交回退到根会话
+自己的 `worktree finish`（或交给 build 模式），不新增自动逻辑。文档记录限制。
+
+### D8 保持不变
+
+`finish`/`discard`/`reclaim` 仍只根会话；`D7` running 检查；`--no-ff` 与
+冲突处理；ralph 共享父树；不自动 finish；`SEC_MONITOR` 既有钉子与运行时
+快照；`DELEG_MAX = 20`。
 
 ## 4. 文件归属（并行不撞文件）
 
 | 任务 | 文件 | 内容 |
 |---|---|---|
-| A（核心） | `src/agent/ag_config.uya`、`src/agent/deleg_tui.uya`、`src/agent/ag_wt_worker.uya`、`src/vcs/wtworker.uya`、`src/agent/deleg.uya`、`src/agent/ag_tools_schema.uya`、`src/agent/ag_title_prompt.uya`（注释）、`src/selftest/st_wt_worker.uya` | D2/D3/D4 的 worker 段 + 报告尾注 + schema + 自测腿 |
-| B（监工提示词） | `src/agent/prompt.uya`、`src/selftest/st_prompt_budget.uya` | D4 的 `SEC_MONITOR` + 注释 + 预算轮（加一颗「dispatch / unblock」钉子，不改预算数） |
-| C（文档） | `docs/worker-worktree-design.md`、`docs/monitor-design.md`、`docs/monitor-token-cost-design.md`、`docs/tool-schema-cost-design.md`、`DESIGN.md`、`README.md` | 按最终文本与实测字节改口径；A/B 合并后做 |
+| A（核心） | `src/agent/ag_config.uya`、`src/agent/deleg_tui.uya`、`src/agent/ag_wt_worker.uya`、`src/vcs/wtworker.uya`、`src/agent/deleg.uya`、`src/agent/ag_tools_schema.uya`、`src/agent/ag_title_prompt.uya`（注释）、`src/selftest/st_wt_worker.uya` | D2–D6 的机制、worker 段、报告尾注、schema、workers 列 sid、自测腿 |
+| B（监工提示词） | `src/agent/prompt.uya`、`src/selftest/st_prompt_budget.uya` | D1 的 `SEC_MONITOR` + 注释 + 新钉子 |
+| C（文档） | `docs/worker-worktree-design.md`、`docs/monitor-design.md`、`docs/monitor-token-cost-design.md`、`docs/tool-schema-cost-design.md`、`DESIGN.md`、`README.md` | A/B 合并后按最终文本与实测字节改口径 |
 
 ## 5. 验收
 
-1. `make lint-size` 绿（新增行 ≤80 码点、新函数 ≤100 行；新文件 ≤2000 行）。
+1. `make lint-size` 绿（新增行 ≤80 码点；函数 ≤100 行；文件 ≤2000 行）。
 2. `make build` 绿。
 3. `UYA_SELFTEST_WTW_ONLY=1 build/uya-agent --selftest` PASS，新增腿：
-   * 子代理（`is_subagent=true`、`parent_workspace=父工作区`、`force_session_id`
-     是自己的 sid）经真工具入口 `wt_tool_worktree` 调 `worker-finish`：文件进父
-     分支 HEAD 与 checkout、树与分支消失、提交说明是传入的 message；
-   * 子代理 `worker-discard`：不合并、树与分支消失；
-   * 子代理没有 `parent_workspace`（ralph / 非 git 回退）：返回可照着做的错误串，
-     不崩、不删任何东西。
+   * 验收工人（`is_subagent=true`, `deleg_depth=1`, `parent_workspace=ws`,
+     `force_session_id=<自己的 sid>`）经真入口调 `worker-finish`、
+     `worker=<生产者 sid>`：生产者树里的文件进父分支 HEAD 与 checkout、树与
+     分支消失、合并提交 subject = 传入的 message、回执含 `merged` 与
+     `removed worktree`；
+   * 验收工人 `worker-discard`、`worker=<生产者 sid>`：不合并，树与分支消失，
+     回执含 `discarded worktree`；
+   * 自收口硬拒：同一验收工人拿 `worker=<自己的 sid>` 或省略 `worker` 调
+     `worker-finish` → 错误串含 `must not settle its own worktree`，树仍在；
+   * 无 `parent_workspace`（回退）：回执含 `no parent workspace`，不删任何树；
+   * 既有腿（建/认领/闸门/直接 settle 回执）全绿。
 4. `UYA_SELFTEST_PROMBUDGET_ONLY=1 build/uya-agent --selftest` PASS：
    `SEC_MONITOR` ≤1400（目标 ≤1300）、快照 ≤300、合计 ≤1600、`tools_json`
-   ≤14000；既有钉子全在；新增「dispatch tasks and unblock workers」钉子。
+   ≤14000；既有钉子全在 + 新钉子 `dispatch tasks and unblock workers`。
 5. 既有相关轮不红：`RSN`（`st_responses`）、`NOTIFY`（`st_bg_notify`）、
    `TUI`（`tuis_title_ask` 等，若可离线跑）。
 6. 文档与实际文本 / 实测字节一致。
