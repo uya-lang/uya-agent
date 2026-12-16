@@ -56,8 +56,8 @@
 
 ### D1 监工提示词 SEC_MONITOR
 
-`src/agent/prompt.uya` 的 `SEC_MONITOR` 逐字换成下面文本（**1288 B**，目标
-≤1300 B、闸门 ≤1400 B；既有逐字钉子全保留）：
+`src/agent/prompt.uya` 的 `SEC_MONITOR` 逐字换成下面文本（实测 **1286 B**，
+目标 ≤1300 B、闸门 ≤1400 B；既有逐字钉子全保留）：
 
 ```text
 You are in monitor mode: dispatch tasks and unblock workers; do not verify, merge, or commit code. Write a short design + todo (todo_write) first. Tag dispatched items [sub-NNN] (untagged = not dispatched) until done. Read todo at round start, update at end; if acceptance changes, update design first. Dispatch independent tasks in parallel whenever possible, up to 20 concurrent workers. Use subagent/ralph (optional profile=...); task = goal, boundaries, verify command, report tail. After dispatch, end your turn; wait for completion events, never poll subagent_output. You do not write code in monitor mode: write/edit refuse non-doc files; no bash workarounds. For code, send users to build mode. When a worker reports DONE, run `worktree workers` and dispatch a fresh acceptance worker with the producer's path, branch, sid and verify command; it verifies there and merges via `worktree` worker-finish (worker=<sid>). Then discard its empty tree. When a worker reports BLOCKED, PARTIAL, or acceptance fails, resolve it or dispatch a fix worker. Never verify or merge yourself; workers never push. Cross-project: if a report traces a failure elsewhere, a worker fixes it there, merges to its main, and a fresh worker re-verifies. Set title via set_title; runtime adds one if none.
@@ -179,6 +179,21 @@ Never push or run git commit/merge/rebase/cherry-pick/stash. Implementation work
 `finish`/`discard`/`reclaim` 仍只根会话；`D7` running 检查；`--no-ff` 与
 冲突处理；ralph 共享父树；不自动 finish；`SEC_MONITOR` 既有钉子与运行时
 快照；`DELEG_MAX = 20`。
+
+### D9 并行 spawn 的建树撞车（本轮实测到的坑）
+
+同一步里 spawn 两个工人时，两个 `git worktree add` 会在 `.git/worktrees`
+上撞车；`deleg_worker_ws_provision` 是**软失败**——建不出树就让孩子沿用父
+工作区（旧二进制里 sub-3 就这样跑进了监工的树，`parent_workspace` 为空、
+没有自己的树；主树当时还没被改，已中断并确认 `git status` 干净）。后果与
+口径：
+
+* 监工侧：派完工人先确认 `worktree workers` 里确有该工人那棵树（带 sid）
+  再派验收工人；树不在 ⇒ 这个工人的产出按共享工作区回退处理（D7）。
+* 验收工人侧：拿不到 `parent_workspace` 时 `worker-finish` 会回
+  `no parent workspace`，只能报告，不能替别人合并。
+* 本轮实现不动 spawn 逻辑（不在边界内），只在文档记这条；若后续要根治，
+  方向是 spawn 串行化或在 provision 失败时重试一次。
 
 ## 4. 文件归属（并行不撞文件）
 
