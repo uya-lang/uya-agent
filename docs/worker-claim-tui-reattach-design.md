@@ -63,7 +63,7 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
   **不许**因此改成续跑（D 腿「认领而非续跑」的不变量优先）；
 - 「已认领，仍在运行」通知文案**逐字节不变**（D 腿断言 `CLAIM_MARK`）。
 
-父层不需要改 `ag_tabs.uya`：`atabs_drain_pty` 看见 `deleg_pty_fd(id) >= 0` 就会
+父层不需要改 `ag_tabs_pty.uya`：`atabs_drain_pty` 看见 `deleg_pty_fd(id) >= 0` 就会
 `atabs_pane_ensure` 建出 `ATAB_K_AGENT` pane，尺寸走 `deleg_pty_size`。
 
 ### 2.2 工人侧（`src/term/tui/hook.uya`）
@@ -266,6 +266,7 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
 - `src/agent/ag_tabs.uya`：`atabs_drain_pty` 的两个真读到字节分支都调
   `deleg_pty_note_out(id)` —— 正常路径 `pane_read` 的 `got > 0`，以及用户已关
   标签的 `atabs_drain_discard(fd)`（改为返回读到的字节数，`> 0` 时记活跃）。
+  （P196 起该函数已纯搬移到 `src/agent/ag_tabs_pty.uya`）
 
 ### 8.3 自测
 
