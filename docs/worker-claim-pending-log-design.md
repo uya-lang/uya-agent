@@ -106,3 +106,23 @@ pane 指针**：pane 照建（要读 master 才能知道工人接管了没有）
   标签非活动时完全看不见；活动时下一拍即切 pane。
 - 隐藏态 pane 的 emu 网格与普通 pane 一样占内存（`atabs_pane_count` 计数不变），
   `atabs_clear_all` / 收口路径照旧释放。
+
+## 6. P194 补记：日志级正文隐藏 /watch 标记行
+
+**现场**：恢复会话后，认领工人未接管前的标签正文（P191 的 `ATAB_K_LOG` 日志级
+显示；headless / 孙代理标签也永久走这份正文）里出现 `[step 1]`、`[turn 开始]`、
+`[started · …]` 这类 /watch 标记行，用户把它当成「工人回话」报了回来。**根因**：
+标签正文与 /watch 浮层共用 `watch_render_event_w`，`watch_ev_mark` 会把
+`turn/start`、`turn/end`、`step/start`、`subagent/start` 渲染成方括号标记；而
+/watch 本身明确要求保留这些标记（`make e2e-watch` 断言 `[step]` 仍在），不能
+直接删。
+
+**修法**：`Watch` 新增 `hide_marks: bool`（`watch_empty()` 复位为 false），用
+`watch_set_hide_marks(w, v)` 打开；内部渲染按它跳过四类标记事件（事件照旧被消费、
+不往 `rendered` 追加字节），`[已结束 · …]` 与 `[轮次切换]` 保留。`ag_tabs` 的
+`atabs_pump_active` 在每次 `watch_begin` 之后置 true（重播种同样生效，
+`watch_retarget` 保留开关）；/watch 浮层与 CLI 入口默认 false，渲染逐字节不变。
+**自测**：`tuis_tabs.uya` 的 F1 参考改用标签模式并补一条默认模式仍含
+`[step 1]` 的断言；新增 `tuis_tabs_marks_case` 用含四类标记 + 助手正文 + 工具行
+的夹具，断言标签正文/屏幕不含 `[step `、`[turn `、`[started`，而默认 Watch 仍
+产出四类标记。

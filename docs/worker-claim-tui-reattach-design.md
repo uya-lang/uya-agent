@@ -63,7 +63,7 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
   **不许**因此改成续跑（D 腿「认领而非续跑」的不变量优先）；
 - 「已认领，仍在运行」通知文案**逐字节不变**（D 腿断言 `CLAIM_MARK`）。
 
-父层不需要改 `ag_tabs.uya`：`atabs_drain_pty` 看见 `deleg_pty_fd(id) >= 0` 就会
+父层不需要改 `ag_tabs_pty.uya`：`atabs_drain_pty` 看见 `deleg_pty_fd(id) >= 0` 就会
 `atabs_pane_ensure` 建出 `ATAB_K_AGENT` pane，尺寸走 `deleg_pty_size`。
 
 ### 2.2 工人侧（`src/term/tui/hook.uya`）
@@ -105,6 +105,9 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
 5. **同 sid 单写者**：不新起进程、不换 sid；
 6. 工人换过去之后**没有控制终端**（`O_NOCTTY`，与 `pty.uya` 文件头 ④ 同一条）：
    不许把新从设备变成工人的 ctty，否则会收父终端那套信号。
+7. **P195 卡死判据**：认领槽（`fd < 0`）的 `deleg_check` 判卡死时，日志静默
+   超 `stuck_ms` 之外还要求「PTY 未活跃且接管宽限期已过」；PTY 仍在出字节
+   （`deleg_pty_note_out` 记活跃）或刚接管在 10s 宽限期内都不杀。
 
 ## 4. 验收
 
@@ -217,3 +220,75 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
   `UYA_SELFTEST_TUI_ONLY=1 ./build/uya-agent --selftest` → `SELFTEST TUI PASS`
   （`tui-deleg-reattach` 含 J 段）、`make e2e-sub-detach` → `VERDICT: PASS`、
   `make doc-cover` / `make doc-audit` 通过。
+
+## 8. P195 补记：认领卡死判定把 PTY 活跃算作存活
+
+### 8.1 现场与根因
+
+`deleg_check` 的认领槽分支（`d.fd < 0`）只按工人会话日志 mtime 判卡死：
+`deleg_path_quiet_ms(&pp) > d.stuck_ms`（默认 `2*(120s+120s)=480s`）且无 result
+就 `deleg_kill_claimed_stuck` 整树杀掉、状态置 `DELEG_KILLED` / code 137。
+但工人执行 bash 长工具调用时（模型可传 `timeoutMs`，`src/tools/shellx.uya`
+上限 3600000ms；`make test` 实测约 5 分钟，负载高更久），会话日志只在
+`tool/call` 与 `tool/result` 两个边界写，中间完全静默 ⇒ 480s 一到就被误杀。
+
+新二进制工人接管（P193）后 TUI 是活的：工具等待期间 `shx_wait_run` 帧回调 →
+`agent_pump_block` → `tui_abort_check` → `tui_tick` 每 ≤50ms 一次，spinner 驱动
+重画，PTY master 持续有字节，父层 `atabs_drain_pty` 每拍读空并喂给 pane。
+旧二进制冻结工人（attach 未消费）的新 PTY 永远没有字节，仍应在阈值后被当作
+卡死杀掉（行为保持不变）。另外，刚认领（resume/接管）时工人可能还来不及消费
+`attach` 出第一批字节；若日志此前已静默超阈值，首次 `deleg_check`
+（`quiet_checked_ms == 0`）可能当场误杀，需要接管宽限期。
+
+### 8.2 修法
+
+- `src/agent/deleg.uya`：`Deleg` 加两个**运行期**字段（不写进 `subagent/*`
+  持久化事件）：`pty_active_ms: u64`（父层最近一次从该槽位 PTY 读到字节的
+  `ua_now_ms()`；0 = 认领后从未读到过）与 `pty_claim_ms: u64`（认领接管建 PTY
+  的时刻；0 = 未建 PTY）。`deleg_empty()` 都初始化为 0。
+- `src/agent/deleg_persist.uya`：
+  - `deleg_claim_reattach_write` 成功落槽（设 `d.pty`/`d.pty_hold`）时写
+    `d.pty_claim_ms = ua_now_ms()`（并清 `d.pty_active_ms = 0`）；
+  - 新增 `DELEG_REATTACH_GRACE_MS = 10000` 与纯判据
+    `export fn deleg_claimed_stuck(log_quiet_ms, now, stuck_ms,
+    pty_present, pty_active_ms, pty_claim_ms) bool`：日志不静默
+    （`log_quiet_ms <= stuck_ms`）→ 否；有 PTY 且 `pty_active_ms > 0` 且
+    `now - pty_active_ms <= stuck_ms`（含时钟倒退 `now <= pty_active_ms` 按活跃
+    处理）→ 否；有 PTY 且在接管宽限期内（`pty_claim_ms > 0` 且
+    `now <= pty_claim_ms` 或 `now - pty_claim_ms <= DELEG_REATTACH_GRACE_MS`）
+    → 否；其余（日志静默超阈值、PTY 从未出字节/已过期、宽限期已过；或没有
+    PTY）→ 是；
+  - `src/agent/deleg.uya` 的 `deleg_check` claimed 分支改用该纯函数（日志静默
+    值由 `deleg_path_quiet_ms` 得到，`now` 用同一拍 `ua_now_ms()`），其余
+    `deleg_kill_claimed_stuck` / 状态置位 / 日志文案 / 节流逻辑保持不变。
+- `src/agent/deleg_tui.uya`：新增 `export fn deleg_pty_note_out(id: i32) void`，
+  找到槽位就把 `pty_active_ms` 写成当前 `ua_now_ms()`，找不到/越界安全返回。
+- `src/agent/ag_tabs.uya`：`atabs_drain_pty` 的两个真读到字节分支都调
+  `deleg_pty_note_out(id)` —— 正常路径 `pane_read` 的 `got > 0`，以及用户已关
+  标签的 `atabs_drain_discard(fd)`（改为返回读到的字节数，`> 0` 时记活跃）。
+  （P196 起该函数已纯搬移到 `src/agent/ag_tabs_pty.uya`）
+
+### 8.3 自测
+
+- `src/selftest/st_deleg_detach.uya` 的 reattach 轮新增 K 段
+  （`tuis_dr_stuck_case`，接进 `tui_deleg_reattach_round`，不动既有 G/H/I/J）：
+  - 纯判据真值表：①日志静默 500s / stuck 480s / PTY 1s 前出过字节 ⇒ 不判卡死；
+    ②日志静默 500s / `pty_active_ms=0` 且宽限已过（或没有 PTY）⇒ 判卡死；
+    ③PTY 活跃在 500s 前（> stuck）⇒ 判卡死；④日志静默 10s（<= stuck）⇒ 不判
+    卡死；⑤刚接管（`pty_claim_ms=now`，`pty_active_ms=0`）⇒ 宽限期内不判卡死；
+    ⑥宽限期过期且仍无字节 ⇒ 判卡死；另补时钟倒退两条（活跃/接管时间戳在未来
+    都按活着处理）；
+  - `deleg_pty_note_out` 写槽位 `pty_active_ms`，未知/非法 id 不改其它槽位。
+- 验收命令与结果：`make build` rc=0、`make lint-size` 通过、
+  `UYA_SELFTEST_TUI_ONLY=1 ./build/uya-agent --selftest` → `SELFTEST TUI PASS`、
+  `make e2e-sub-detach` → `VERDICT: PASS`、`make doc-cover` / `make doc-audit`
+  通过。
+
+### 8.4 边界
+
+- `deleg_resume_scan`（`src/agent/deleg_persist.uya`）在认领前那处「日志静默超
+  阈值就预杀」跑在建 PTY 之前、没有 PTY 活跃信号，并且承担 F2 自动续跑语义；
+  **本次保持原样不改**。因此 resume 重放时若日志此前已静默超阈值，仍会先预杀
+  （已知边界）。
+- 旧二进制冻结工人（attach 未消费、`pty_active_ms=0`）仍会被杀，只是若已有
+  `pty_claim_ms`，最多晚一个 `DELEG_REATTACH_GRACE_MS`（10s）宽限期。
