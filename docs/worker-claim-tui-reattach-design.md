@@ -152,3 +152,68 @@ F2 自动续跑（死 → 新 spawn）两条路都是新进程 + 新 PTY，本�
   `CHILD-DONE-OK`、没有交付行（STATUS / REMAINING），而 turn-nudge（P 后于 P163
   落地）会在无交付行时按「续跑额度用尽」收口；两条历史提交先后如此，本次未动
   这两处。
+
+## 7. P193 补记：接管不再依赖 HUP / 不再泄漏旧 master
+
+### 7.1 现场
+
+- 会话目录
+  `/home/winger/.uya-agent/sessions/---media-winger-_dde_data-superc--/session-4e93fcda-fc8f-44f5-8beb-8266f6590c3d`：
+  `sub-33`（pid 2580762）08:05:50 被 detach，08:06:05 新父进程认领并写了
+  `workers/sub-33/attach`（内容 `/dev/pts/6\n`），可这个会合文件**从未被工人
+  读走 / unlink**；工人一直活到 08:13:40 才退出并写 result。新父层 pane 停在
+  P191 的日志级视图，工人不是 TUI —— 用户报的「修复恢复工人的会话时，工人不是
+  以 TUI 方式运行」。
+
+### 7.2 根因 A/B
+
+- **A（工人侧）**：`tui_poll_keys` 只在 `g_tui_keys_dead` 为真时才调
+  `tui_reattach_try()`。原假设是旧父退出 → 旧 PTY master 关闭 → 工人 slave
+  收到 HUP → keys_dead 置真。可旧 master 还被别的进程持有 ⇒ slave 永远收不到
+  HUP ⇒ keys_dead 恒假 ⇒ `tui_reattach_try()` 一次都不调，attach 无人消费。
+- **B（fd 泄漏）**：旧 master 被谁持有 ——
+  1. `deleg_spawn` 是 fork 不 exec，子进程只关了自己新 `pm`/`ps`，**没关从父
+     进程继承来的其它槽位 `pty` / `pty_hold`**，于是后生的弟弟/孙进程攥着哥哥
+     的 master；
+  2. `pty_open` / `pty_open_slave` 没设 `FD_CLOEXEC`，父进程 fork+exec 出去
+     的子进程（bash 工具 / 后台 job / `/tty` 用户终端 / workflow / web helper
+     等）exec 时也不会自动关掉继承来的 worker PTY master，父退出后它们成为
+     旧 master 的长期持有者。
+  两个漏洞叠加 ⇒ 永不 HUP、永不接管。
+
+### 7.3 修法
+
+- **A 工人侧**（`src/term/tui/hook.uya` 的 `tui_poll_keys`）：在 headless 早退
+  之后、`oscin_borrowed()` 之前，每拍都调一次 `tui_reattach_try()`，**无论
+  `g_tui_keys_dead` 真假**（函数自身有 100ms 节流与 `!g_tui_worker ||
+  dir.len == 0` 门禁）。接管成功 ⇒ `keys_dead` 清、fd 0 已换新从设备，继续走
+  正常读键路径；没接上且 keys_dead 真 ⇒ 照旧 `tui_keys_dead_wait` + 返回 0；
+  没接上且 keys_dead 假 ⇒ 照旧正常读键（主 TUI / 非 worker 一个字节不变）。
+  新父写 `<dir>/attach` 的会合点才是可靠信号。F1 语义（`tui_abort_state` /
+  `g_tui_keys_dead` 粘性）不变。
+- **B 设 CLOEXEC**（`src/term/pty.uya`）：`pty_open` 的 master/slave 与
+  `pty_open_slave` 返回的从设备都设 `FD_CLOEXEC`（`sys_fcntl(fd, F_SETFD,
+  FD_CLOEXEC)`）。`dup2(slave, 0/1/2)` 会清掉副本的 CLOEXEC，TUI 工人 / `/tty`
+  正常读写不受影响；fork 不 exec 的 worker 子进程由 C 的显式关闭覆盖。
+  `deleg_claim_reattach_write` 用的 `pty_open` 因此自动带上 CLOEXEC。
+- **C worker 子进程关闭继承槽位**（`src/agent/deleg.uya` 的 `deleg_spawn`）：
+  fork 后 `if pid64 == 0` 分支、进 `if use_tui` / `deleg_child_main` 之前，
+  遍历 `t.items[0..DELEG_MAX)`，对 `used` 槽位调 `pty_close(d.pty)` 与
+  `pty_close(d.pty_hold)`（只关子进程的 fd 表，不动 parent 字段语义；新槽位
+  此刻还没入表，不会误关自己的 `pm`/`ps`）。
+
+### 7.4 自测与验收
+
+- `src/selftest/st_deleg_detach.uya` 的 reattach 轮新增 **J 段（无 HUP 接管）**：
+  fork 子进程演工人 —— 旧键盘通道是一条**不挂断**的 pipe（写端保留），
+  `tui_poll_keys(0)` 后断言 `tui_keys_dead()` 为假；设好会合目录（父层预先
+  `deleg_claim_reattach_write` 落盘 `<dir>/attach`）后，在 `!keys_dead` 状态
+  下 `tui_poll_keys(0)` 必须消费 attach（`tuis_dr_read_attach` 打不开）、把
+  fd 1 换到新从设备并写 `REATTACH-OK-NOHUP\n`，父层从 `d.pty` master 读到它、
+  子进程退出码 0。修前本段必红（attach 还在、父层读不到字节）。
+- G 段补 `FD_CLOEXEC` 断言：`pty_open` 两个 fd、`pty_open_slave` 返回的 fd、
+  `deleg_claim_reattach_write` 落盘的 `d.pty` / `d.pty_hold` 都带该位。
+- 验收命令与结果：`make build` rc=0、`make lint-size` rc=0、
+  `UYA_SELFTEST_TUI_ONLY=1 ./build/uya-agent --selftest` → `SELFTEST TUI PASS`
+  （`tui-deleg-reattach` 含 J 段）、`make e2e-sub-detach` → `VERDICT: PASS`、
+  `make doc-cover` / `make doc-audit` 通过。

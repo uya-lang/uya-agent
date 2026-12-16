@@ -7,6 +7,9 @@
 P190（`docs/worker-claim-tui-reattach-design.md`）让认领活着的工人时父进程新开一对
 PTY，把从设备路径写进 `<worker dir>/attach`，工人下一次泵（`tui_poll_keys` 的
 `g_tui_keys_dead` 分支）自己 `open` 从设备并 `tui_term_enter` 重画。
+**P193 补记**：工人每拍 `tui_poll_keys` 都试 `tui_reattach_try()`，不再依赖
+`g_tui_keys_dead`（旧 master 可能被继承 fd 攥着，HUP 永不到来），见
+`docs/worker-claim-tui-reattach-design.md` §7。
 
 问题：父进程一认领就 `atabs_pane_ensure` 建出 `ATAB_K_AGENT` 的 pane，而 pane 的
 emu 网格要等**工人接管后写来第一批字节**才有内容。中间这段窗口里：
