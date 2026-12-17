@@ -91,6 +91,18 @@ uya 的 `p[a: b]` **第二个操作数是长度，不是终点**。`p[0: n]` 两
 另有 62 处 OK-CHAR（按显示列裁剪 / 有边界回退）与 14 处 OK-INTERNAL
 （协议头 / PTY 原始队列 / 死代码 `src/tools.uya`）。
 
+> **更正（P197）**：上面那句「均已按同口径修」在 HEAD `70fe38e` 上**不成立**。
+> 三处里 `/watch` 那条兜底切点当时仍是裸的 `if cut == 0 { cut =
+> TUI_OV_BODY_MAX; }`（`git show 70fe38e:src/term/tui/watch.uya` 第 69–71
+> 行，没有任何回退）；`4362d23` 只补了 reader 型的 `term/tui/overlay.uya`
+> （该处现在在 `:663`）。真正补齐是 **P197 的 `e0cf43f`**：现在
+> `src/term/tui/watch.uya:76` 走同一张 `tty_is_cont` 回退表（:69–79 那段
+> 注释直接写明「当时只改了那一处，这条 /watch 重推的漏了」），判据轮
+> `tui-ov-utf8` 也为此多开一条 `tuis_ou_watch_case`
+> （`src/selftest/tuis_ov_utf8.uya:108`）。另两处复核过，确实已在：
+> `src/agent/ag_bg_notes.uya:241-246`（label 截尾回退；上文的 `:172` 是
+> 审计当时的行号）与 `overlay.uya:663`。
+
 ## 5. W4 格式化打印口：1 处 CSTR + 2 处重复 + 1 条空转审计
 
 - `MISMATCH-LEN`（指针与长度不成对）：**0 处**。1,773 个 `.ptr` 实参逐条核对，
@@ -114,6 +126,18 @@ uya 的 `p[a: b]` **第二个操作数是长度，不是终点**。`p[0: n]` 两
 | B | 二进制按文本进历史 | 单会话 124–327 KB（JPEG 当文本）；`tools/fsx.uya` read 无二进制判定 | 建议用现成 `clipkind_of` 挡（未做） |
 | C | **模型自己用 `cut -c` / `head -c` 按字节切** | 某会话 239 条含 `` 的 tool/result 中 **237 条**是 `cut -c` 造成（占近一周 87%） | 建议 `prompt.uya` 的 bash 节加一句（未做，见 §9） |
 | D | index 里一条 10-02 的陈旧截断标题 | `index.jsonl:1` title 恰好 40 B，末字节 `0xE4` | append-only，不重写；现行写侧已走 `jw_str_into` |
+
+> **更正（P197）**：A 行的处置口径「非本仓写侧」**偏保守**。上游确实先坏
+> （provider 截断 / 网关按字节分帧），但**本仓是放大器**：`tui_sink_bytes`
+> （`src/term/tui/entry.uya:1378`）旧实现每块各自过一遍 `tui_clean_into`，
+> 一个被 delta 拆开的汉字在两块接缝处**各折一个** `` ⇒ 屏幕上看见 2–3 个
+> 而不是 1 个。P197 把放大与归因分两笔做掉：跨块暂存 `g_tui_blk`
+> （`entry.uya:1240-1330`，所有收尾路径都 flush，`e0cf43f`）+ 计数落点
+> （`319429a`：`src/net/llm.uya:351/366` 记跨帧切点，
+> `src/foundation/jsonx.uya:133/449` 与 `src/session/session.uya:649` 记
+> 替身）。所以准确说法是：**本仓不是制造者，但曾是放大器；现在放大器已
+> 关掉，且每条缝都有计数可以自证**。分布数字见
+> `docs/garble-midstring-scan.md`（A 类只占 1.8%）。
 
 上一轮那条「统计行 + `─` 长线 + `` 多余输出」：85 张截图里 3 张含 `tok/s`
 的截图**全部早于** 12-02 的修复；12-03 之后截图无 CUT、无该块。源码侧
@@ -186,6 +210,46 @@ uya 的 `p[a: b]` **第二个操作数是长度，不是终点**。`p[0: n]` 两
    预算比文档宽 3 倍，是文档/行为不符。
 8. 自测侧其余 15 处「`Buf.ptr` 当 C 串」仍按测试夹具脏数据处理（不影响产品行为；
    `st_pm2`/`st_tty_sse` 里的 3 处假绿源头已修）。
+
+> **更正（P197）——逐条现状**（编号同上：1/2/5/6 已做，3/4/7/8 仍未做）：
+>
+> * **1 已做**（`48578eb`）：`src/agent/prompt.uya:142` 的 SEC_BASH 现在写明
+>   别用 `cut -c`/`head -c`/`tail -c` 切可能含中文的输出；逐字钉子在
+>   `src/selftest/st_prompt_budget.uya:62`（轮名 `prompt-budget`）。
+> * **2 已做**（`1470fc2`）：**没有**复用 `clipkind_of` —— `Makefile` 的 SRC
+>   把 `tools/` 排在 `media/` 之前，跨域要动依赖顺序，所以
+>   `src/tools/fsx.uya:720` 自带同口径判定 `fs_window_binary`（调用点
+>   `:564`），回执 `fs_append_bin_note`（`:778`）；判据轮 `read-bin`
+>   （`src/selftest/st_read_bin.uya:153`）。
+> * **3 仍未做**：屏幕侧早已折游程（`src/term/tui/entry.uya:606`，预算
+>   `TUI_BAD_MAX` 在 `:465`），但两个编码器仍**逐字节**替身
+>   （`src/foundation/jsonx.uya:134-136`、`src/session/session.uya:652-658`）
+>   ⇒ 一个被切坏的汉字在历史里仍是 3 个 ``。没做的原因：改口径要同步
+>   `src/selftest/st_view_watch.uya:153-211` 的既有期望（「非法字节各变一个」），
+>   而切点收口之后这条只在**上游真坏**时才触发，收益下降，另轮立项。
+> * **4 仍未做**：新的「切片形状」静态审计要背误报维护成本；门槛沿用
+>   `make codegen-audit`（`Makefile:441`，`aa5e395` 起才扫真生成物）。
+> * **5 已做**（`319429a`）：`src/net/llm.uya:351/366`（`llm_split_note` /
+>   `llm_split_scan`）记跨帧切点，收尾一行进会话日志的 `diag/dump` ——
+>   `src/agent/ag_request_stream.uya:899`（`agent_note_split`，调用点
+>   `:1009`，落点 `:935`）。判据：`resp-split-resp` / `resp-split-chat`
+>   （`src/selftest/selftest.uya:950/951`）与 `json-escape` 轮的
+>   `jsonesc_repl`（`src/selftest/st_view_watch.uya:232`：替身计数与坏字节
+>   逐一对应，合法代理对**不**计数）。
+> * **6 已做**（`58d732b` + `3e8fad7`）：没加「待补字段」那么重的设计 ——
+>   交付切点统一退到完整码点（`src/foundation/bufx.uya:586`
+>   `bufx_utf8_cut_tail`），欠账记进 `tail_lost`（`src/tools/jobs.uya:96`、
+>   `src/agent/deleg.uya:121`），终态由 `bufx_utf8_pay_repl`
+>   （`src/foundation/bufx.uya:618`）折成恰好一个 ``。判据：`redact-jobs`
+>   的 `rdj_leg_lost`/`rdj_leg_notetail`/`rdj_leg_oom`
+>   （`src/selftest/st_redact_jobs.uya:632/730/799`）与 `redact-deleg` 的
+>   `rdg_test_lost`/`rdg_test_oom`/`rdg_test_rescut`
+>   （`src/selftest/st_redact_deleg.uya:723/814/952`）。
+> * **7 仍未做**：`src/tools/search.uya:521` 第三参仍是**码点**数、注释仍写
+>   「按字节截断」—— 文档/行为不符、不产非法字节；收口轮只写文档、不动
+>   `src/`，留作后续单独拍板。
+> * **8 仍未做**：自测侧余下的「`Buf.ptr` 当 C 串」仍按夹具脏数据处理，
+>   不影响产品行为（§3 那 3 处假绿源头已修的结论不变）。
 
 ## 10. 未覆盖 / 风险
 

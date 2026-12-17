@@ -8614,6 +8614,70 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
     每一条走时钟的拍（`tui_selfheal_tick` / `tui_marquee_step`）都施加一次：
     「谁读时钟，谁负责清」—— 与 §16 里那些「标志永不退场」的坑同型。
 
+187. **「字符串中间的 ``」：形状来自切点，不来自解码器**（P197，用户报
+    「中文里偶尔冒一个问号框」）
+
+    现场：正文 / 浮层 / 工具结果里出现「好字 + `` + 好字」，看着像 UTF-8
+    解码器坏了。逐点核对之后裁定相反 —— 全仓**只有 5 个** U+FFFD 生成点，
+    且每一个都是**替身**（只在已经拿到非法字节 / 非法码点时才写）：
+
+    | # | 生成点 | 写替身的那几行 |
+    |---|---|---|
+    | 1 | `foundation/jsonx.uya:446` `append_utf8` | `:449-450`（计数 + 钳成 65533） |
+    | 2 | `foundation/jsonx.uya:132` `jw_write_replacement` | `:133-136` |
+    | 3 | `session/session.uya:638` `jw_str_into` | `:649-660`（计数 + 三个字节） |
+    | 4 | `term/tui/entry.uya:527` `tui_clean_ex_into` | `:606`（一个游程折一个） |
+    | 5 | `term/emu.uya:1020` `emu_json_str` | `:1047-1049`（pane 帧逐字节） |
+
+    ⇒ 没有一处能把合法字节解坏。夹在中间的那个 `` 是**别人递进来的半个字**，
+    只有三种来源（本轮逐个修掉）：
+
+    * **交付切点无回退**：`tools/jobs.uya:683`、`agent/deleg.uya:1225`、
+      `agent/deleg_persist.uya:326` 把 `[read_off, end)` 交出去时按**字节**
+      落刀，半个字符悬在游标上，下一批字节接着它出门 ⇒ 落在正文中间；
+    * **逐块清洗**：`tui_sink_bytes`（`term/tui/entry.uya:1378`）旧实现每块
+      各自过一遍 `tui_clean_into`，一个被 delta 拆开的汉字在两块接缝处各折
+      一个 `` —— 上游坏 1 个、屏幕上看见 2–3 个：本仓是**放大器**；
+    * **切点之后还有内容**：省略号（`term/tui/watch.uya:81`）、
+      `\n[status: …]`（`tools/jobs.uya:817`）、`…（更早的内容已省略）`。
+      半个字被夹在两段合法文本**中间**，所以症状从来不是「尾巴缺字」。
+
+    **暂存类修复的铁律：所有收尾路径都要 flush**（`g_tui_blk`，本轮点齐六条）。
+    漏一条，症状就从「中间多一个 ``」变成「少一个字」—— 那半个字再也没人
+    交付：条目结束 `tui_close_stream_entries`（`entry.uya:1045`）、外来条目
+    四条入口 `entry.uya:1332/1343/1354/1368`、换通道 `entry.uya:1387`、
+    拼不上（容量不够）`entry.uya:1400`、turn 结束 / fork 前 / esc 中断走
+    `tui_sink_flush_partial`（`entry.uya:1418`，调用点
+    `agent/ag_plan_pump.uya:948` 与 `:1067`）、headless 与回放复位走
+    `agent/ag_tui_replay.uya:215`。
+
+    判据入口（哪一轮钉哪条）。**判红绿只认**
+    `UYA_SELFTEST_*_ONLY=1 ./build/uya-agent --selftest` 的 rc 与它打印的轮名：
+    `make X-selftest` 的 rc=2 是 make 自己的码（子命令失败），不是轮次编号。
+
+    | 轮名 | 钉住什么 |
+    |---|---|
+    | `tui-ov-utf8` | reader 与 `/watch` 重推的兜底切点（`tuis_ov_utf8.uya:108`） |
+    | `tui-bad-bytes` | 拆两块喂同一个汉字 ⇒ 屏幕 0 个 ``（`tuis_bad_bytes.uya:698`） |
+    | `redact-jobs` | 交付缝回退 / 销账 / OOM 三条腿（`st_redact_jobs.uya:632` 起） |
+    | `redact-deleg` | 同形状三条腿 + 终答封口（`st_redact_deleg.uya:723` 起） |
+    | `read-bin` | 二进制窗口不再当文本吐进历史（`st_read_bin.uya:153`） |
+    | `resp-split-resp` / `-chat` | A 类跨帧切点计数（`selftest.uya:950`） |
+    | `prompt-budget` | SEC_BASH 禁 `cut -c` 的逐字钉子（`st_prompt_budget.uya:62`） |
+
+    `read-bin` 不在 `FAST_ROUNDS`（`Makefile:590` 那一行），全量
+    `--selftest` 才覆盖它 —— 只跑快集等于没跑这条。
+
+    既有环境红两条，别再当新红追：`worker-claim-stale`×2
+    （`st_bg_notify.uya:1817`）与 `bg0`（`selftest.uya:1270`）—— P195 的
+    兜底腿在本机高 load 下偶发红，与本轮改动无关。
+
+    教训：**「中间出现替身字符」不能反推「解码器坏了」** —— 替身只有 5 个
+    生成点、且都在非法输入之后；真正该查的是**切点在哪、切点后面还接不接
+    东西、暂存的那几字节有几条路会忘了交付**。取证分布见
+    `docs/garble-midstring-scan.md`，六条修复的 `file:line` 与判据轮见
+    `docs/garble-midstring-fixes.md`。
+
 ---
 
 ## 17. 工具实现要点
@@ -8877,14 +8941,19 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `hist-pairing` | **P89**：悬空组**在中间**（后面跟着 user）—— 尾部修复对它瞎，全段修复整组丢且不误伤后面的消息；孤儿 tool 在中间；全合法的历史一条不动 |
 | `pair-recover` | **P89 端到端**：合成「悬空 tool_calls + user」的日志 → `--resume` → 假网关断言**请求体里没有那个悬空的 id**（判据落在线上字节上；删掉接线这一轮就红，见 §19.11） |
 | `prompt-todo-plan` | system prompt/`{{cwd}}`/AGENTS.md 注入、请求无 NUL、todo 与 plan |
+| `prompt-budget` | SEC_BASH 逐字钉子：禁 `cut -c`/`head -c` 切中文（P197，踩坑 187）+ 预算档位 |
 | `bash-jobs` | 一轮 6 调用：后台短/长任务、`job_list`、`job_output(wait=true)`、`job_kill` |
 | `bg-notify` | **P104**：后台起一个 0.05 s 就结束的任务 → 前台短睡让它跑完 → **下一个请求体里**必须带 `[后台任务通知]` + `[后台任务完成] job-1` + 输出尾部 + `completed`（step 边界投递的端到端判据；见 §19.28） |
 | `bg-notify-queue` | **P104**：队列语义纯函数 —— FIFO、满 8 条丢最旧并计数、单条超长只截尾、**`read_off` 一个字节都不动** |
 | `tui-queue` | **P105**：待发队列显示在输入框上方 —— 空队列 0 行 / 回车即可见且紧贴面板 / 多格 FIFO 不顶掉 / ESC·TAB·LF 清洗 / 超预算收尾「… 还有 N 条」/ 运行中与窄屏让位（见 §19.29）；**P137 腿**：ctrl+z 撤回最后一条（提交槽末格与收件箱箱尾两份来源、空队列零请求、回执「已撤回待发」、快照当场同步、`--help` 与块头行都查得到，见 §19.29.1） |
 | `tui-faudit` | **P135**：帧必须放得进终端（踩坑 168，**屏幕上看不见，只有真终端会花**）—— `tui_frame_audit()` 的 `HEIGHT`/`WIDTH`/`RANGE` 三位在①健康基线、②敌意正文×6 档宽（40/60/80/100/120/200；长 URL / `%3E` 编码 SVG / CJK 表格 / 深缩进 / 代码围栏 / 末列宽字符，喂进助手·工具·思考·输入·待发五条通道）、③任务块+待发块+2 行状态+多行输入压满行预算 4 档、④列表浮层与帮助全屏浮层 3 档 里**恒 0**；⑤两条**反假绿**对照：手工造 200 列的行必须报出 `WIDTH`、10 行终端上画 12 行必须报出 `HEIGHT`（对照不红 ⇒ 自检是死代码，上面的绿不算证据）；⑥字节级钉子：进屏**恰好一次** `ESC[?7l`（关自动折行）、退屏**恰好一次** `ESC[?7h`（Linux VT 写右下角当场滚一行 = 「偶发乱码」的根因） |
 | `tui-bad-bytes` | **P136**（踩坑 169）：坏字节不许上屏 —— ①`betui_add_user` / `add_steer` / `add_tool_block` / `add_notice` 四条入口各喂一段**没有 NUL 结尾的 `Buf`**：屏幕上只出现正文（`tuis_scan_rows` 的 NUL 闸门 + 「正文只出现一次」两条一起兜越界读）；②512 B 二进制与 170 个 U+FFFD（= 510 B）都只许画 `TUI_BAD_MAX = 8` 个 `�` + 一句「共 N 字节非 UTF-8」（数字必须真的对：512 / 510）；③半截汉字仍**正好一个** `�` 且**不带**计数句（偶发坏字节不许被折成噪声）；④合法中文 / emoji 一个字节都不许改；⑤fd 2 通道与条目接口**同一口径**（两条路各清洗一次，画面必须逐条相同） |
+| `tui-ov-utf8` | 浮层截断回退码点：reader 与 `/watch` 重推两条兜底切点（P197，踩坑 187） |
 | `bg-notify-gate` | **P104**：投递与让路 —— 关着不投且清队、开着恰好一条 user 消息、队列空 / 子代理 / steer 有货 / 关着 四种情形都不起回合 |
 | `fs-tools` | 一轮 10 调用：write 未读拒、edit 多匹配拒、glob/grep；落盘逐字节 |
+| `read-bin` | P197：`fs_window_binary` 判定 + 短说明 + hex 预览，二进制不吐正文 |
+| `redact-jobs` | P197 三条腿：交付缝回退 / `tail_lost` 销账 / OOM fail closed |
+| `redact-deleg` | 子代理同口径 + 终答封口（`deleg_persist.uya:326`） |
 | `dsh-config` | 假 `$DSH_HOME`：YAML 预处理与四层凭据来源 |
 | `resp-text` | `output_text.delta`；`input_tokens(100)-cached(40)=60`；`event:` 行忽略 |
 | `resp-tools` | `reasoning_summary_text.delta` + 两 `function_call` arguments 交错分片 |
@@ -8898,6 +8967,8 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `resp-badjson` | 半截 JSON 帧 → `MALFORMED_RESPONSE` + payload 头部 |
 | `resp-nonstream` | `responses_out_from_nonstream`：output[] 各类型 + usage |
 | `resp-build` | 扁平工具 schema + `build_model_request` 的 input/store/max_output_tokens |
+| `resp-split-resp` | P197 诊断：responses 正文路跨帧切点计数（`llm_append_content`） |
+| `resp-split-chat` | 同形状：chat delta 路计数 + 断言零非法字节（`llm_apply_delta`） |
 | `api-negotiate` | 仅 404/405/501 可协商、协商一次锁存、DSH `api:` 落到 cfg |
 | `responses` | mock mode 19：整轮走 `/v1/responses`，`function_call` 配对 |
 | `responses-nostream` | mock mode 20：`--no-stream` + responses |
