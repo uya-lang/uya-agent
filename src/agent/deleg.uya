@@ -17,7 +17,10 @@
 //   ⑥ `deleg_wait_slice` 用**裸 nanosleep**，不许写成 poll 一个无效 fd（poll 对 fd<0 立刻返回，
 //   50 ms 等待会变成 50 ms 自旋）；⑦ ralph 每轮是**全新 agent**（`fork_from`/`resume_id` 清空），
 //   只有共享工作区是长期记忆；⑧ V1 的 PTY 只用来**喂子进程的 TUI**，父进程每拍
-//   `atabs_drain_pty` 读掉丢弃 —— 父层**不画**那块网格（V2 的 emu 才画）。
+//   `atabs_drain_pty` 读掉丢弃 —— 父层**不画**那块网格（V2 的 emu 才画）；
+//   ⑨ 增量交付的切点退到**完整码点**（`deleg_deliver` + `bufx_utf8_cut_tail`）：
+//   一次 read 只送到半个汉字时，那 1–3 个字节**不算已交付**（游标停在引导字节上），
+//   进终态还补不齐就折成一个  —— 半个字不许落在结果中间（模型侧 400）。
 // 依赖：libc（fcntl / signal / syscall / unistd）；本仓 foundation/bufx、foundation/jsonx、
 //   session/session（会话 id 与日志）、session/sigx、tools/shellx（stdio 分离与杀进程组）、
 //   agent/agent（跑 `agent_run`、泵点、`Config`）、term/pty（PTY 一对 fd + 尺寸）、
@@ -113,6 +116,9 @@ export struct Deleg {
     live_ms: u64,
     live_ready: bool,
     read_off: usize,
+    // 游标处悬着没交付的半个字符被丢前缀吞掉了 ⇒ 下一次交付开头折一个 
+    // （见 deleg_deliver / deleg_drain）
+    tail_lost: bool,
     started_ms: u64,   // spawn 时刻（面板显示已跑多久）
     // P6：/proc/<pid>/stat 的 starttime（tick）。resume 探活时用它区分
     // 「同一个进程」与「pid 被复用」；读不到（非 Linux）为 0，退化成只看 pid。
@@ -171,6 +177,7 @@ fn deleg_empty() Deleg {
         live_ms: 0,
         live_ready: false,
         read_off: 0,
+        tail_lost: false,
         started_ms: 0,
         start_ticks: 0,
         stuck_ms: 0,
@@ -1146,6 +1153,7 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
     d.rounds = 0;
     d.max_rounds = max_rounds;
     d.read_off = 0;
+    d.tail_lost = false;   // 槽位复用：上一条欠着的半个字不许算到这条头上
     d.started_ms = ua_now_ms();
     d.ended_noted = false;
     d.buf = buf_new(4096);
@@ -1195,6 +1203,45 @@ export fn deleg_spawn(src: &const Config, t: &DelegTable, prompt: &const Buf, la
     return slot;
 }
 
+// 把 [read_off, end) 交给调用方 —— 三条出口共用的一条腿（`deleg_take_output`、
+// `subagent_output` 的工具结果、前台等完之后的终答）。
+//
+// 切点先退到**最后一个完整码点**（`bufx_utf8_cut_tail`）：一次 read 只送到半个
+// 汉字时，那 1–3 个字节**不算已交付**（游标停在引导字节上），下一批字节到位后
+// 整块补全 —— 照原样交出去，半个字就落在结果**中间**（后面紧跟
+// "\n[status: …]" / "\n[sub-N status: …]"），模型侧回 400、屏幕上一个 。
+// `final` = 已经进真终态（不会再有下一批）⇒ 悬着的尾巴按本仓唯一的替身口径折成
+// 恰好一个  交出去，不许静默丢（丢字等于把症状藏起来）。
+// 返回 false = 追加失败（内存不够）：游标不动，下次再试。
+fn deleg_deliver(d: &Deleg, end: usize, out: &Buf, final: bool) bool {
+    if d.tail_lost {
+        d.tail_lost = false;
+        if !bufx_utf8_put_repl(out) {
+            return false;
+        }
+    }
+    if end <= d.read_off {
+        return true;
+    }
+    const cut: usize = bufx_utf8_cut_tail(d.buf.ptr as &const byte, d.read_off,
+        end);
+    if cut > d.read_off && !buf_append(out, &d.buf.ptr[d.read_off],
+            cut - d.read_off) {
+        return false;
+    }
+    d.read_off = cut;
+    if cut < end {
+        if !final {
+            return true;               // 下一批字节到了自然补全
+        }
+        if !bufx_utf8_put_repl(out) {
+            return false;
+        }
+        d.read_off = end;              // 终态收口：不欠着半个字
+    }
+    return true;
+}
+
 // 取走某个子代理自上次读取以来的新输出（增量）；返回是否有新内容
 export fn deleg_take_output(t: &DelegTable, idx: usize, out: &Buf) bool {
     buf_reset(out);
@@ -1205,9 +1252,8 @@ export fn deleg_take_output(t: &DelegTable, idx: usize, out: &Buf) bool {
     if !d.used {
         return false;
     }
-    if d.read_off < d.buf.len {
-        _ = buf_append(out, &d.buf.ptr[d.read_off], d.buf.len - d.read_off);
-        d.read_off = d.buf.len;
+    if d.read_off < d.buf.len || d.tail_lost {
+        _ = deleg_deliver(d, d.buf.len, out, d.status != DELEG_RUNNING);
     }
     return out.len > 0;
 }
@@ -1249,6 +1295,13 @@ export fn deleg_drain(t: &DelegTable, idx: usize) void {
             // `read_off` 必须按**实际**丢掉的 `drop` 同步（回退之后 drop 变大了）。
             while drop < d.buf.len && tty_is_cont(d.buf.ptr[drop]) {
                 drop = drop + 1;
+            }
+            // 游标处可能悬着「上次没送齐、等下一批补齐」的半个字（见
+            // deleg_deliver）：这次丢前缀要是把它整段吞了，那个字就永远补不上 ⇒
+            // 记一笔，下一次交付开头折成一个 （静默丢字等于把症状藏起来）。
+            if drop > d.read_off && d.read_off < d.buf.len
+                && bufx_utf8_seq_len(d.buf.ptr, d.buf.len, d.read_off) == 0 {
+                d.tail_lost = true;
             }
             buf_drop_prefix(&d.buf, drop);
             if d.read_off > drop {
@@ -1658,9 +1711,21 @@ export fn deleg_tool_subagent(cfg: &const Config, t: &DelegTable, args: &const J
 
     }
     deleg_drain(t, si);
-    if t.items[si].buf.len > 0 {
-        _ = buf_append(out, t.items[si].buf.ptr, t.items[si].buf.len);
-        t.items[si].read_off = t.items[si].buf.len;
+    // 前台等完这条出口交的是**整段**终答（不是增量），一样不许把最后一个字劈开：
+    // 切点退到完整码点，那个字补不齐就折成一个 （这里已经是真终态）。
+    const fin: &Deleg = &t.items[si];
+    if fin.tail_lost {
+        fin.tail_lost = false;
+        _ = bufx_utf8_put_repl(out);
+    }
+    if fin.buf.len > 0 {
+        const cut: usize = bufx_utf8_cut_tail(fin.buf.ptr as &const byte, 0,
+            fin.buf.len);
+        _ = buf_append(out, fin.buf.ptr, cut);
+        if cut < fin.buf.len {
+            _ = bufx_utf8_put_repl(out);
+        }
+        fin.read_off = fin.buf.len;
     } else {
         _ = buf_append_cstr(out, "(subagent finished with no output)");
     }
@@ -1734,9 +1799,9 @@ export fn deleg_tool_output(t: &DelegTable, args: &const JsonValue, out: &Buf) v
         return;
     }
     const d: &Deleg = &t.items[si];
-    if d.read_off < d.buf.len {
-        _ = buf_append(out, &d.buf.ptr[d.read_off], d.buf.len - d.read_off);
-        d.read_off = d.buf.len;
+    // 交付走共用那条腿：切点不许劈开汉字，终态把补不齐的尾巴折成 
+    if d.read_off < d.buf.len || d.tail_lost {
+        _ = deleg_deliver(d, d.buf.len, out, d.status != DELEG_RUNNING);
     } else {
         _ = buf_append_cstr(out, "(no new output)");
     }

@@ -3,23 +3,45 @@
 // 本文件：`redact_deleg_round` —— 终答进 `d.buf` 的两条路都要过 `redact_buf`：
 //   `deleg_result_into`（读 `<dir>/result`，认领结算与 resume 重放共用）与
 //   `deleg_answer_from_log`（result 缺失时回退读 worker 会话日志），外加一条
-//   真走 `deleg_check` 的认领接线腿（fd<0 分支，src/agent/deleg.uya:1241）。
+//   真走 `deleg_check` 的认领接线腿（fd<0 分支，src/agent/deleg.uya:1241），
+//   再加两条**交付缝**腿：h 一次读只送到半个汉字（切点退到完整码点、拼起来那个字
+//   完整出现一次、终态折 ）；i 丢前缀把悬着的半个字吞了 ⇒ 下一次交付开头补
+//   一个 （两个出口 `deleg_take_output` / `deleg_tool_output` 共用同一条腿）。
 // 不变量：① 夹具里只有明显假值（`sk-FAKE-0000` / `sk-FAKE-AFTER`），不读环境、
 //   不跑 env / printenv；② 只写 /tmp 下的夹具目录，不起 worker、不连网、不 fork；
 //   ③ **截断判据是原文字节数**：敏感行放在截断点之前、哨兵放在之后 —— 脱敏一旦
 //     在读取中途生效，哨兵会被读进来、`d.buf.len` 也对不上（这两条就是红判据）；
 //   ④ 没有密钥的终答逐字节原样（接线前后都必须绿：它是「不误伤」那半）。
 // 依赖：agent/deleg（`Deleg`/`DelegTable`/`deleg_init`/`deleg_free`/
-//   `deleg_check`/`DELEG_BUF_MAX`）、agent/deleg_persist（`deleg_result_into`/
+//   `deleg_check`/`deleg_drain`/`deleg_take_output`/`deleg_tool_output`/
+//   `DELEG_BUF_MAX`）、agent/deleg_persist（`deleg_result_into`/
 //   `deleg_answer_from_log`）、tools/redact（`redact_buf`）、session/session
-//   （`sess_mkdir_p`/`sess_session_path`）、st_stats_ctx 的 `stx_*`、
-//   st_tty_sse 的 `ty_fail`（合并命名空间，无本地 use）。
+//   （`sess_mkdir_p`/`sess_session_path`）、foundation/bufx（`bufx_utf8_valid`/
+//   `write_all_fd`）、st_stats_ctx 的 `stx_*`、st_tty_sse 的 `ty_fail`
+//   （合并命名空间，无本地 use）。
 // 命名：对外 `redact_deleg_round`；私有 `rdg_*`。
 
 // 夹具里那条敏感行的字节数：原文 24（"FAKE_TOKEN=sk-FAKE-0000\n"），
 // 脱敏后 15（"FAKE_TOKEN=***\n"）—— 两条截断腿的长度判据由这两个数推出来。
 const RDG_LINE_RAW: usize = 24;
 const RDG_LINE_MASKED: usize = 15;
+
+// 交付缝那两条腿（h / i）的夹具文本，与 st_redact_jobs 的腿 G 同一形状：
+// 「行一\n」共 7 字节，紧跟其后的「中」= E4 B8 AD 被一次读劈开。那个汉字必须
+// 落在**行首** —— 残行的处理会把它遮掉，两条判据不许互相遮蔽。
+const RDG_SEAM_A: &const byte = "行一\n";
+// 补齐「中」之后再接的那 7 字节（"文。\n"）
+const RDG_SEAM_B: &const byte = "文。\n";
+// 两段拼起来应当等于它：「中」完整出现一次、 数 0（17 字节）
+const RDG_SEAM_W: &const byte = "行一\n中文。\n";
+// 交付切点 = 悬着的尾巴起点（「中」的引导字节位置）
+const RDG_SEAM_CUT: usize = 7;
+// `subagent_output` 回执里终答的终点：它后面全是装饰，不参与拼接比较
+const RDG_TAIL: &const byte = "\n[status: ";
+// 这次没有可交出去的新增输出（占位文案，不是终答）
+const RDG_NONE: &const byte = "(no new output)";
+// 灌满 DELEG_BUF_MAX 时每块喂多少字节（管道只有 64 KiB，不 drain 会写死）
+const RDG_BLK: usize = 16383;
 
 // 写一个文件（path 不带 NUL，这里补）；O_TRUNC：连跑两次从同一份夹具开始
 fn rdg_put(path: &const Buf, body: &const Buf) bool {
@@ -128,6 +150,75 @@ fn rdg_case_open(base: &const Buf, name: &const byte, body: &const Buf,
         return false;
     }
     rdg_slot(t, dir);
+    return true;
+}
+
+// 往槽位的输出缓冲里塞原文 / 单个字节：字符串字面量拼不出「半个汉字」的形状
+fn rdg_poke(d: &Deleg, lit: &const byte) void {
+    _ = buf_append_cstr(&d.buf, lit);
+}
+
+fn rdg_poke_byte(d: &Deleg, v: usize) void {
+    _ = buf_append_byte(&d.buf, v as byte);
+}
+
+// 数一段文本里  的个数（EF BF BD）：拼接那条断 0 个、反假绿那条断恰好 1 个
+fn rdg_fffd(b: &const Buf) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i + 3 <= b.len {
+        if b.ptr[i] == 239 as byte && b.ptr[i + 1] == 191 as byte
+            && b.ptr[i + 2] == 189 as byte {
+            n = n + 1;
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+    return n;
+}
+
+// 从一次 `subagent_output` 回执里只取终答那一段（`\n[status: …]` 起是装饰，
+// `(no new output)` 是占位，两者一个字节都不接）
+fn rdg_payload(src: &const Buf, acc: &Buf) void {
+    const k: isize = find_from(src.ptr as &const byte, src.len, RDG_TAIL,
+        bufx_cstr_len(RDG_TAIL), 0);
+    var n: usize = src.len;
+    if k >= 0 {
+        n = k as usize;
+    }
+    if bufx_eq_cstr(src.ptr as &const byte, n, RDG_NONE) {
+        return;
+    }
+    _ = buf_append(acc, src.ptr, n);
+}
+
+// 调一次 `subagent_output`（`wait=false`，即瞄一眼；槽位 id=1 → "sub-1"）
+fn rdg_call(t: &DelegTable, out: &Buf, tag: &const byte, ok: &bool) bool {
+    var raw: &void = malloc(4096);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "夹具：JSON arena 分不出来", ok);
+        return false;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 4096);
+    var av: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, "{\"subagent_id\":\"sub-1\"}" as &const byte,
+            23, &av) {
+        ty_fail(tag, "夹具：参数 JSON 没解析成功", ok);
+        return false;
+    }
+    deleg_tool_output(t, &av, out);
+    return true;
+}
+
+// 往槽位管道里喂一段并 drain 一次（管道只有 64 KiB，不 drain 会写死）
+fn rdg_feed(t: &DelegTable, wfd: i32, p: &const byte, n: usize) bool {
+    if !write_all_fd(wfd, p, n) {
+        return false;
+    }
+    deleg_drain(t, 0);
     return true;
 }
 
@@ -508,7 +599,171 @@ fn rdg_test_claim(base: &const Buf, tag: &const byte, ok: &bool) void {
     rdg_release(&t);
 }
 
-// redact-deleg 轮入口：两条读取路 + 一条认领接线腿（全在内存/夹具里）
+// h) 交付缝：一次读只送到半个汉字 ⇒ 切点退到最后一个完整码点（那 1–3 字节不算
+//    已交付，下一批字节到了自然补上）；到真终态还补不齐就折成恰好 1 个 。
+//    两个出口各钉一刀：增量读 `deleg_take_output`、工具结果 `deleg_tool_output`。
+//    反假绿：终态那次必须真的发一个 （ 数 0 也算红）—— 否则「扣住什么都不
+//    发」同样能让前面的拼接判据绿过去。
+fn rdg_test_seam(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_sub(base, "seam", &dir)) {
+        ty_fail(tag, "缝腿的夹具目录建不出来", ok);
+        return;
+    }
+    rdg_slot(&t, &dir);          // 没有 result 文件：结算不会重写 d.buf
+    const d: &Deleg = rdg_slot_at(&t, 0);
+    d.notify_bg = false;
+    d.stuck_ms = 0;
+    var o: Buf = buf_new(512);
+    defer { buf_free(&o); }
+    var acc: Buf = buf_new(256);
+    defer { buf_free(&acc); }
+    var want: Buf = buf_new(64);
+    defer { buf_free(&want); }
+    _ = buf_append_cstr(&want, RDG_SEAM_W);
+    rdg_poke(d, RDG_SEAM_A);
+    rdg_poke_byte(d, 228);       // 0xE4：「中」的引导字节
+    rdg_poke_byte(d, 184);       // 0xB8：第一个续字节 —— 这一批到此为止
+    if (!deleg_take_output(&t, 0, &o)) {
+        ty_fail(tag, "缝腿：take_output 说没有新内容", ok);
+        rdg_release(&t);
+        return;
+    }
+    if (!bufx_utf8_valid(o.ptr as &const byte, o.len)) {
+        ty_fail(tag, "缝腿：半个汉字被送进结果中间（非法 UTF-8）", ok);
+    }
+    stx_num_eq(tag, "缝腿：悬着的尾巴不算已交付", d.read_off as i64,
+        RDG_SEAM_CUT as i64, ok);
+    _ = buf_append(&acc, o.ptr, o.len);
+    buf_reset(&o);
+    rdg_poke_byte(d, 173);       // 0xAD：这个字到此收齐
+    rdg_poke(d, RDG_SEAM_B);
+    if (!deleg_take_output(&t, 0, &o)) {
+        ty_fail(tag, "缝腿：补齐那次没有新内容", ok);
+        rdg_release(&t);
+        return;
+    }
+    _ = buf_append(&acc, o.ptr, o.len);
+    stx_buf_eq(tag, "缝腿：两段拼起来 == 原文（那个汉字完整出现一次）",
+        &acc, &want, ok);
+    if (rdg_fffd(&acc) != 0) {
+        ty_fail(tag, "缝腿：拼接里出现了 （扣住不发或重复交付）", ok);
+    }
+    stx_num_eq(tag, "缝腿：补齐之后尾巴不欠账", d.read_off as i64,
+        d.buf.len as i64, ok);
+    // 反假绿对照：裸续字节谁也补不齐 ⇒ 终态那次交付恰好 1 个 
+    rdg_poke_byte(d, 128);
+    buf_reset(&o);
+    if (!rdg_call(&t, &o, tag, ok)) {
+        rdg_release(&t);
+        return;
+    }
+    var seg: Buf = buf_new(64);
+    defer { buf_free(&seg); }
+    rdg_payload(&o, &seg);
+    if (!bufx_utf8_valid(seg.ptr as &const byte, seg.len)) {
+        ty_fail(tag, "缝腿：终态那次交付非法 UTF-8", ok);
+    }
+    if (rdg_fffd(&seg) != 1) {
+        ty_fail(tag, "缝腿：补不齐的尾巴没折成恰好 1 个 ", ok);
+        out_err("  交付字节 = ");
+        out_err_dec(seg.len);
+        out_err("\n");
+    }
+    stx_num_eq(tag, "缝腿：终态不许把半个字静默扣下", d.read_off as i64,
+        d.buf.len as i64, ok);
+    rdg_release(&t);
+}
+
+// i) 丢前缀把游标处悬着的半个字整段吞掉 ⇒ 下一次交付开头折一个 ，而不是让
+//    那个字悄悄消失（灌过 DELEG_BUF_MAX，代价与 d) 那条截断腿同量级）
+fn rdg_test_lost(base: &const Buf, tag: &const byte, ok: &bool) void {
+    var fds: [i32: 2] = [0: 2];
+    if (sys_pipe2(&fds[0], 0) catch { -1; }) != 0 {
+        ty_fail(tag, "丢尾腿：pipe2 失败", ok);
+        return;
+    }
+    var dir: Buf = buf_empty();
+    defer { buf_free(&dir); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    deleg_init(&t);
+    if (!rdg_sub(base, "lost", &dir)) {
+        ty_fail(tag, "丢尾腿的夹具目录建不出来", ok);
+        _ = sys_close(fds[0]) catch {};
+        _ = sys_close(fds[1]) catch {};
+        return;
+    }
+    rdg_slot(&t, &dir);
+    const d: &Deleg = rdg_slot_at(&t, 0);
+    d.fd = fds[0];
+    d.notify_bg = false;
+    // 999997 不是本进程的孩子：waitpid 只会 ECHILD ⇒ 这一腿中途不收尸
+    d.pid = 999997;
+    var one: [byte: 1] = [0: 1];
+    var fed: bool = rdg_feed(&t, fds[1], RDG_SEAM_A,
+        bufx_cstr_len(RDG_SEAM_A));
+    one[0] = 228 as byte;
+    fed = fed && rdg_feed(&t, fds[1], &one[0], 1);
+    one[0] = 184 as byte;
+    fed = fed && rdg_feed(&t, fds[1], &one[0], 1);
+    var o: Buf = buf_new(DELEG_BUF_MAX + 64);
+    defer { buf_free(&o); }
+    if (!fed || !deleg_take_output(&t, 0, &o)) {
+        ty_fail(tag, "丢尾腿：喂字节或第一次读取失败", ok);
+        _ = sys_close(fds[1]) catch {};
+        rdg_release(&t);
+        return;
+    }
+    stx_num_eq(tag, "丢尾腿：先造出悬着的尾巴", d.read_off as i64,
+        RDG_SEAM_CUT as i64, ok);
+    // 灌过 DELEG_BUF_MAX：落点（第 9 字节）越过游标 ⇒ 那 2 字节被整段吞掉
+    var blk: [byte: RDG_BLK] = [0: RDG_BLK];
+    var i: usize = 0;
+    while i < RDG_BLK {
+        blk[i] = 112 as byte;       // 'p'
+        i = i + 1;
+    }
+    var left: usize = DELEG_BUF_MAX;
+    while fed && left > 0 {
+        var n: usize = RDG_BLK;
+        if n > left {
+            n = left;
+        }
+        if (!rdg_feed(&t, fds[1], &blk[0] as &const byte, n)) {
+            fed = false;
+        }
+        left = left - n;
+    }
+    _ = sys_close(fds[1]) catch {};
+    if (!fed) {
+        ty_fail(tag, "丢尾腿：往管道里喂字节失败", ok);
+        rdg_release(&t);
+        return;
+    }
+    buf_reset(&o);
+    if (!deleg_take_output(&t, 0, &o)) {
+        ty_fail(tag, "丢尾腿：吞掉之后那次读取没交东西", ok);
+        rdg_release(&t);
+        return;
+    }
+    if (rdg_fffd(&o) != 1) {
+        ty_fail(tag, "丢尾腿：被吞掉的半个字没折成 ", ok);
+        out_err("  交付字节 = ");
+        out_err_dec(o.len);
+        out_err("\n");
+    }
+    if (!bufx_utf8_valid(o.ptr as &const byte, o.len)) {
+        ty_fail(tag, "丢尾腿：交付段里有孤立续字节", ok);
+    }
+    stx_num_eq(tag, "丢尾腿：交付后游标落在缓冲末尾", d.read_off as i64,
+        d.buf.len as i64, ok);
+    rdg_release(&t);
+}
+
+// redact-deleg 轮入口：两条读取路 + 一条认领接线腿 + 两条交付缝腿
 export fn redact_deleg_round(tag: &const byte) bool {
     var ok: bool = true;
     var base: Buf = buf_empty();
@@ -521,10 +776,13 @@ export fn redact_deleg_round(tag: &const byte) bool {
     rdg_test_straddle(base, tag, &ok);
     rdg_test_log(base, tag, &ok);
     rdg_test_claim(base, tag, &ok);
+    rdg_test_seam(base, tag, &ok);
+    rdg_test_lost(base, tag, &ok);
     if (ok) {
         out_err("selftest[");
         out_err(tag);
-        out_err("] ok（命中/不误伤/幂等/截断前后/跨截断行/回退/认领接线）\n");
+        out_err("] ok（命中/不误伤/幂等/截断前后/跨截断行/回退/认领接线/");
+        out_err(" 缝不劈字/吞掉的半个字）\n");
     }
     return ok;
 }
