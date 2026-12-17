@@ -34,6 +34,10 @@
 //   赋值行整行盖成 `***`。脱敏只作用在「已确定要交付的那段」的**副本**上：
 //   `j.buf` 永远是原始字节，`read_off` 永远按**原始**字节数推进（脱敏会改长度，
 //   按脱敏后的长度推进就会漏读/重读）；交付若切在一行中间，那一行按残行盖掉。
+//   ⑩ 交付切点退到**完整码点**（`bufx_utf8_cut_tail`）：一次 read 只送到半个汉字
+//   时，那 1–3 个字节**不算已交付**（游标停在引导字节上，下一批字节到了整块补全），
+//   进了终态还补不齐就折成一个  —— 半个字不许落在结果**中间**（它后面紧跟
+//   "\n[status: …]"），那是模型侧的 400。见 `job_emit_redacted`。
 // 依赖：libc.syscall/unistd/fcntl/signal（poll/read/waitpid/kill）、foundation/bufx、
 //   foundation/jsonx；本仓 tools/shellx（`sh_kill_tree`）、agent（泵点 `agent_pump_light`/
 //   `agent_pump_block`）。
@@ -89,6 +93,7 @@ export struct Job {
     label: Buf,
     buf: Buf,            // 累积输出（尾部）
     read_off: usize,     // 已经交给模型的位置（增量语义）
+    tail_lost: bool,     // 游标处悬着的半个字被丢前缀吞了 ⇒ 下次交付开头补一个 
     reaped: bool,        // 已经 waitpid 过
     noted: bool,         // 终态通知已经发过（P104）；或「模型已经从工具结果里看到过」
 }
@@ -116,6 +121,7 @@ fn job_empty() Job {
         label: buf_empty(),
         buf: buf_empty(),
         read_off: 0,
+        tail_lost: false,
         reaped: false,
         noted: false,
     };
@@ -233,6 +239,14 @@ fn job_drain_fd(j: &Job, fd: i32, is_err: bool, tmp: &byte) void {
             // 落点再推到行首（见 job_line_snap）：推不动（超长残行）时 head_line
             // 记假，交付路径会把残行整段盖掉，绝不放原文。
             j.head_line = job_line_snap(j, &drop);
+            // 游标处可能悬着「上次没送齐、等下一批补齐」的半个字（见
+            // job_emit_redacted）：这次丢前缀要是把它整段吞了，那个字就永远补不
+            // 上了 ⇒ 记一笔，下一次交付开头折成一个 （静默丢字等于藏症状）。
+            // 判据走 seq_len 那唯一一张表：它说 0 就是没收齐。
+            if drop > j.read_off && j.read_off < j.buf.len
+                && bufx_utf8_seq_len(j.buf.ptr, j.buf.len, j.read_off) == 0 {
+                j.tail_lost = true;
+            }
             buf_drop_prefix(&j.buf, drop);
             if j.read_off > drop {
                 j.read_off = j.read_off - drop;
@@ -422,6 +436,7 @@ export fn job_register(t: &JobTable, pid: i32, rfd: i32, label: &const byte, lab
     j.truncated = false;
     j.start_ms = ua_now_ms();
     j.read_off = 0;
+    j.tail_lost = false;    // 槽位复用：上一条任务欠着的半个字不许算到这条头上
     j.reaped = false;
     j.noted = false;
     j.label = buf_new(label_len + 8);
@@ -539,6 +554,7 @@ export fn job_adopt(t: &JobTable, pid: i32, rfd: i32, efd: i32,
     j.truncated = false;
     j.start_ms = start_ms;
     j.read_off = 0;
+    j.tail_lost = false;    // 槽位复用：上一条任务欠着的半个字不许算到这条头上
     j.reaped = false;
     j.noted = false;
     j.label = buf_new(label_len + 8);
@@ -649,25 +665,49 @@ fn job_wait(t: &JobTable, idx: usize, timeout_ms: i32) void {
 // 把 [read_off, end) 交付给调用方：原始字节先拷一份、脱敏、再出去，游标按
 // **原始**字节数推进（脱敏后的长度与它无关 —— 跟着缩就会漏读/重读）。这一段
 // 若不是从行首开始（上一次交付切在一行中间），开头那个残行整段盖掉。
+// 切点先退到最后一个**完整码点**（bufx_utf8_cut_tail）：一次 read 只送到半个
+// 汉字时，那 1–3 个字节不算已交付（游标停在引导字节上），下一批字节到位后整块
+// 补全 —— 而这半个字后面紧跟 "\n[status: …]"，照原样交出去就是结果**中间**一个
+// 孤立续字节（模型侧 400 / 屏幕上一个 ）。`final` = 已经进真终态，不会再有
+// 下一批 ⇒ 悬着的尾巴按替身口径折成恰好一个  交出去，不许静默丢。
 // 返回 false = 临时缓冲拿不到：一个字节都不许出门，游标也不动（下次再试）。
-fn job_emit_redacted(j: &Job, end: usize, out: &Buf) bool {
+fn job_emit_redacted(j: &Job, end: usize, out: &Buf, final: bool) bool {
+    if j.tail_lost {
+        j.tail_lost = false;
+        if !bufx_utf8_put_repl(out) {
+            return false;
+        }
+    }
     if end <= j.read_off {
         return true;
     }
-    const take: usize = end - j.read_off;
-    var tmp: Buf = buf_new(take + 16);
-    defer { buf_free(&tmp); }
-    if !buf_valid(&tmp) || !buf_append(&tmp, &j.buf.ptr[j.read_off], take) {
-        return false;
+    const cut: usize = bufx_utf8_cut_tail(j.buf.ptr as &const byte, j.read_off,
+        end);
+    if cut > j.read_off {
+        const take: usize = cut - j.read_off;
+        var tmp: Buf = buf_new(take + 16);
+        defer { buf_free(&tmp); }
+        if !buf_valid(&tmp) || !buf_append(&tmp, &j.buf.ptr[j.read_off], take) {
+            return false;
+        }
+        redact_buf(&tmp);
+        if !job_at_line(j) {
+            job_mask_head(&tmp);
+        }
+        if !buf_append(out, tmp.ptr, tmp.len) {
+            return false;
+        }
+        j.read_off = cut;
     }
-    redact_buf(&tmp);
-    if !job_at_line(j) {
-        job_mask_head(&tmp);
+    if cut < end {
+        if !final {
+            return true;               // 下一批字节到了自然补全
+        }
+        if !bufx_utf8_put_repl(out) {
+            return false;
+        }
+        j.read_off = end;              // 终态收口：不再欠着半个字
     }
-    if !buf_append(out, tmp.ptr, tmp.len) {
-        return false;
-    }
-    j.read_off = end;
     return true;
 }
 
@@ -752,9 +792,11 @@ export fn jobs_tool_output(t: &JobTable, args: &const JsonValue, out: &Buf) void
     }
 
     const j: &Job = &t.items[si];
-    // 新增输出过一遍脱敏再交给模型（游标按原始字节推进，见 job_emit_redacted）
-    if j.read_off < j.buf.len {
-        if !job_emit_redacted(j, j.buf.len, out) {
+    // 新增输出过一遍脱敏再交给模型（游标按原始字节推进，见 job_emit_redacted）；
+    // 已经进终态 = 不会再有下一批字节，尾巴上那个补不齐的字符就地折成 。
+    if j.read_off < j.buf.len || j.tail_lost {
+        const done: bool = j.status != JOB_RUNNING;
+        if !job_emit_redacted(j, j.buf.len, out, done) {
             _ = buf_append_cstr(out, JOB_HOLD);
         }
     } else {
