@@ -107,6 +107,19 @@ export struct LlmCall {
     args: Buf,      // arguments 的**原始 JSON 文本**（已反转义、已拼接，但未 parse）
 }
 
+// A 类归因（本轮，纯诊断）：正文一次跨帧切点命中的细节。prev/next 记命中点
+// **前后各 1 字节**（0 = 该侧没有字节：JSON 字符串里裸 NUL 进不来，0 可安全当哨兵）。
+export struct LlmSplitHit {
+    kind: usize,    // 1 = 本帧首字节是续字节；2 = 上一帧尾是截断引导
+    style: usize,   // 协议路：0=chat 1=responses
+    frame: usize,   // o.events 口径（本流已处理的 SSE payload 数）
+    prev: usize,
+    next: usize,
+}
+
+// 切点细节的记录上限：超过后只涨总数（diag 行必须短，正文一个字节都不抄）。
+const LLM_SPLIT_HITS: usize = 8;
+
 export struct ChatOut {
     content: Buf,
     reasoning: Buf,
@@ -135,6 +148,17 @@ export struct ChatOut {
     saw_done: bool,
     printed_chars: usize,
     events: usize,
+    // A 类归因（本轮，纯诊断，不改任何输出字节）：正文跨帧切点的两种命中。
+    // split_cont = 「本帧首字节是续字节」（这一帧从字的中间打开）；
+    // split_lead = 「上一帧尾是截断引导」（已累积正文以合法但未走完的引导序列收尾）。
+    // 同一次帧边界两个都命中 = 提供方合法切分、拼接无损（字仍是完整字符）；
+    // 只有 cont 没有 lead = 引导字节根本没发过来（字在提供方就丢了）；
+    // 只有 lead 没有 cont = 流停在字的中间。细节存 split_hits（前 8 条），
+    // 由 agent 收尾一次性落会话日志 diag/dump（agent_note_split，绝不上屏）。
+    split_cont: usize,
+    split_lead: usize,
+    split_hits: [LlmSplitHit: LLM_SPLIT_HITS],
+    split_nhit: usize,
 }
 
 // 造一个可用的 ChatOut（内部缓冲已分配；用完调 chat_out_free）
@@ -161,6 +185,10 @@ export fn chat_out_new() ChatOut {
         saw_done: false,
         printed_chars: 0,
         events: 0,
+        split_cont: 0,
+        split_lead: 0,
+        split_hits: [],
+        split_nhit: 0,
     };
     o.content = buf_new(8192);
     o.reasoning = buf_new(4096);
@@ -312,11 +340,77 @@ fn llm_note_first_token(o: &ChatOut) void {
     }
 }
 
+// ============================================================
+// A 类归因：正文跨帧切点取证（本轮新增，**纯诊断**，不改一个输出字节）。
+// 只在正文 delta 的两条拼接路径（chat llm_apply_delta :320 / responses
+// llm_append_content :602）调 `sv_unescape` **之前**跑 —— 其余拼接点
+// （思考 / 工具参数）本轮不记，A 类现场在正文。
+// ============================================================
+
+// 记一条切点细节（饱和：超过 LLM_SPLIT_HITS 条只涨计数，帧号取 o.events 口径）。
+fn llm_split_note(o: &ChatOut, kind: usize, style: usize, prev: usize,
+    next: usize) void {
+    const slot: usize = o.split_nhit;
+    if slot >= LLM_SPLIT_HITS {
+        return;
+    }
+    o.split_hits[slot] = LlmSplitHit{ kind: kind, style: style, frame: o.events,
+        prev: prev, next: next };
+    o.split_nhit = slot + 1;
+}
+
+// 两种命中：① 本帧首字节是续字节（0x80..0xBF —— 这一帧从字的中间**打开**，
+// 引导字节理应在上一帧）；② 已累积正文的尾部是**截断引导**（引导字节 + 连续
+// 续字节、总长不足该序列所需 —— 上一帧从字的中间**关闭**）。
+// 为什么不拆：两种命中共用尾部续字节的回走与细节槽装配，拆开等于抄两遍规则表。
+fn llm_split_scan(o: &ChatOut, sv: &const JsonStrView, acc: &const Buf,
+    style: u8) void {
+    if sv.len == 0 {
+        return;
+    }
+    const st: usize = style as usize;
+    const c0: byte = sv.ptr[0];
+    // ① 本帧从字的中间打开
+    if tty_is_cont(c0) {
+        o.split_cont = o.split_cont + 1;
+        var pv1: usize = 0;
+        if acc.len > 0 {
+            pv1 = acc.ptr[acc.len - 1] as usize;
+        }
+        var nx1: usize = 0;
+        if sv.len > 1 {
+            nx1 = sv.ptr[1] as usize;
+        }
+        llm_split_note(o, 1, st, pv1, nx1);
+    }
+    // ② 上一帧从字的中间关闭（k = 尾部连续续字节数，最多回走 3）
+    var k: usize = 0;
+    while k < 3 && k < acc.len && tty_is_cont(acc.ptr[acc.len - 1 - k]) {
+        k = k + 1;
+    }
+    if k >= acc.len {
+        return;
+    }
+    const lead_at: usize = acc.len - 1 - k;
+    const need: usize = tty_utf8_len(acc.ptr[lead_at]);
+    if need <= 1 || k + 1 >= need {
+        // 尾部是完整字符 / ASCII / 坏引导（C0/C1、F5..FF —— 归替身侧计数）
+        return;
+    }
+    var pv2: usize = 0;
+    if lead_at > 0 {
+        pv2 = acc.ptr[lead_at - 1] as usize;
+    }
+    o.split_lead = o.split_lead + 1;
+    llm_split_note(o, 2, st, pv2, c0 as usize);
+}
+
 // delta.content / delta.reasoning_content / delta.tool_calls[] → ChatOut
 fn llm_apply_delta(delta: &JsonValue, o: &ChatOut, print_content: bool, print_reasoning: bool) !void {
     var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
     if js_obj_get_str(delta, "content", 7, &sv) && sv.len > 0 {
         const before: usize = o.content.len;
+        llm_split_scan(o, &sv, &o.content, LLM_STYLE_CHAT);
         if !sv_unescape(&sv, &o.content) {
             return error.LlmMalformed;
         }
@@ -599,6 +693,7 @@ fn llm_append_content(o: &ChatOut, sv: &const JsonStrView, print_content: bool) 
         return;
     }
     const before: usize = o.content.len;
+    llm_split_scan(o, sv, &o.content, LLM_STYLE_RESPONSES);
     if !sv_unescape(sv, &o.content) {
         return error.LlmMalformed;
     }
