@@ -39,6 +39,10 @@ const RESP_CASE_CALLONLY: i32 = 11;         // 只有 function_call_arguments de
 const RESP_CASE_ERRNESTED: i32 = 12;        // error{} 嵌套 → code: message 必须透出
 const RESP_CASE_ERRTOPLEVEL: i32 = 13;      // code/message 平铺在顶层 → 仍要认（兼容旧网关）
 const RESP_CASE_ERRBARE: i32 = 14;          // 连 code/message 都没有 → 留 payload 头部，不许只剩 "(no message)"
+// A 类归因（本轮）：合法汉字被提供方拆成两帧 —— 钉「本帧首字节是续字节」/
+// 「上一帧尾是截断引导」两个计数各 +1，拼接无损，且不产替身/屏幕字节变化。
+const RESP_CASE_SPLITRESP: i32 = 15;        // responses 正文路（llm_append_content）
+const RESP_CASE_CHATSPLIT: i32 = 16;        // chat 正文 delta 路（llm_apply_delta）
 
 var resp_case: i32 = 0;
 
@@ -258,6 +262,60 @@ fn resp_case_errbare(out: &Buf) bool {
     return resp_data(out, `{"type":"error","sequence_number":9}`);
 }
 
+// 拼一帧「mid 是字面量写不出来的原始字节」的 data: SSE 帧。head/tail 是 mid
+// 前后的字面量段；半截汉字（如 汉 = E6 B1 89 的前两字节）在源码里**无法**写成
+// 字符串字面量（源文件本身是完整 UTF-8），所以用字节数组过桥。
+fn resp_half_frame(out: &Buf, head: &const byte, mid: &const byte,
+    midn: usize, tail: &const byte) bool {
+    var p: Buf = buf_new(bufx_cstr_len(head) + midn + bufx_cstr_len(tail) + 16);
+    defer { buf_free(&p); }
+    if !buf_append_cstr(&p, head) { return false; }
+    if midn > 0 && !buf_append(&p, mid, midn) { return false; }
+    if !buf_append_cstr(&p, tail) { return false; }
+    if !buf_append_byte(&p, 0) { return false; }
+    return resp_data(out, &p.ptr[0]);
+}
+
+// A 类归因夹具（responses 正文路）：「A汉B」的 汉 = E6 B1 89 被提供方拆成两帧
+// —— 第一帧以 E6 B1 收尾（截断引导），第二帧以 89 开头（续字节）。
+// 期望：两种命中各 +1（同一帧边界）、正文拼回完整、无替身、无屏幕字节。
+fn resp_case_splitresp(out: &Buf) bool {
+    var h: [byte: 2] = [230, 177];       // E6 B1
+    var t: [byte: 1] = [137];            // 89
+    if !resp_half_frame(out,
+        `{"type":"response.output_text.delta","output_index":0,"delta":"A`,
+        &h[0], 2, `"}`) {
+        return false;
+    }
+    if !resp_half_frame(out,
+        `{"type":"response.output_text.delta","output_index":0,"delta":"`,
+        &t[0], 1, `B"}`) {
+        return false;
+    }
+    // 行宽豁免：completed 事件的单条 SSE payload 字面量，不可断
+    return resp_data(out, `{"type":"response.completed","response":{"id":"resp_s","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3}}}`);
+}
+
+// A 类归因夹具（chat 正文 delta 路）：同一拆法，帧为 choices[].delta 形状
+// （经 responses 兜底进 llm_handle_payload → llm_apply_delta，钉 :320 那颗）。
+fn resp_case_chatsplit(out: &Buf) bool {
+    var h: [byte: 2] = [230, 177];
+    var t: [byte: 1] = [137];
+    if !resp_half_frame(out, `{"choices":[{"index":0,"delta":{"content":"A`,
+        &h[0], 2, `"}}]}`) {
+        return false;
+    }
+    if !resp_half_frame(out, `{"choices":[{"index":0,"delta":{"content":"`,
+        &t[0], 1, `B"}}]}`) {
+        return false;
+    }
+    if !resp_data(out,
+        `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`) {
+        return false;
+    }
+    return resp_data(out, "[DONE]");
+}
+
 // 按 case_id 把该 case 的完整响应流（含 SSE 帧格式）写进 out。
 // 返回 false = 容量不够或未知 case_id（不会写半个 case）。
 fn resp_mock_text(case_id: i32, out: &Buf) bool {
@@ -302,6 +360,12 @@ fn resp_mock_text(case_id: i32, out: &Buf) bool {
     }
     if case_id == RESP_CASE_ERRBARE {
         return resp_case_errbare(out);
+    }
+    if case_id == RESP_CASE_SPLITRESP {
+        return resp_case_splitresp(out);
+    }
+    if case_id == RESP_CASE_CHATSPLIT {
+        return resp_case_chatsplit(out);
     }
     return resp_case_badjson(out);
 }
@@ -616,6 +680,43 @@ fn resp_round(case_id: i32, tag: &const byte) bool {
             ty_fail(tag, "没 code/message 时也要留原始 payload，不能空着", &ok);
         } else if sse_buf_eq(&o.err_text, "(no message)") {
             ty_fail(tag, "不许只剩 (no message)：那不是可排障的证据", &ok);
+        }
+    } else if ok && case_id == RESP_CASE_SPLITRESP {
+        // 判据 (a)：两种命中各 1（同一帧边界）；判据 (c)：拼回完整汉字、
+        // 一个替身字节都没产、屏幕字节为 0（print_content 本来就是 false）。
+        if call_rc != 0 || !o.saw_done || o.finish != LLM_FINISH_STOP {
+            ty_fail(tag, "responses 跨帧切分流没有正常收尾", &ok);
+        } else if !sse_buf_eq(&o.content, "A汉B") {
+            ty_fail(tag, "跨帧汉字没拼回完整字符（拼接被诊断改动了）", &ok);
+        } else if o.split_cont != 1 || o.split_lead != 1 {
+            ty_fail(tag, "responses 路两种切点命中不是 1/1", &ok);
+        } else if o.split_nhit != 2 || o.printed_chars != 0 {
+            ty_fail(tag, "切点细节没存两条，或本轮产了屏幕字节", &ok);
+        } else if o.split_hits[0].frame != o.split_hits[1].frame {
+            ty_fail(tag, "两种命中不在同一帧边界（判读会含糊）", &ok);
+        } else if o.split_hits[0].kind != 1 || o.split_hits[0].style != 1
+            || o.split_hits[0].prev != 177 || o.split_hits[0].next != 66 {
+            ty_fail(tag, "命中1（本帧首字节是续字节）的 流/帧/前后字节 不对", &ok);
+        } else if o.split_hits[1].kind != 2 || o.split_hits[1].style != 1
+            || o.split_hits[1].prev != 65 || o.split_hits[1].next != 137 {
+            ty_fail(tag, "命中2（上一帧尾是截断引导）的 流/帧/前后字节 不对", &ok);
+        }
+    } else if ok && case_id == RESP_CASE_CHATSPLIT {
+        // 同上，钉 chat delta 路（:320）：style 记 0。
+        if call_rc != 0 || !o.saw_done || o.finish != LLM_FINISH_STOP {
+            ty_fail(tag, "chat 跨帧切分流没有正常收尾", &ok);
+        } else if !sse_buf_eq(&o.content, "A汉B") {
+            ty_fail(tag, "chat 路跨帧汉字没拼回完整字符", &ok);
+        } else if o.split_cont != 1 || o.split_lead != 1 {
+            ty_fail(tag, "chat 路两种切点命中不是 1/1", &ok);
+        } else if o.split_nhit != 2 || o.printed_chars != 0 {
+            ty_fail(tag, "chat 路切点细节没存两条，或产了屏幕字节", &ok);
+        } else if o.split_hits[0].kind != 1 || o.split_hits[0].style != 0
+            || o.split_hits[0].prev != 177 || o.split_hits[0].next != 66 {
+            ty_fail(tag, "chat 命中1 的 流/帧/前后字节 不对", &ok);
+        } else if o.split_hits[1].kind != 2 || o.split_hits[1].style != 0
+            || o.split_hits[1].prev != 65 || o.split_hits[1].next != 137 {
+            ty_fail(tag, "chat 命中2 的 流/帧/前后字节 不对", &ok);
         }
     }
 
