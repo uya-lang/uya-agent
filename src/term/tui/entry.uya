@@ -1044,6 +1044,8 @@ fn tui_last_kind() u8 {
 
 // 关闭「流式助手」条目：下一段正文会新起一条
 export fn tui_close_stream_entries() void {
+    // 条目收尾：还悬着的半截字符先按现有口径折掉，别让它接到下一段的新条目里去
+    tui_blk_flush();
     var i: usize = 0;
     while i < g_tui_nent {
         const e: &TuiEntry = tui_entry_at(i);
@@ -1223,8 +1225,111 @@ fn tui_notice_append_foreign(e: &TuiEntry, p: &const byte, n: usize) void {
     tui_notice_append(e, clean.ptr as &const byte, clean.len);
 }
 
+// ============================================================
+// 跨块暂存（P197）：LLM 的一个 delta 是一块，一个汉字被拆在两帧之间时，
+// 逐块独立清洗会在**同一条**助手条目（tui_sink_assist）的正文中间折出两个 ``
+// —— 屏幕上看着像 provider 发了脏字节，其实是我们自己把字符切开的。
+//
+// 口径：清洗前把上一块末尾扣下的「合法但没凑齐的序列前缀」（≤3 字节）并进本块一起解，
+// 本块末尾再扣一次；真到条目收尾（换通道 / 外来条目 / fork 前 / flush）才把悬着的尾巴
+// 按现有清洗口径折成**恰好一个** ``（≤3 字节的游程顶不到 TUI_BAD_RUN=8，所以不会多出
+// 计数句 —— P136 钉的「偶发半截汉字 = 一个 ``」这条规则原样成立）。
+// ============================================================
+
+// 悬着的尾巴：最多一个码点的 3 个前导字节，和它属于哪个通道（n 为 0 = 没暂存）
+var g_tui_blk: [byte: 4] = [0: 4];
+var g_tui_blk_n: usize = 0;
+var g_tui_blk_chan: i32 = -1;
+
+// p[0,n) 末尾「还可能被下一块补齐」的字节数（0..3）。判据只用 tty_utf8_len / tty_is_cont
+// —— 与清洗那边 tui_utf8_ok_len 是同一套前导字节表（不另立第二套口径）：
+//   * 末尾是 ASCII，或引导字节声明的字节数已经凑齐 → 0（本块末尾是完整字符）；
+//   * 往前数满 3 格都是续字节（找不到引导字节）→ 0（真坏字节，当场就该折）；
+//   * 非法引导字节（0x80..0xC1 / 0xF5..0xFF，tty_utf8_len 回 1）→ 0（同上）；
+//   * 过长 / 代理项（E0 80… 这类「前缀看着行、补完仍坏」）→ 会多暂存一块：下一块补齐后
+//     照样进折叠口径，最坏是**晚一块**折出那一个 ``，不会少标、也不会多标。
+fn tui_blk_hold(p: &const byte, n: usize) usize {
+    if n == 0 {
+        return 0;
+    }
+    var have: usize = 1;
+    while have < 4 && have < n && tty_is_cont(p[n - have]) {
+        have = have + 1;
+    }
+    if tty_is_cont(p[n - have]) {
+        return 0;
+    }
+    const need: usize = tty_utf8_len(p[n - have]);
+    if need >= 2 && have < need {
+        return have;
+    }
+    return 0;
+}
+
+// 清洗后的字节按通道投出去 —— 从 tui_sink_bytes 原样搬来（只换了个名字，口径一处）
+fn tui_sink_route(chan: i32, p: &const byte, n: usize) void {
+    if chan == 1 {
+        tui_sink_assist(p, n);
+        return;
+    }
+    if chan == 3 {
+        tui_sink_reason(p, n);
+        return;
+    }
+    // 通道 2：按行切开（不完整的尾巴留着）
+    var i: usize = 0;
+    while i < n {
+        const c: byte = p[i];
+        if c == 10 as byte {
+            tui_sink_line(g_tui_linebuf.ptr as &const byte, g_tui_linebuf.len);
+            buf_reset(&g_tui_linebuf);
+        } else {
+            _ = buf_append_byte(&g_tui_linebuf, c);
+        }
+        i = i + 1;
+    }
+}
+
+// 把 (p, n) 末尾那 keep 个字节扣进暂存，并记下它属于哪个通道。
+// ⚠ 为什么单独成函数而不是就地写循环：下标 `p[n - keep + k]` 只有对**参数**指针才过
+// checker 的指针下标闸门（DEBUG_BYTE_PTR_SUBSCRIPT_ERROR），对局部 `var src: &const byte`
+// 就报 —— 传进来当参数即可（本仓同款绕行见 pm/pm_seed.uya:498 的注释）。
+fn tui_blk_stash(p: &const byte, n: usize, keep: usize, chan: i32) void {
+    var k: usize = 0;
+    while k < keep {
+        g_tui_blk[k] = p[n - keep + k];
+        k = k + 1;
+    }
+    g_tui_blk_n = keep;
+    g_tui_blk_chan = chan;
+}
+
+// 收尾：把还悬着的尾巴**单独**清洗一次（≤3 字节的坏游程 = 恰好一个 ``）再投回原通道。
+// 状态先清后投：投递会一路走到条目追加，别在这儿绕回来。
+fn tui_blk_flush() void {
+    if g_tui_blk_n == 0 {
+        return;
+    }
+    const chan: i32 = g_tui_blk_chan;
+    const have: usize = g_tui_blk_n;
+    g_tui_blk_n = 0;
+    g_tui_blk_chan = -1;
+    if g_tui_nent == 0 {
+        return;                 // 转录刚被清空（换会话 / 自测复位）：没条目可接，丢掉尾巴
+    }
+    tui_linebuf_ensure();
+    var out: Buf = buf_new(have * 4 + 32);
+    if !buf_valid(&out) {
+        return;                 // fail closed：宁可这半个字符不出现，也不上裸字节
+    }
+    defer { buf_free(&out); }
+    tui_clean_into(&out, &g_tui_blk[0], have);
+    tui_sink_route(chan, out.ptr as &const byte, out.len);
+}
+
 // 外部接口：新增一条**用户**条目（提交的输入行）。
 export fn betui_add_user(p: &const byte, n: usize) void {
+    tui_blk_flush();       // 外来条目 = 上一段流式正文收尾（P197，四处 betui_add_* 同）
     const idx: i32 = tui_entry_new(TUI_E_USER);
     if idx < 0 {
         return;
@@ -1235,6 +1340,7 @@ export fn betui_add_user(p: &const byte, n: usize) void {
 
 // 外部接口：新增一条 **steer**（回合中插入的用户插话）条目。
 export fn betui_add_steer(p: &const byte, n: usize) void {
+    tui_blk_flush();       // 上一条流式条目到此为止（P197）
     const idx: i32 = tui_entry_new(TUI_E_STEER);
     if idx < 0 {
         return;
@@ -1245,6 +1351,7 @@ export fn betui_add_steer(p: &const byte, n: usize) void {
 
 // 外部接口：新增一条 NOTICE（诊断 / 提示）条目，走 tui_notice_append 的上限口径。
 export fn betui_add_notice(p: &const byte, n: usize) void {
+    tui_blk_flush();       // 上一条流式条目到此为止（P197）
     const idx: i32 = tui_entry_new(TUI_E_NOTICE);
     if idx < 0 {
         return;
@@ -1258,6 +1365,7 @@ export fn betui_add_notice(p: &const byte, n: usize) void {
 
 // 工具块：view.uya 用现成的纯函数 view_render_block() 生成文本后整块交进来
 export fn betui_add_tool_block(p: &const byte, n: usize) void {
+    tui_blk_flush();       // 上一条流式条目到此为止（P197）
     const idx: i32 = tui_entry_new(TUI_E_TOOL);
     if idx < 0 {
         return;
@@ -1273,38 +1381,42 @@ export fn tui_sink_bytes(chan: i32, p: &const byte, n: usize) void {
     }
     tui_pend_ensure();
     tui_linebuf_ensure();
-    var clean: Buf = buf_new(n + n / 2 + 32);
-    if !buf_valid(&clean) {
-        return;
+    // 换通道 = 上一个通道的条目已经收尾：悬着的尾巴不许接到别的通道的条目里去。
+    // 转录空了（换会话 / 自测复位之后第一次投字节）同理：没条目可接，flush 里直接丢掉。
+    if g_tui_blk_n > 0 && (g_tui_blk_chan != chan || g_tui_nent == 0) {
+        tui_blk_flush();
     }
-    tui_clean_into(&clean, p, n);
-    if chan == 1 {
-        tui_sink_assist(clean.ptr as &const byte, clean.len);
-        buf_free(&clean);
-        return;
-    }
-    if chan == 3 {
-        tui_sink_reason(clean.ptr as &const byte, clean.len);
-        buf_free(&clean);
-        return;
-    }
-    // 通道 2：按行切开（不完整的尾巴留着）
-    var i: usize = 0;
-    while i < clean.len {
-        const c: byte = clean.ptr[i];
-        if c == 10 as byte {
-            tui_sink_line(g_tui_linebuf.ptr as &const byte, g_tui_linebuf.len);
-            buf_reset(&g_tui_linebuf);
+    var src: &const byte = p;
+    var sn: usize = n;
+    var join: Buf = buf_empty();
+    if g_tui_blk_n > 0 {
+        // 上一块扣下的前导字节要和本块**连着**才解得回那个字符（拆块正是本段的病根）
+        join = buf_new(g_tui_blk_n + n);
+        if buf_valid(&join) && buf_append(&join, &g_tui_blk[0], g_tui_blk_n)
+                && buf_append(&join, p, n) {
+            src = join.ptr as &const byte;
+            sn = join.len;
         } else {
-            _ = buf_append_byte(&g_tui_linebuf, c);
+            tui_blk_flush();   // 拼不上（容量不够）：按收尾口径处理掉，别带进下一块
         }
-        i = i + 1;
     }
+    const keep: usize = tui_blk_hold(src, sn);
+    var clean: Buf = buf_new(sn + sn / 2 + 32);
+    if !buf_valid(&clean) {
+        buf_free(&join);
+        return;
+    }
+    tui_clean_into(&clean, src, sn - keep);
+    // 本块末尾这个「还可能被下一块补齐」的前缀先抠出来存着（必须在 free join 之前读）
+    tui_blk_stash(src, sn, keep, chan);
+    buf_free(&join);
+    tui_sink_route(chan, clean.ptr as &const byte, clean.len);
     buf_free(&clean);
 }
 
 // fork 前/回合结束时把「半行」冲掉（否则下一条工具行会和半行粘在一起）
 export fn tui_sink_flush_partial() void {
+    tui_blk_flush();          // 先收跨块的半个字符，再收半行（顺序反了会把尾巴留下）
     if buf_valid(&g_tui_linebuf) && g_tui_linebuf.len > 0 {
         tui_sink_line(g_tui_linebuf.ptr as &const byte, g_tui_linebuf.len);
         buf_reset(&g_tui_linebuf);
