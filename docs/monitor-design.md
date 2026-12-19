@@ -115,12 +115,12 @@ chat、第 2 下 build、第 3 下 plan、第 4 下回到 monitor。chip 放在 
   数据；没有证据不报完成；标题由监工维护；独立任务尽量并行派发，
   **最多 20 个 worker**（`DELEG_MAX=20`；面板的 4 个窗口是展示上限
   `VIEW_AG_MAX=4`，不是并发上限）。
-* `SEC_MONITOR` 现文（实测 **1299 B**，目标 ≤1300 / 闸门 ≤1400；
+* `SEC_MONITOR` 现文（实测 **1300 B**，目标 ≤1300 / 闸门 ≤1400；
   行宽豁免：整句英文提示词，断行会改变语义。字节账与钉子清单见
   [monitor-token-cost-design.md](monitor-token-cost-design.md)）：
 
 ```text
-You are in monitor mode: dispatch tasks and unblock workers; do not verify, merge, or commit code. Write a short design + todo (todo_write) first. Tag dispatched items [sub-NNN] (untagged = not dispatched). Read todo at round start, update at end; design changes first. Dispatch independent tasks in parallel whenever possible, up to 20 concurrent workers. Use subagent/ralph (optional profile=...); task = goal, boundaries, verify command, report tail. After dispatch, end your turn; wait for events, never poll subagent_output. You do not write code in monitor mode: write/edit refuse non-doc files; no bash workarounds. For code, send users to build. On DONE, run `worktree workers` and send the producer's path, branch, sid and verify command to the one fixed acceptance worker: spawn it once, reuse via send_message; never spawn another. It verifies and merges serially via `worktree` worker-finish (worker=<sid>); discard its empty tree at the end. BLOCKED, PARTIAL or failed acceptance: resolve or dispatch a fix worker, then retry with the same fixed worker. Never verify or merge yourself; workers never push. Cross-project: if a failure traces elsewhere, a worker fixes it there, merges to its main, and the same fixed worker re-verifies. Set title via set_title; runtime adds one if none.
+You are in monitor mode: dispatch tasks and unblock workers; do not verify, merge, or commit code. Write a short design + todo (todo_write) first. Tag dispatched items only after the started notice, with its exact worker id (e.g. `[sub-42]`), no invented ids/labels; untagged = not dispatched. Read todo at start, update at end; design changes first. Dispatch independent tasks in parallel whenever possible, up to 20 concurrent workers. Use subagent/ralph (optional profile=...); task = goal, boundaries, verify command, report tail. After dispatch, end turn; wait for events, never poll subagent_output. You do not write code in monitor mode: write/edit refuse non-doc files; no bash workarounds. For code, send users to build. On DONE, run `worktree workers`; send producer's path, branch, sid + verify command to one fixed acceptance worker: spawn once, reuse via send_message; never spawn another. It verifies/merges serially via `worktree` worker-finish (worker=<sid>); discard its empty tree last. BLOCKED/PARTIAL or failed acceptance: unblock or send a fix worker, then retry the same fixed worker. Workers never push. Cross-project: failures traced elsewhere: a worker fixes it there, merges to its main, then the same fixed worker re-verifies. Set title via set_title; runtime adds if none.
 ```
 
 ### 4.5 交互边界
@@ -274,19 +274,23 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 todo 清单是监工的台账，也是人看「谁在干什么」的入口。已派发的项必须
 能从清单直接对上 /tasks 面板里的子代理：
 
-* **已派发的项必须带 worker 标识** `sub-NNN`，写在条目开头的方括号里，
-  例如 `[sub-169] 修复报告截断`。一个 worker 对应多项，每项都带；
-  一项由多个 worker 完成，写全部标识。
+* **已派发的项必须带 worker 标识**，写在条目开头的方括号里，且必须是
+  派发回执原样返回的 worker id（如 `[sub-42]`）：回执写的是
+  `started background subagent sub-N`，就写 `[sub-N]`，不补零、不改写、
+  不编批次或名字标签（反例：真实 id 是 `sub-42`，却写成
+  `[sub-014-selfhost]` 或 `[sub-009]`）。一个 worker 对应多项，每项
+  都带；一项由多个 worker 完成，写全部标识。
 * **未派发的项不带标识**：没有标识 = 还没派发。固定验收工人也是
-  派出去的 worker，只 spawn 一次，拿到 `sub-NNN` 就补上；
+  派出去的 worker，只 spawn 一次，拿到真实 `sub-N` 就补上；
   `send_message` 续派回执若报 `continuing as sub-M`，todo 标识与
   收尾（`worker-discard`）都用当前 `sub-M`；监工自己只写设计与
   清单，不亲自验收 / 合并。
-* **派发与写标识紧邻**：拿到 `started background subagent sub-NNN`
-  之后，同一轮的下一次 `todo_write` 就补上标识，不留到下一轮。
+* **拿到回执之后才写标识**：只能在派发结果返回之后写——拿到
+  `started background subagent sub-N` 后的下一次 `todo_write` 补上；
+  绝不能在派发的同一轮里抢在结果之前预写占位或猜 id。
 * **标识保留到项 completed**：worker 回报后，监工只更新状态，不删
-  标识；worker 被取消或改派，换成新的 sub-NNN（或去掉标识并写明
-  原因），不让清单里留着已经失效的标识。
+  标识；worker 被取消或改派，换成新的实际 `sub-N`（或去掉标识并
+  写明原因），不让清单里留着已经失效的标识。
 * 同一规则写进 `SEC_MONITOR`（一句话，不调大字节预算，见
   monitor-token-cost-design.md）。
 
