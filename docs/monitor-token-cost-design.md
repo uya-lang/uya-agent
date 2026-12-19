@@ -40,10 +40,10 @@
 瘦身轮把 `SEC_MONITOR` 压到 **1297** B（改前 1978）、monitor 运行时段
 **238** B（改前 615）、合计 **1535** B。派工验收轮换成旧口径
 （`SEC_MONITOR` 1286 B、合计 1524 B，保持当时记录）；现行固定验收
-工人轮（见
+工人轮 + worker id 口径（见
 [monitor-fixed-worker-design.md](monitor-fixed-worker-design.md)）实测
-`SEC_MONITOR` = **1299 B**、monitor 运行时段 = **238 B**、两者合计 =
-**1537 B**；monitor 态 system 全量 **5772 B**（对照 chat 5066 /
+`SEC_MONITOR` = **1300 B**、monitor 运行时段 = **238 B**、两者合计 =
+**1538 B**；monitor 态 system 全量 **5773 B**（对照 chat 5066 /
 build 4471 / plan 4515）。§4 的三条预算（≤1300 / ≤300 / ≤1600）
 全部满足，**预算常量一个都没改**。上面「结论」那段说的 2.6 KB 是
 **改之前**的量。
@@ -92,11 +92,13 @@ build 4471 / plan 4515）。§4 的三条预算（≤1300 / ≤300 / ≤1600）
   `You do not write code in monitor mode`（`st_responses` P139）、
   `in parallel whenever possible` + `up to 20 concurrent workers`
   （`st_bg_notify` 20 槽轮）、`Cross-project`（跨项目规则）、
-  `[sub-NNN]`（todo 项带工人标识）、
+  `[sub-42]` / `exact worker id` / `started notice`（todo 工人标识，
+  `PBM_PIN_TODOTAG*`）、
   `dispatch tasks and unblock workers`（`PBM_PIN_DISPATCH`）、
   `fixed acceptance worker`（`PBM_PIN_FIXED`，固定验收工人轮新增）；
-* system 负例：`fresh acceptance worker` 必须**不在** monitor system
-  （`PBM_PIN_FRESH`，want=false）；
+* system 负例：`fresh acceptance worker` 与旧占位 `[sub-NNN]` 都必须
+  **不在** monitor system（`PBM_PIN_FRESH` / `PBM_PIN_TODOTAG_OLD`，
+  want=false）；
 * 运行时快照：`Monitor mode is active`（`tuis_title_ask` P145）、
   `Code edits must go to a worker`（`st_responses` P139）、
   `up to 20 concurrent workers`（`st_bg_notify`）、
@@ -113,13 +115,14 @@ build 4471 / plan 4515）。§4 的三条预算（≤1300 / ≤300 / ≤1600）
    打印 chat / build / plan / monitor 四态的 system 字节数与 monitor
    运行时段字节数，并断言 §4 的三条预算与 §5 的钉子全部在场。
    预算写成 `const` 常量，抬头指回本文件 —— 涨了就在这里改数，不许静默。
-   固定验收工人轮之后是**十三颗钉子 / 四颗负例**：正例 = monitor
-   system 八颗（监工段 / 禁写代码 / 并行派发 / 20 槽 / 派发+解阻塞 /
-   `fixed acceptance worker` / 跨项目 / `[sub-NNN]`）+ build 态 `cut -c`
-   一颗 + 快照三颗（`Monitor mode is active` / `Code edits must go to a
-   worker` / 20 槽）+ tools 的 `fixed acceptance worker` 一颗；负例 =
-   build 态两处反钉（system / 快照都不许出现监工那句）+ system 与
-   tools 都不许出现 `fresh acceptance worker`。
+   固定验收工人轮 + worker id 轮之后是**十五颗钉子 / 五颗负例**：
+   正例 = monitor system 十颗（监工段 / 禁写代码 / 并行派发 / 20 槽 /
+   派发+解阻塞 / `fixed acceptance worker` / 跨项目 / `[sub-42]` /
+   `exact worker id` / `started notice`）+ build 态 `cut -c` 一颗 + 快照
+   三颗（`Monitor mode is active` / `Code edits must go to a worker` /
+   20 槽）+ tools 的 `fixed acceptance worker` 一颗；负例 = build 态两处
+   反钉（system / 快照都不许出现监工那句）+ system 与 tools 都不许出现
+   `fresh acceptance worker` + system 不许残留 `[sub-NNN]`。
 2. `make build` 通过（编译器 + 链接）。
 3. 相关轮全绿：`RSN`（`st_responses`）、`TUI`（`tuis_title_ask` / `tuis_core`）、
    `NOTIFY`（`st_bg_notify`）、`SESS`（`st_mode_resume`），最后 `make selftest`。
