@@ -97,6 +97,10 @@ fn clipx_atoms_empty() ClipxAtoms {
 // 单次读取的字节上限：一张 4K 截图 PNG 通常 2–8 MiB，给到 24 MiB 足够；
 // 超过就明确拒绝（不静默截断 —— 半个 PNG 发给模型只会得到一个坏请求）。
 const CLIPX_MAX_BYTES: usize = 24 * 1024 * 1024;
+// CWEventMask 的事件掩码取值：PropertyChangeMask = 1 << 22 = 4194304。
+// INCR 分块全靠 PropertyNotify 推进；旧值 64（PointerMotionMask）等于没订阅
+// 属性变化，分块永远等不到。
+export const CLIPX_EV_PROPCHANGE: u32 = 4194304;
 // 单次整体超时（毫秒）：包含建连 + 认证 + TARGETS + 取数据 + INCR 全过程
 const CLIPX_TIMEOUT_MS: u64 = 2500;
 const CLIPX_POLL_MS: i32 = 20;
@@ -616,6 +620,22 @@ fn clipx_list_has(list: &const Buf, want: u32) bool {
     return false;
 }
 
+// 这一档 target 要不要试：TARGETS 读成功（list_ok）就**只在列表里**的才试
+// （空列表一项都不试）；TARGETS 读失败（list_ok=false）就直接探测现有这一档
+// （target != 0，拿不到 atom 的档跳过）。
+fn clipx_should_try(list_ok: bool, list: &const Buf, target: u32) bool {
+    if !list_ok {
+        return target != 0;
+    }
+    return clipx_list_has(list, target);
+}
+
+// 自测口子：与 `clipx_should_try` 同一份判据。
+export fn clipx_should_try_debug(list_ok: bool, list: &const Buf,
+                                 target: u32) bool {
+    return clipx_should_try(list_ok, list, target);
+}
+
 // 这条 SelectionNotify 是不是**本次**请求的应答。纯函数（自测打 `_debug` 那个口子）。
 // 判据是三元 requestor/selection/target：SelectionNotify 是异步的，上一次转换的应答
 // 可能在下一次转换的等待窗口里才到，只认「类型 31」就会把它当成自己的。
@@ -629,6 +649,27 @@ export fn clipx_notify_ok_debug(req: u32, sel: u32, target: u32,
                                 want_req: u32, want_sel: u32,
                                 want_target: u32) bool {
     return clipx_notify_ok(req, sel, target, want_req, want_sel, want_target);
+}
+
+// PropertyNotify 归属判据：32 字节事件线布局是 type[0]（28，去掉 SendEvent 位）、
+// window[4]、atom[8]、time[12]、state[16]（0=NewValue，1=Delete）。只有
+// 「本 requestor 窗口 + 我们这个属性 + NewValue」才算一块可读数据；Delete 通知
+// 是 GetProperty(delete=true) 自己触发的，必须忽略。旧实现把 atom 读在 [4]
+// （其实是 window）、state 读在 [8]（其实是 atom 首字节），永远匹配不上。
+fn clipx_propnotify_ok(ev: &const byte, want_win: u32, want_atom: u32) bool {
+    if (ev[0] & 127 as byte) != 28 as byte {
+        return false;
+    }
+    const wid: u32 = clipx_le32(clipx_at(ev, 4)) as u32;
+    const atom: u32 = clipx_le32(clipx_at(ev, 8)) as u32;
+    const state: byte = ev[16];
+    return wid == want_win && atom == want_atom && state == 0 as byte;
+}
+
+// 自测口子：与 `clipx_propnotify_ok` 同一份判据。
+export fn clipx_propnotify_ok_debug(ev: &const byte, want_win: u32,
+                                    want_atom: u32) bool {
+    return clipx_propnotify_ok(ev, want_win, want_atom);
 }
 
 // 属性**类型**是否属于这一档。纯函数（自测打 `_debug` 那个口子）。
@@ -788,6 +829,30 @@ fn clipx_convert(c: &ClipxConn, win: u32, sel: u32, target: u32, prop: u32) u32 
     return 0;
 }
 
+// INCR 首属性的判据：type 必须是 INCR、format=32、长度恰好 4 字节（小端总长），
+// 且总长 >0 且 ≤ CLIPX_MAX_BYTES；不合法的首属性直接拒绝。
+fn clipx_incr_first_ok(typ: u32, fmt: u32, p: &const byte, n: usize,
+                       incr_at: u32) bool {
+    if typ != incr_at || fmt != 32 {
+        return false;
+    }
+    if n != 4 {
+        return false;
+    }
+    const total: i64 = clipx_le32(p);
+    if total <= 0 {
+        return false;
+    }
+    const total_u: usize = total as usize;
+    return total_u <= CLIPX_MAX_BYTES;
+}
+
+// 自测口子：与 `clipx_incr_first_ok` 同一份判据。
+export fn clipx_incr_first_ok_debug(typ: u32, fmt: u32, p: &const byte,
+                                    n: usize, incr_at: u32) bool {
+    return clipx_incr_first_ok(typ, fmt, p, n, incr_at);
+}
+
 // INCR 增量：owner 先回一个 `INCR` 类型的属性（4 字节总长标记），之后每写一块就发一条
 // PropertyNotify(new value)，我们逐块 GetProperty（delete=true），空块 = 结束。
 fn clipx_read_incr(c: &ClipxConn, win: u32, prop: u32, kind: u8,
@@ -800,15 +865,11 @@ fn clipx_read_incr(c: &ClipxConn, win: u32, prop: u32, kind: u8,
         var extra: Buf = buf_new(64);
         defer { buf_free(&extra); }
         if clipx_read_msg(c, &head[0], &extra) < 0 {
-            return out.len > 0;
+            return false;   // 连接/超时断裂：半截数据不是成功
         }
-        // PropertyNotify（28）：atom 在 [4]、state 在 [8]（0 = NewValue）。
-        // 不是我们这个属性的通知（别的窗口/别的属性）一律不看。
-        if (head[0] & 127 as byte) != 28 as byte {
-            continue;
-        }
-        const atom: u32 = clipx_le32(clipx_at(&head[0], 4)) as u32;
-        if atom != prop || head[8] != 0 as byte {
+        // PropertyNotify（28）：线布局 window[4] / atom[8] / state[16]（0=NewValue）。
+        // 只认本窗口 + 本属性 + NewValue（Delete 通知忽略）；判据走纯函数。
+        if !clipx_propnotify_ok(&head[0], win, prop) {
             continue;
         }
         var chunk: Buf = buf_new(1024);
@@ -816,13 +877,13 @@ fn clipx_read_incr(c: &ClipxConn, win: u32, prop: u32, kind: u8,
         var cf: u32 = 0;
         var ct: u32 = 0;
         if !clipx_getprop(c, win, prop, &chunk, &cf, &ct) {
-            return out.len > 0;
+            return false;   // 取块失败：不把已收到的半截当成功
         }
         if chunk.len == 0 {
-            return true;    // 空块 = 结束
+            return true;    // 空块 = 结束标记
         }
         if !clipx_type_ok(kind, target, ct, a) {
-            return out.len > 0;   // 分块里冒出别档类型：到此为止，已收到的算数
+            return false;   // 分块里冒出别档类型：整份无效，不能交半截
         }
         if out.len + chunk.len > CLIPX_MAX_BYTES {
             return false;
@@ -831,7 +892,7 @@ fn clipx_read_incr(c: &ClipxConn, win: u32, prop: u32, kind: u8,
             return false;
         }
     }
-    return out.len > 0;
+    return false;   // 循环预算用完仍没等到空块：不算成功
 }
 
 // 取一个 target 的完整数据（含 INCR 增量）。`kind` 决定「属性类型允许是什么」。
@@ -857,7 +918,15 @@ fn clipx_read_target(c: &ClipxConn, win: u32, sel: u32, target: u32,
         return false;       // 类型不符：跨档数据一律不认
     }
     if typ == a.incr {
-        return clipx_read_incr(c, win, a.prop, kind, target, a, out);
+        if !clipx_incr_first_ok(typ, fmt, first.ptr as &const byte,
+                                first.len, a.incr) {
+            return false;
+        }
+        if !clipx_read_incr(c, win, a.prop, kind, target, a, out) {
+            buf_reset(out);     // 中途失败不留半截数据给调用方
+            return false;
+        }
+        return true;
     }
     if !buf_append(out, first.ptr as &const byte, first.len) {
         return false;
@@ -903,6 +972,29 @@ fn clipx_img_mime(idx: usize) &const byte {
     return "image/webp" as &const byte;
 }
 
+// 第 idx 档文本 target 的 atom（顺序就是回退优先级；0 = 没有这一档）：
+// UTF8_STRING → text/plain → STRING → TEXT。
+fn clipx_text_target(idx: usize, a: &const ClipxAtoms) u32 {
+    if idx == 0 {
+        return a.utf8;
+    }
+    if idx == 1 {
+        return a.plain;
+    }
+    if idx == 2 {
+        return a.str_a;
+    }
+    if idx == 3 {
+        return a.text;
+    }
+    return 0;
+}
+
+// 自测口子：与 `clipx_text_target` 同一份候选顺序。
+export fn clipx_text_target_debug(idx: usize, a: &const ClipxAtoms) u32 {
+    return clipx_text_target(idx, a);
+}
+
 // 把一次读取要用的 atom 全 intern 出来。CLIPBOARD / TARGETS / UYA_CLIP 是硬依赖，
 // 其余（四档图片、文本的几种别名）拿不到就留 0，后续按「这一档用不了」跳过。
 fn clipx_intern_all(c: &const ClipxConn, a: &ClipxAtoms) bool {
@@ -923,6 +1015,30 @@ fn clipx_intern_all(c: &const ClipxConn, a: &ClipxAtoms) bool {
     return a.clip != 0 && a.targets != 0 && a.prop != 0 && a.incr != 0;
 }
 
+// InputOnly requestor 窗口的 CreateWindow 请求体（32 字节）。
+// 抽成纯函数让自测 debug 口子共用同一份实现 —— 自测若另抄期望字节，生产写错仍假绿。
+// value-mask=CWEventMask(2048)，value=PropertyChangeMask(1<<22=4194304)：INCR 分块
+// 靠 PropertyNotify 推进；旧值 64（PointerMotionMask）收不到通知，分块永远等不到。
+fn clipx_window_body(win: u32, root: u32, out: &Buf) void {
+    buf_reset(out);
+    _ = clipx_put_u32(out, win);
+    _ = clipx_put_u32(out, root);
+    _ = clipx_put_u16(out, 0);      // x
+    _ = clipx_put_u16(out, 0);      // y
+    _ = clipx_put_u16(out, 1);      // w
+    _ = clipx_put_u16(out, 1);      // h
+    _ = clipx_put_u16(out, 0);      // border
+    _ = clipx_put_u16(out, 2);      // class = InputOnly
+    _ = clipx_put_u32(out, 0);      // visual = CopyFromParent
+    _ = clipx_put_u32(out, 2048);   // CWEventMask
+    _ = clipx_put_u32(out, CLIPX_EV_PROPCHANGE);   // PropertyChangeMask
+}
+
+// 自测口子：与 `clipx_setup` 共用 `clipx_window_body` 这一份实现。
+export fn clipx_window_body_debug(win: u32, root: u32, out: &Buf) void {
+    clipx_window_body(win, root, out);
+}
+
 // 建 requestor 窗口 + intern 全部 atom + 查 owner。owner 写进 owner_out
 // （0 = 板子上没有东西，不算错误）。
 fn clipx_setup(c: &ClipxConn, win_out: &u32, a: &ClipxAtoms,
@@ -933,17 +1049,7 @@ fn clipx_setup(c: &ClipxConn, win_out: &u32, a: &ClipxAtoms,
     win_out[0] = win;
     var cw: Buf = buf_new(32);
     defer { buf_free(&cw); }
-    _ = clipx_put_u32(&cw, win);
-    _ = clipx_put_u32(&cw, c.root);
-    _ = clipx_put_u16(&cw, 0);      // x
-    _ = clipx_put_u16(&cw, 0);      // y
-    _ = clipx_put_u16(&cw, 1);      // w
-    _ = clipx_put_u16(&cw, 1);      // h
-    _ = clipx_put_u16(&cw, 0);      // border
-    _ = clipx_put_u16(&cw, 2);      // class = InputOnly
-    _ = clipx_put_u32(&cw, 0);      // visual = CopyFromParent
-    _ = clipx_put_u32(&cw, 2048);   // CWEventMask
-    _ = clipx_put_u32(&cw, 64);     // PropertyChangeMask
+    clipx_window_body(win, c.root, &cw);
     var head: [byte: 32] = [0: 32];
     var extra: Buf = buf_new(64);
     defer { buf_free(&extra); }
@@ -972,13 +1078,13 @@ fn clipx_setup(c: &ClipxConn, win_out: &u32, a: &ClipxAtoms,
     return true;
 }
 
-// 试一档图片 target：TARGETS 里有它、属性类型对得上、拿到非空数据，才算命中。
-// 命中时才写 MIME（`out` 与 `mime_out` 由调用方在入口清空）。
+// 试一档图片 target：TARGETS 可信时只在列表里有的试（读失败直接探测）、属性类型
+// 对得上、拿到非空数据，才算命中。命中时才写 MIME（`out` 与 `mime_out` 入口清空）。
 fn clipx_try_image(c: &ClipxConn, win: u32, a: &const ClipxAtoms,
-                   list: &const Buf, idx: usize, out: &Buf,
+                   list_ok: bool, list: &const Buf, idx: usize, out: &Buf,
                    mime_out: &Buf) bool {
     const target: u32 = clipx_img_target(idx, a);
-    if !clipx_list_has(list, target) {
+    if !clipx_should_try(list_ok, list, target) {
         return false;
     }
     if !clipx_read_target(c, win, a.clip, target, CLIPX_K_IMAGE, a, out) {
@@ -1017,21 +1123,30 @@ export fn clipx_paste(out: &Buf, mime_out: &Buf) i32 {
     // 「迟到应答被错认」的窗口放大了四倍。读回来是一列 atom，之后全在本地比对。
     var list: Buf = buf_new(1024);
     defer { buf_free(&list); }
-    _ = clipx_read_target(&c, win, a.clip, a.targets, CLIPX_K_LIST, &a, &list);
+    const list_ok: bool = clipx_read_target(&c, win, a.clip, a.targets,
+        CLIPX_K_LIST, &a, &list);
 
     // 图片优先（多模态场景下截图比它旁边那段文字更有信息量）
     var i: usize = 0;
     while i < 4 {
-        if clipx_try_image(&c, win, &a, &list, i, out, mime_out) {
+        if clipx_try_image(&c, win, &a, list_ok, &list, i, out, mime_out) {
             return CLIPX_IMAGE;
         }
         i = i + 1;
     }
-    // 文本：问 UTF8_STRING，但属性类型只认文本那一档（PNG 字节在这里必须被拒）
-    if clipx_read_target(&c, win, a.clip, a.utf8, CLIPX_K_TEXT, &a, out) {
-        if out.len > 0 {
-            return CLIPX_TEXT;
+    // 文本回退：UTF8_STRING → text/plain → STRING → TEXT；list_ok 决定只试列表
+    // 里有的还是直接依次探测，仍走同一 CLIPX_K_TEXT 类型闸门（不放松跨档）。
+    var j: usize = 0;
+    while j < 4 {
+        const tt: u32 = clipx_text_target(j, &a);
+        if clipx_should_try(list_ok, &list, tt) {
+            if clipx_read_target(&c, win, a.clip, tt, CLIPX_K_TEXT, &a, out) {
+                if out.len > 0 {
+                    return CLIPX_TEXT;
+                }
+            }
         }
+        j = j + 1;
     }
     return CLIPX_NONE;
 }

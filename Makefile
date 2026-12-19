@@ -196,6 +196,8 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/selftest/st_web_dshget.uya src/selftest/tuis_ov_utf8.uya \
        src/selftest/st_web_eventspath.uya \
        src/diff/model.uya src/diff/gitcmd.uya src/diff/rows.uya src/diff/view.uya src/diff/render.uya
+# clip-x11 的 INCR / TARGETS 回退自测分片（挂在 st_clip.uya 的 clipx_round 里）
+SRC += src/selftest/st_clip_incr.uya
 OUT := build/uya-agent
 
 BASE ?= https://api.deepseek.com/v1
