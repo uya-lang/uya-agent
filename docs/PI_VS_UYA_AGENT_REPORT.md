@@ -118,9 +118,10 @@ Pi 的 token 口径是 provider 的 `usage.totalTokens`，之后的消息按
 做一次 compact-and-retry [P11][P4]。
 
 uya-agent 的口径是上次响应的 `prompt_tokens`（`usage_in +
-cache_read`），缺失才按字节/4 估；触发线 `floor(window×0.8)`，另有
-绝对线 150k、增长线 2.5 倍、阴影段 ≥16 KiB、净收益 ≥8 KiB、冷却
-2 步等闸门；摘要请求预算 `window×85%`，且摘要不比被遮蔽内容短就
+cache_read`），缺失才按字节/4 估；触发线 `floor(window×0.8)`（硬安全线），
+另有绝对线 `max(150k, window×45%)`、增长地板 `max(60k, window×35%)`、
+增长线 2.5 倍、阴影段 ≥16 KiB、净收益 ≥8 KiB、冷却 2 步等闸门；
+摘要请求预算 `window×85%`，且摘要不比被遮蔽内容短就
 拒绝应用 [U7]。剪枝在构请求层生效、不动历史 [U7]。判断：两者都
 「摘要 + 保留最近」，uya-agent 的额外闸门明显是为长会话稳定性和
 不可靠 token 统计做的防御。
