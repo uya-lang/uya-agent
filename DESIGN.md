@@ -2440,10 +2440,13 @@ chip，零历史改动），快照仍由 step 边界补推 —— 见 §19.42。
 跟着只剩两档：`0` = 出厂默认（开着）、`3` = 这个会话里有人显式碰过它。
 
 **工人（子代理）各有一棵自己的 worktree**（§10.8）：路径/分支按 sid 现算，
-基是父进程当前 HEAD。**收尾不由生产者自己做**：监工收到 DONE 后新开一个
-**验收工人**，由它点名生产者的 sid 调 `worktree` 的 `worker-finish` /
-`worker-discard`（监工自己只留 `worker=sub-N` 那条路清遗留树；口径见
-[docs/monitor-dispatch-only-design.md](docs/monitor-dispatch-only-design.md)）。
+基是父进程当前 HEAD。**收尾不由生产者自己做**：监工收到 DONE 后把生产者
+交给**会话里固定的一位验收工人**（只 spawn 一次，之后用 `send_message`
+续派，绝不新开第二个），由它点名生产者的 sid 调 `worktree` 的
+`worker-finish` / `worker-discard`（监工保留自己的 worktree，只留
+`worker=sub-N` 清遗留树与固定验收工人的空树，全部合并完后才清一次；
+口径见
+[docs/monitor-fixed-worker-design.md](docs/monitor-fixed-worker-design.md)）。
 **ralph 多轮例外**（同一任务跨轮要留未提交改动，仍共享父的树）。
 非仓库/无 git ⇒ `phase = skipped` **照常干活**（fail soft）。
 
@@ -2562,8 +2565,8 @@ READY ──wt_finish──▶ FINISHED
 `session/worktree` 日志事件。注释明确「**不在这里自动 finish**：没验完的活不该被自动合并」。
 `reclaim` 动作对**子代理直接拒**：工人只认自己那棵树的 `WtState`，清扫
 归根会话（§10.8）。残留判据不放松 —— 工人树上**有改动 / 有提交**的不算
-垃圾，留给监工新开的验收工人 `worker-finish`（验过才合）或
-`worker-discard` 处理。
+垃圾，留给固定验收工人 `worker-finish`（验过才合）或 `worker-discard`
+处理。
 
 ### 10.6 恢复 / 重启：认领已有 worktree（P147）
 
@@ -2701,7 +2704,7 @@ subagent / subagent_fork 一棵自己的树 + 自己的分支**，并行才真�
 fork 继承来的父状态不许冒充工人的状态。认不到就什么都不做，继承来的父状态原样
 留着（共享退路）。
 
-**收尾由验收工人点名生产者 sid（D5/D7）**：`worktree` 工具新增三条动作
+**收尾由固定验收工人点名生产者 sid（D5/D7）**：`worktree` 工具新增三条动作
 （实现在 `agent/ag_wt_worker.uya`，**搬出去是因为 `ag_workspace_model.uya`
 已越过 2000 行硬线**）。三个 worktreex 侧接口里，建/查在 `vcs/worktreex.uya`，收尾/状态行/
 工人提示词段在**新文件 `vcs/wtworker.uya`**（同一个理由：worktreex 也贴着
@@ -2713,16 +2716,17 @@ fork 继承来的父状态不许冒充工人的状态。认不到就什么都不
 | `worker-finish` | 提交待提交改动 → `git -C <父工作区> merge --no-ff` 工人分支 → 删树删分支 |
 | `worker-discard` | 不合并，直接 `worktree remove --force` + `branch -D` |
 
-还在跑的行末尾加 `(running)`；sid 印在行里，监工才不必为此跑 git（验收工人
-靠它点名生产者）。
+还在跑的行末尾加 `(running)`；sid 印在行里，监工才不必为此跑 git
+（固定验收工人靠它点名生产者）。
 
 **收尾不由生产者自己做（`agent/ag_wt_worker.uya` 的
 `wt_worker_accept_settle`）**：子代理必须点名**别人的** sid，省略 `worker`
 或点名自己（`cfg.force_session_id`）一律硬拒（错误串含 `must not settle
 its own worktree`）；`cfg.parent_workspace` 为空（ralph / 非 git /
 `/worktree off` 的共享回退）⇒ 回 `no parent workspace`，不删任何树。
-根会话仍可带 `worker=sub-N` 清遗留树与验收工人那棵空树，槽位还在
-`DELEG_RUNNING` 时也拒（`worktree remove` 会连它正在用的工作目录一起删）。
+根会话仍可带 `worker=sub-N` 清遗留树与固定验收工人的空树（全部合并完
+才清一次），槽位还在 `DELEG_RUNNING` 时也拒（`worktree remove` 会连
+它正在用的工作目录一起删）。
 合并失败语义照抄 `wt_finish`：**只有真冲突（`MERGE_HEAD` 在）才 abort**，
 非冲突保留 git 原文 + 可执行提示。合并目标是**父工作区里当前分支**
 （`git -C <cfg.parent_workspace>`），不是共享 checkout 的 base ——
@@ -2730,23 +2734,27 @@ its own worktree`）；`cfg.parent_workspace` 为空（ralph / 非 git /
 `deleg_worker_ws_provision`（`agent/deleg_tui.uya`）在换树前记下。
 
 **监工协议（配合 `SEC_MONITOR`）**：监工**不自己验收、不自己合并、不提交
-代码** —— 收到 DONE 后 `worktree workers` 取生产者的 path / branch / sid，
-**新开一个验收工人**：验收要**在生产者那棵树里**做（bash 的 `workdir` 指
-过去；只读/构建命令不触发 bash 闸门），通过才 `worker-finish`，失败只报
-FAIL；监工随后 `worker-discard` 清掉验收工人那棵空树，**不许把工人树留在
-地上**。这样「合进去的行都验过」这条不变量仍然成立。
+代码** —— 收到 DONE 后用 `worktree workers` 取生产者的 path / branch /
+sid，把生产者信息与验收命令发给**会话里固定的一位验收工人**
+（只 spawn 一次，之后用 `send_message` 续派，绝不新开第二个；多个生产者
+的合并串行落在监工分支）：验收要**在生产者那棵树里**做（bash 的
+`workdir` 指过去；只读/构建命令不触发 bash 闸门），通过才 `worker-finish`，
+失败只报 FAIL；空树在全部合并完成（`worktree workers` 无生产者树）后由
+监工 `worker-discard` 清一次，**不许把工人树留在地上**。这样「合进去的
+行都验过」这条不变量仍然成立。
 
 **回收的关系**：§10.5 的判据一个字不改（干净 + 零提交 + 没人用 + 只碰 `dsh/`），
-所以**工人树上有改动 / 有提交时不会被当垃圾清掉**，留给监工派出的验收
+所以**工人树上有改动 / 有提交时不会被当垃圾清掉**，留给监工交给固定验收
 工人收尾；`reclaim` 对子代理仍直接拒。
 
 **测试**：`selftest[wt-worker]`（新建 `src/selftest/st_wt_worker.uya`，真
-git fixture）：建/幂等/认领/闸门 + 监工 `sub-N` 收尾 + **验收工人点名生产者
-sid `worker-finish`**（文件进父分支 HEAD 与 checkout、树与分支消失、回执含
-`merged` / `removed worktree`）+ 验收工人 `worker-discard`（不合并）+
-**自收口硬拒**（省略 `worker` / 拿自己的 sid）+ **无父区回退**
-（`no parent workspace`）+ `workers` 行带 sid + 没有树时的回执，单轮入口
-`UYA_SELFTEST_WTW_ONLY=1`。
+git fixture）：建/幂等/认领/闸门 + 监工 `sub-N` 收尾 + **固定验收工人
+点名生产者 sid `worker-finish`**（文件进父分支 HEAD 与 checkout、树与分支
+消失、回执含 `merged` / `removed worktree`）+ 固定验收工人 `worker-discard`
+（不合并）+ **自收口硬拒**（省略 `worker` / 拿自己的 sid）+ **无父区回退**
+（`no parent workspace`）+ `workers` 行带 sid + 没有树时的回执 + 腿 ⑩
+`wtw_leg_section_fixed`（固定验收段：含 `fixed acceptance worker`、不含
+`fresh acceptance worker`），单轮入口 `UYA_SELFTEST_WTW_ONLY=1`。
 
 ---
 

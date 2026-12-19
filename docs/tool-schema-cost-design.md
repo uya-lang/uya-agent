@@ -72,20 +72,24 @@ prompt cache 才稳定）。本期的口径因此是：
 ### 3.2 派工验收轮：`worktree` 换新分工的措辞
 
 `docs/monitor-dispatch-only-design.md` D6 只换 `TOOL_WORKTREE` 的两段
-文字：结构、字段、顺序、枚举（9 个 action）、条数都不动。
+文字：结构、字段、顺序、枚举（9 个 action）、条数都不动。现行固定
+验收工人口径见
+[monitor-fixed-worker-design.md](monitor-fixed-worker-design.md) D2：
+同样只把 `A fresh` 换成 `A fixed`（等长），`tools_json` 不变。
 
-* description 新文本（源码里是一行，这里为排版折行）：
+* description 现文本（源码里是一行，这里为排版折行）：
   `Git worktrees; the shared checkout stays untouched. workers lists
-  worker trees with sid.` 之后说明「**新开的验收工人**验生产者树、
-  验过才用 `worker-finish`（`worker=<producer sid>`）提交 + 合入父
-  分支 + 删树，或用 `worker-discard`」，以及「监工只在清遗留时传
-  `sub-N`；`finish` / `discard` / `reclaim` 仍只根会话」。
+  worker trees with sid.` 之后是「`A fixed acceptance worker` 验
+  生产者树、验过才用 `worker-finish`（`worker=<producer sid>`）提交
+  + 合入父分支 + 删树，或用 `worker-discard`」，以及「监工只在清遗留
+  时传 `sub-N`；`finish` / `discard` / `reclaim` 仍只根会话」。
 * `worker` 参数描述：`sub-N/N (monitor) or producer sid
   (acceptance worker).`
 
-`tools_json` 因此从 13895 B 涨到 **13967 B**（+72 B）：目标 ≤14000
-余 33 B、闸门 ≤15000 余 1033 B —— **两个预算数字都没改**。余量已经
-很薄，这条再长就得先压别的工具的描述。
+`tools_json` 因此从 13895 B 涨到 **13967 B**（+72 B；固定验收工人
+轮等长改写，实测仍是 13967 B）：目标 ≤14000 余 33 B、闸门 ≤15000
+余 1033 B —— **两个预算数字都没改**。余量已经很薄，这条再长就得先
+压别的工具的描述。
 
 ## 4. 改写口径（谁的约束留在哪儿）
 
@@ -102,7 +106,7 @@ prompt cache 才稳定）。本期的口径因此是：
   - `ralph`：只在人明确点名时用；
   - `workflow`：一次派发很多独立件时才用（编排写成脚本）；
   - `update_goal`：monitor 下 `complete` 必须带 `evidence`（闸门会拒）；
-  - `worktree`：验收工人验过生产者的树才 `worker-finish`
+  - `worktree`：固定验收工人验过生产者的树才 `worker-finish`
     （点名生产者的 sid）；监工只传 `sub-N` 清遗留树与自己的树。
   - `todo` / `set_title`：什么时候该调、调完有什么效果。
 * **参数描述**：只写「这个字段是什么单位 / 什么形状」，不写教程；
