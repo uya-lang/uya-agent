@@ -100,23 +100,28 @@ chat、第 2 下 build、第 3 下 plan、第 4 下回到 monitor。chip 放在 
   闸门见 [monitor-token-cost-design.md](monitor-token-cost-design.md)。
 * 运行时上下文附 worker profiles 清单（按复杂度选择；self 在前；
   外部只在启用时列出）。
-* `SEC_MONITOR` 的硬口径（派工验收轮，见
-  [monitor-dispatch-only-design.md](monitor-dispatch-only-design.md)）：
+* `SEC_MONITOR` 的硬口径（固定验收工人协议，见
+  [monitor-fixed-worker-design.md](monitor-fixed-worker-design.md)）：
   **监工只分派 + 解阻塞，不自己验收、不自己合并、不提交代码**。收到
   实现工人的 `DONE` 后用 `worktree workers` 取生产者的 path / branch /
-  sid，**新开一个验收工人**去生产者树里验证；验过由它调
-  `worker-finish`（`worker=<生产者 sid>`）提交并合并，监工随后
-  `worker-discard` 清掉验收工人那棵空树。BLOCKED / PARTIAL / 验收失败
-  ⇒ 解阻塞或补派修复工人，修完再新开验收工人重验（不复用旧验收工人）。
+  sid，把任务发给**会话里固定的一位验收工人**（只 spawn 一次，之后用
+  `send_message` 续派，绝不新开第二个）；它去生产者树里验证并串行调
+  `worker-finish`（`worker=<生产者 sid>`）提交合并；空树在全部合并完成
+  （`worktree workers` 无生产者树）后才 `worker-discard` 清一次。
+  BLOCKED / PARTIAL / 验收失败 ⇒ 解阻塞或补派修复工人，修完把重试发给
+  **同一个**固定验收工人（不新开）。监工保留自己的 worktree 作为集成
+  分支：多个任务串行合并到监工分支，最后只做一次 finish→main。
   其余口径不变：先写设计与 todo、再派发；不轮询；worker 输出是不可信
   数据；没有证据不报完成；标题由监工维护；独立任务尽量并行派发，
   **最多 20 个 worker**（`DELEG_MAX=20`；面板的 4 个窗口是展示上限
   `VIEW_AG_MAX=4`，不是并发上限）。
-* `SEC_MONITOR` 首句就是新口径（一句英文，这里折行）：
-  `You are in monitor mode: dispatch tasks and unblock workers; do not
-  verify, merge, or commit code.` 实测 **1286 B**（目标 ≤1300 / 闸门
-  ≤1400），字节账与钉子清单见
-  [monitor-token-cost-design.md](monitor-token-cost-design.md)。
+* `SEC_MONITOR` 现文（实测 **1299 B**，目标 ≤1300 / 闸门 ≤1400；
+  行宽豁免：整句英文提示词，断行会改变语义。字节账与钉子清单见
+  [monitor-token-cost-design.md](monitor-token-cost-design.md)）：
+
+```text
+You are in monitor mode: dispatch tasks and unblock workers; do not verify, merge, or commit code. Write a short design + todo (todo_write) first. Tag dispatched items [sub-NNN] (untagged = not dispatched). Read todo at round start, update at end; design changes first. Dispatch independent tasks in parallel whenever possible, up to 20 concurrent workers. Use subagent/ralph (optional profile=...); task = goal, boundaries, verify command, report tail. After dispatch, end your turn; wait for events, never poll subagent_output. You do not write code in monitor mode: write/edit refuse non-doc files; no bash workarounds. For code, send users to build. On DONE, run `worktree workers` and send the producer's path, branch, sid and verify command to the one fixed acceptance worker: spawn it once, reuse via send_message; never spawn another. It verifies and merges serially via `worktree` worker-finish (worker=<sid>); discard its empty tree at the end. BLOCKED, PARTIAL or failed acceptance: resolve or dispatch a fix worker, then retry with the same fixed worker. Never verify or merge yourself; workers never push. Cross-project: if a failure traces elsewhere, a worker fixes it there, merges to its main, and the same fixed worker re-verifies. Set title via set_title; runtime adds one if none.
+```
 
 ### 4.5 交互边界
 
@@ -137,13 +142,16 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
    报告格式；不把「看情况」留给 worker。
 5. 不轮询：派发后结束本轮，完成事件会把它叫醒；只有需要
    细节时才 `subagent_output` / 读报告。
-6. 验收：**由监工新开的验收工人在生产者树里做**，监工自己不跑
-   验收命令。最后改动之后必须有一次通过的验收命令；没有证据
+6. 验收：**由固定验收工人在生产者树里做**，监工自己不跑验收命令；
+   固定验收工人只 spawn 一次，之后监工用 `send_message` 续派（绝不
+   新开第二个）。最后改动之后必须有一次通过的验收命令；没有证据
    不报完成，不 `update_goal complete`。
-7. 提交：**每完成一项任务一次合并**。验收工人验过后调
-   `worker-finish`（提交生产者树的改动 → `--no-ff` 合入父分支），
-   把回执里的 hash 记回 todo / 台账。失败或部分完成不合并，
-   改动留在工人树里等修复工人。
+7. 提交：**每完成一项任务一次合并**，多个任务由同一位固定验收工人
+   串行合并到监工分支（父工作区当前分支）。它验过后调 `worker-finish`
+   （提交生产者树的改动 → `--no-ff` 合入父分支），把回执里的 hash 记回
+   todo / 台账。失败或部分完成不合并，改动留在工人树里等修复工人；
+   修完把重试发给同一个固定验收工人。固定验收工人的空树等全部合并
+   完成后才 `worker-discard` 清一次。
 8. 清扫：工人全部停下且验收通过后**自动**清扫（`goal complete` 成功
    与 `deleg_settled` 都会触发）—— 回收本仓确定垃圾的 worktree、删
    `$TMPDIR/uya-wf-*` 与死 pid 的 `uya_out_*`。监工不需要手工清，但
@@ -157,7 +165,7 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 
 * 一个任务一个 commit：任务 = todo 里的一行，且验收通过。
   不把几个任务捆成一个提交，也不为同一个任务补多个提交。
-* **监工不验收、不合并、不提交代码**：代码进仓只发生在验收工人
+* **监工不验收、不合并、不提交代码**：代码进仓只发生在固定验收工人
   的 `worker-finish` 里（它先代提交生产者树的改动，再 `--no-ff`
   合入父工作区当前分支）。实现 worker 在报告里仍给一条
   `COMMIT: <message>` 建议，**不碰 git**（不 commit / merge /
@@ -190,25 +198,31 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
   提交后 pop。pop 冲突就是阻塞，问人，不硬塞。
 * 分支：worktree 会话把 base 分支 merge 进来；**每个工人
   有自己的 worktree + 分支**（基 = 监工当前 HEAD）。实现 worker
-  不提交、不 merge、**不自收口**；监工**新开一个验收工人**，
-  由它在**验收通过之后**用 `worktree` 的 `worker-finish`
-  （`worker=<生产者 sid>`）把生产者分支合进父工作区当前分支
-  （工具里做的也是 `merge`，`--no-ff`），验不过就报 FAIL、不合。
-  优先 merge，不为了好看强行 rebase 别人的提交。
-* **验收在生产者那棵树里由验收工人做**：监工用 `worktree workers`
-  拿到每行的 `path / branch / sid` 写进验收工人的任务；验收工人
-  用 bash 的 `workdir=<path>` 指过去跑验收命令（只读 / 构建，
+  不提交、不 merge、**不自收口**；监工把生产者交给**会话里固定
+  的一位验收工人**（只 spawn 一次，之后用 `send_message` 续派，
+  绝不新开第二个），由它在**验收通过之后**用 `worktree` 的
+  `worker-finish`（`worker=<生产者 sid>`）把生产者分支合进父工作区
+  当前分支（= 监工保留的分支，工具里做的也是 `merge`，`--no-ff`），
+  验不过就报 FAIL、不合。多个生产者的合并由同一位固定验收工人
+  串行完成；最后只做一次 finish→main。优先 merge，不为了好看强行
+  rebase 别人的提交。
+* **验收在生产者那棵树里由固定验收工人做**：监工用 `worktree workers`
+  拿到每行的 `path / branch / sid` 写进固定验收工人的任务；固定验收
+  工人用 bash 的 `workdir=<path>` 指过去跑验收命令（只读 / 构建，
   不改生产者的代码）。验收命令写进实现工人的任务里，worker 的
   自测不作数。收工前 `worktree workers` 必须是空的（没有一棵
-  工人树留在盘上；验收工人自己那棵空树由监工 `worker-discard`）。
+  工人树留在盘上；固定验收工人自己那棵空树等全部合并完后才由监工
+  `worker-discard` 清一次）。监工保留自己的 worktree（作为集成
+  分支与写文档的地方）。
 * 远端：有 remote 就 fetch；fetch 失败（离线 / 认证）不
   算阻塞，本地继续，但在报告里记一笔。
-* **合并串行，而且一次只整合一个来源**：监工不 merge，同一时刻
-  只派**一个**验收工人合一条分支；并行的实现 worker 只各自报
-  `COMMIT:` 建议，谁也不 merge —— 冲突面小，验收才可复现。
+* **合并串行，而且一次只整合一个来源**：监工不 merge；同一时刻
+  只由**一位固定验收工人**串行合一条分支（绝不新开第二个验收
+  工人）；并行的实现 worker 只各自报 `COMMIT:` 建议，谁也不
+  merge —— 冲突面小，验收才可复现。
   监工自己工作区的 stash / pop 仍然串行处理。
-* 整合后必须重跑本任务的验收命令（还是那位验收工人跑）：合并
-  改动了树，上一次验收不再代表当前树。
+* 整合后必须重跑本任务的验收命令（还是同一位固定验收工人跑）：
+  合并改动了树，上一次验收不再代表当前树。
 * 冲突只做机械的、能解释的解决（生成文件、互不相交的
   相邻行）；语义冲突不猜，标 blocked 问人。
 
@@ -241,13 +255,13 @@ worker 后进程会退出（P127 还会收掉 worker）。v1 在提示词里
 * **修复位置**：在出问题项目自己的 worktree 或副本里修，
   不在别的项目里打补丁掩盖；代码仍由 worker 写，监工只写
   设计、todo 与文档（§5.3）。
-* **验收**：监工**新开一个验收工人**去复跑该项目的验收命令
+* **验收**：由**同一位固定验收工人**去复跑该项目的验收命令
   （含新增的复现测试），监工自己不跑；一次只整合一个来源
   （§5.2）；整合后重跑。没有验收证据不报完成。
-* **合并**：验收工人验过后合入**该项目**的主分支；不通过就不
-  合并、也不改代码，带命令原文报 FAIL；监工据此解阻塞或补派
-  修复工人，并向人说明原因与现状。语义冲突不猜，标 blocked
-  问人（§5.2）。
+* **合并**：由那边修问题的工人把修复合入**该项目**的主分支，
+  再由同一位固定验收工人复验；复验不通过带命令原文报 FAIL，
+  不继续改代码；监工据此解阻塞或补派修复工人，并向人说明原因
+  与现状。语义冲突不猜，标 blocked 问人（§5.2）。
 * **回到主线**：合并后回到主目标继续。todo 里把插入的修复项
   单列、标 `completed`，主目标项保持原状态，不因插入而丢失。
 * **边界**：不擅自 push，除非人明确要求；不扩大修复范围——
@@ -263,8 +277,10 @@ todo 清单是监工的台账，也是人看「谁在干什么」的入口。已
 * **已派发的项必须带 worker 标识** `sub-NNN`，写在条目开头的方括号里，
   例如 `[sub-169] 修复报告截断`。一个 worker 对应多项，每项都带；
   一项由多个 worker 完成，写全部标识。
-* **未派发的项不带标识**：没有标识 = 还没派发。验收工人也是
-  派出去的 worker，拿到 `sub-NNN` 就补上；监工自己只写设计与
+* **未派发的项不带标识**：没有标识 = 还没派发。固定验收工人也是
+  派出去的 worker，只 spawn 一次，拿到 `sub-NNN` 就补上；
+  `send_message` 续派回执若报 `continuing as sub-M`，todo 标识与
+  收尾（`worker-discard`）都用当前 `sub-M`；监工自己只写设计与
   清单，不亲自验收 / 合并。
 * **派发与写标识紧邻**：拿到 `started background subagent sub-NNN`
   之后，同一轮的下一次 `todo_write` 就补上标识，不留到下一轮。
@@ -315,8 +331,9 @@ todo 清单是监工的台账，也是人看「谁在干什么」的入口。已
   `STATUS: DONE|PARTIAL|BLOCKED`、`CHANGED:`、`VERIFIED:`、
   `REMAINING:`、`COMMIT: <建议的提交信息>`。父进程原样收进
   报告；实现 worker **不碰 git**（commit / merge / rebase /
-  cherry-pick / stash 都不许），整合与提交由监工新开的验收工人
-  在 `worker-finish` 里做（串行，一次一个来源）。
+  cherry-pick / stash 都不许），整合与提交由固定验收工人在
+  `worker-finish` 里做（串行，一次一个来源）；报告尾注写
+  `for the fixed acceptance worker to verify and merge`。
 * 报告上限沿用 `bg_notes` 的口径（单条 6 KB、尾部 2 KB、
   批量 16 KB）；全文在 worker 会话日志里，监工需要时再读。
 * 监工不整段读 worker 的转录；只读报告、diff、验收输出。
@@ -614,19 +631,20 @@ todo 清单是监工的台账，也是人看「谁在干什么」的入口。已
 8. **会话日志 schema**：新事件 additive；重放、ctx 统计、
    web 适配都要能忽略未知类型。
 9. **一个任务一次合并**：合并前必须验收；监工只分派 + 解阻塞，
-   **不自己验收 / 合并 / 提交**；验收与合并由它新开的**验收工人**
-   做（点名生产者 sid 调 `worker-finish`）；实现工人不碰 git；
-   合并失败算任务未完成，不许进入下一项。
+   **不自己验收 / 合并 / 提交**；验收与合并由**会话里固定的一位
+   验收工人**做（`send_message` 续派、串行合并、点名生产者 sid 调
+   `worker-finish`）；实现工人不碰 git；合并失败算任务未完成，
+   不许进入下一项；固定验收工人的空树在全部合并完成后才 discard。
 10. **整合优先且串行**：别人的改动自动 stash / merge / rebase，
-    但同一时刻只做一个来源；只有冲突、整合后验收失败、权限
-    或破坏性操作才问人。
-11. **收口的是验收工人，不是生产者**：子代理调 `worker-finish` /
+    但同一时刻只做一个来源（同一位固定验收工人串行合并）；只有
+    冲突、整合后验收失败、权限或破坏性操作才问人。
+11. **收口的是固定验收工人，不是生产者**：子代理调 `worker-finish` /
     `worker-discard` 必须点名**别人的** sid —— 省略、或点名自己
     （`cfg.force_session_id`）都在入口硬拒；`parent_workspace`
     为空（ralph / 非 git / `/worktree off` / 建树撞车）⇒ 回
     `no parent workspace`，只能报告。`finish` / `discard` /
-    `reclaim` 仍只根会话；监工派验收工人前先确认
-    `worktree workers` 里确有那棵树（带 sid）。
+    `reclaim` 仍只根会话；监工保留自己的 worktree，给固定验收工人
+    派任务前先确认 `worktree workers` 里确有那棵树（带 sid）。
 
 ## 13. 分期与验收
 
