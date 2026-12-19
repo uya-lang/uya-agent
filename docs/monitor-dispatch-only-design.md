@@ -1,7 +1,17 @@
-# 监工只分派、新开工人验收（设计）
+# 监工只分派、新开工人验收（设计·旧口径）
 
-状态：设计定稿（替代早先「工人自收口」草案；该草案的两个 worker 已中断并丢弃，
-本文件是后续实现的唯一依据）。
+> **历史设计记录（验收口径已被取代）**：本文的「每次 `DONE` 新开一个
+> 验收工人」口径已被
+> [monitor-fixed-worker-design.md](monitor-fixed-worker-design.md)
+> 取代：现行是**会话里固定的一位验收工人**（只 spawn 一次，之后用
+> `send_message` 续派、串行合并；空树只在全部合并后 discard 一次）。
+> §1 / §2 的现行流程已按固定验收工人改写；D1–D9 及其里的旧字面量
+> （含 `fresh acceptance worker`）原样保留为当时记录，不是现状。
+
+状态：历史设计定稿（已被
+[monitor-fixed-worker-design.md](monitor-fixed-worker-design.md) 取代）。
+当时替代早先「监工自收口」草案；该草案的两个 worker 已中断并丢弃。
+§1 / §2 现行流程已按固定验收工人改写，D1–D9 保留为当时记录。
 
 ## 1. 目标
 
@@ -9,12 +19,13 @@
 
 1. **监工**：写设计 + todo、拆解并派发 worker、解决 worker 报上来的阻塞
    （BLOCKED / PARTIAL / 验收失败）。**不自己验收、不自己合并、不自己提交
-   代码**。收到实现工人的 `DONE` 后，**新开一个验收工人**（fresh subagent）
-   去做验证 + 合并。
+   代码**。收到实现工人的 `DONE` 后，把生产者交给**会话里固定的一位验收
+   工人**（只 spawn 一次，之后用 `send_message` 续派，绝不新开第二个）去做
+   验证 + 串行合并；见 `docs/monitor-fixed-worker-design.md`。
 2. **实现工人**：照旧在自己的 worktree 里干活、跑自己的检查、报告；不跑 git
    提交/合并；不得自收口（`worker-finish` / `worker-discard` 不带目标 sid 或
-   拿自己的 sid 都硬拒）。它的改动留在树里，等新开的验收工人来验、来合。
-3. **验收工人**：由监工新开的另一个 subagent，任务里拿到**生产者**的
+   拿自己的 sid 都硬拒）。它的改动留在树里，等固定验收工人来验、来合。
+3. **验收工人**：会话里固定的一位 subagent，任务里拿到**生产者**的
    `path / branch / sid`（来自 `worktree workers` 输出）与验收命令：
    * 用 `bash` 的 `workdir=<生产者树>` 在生产者树里跑验收命令（只读/构建，
      不改生产者代码）；
@@ -22,9 +33,10 @@
      （可选 `message`）：提交生产者树里的未提交改动 → 把生产者分支合入父
      工作区（监工当前分支）→ 删生产者树与分支；报告 PASS；
    * 失败 → 不合并、不改代码，带着命令原文与证据报告 FAIL。
-4. 监工拿到验收报告后：PASS 则更新 todo，并用 `worker-discard`（`worker:
-   <验收工人的 sub-N>`）清掉验收工人自己的空树；FAIL 则解阻塞或补派修复
-   工人，修完再新开验收工人重验。
+4. 监工拿到验收报告后：PASS 则更新 todo；固定验收工人的空树等全部合并
+   完成后再用 `worker-discard`（`worker: <当前 sub-N>`）清一次（不要每个
+   PASS 就清）。FAIL 则解阻塞或补派修复工人，修完把重试发给**同一个**固定
+   验收工人（不新开）。
 
 非目标：
 
@@ -40,21 +52,26 @@
    报告尾注）。
 2. 实现工人：在自己树里改文件、跑检查，报告 `DONE`（改动留树里，未提交）。
 3. 监工：调 `worktree workers` 看到
-   `sub-A  <path>  dsh/<slug>  dirty  ahead 0  sid <sidA>`；新开验收工人
-   `sub-B`（不要自己跑验收命令、不要自己调 `worker-finish`）。
-4. 验收工人 `sub-B`：在 `<path>` 用 `bash workdir=<path>` 跑验收命令；
+   `sub-A  <path>  dsh/<slug>  dirty  ahead 0  sid <sidA>`；把生产者信息
+   与验收命令发给**会话里固定的一位验收工人** `sub-B`（尚无则 spawn 一次；
+   已有则用 `send_message` 发给它当前 `sub-N` 续派；绝不新开第二个）。
+4. 固定验收工人 `sub-B`（或续派后的当前 `sub-M`）：在 `<path>` 用
+   `bash workdir=<path>` 跑验收命令；
    * 通过：`worktree` `worker-finish` `worker=<sidA>` `message=...` → 回执
      含 `merged dsh/<slug> into <监工分支>` 与 `removed worktree ...`；报告
      PASS + 命令结果 + 回执。
    * 失败：不调 `worker-finish`，报告 FAIL + 命令原文。
-5. 监工：PASS → 更新 todo；`worktree` `worker-discard` `worker=<sub-B>`
-   清空树；继续。FAIL → 解阻塞或派修复工人 `sub-C`；修复后重新派新验收工人
-   （不复用 `sub-B`）。
-6. 合并目标始终是**父会话当前分支**（`cfg.parent_workspace` 的当前分支）。
+5. 监工：PASS → 更新 todo；固定验收工人的空树不每个 PASS 清，等全部合并
+   完成（`worktree workers` 无生产者树）后再 `worker-discard`
+   `worker=<当前 sub-N>` 清一次。FAIL → 解阻塞或派修复工人 `sub-C`；修复后
+   把重试发给**同一个**固定验收工人（不新开；续派回执若报
+   `continuing as sub-M`，todo 标识与收尾都用当前 `sub-M`）。
+6. 合并目标始终是**父会话当前分支**（`cfg.parent_workspace` 的当前分支，
+   即监工自己保留的工作区分支；多个生产者的合并串行落在该分支上）。
 
 ## 3. 设计决策
 
-### D1 监工提示词 SEC_MONITOR
+### D1 监工提示词 SEC_MONITOR（旧口径，保留为当时记录）
 
 `src/agent/prompt.uya` 的 `SEC_MONITOR` 逐字换成下面文本（实测 **1286 B**，
 目标 ≤1300 B、闸门 ≤1400 B；既有逐字钉子全保留）：
@@ -82,7 +99,7 @@ edits must go to a worker ...`）原样不动。`st_prompt_budget.uya` 新增一
 * 孙代理成立：父是工人时 `c.workspace` 是工人树，孙子的 `parent_workspace`
   就是工人树，合并方向逐级向上。
 
-### D3 收尾入口：子代理必须显式点名**别人的** sid
+### D3 收尾入口：子代理必须显式点名**别人的** sid（旧错误串见下）
 
 `src/agent/ag_wt_worker.uya` 的 `wt_worker_tool`：
 
@@ -120,7 +137,7 @@ edits must go to a worker ...`）原样不动。`st_prompt_budget.uya` 新增一
 测试里至少覆盖行含 sid（可测 `wt_worker_line_ws` 之外的拼接逻辑，或直接测
 `wt_worker_tool` 的 workers 分支并填 `g_deleg`，可行即可）。
 
-### D5 工人系统段与报告尾注
+### D5 工人系统段与报告尾注（旧口径，保留为当时记录）
 
 `src/vcs/wtworker.uya` 的 `wt_section_worker_into` 改成（每行源码 ≤80 码点，
 英文句子拆多条 `buf_append_cstr`；函数 ≤100 行）：
@@ -158,7 +175,7 @@ No separate worktree was provisioned; you work in the parent's workspace. Verify
 Never push or run git commit/merge/rebase/cherry-pick/stash. Implementation workers: leave changes uncommitted in your worktree for a fresh acceptance worker to verify and merge. Acceptance workers: verify in the producer's tree (bash workdir) and, only if it passes, call `worktree` worker-finish with worker=<producer sid>.
 ```
 
-### D6 工具 schema（`src/agent/ag_tools_schema.uya`）
+### D6 工具 schema（`src/agent/ag_tools_schema.uya`）（旧口径，保留为当时记录）
 
 `TOOL_WORKTREE` 只换 `description` 与 `worker` 参数描述，其余字段/顺序不变；
 `tools_json` 目标 ≤14000 B（旧 13895 B，新约 13967 B）：
