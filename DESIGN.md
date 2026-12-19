@@ -928,8 +928,20 @@ bash 结果占请求窗口 **57.9%**，read 只占 **12.9%**；其中会走到�
 触发：step 边界 (agent_maybe_compact)
 压力：g_last_prompt_tokens = usage_in + usage_cache_read   ← 与 DSH tokenMeter 同口径
       拿不到 usage 时退化成「字节 / 4」的估算
-线：  压力 >= floor(contextWindow × 0.8)
+线：  窗口硬线 floor(contextWindow × 0.8)（安全线，不变）
+      绝对线 max(150k, contextWindow × 0.45)（1M 窗口 450k）
+      增长地板 max(60k, contextWindow × 0.35)（1M 窗口 350k）
+      增长线 压力 >= 上次压缩后基线 × 2.5（带滞回）
 ```
+
+**2026-12 调高窗口比例（session-34a65f3b 现场）**：旧默认 300‰/200‰ 在 1M 窗口
+让增长地板停在 200k，155 步里触发 8 次自动压缩（触发压力 203,689–235,373），
+每次清空前缀缓存约 34–63k fresh、合计 417,979 fresh（占总 fresh 17.8%）。新默认
+450‰/350‰ 把 1M 窗口的实际触发线抬到 350k（绝对线 450k、窗口硬线仍 800k），
+同轨迹模拟压缩 8→4 次、压缩 fresh 417,979→约 305k，累计命中率约 86.70%→91.69%；
+代价是每步缓存读取的均值升高（单步 prompt 更长），并非只赚不赔。固定下限
+150k/60k 不变，≤150k 小窗口逐字不变；200k/256k 窗口增长地板变为 70k/89.6k，
+仍远低于各自窗口硬线 160k/204.8k。
 
 压缩产物是一条 user 消息：`CHECKPOINT_PREAMBLE + "\n\n" + <compacted-summary>…</compacted-summary>`，
 保留最近 `retainRatio = 0.16` 的原文。**硬规则**：摘要**不比被遮蔽内容短就拒绝**（DSH 的规则）
@@ -5131,7 +5143,10 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 | compact | `CMP_BASH_SIGNAL_PERMILLE` | 800 | 中段预算里信号行最多占 80% |
 | compact | `CMP_BASH_LINE_MAX` / `CMP_BASH_MARK_ALLOW` | 200 / 160 码点 | 单行保留 / 标记预算预留 |
 | compact | `retainRatio` | 0.16 | 压缩时保留最近原文的比例 |
-| compact | 压缩触发线 | `floor(contextWindow × 0.8)` | 压力 = `usage_in + usage_cache_read` |
+| compact | 窗口线 | `floor(contextWindow×0.8)` | 压力=`usage_in+cache_read` |
+| compact | 绝对线 | `max(150k, contextWindow×0.45)` | 1M 窗口 450k；小窗口仍 150k |
+| compact | 增长地板 | `max(60k, contextWindow×0.35)` | 1M 窗口 350k；小窗口仍 60k |
+| compact | 增长倍率 | 2.5 | 基线=上次压缩后压力，带滞回 |
 | instr | AGENTS.md 预算 | 65536 字节 | 每次请求固定注入，不能无限大 |
 | fsx | `fs_read_limit` / `fs_read_max_line` / `fs_read_max_bytes` | 2000 行 / 2000 字符 / 51200 字节 | 行数默认 / 单行 / 选中行总量 |
 | fsx | `FS_OBS_MAX` | 128 | 观察表条数 |
@@ -7708,7 +7723,7 @@ QTermWidget）对 `ESC[?5522$p`（DECRQM）**零应答**，OSC 52 写 `c`/`p` �
 
      现场：1M 窗口的会话 11998 行 / 19 次 `compaction/summary`；turn 15 的 78 步里
      压了 9 次，后 8 次压力几乎不降（333k → 331k），每次都只遮掉「上一个
-     checkpoint」。压力读数本身没问题（≈200k = 1M 窗口的增长线 floor），坏的是
+     checkpoint」。压力读数本身没问题（当时 ≈200k = 1M 窗口的增长线 floor），坏的是
      **每次压掉的量太少**。
 
      根因：`History.bytes` 的记账口径不一致 —— `hist_push_msg_full` 把
@@ -12360,7 +12375,7 @@ docs-only 提交」，goal 一直续跑却一直没有实质产出 —— 人看
 **根因**（三条，都不是「压缩不够」）：
 
 1. **模型拿不到读数**：`st_pressure()` 只喂 TUI 的状态行与日志统计，**一行都没进请求**；
-   窗口 1,000,000 时三条线是窗口线 800K、soft 线 300K、增长地板 200K，而 253K 一条都没到
+   窗口 1,000,000 时三条线是窗口线 800K、soft 线 450K、增长地板 350K，而 253K 一条都没到
    ⇒ 它没有任何「还早」的证据，只能按「轮次多、历史长」自己推。
 2. **模型没有压缩入口**：出口只有人的 `/compact`、step 边界的自动压缩、超窗重试的就地压缩
    —— 模型想问一句「能不能压一下」只能写在正文里，没人执行。
