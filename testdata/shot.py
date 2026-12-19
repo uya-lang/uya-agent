@@ -21,10 +21,17 @@
 
 产物：`<out>.svg`（进仓，README 引用）+ `<out>.png`（rsvg-convert 在才生成）。
 
-**哪一处不逐字节可复现**：脚注里的 `cpu N%` 是**真采样**（读进程树的 CPU 时间），
-两次跑出来必然不同；`ctx` / `内存` / `LLM 0s` 那些是确定的。所以判据定成
-「**除 cpu 采样外**逐行相同」（`make shot` 连跑两次，`diff` 只剩那一行）。
-不要为了好看把 cpu 写死 —— 那张图就会开始撒谎。
+**可复现口径（RELEASE.md §0 的发版门禁）**：`make shot` 之后 `git status --short docs/`
+必须为空 —— 所以同一份二进制在任意外部环境（普通/干净 HOME、带 `UYA_AGENT_PROVIDER`
+/ `UYA_AGENT_REASONING_EFFORT` 等）下都要产出逐字节相同的 SVG / PNG。
+  ① 子进程用**白名单环境**（`shot_env`）：只留 HOME / PATH / SHELL / TERM 与显式的
+     截图 fixture 值，不继承宿主的 `UYA_AGENT_*` / `DSH_*`（provider、effort、proxy、
+     窗口……都是会改信息行与脚注的环境输入），另给 `--no-proxy` 与 `--provider mock`。
+  ② 脚注里的 `cpu N%` / `内存 NM` / `LLM Ns` / `工具调用 Ns` 是**真采样**（心跳读
+     进程树与墙上时间），两次跑会有波动。这里只在**渲染层**把它们归一化成固定示例
+     值（`cpu 1%` / `内存 5M` / `LLM 0s` / `工具调用 0s`）—— 与 `--tui-demo` 的
+     fixture 同一个口径。**产品界面仍显示真采样**（不改 UI 真实行为，也不假装
+     这些瞬时数字是某一次真跑的结果）。
 """
 import argparse
 import fcntl
@@ -47,6 +54,21 @@ OSC_RE = re.compile(rb'\x1b\][^\x07\x1b]*(\x07|\x1b\\)')
 
 # SGR 里我们**认**的几条：`(粗体?, 暗?, 256 色号)`。认不出就沿用上一个。
 SGR_RE = re.compile(rb'^([0-9;]*)$')
+
+# 脚注里真采样字段在渲染层的固定示例值（见文件头「可复现口径」；不改产品行为）。
+FOOTER_SAMPLE_FIXES = (
+    (re.compile(r'cpu \d+%'), 'cpu 1%'),
+    (re.compile(r'内存 \d+(?:\.\d+)?[KMG]'), '内存 5M'),
+    (re.compile(r'LLM \d+s'), 'LLM 0s'),
+    (re.compile(r'工具调用 \d+s'), '工具调用 0s'),
+)
+
+
+def normalize_footer(text):
+    """把脚注行里的瞬时采样数字归一到固定示例值（截图逐字节可复现）。"""
+    for pat, rep in FOOTER_SAMPLE_FIXES:
+        text = pat.sub(rep, text)
+    return text
 
 
 class Screen:
@@ -245,6 +267,8 @@ def to_svg(screen, title):
             text = text.rstrip()
             if not text:
                 continue
+            if y == rows - 1:
+                text = normalize_footer(text)
             fill, opacity, weight = color_of(attr)
             # 用 `&#160;`（不换行空格）扛住前导空格：HTML/SVG 里连续空格会被
             # 折叠，`xml:space="preserve"` 在浏览器实现里并不可靠（实测首行
@@ -260,21 +284,39 @@ def to_svg(screen, title):
 
 
 # ── 驱动 ──────────────────────────────────────────────────────────────────
+def shot_env(home):
+    """给截图子进程的白名单环境（见文件头「可复现口径」①）。
+
+    不继承调用方的任何 `UYA_AGENT_*` / `DSH_*` / 代理变量：否则
+    `UYA_AGENT_PROVIDER`、`UYA_AGENT_REASONING_EFFORT`、
+    `UYA_AGENT_CONTEXT_WINDOW`、
+    `UYA_AGENT_PROXY` 等会漏进信息行与脚注，`make shot` 就不再幂等。
+    唯一显式给的是截图 fixture 的窗口（1M）——让页脚照常画 `ctx 0%`。
+    """
+    return {
+        'HOME': home,
+        'PATH': '/usr/local/bin:/usr/bin:/bin',
+        'SHELL': '/bin/sh',
+        'TERM': 'xterm-256color',
+        'UYA_AGENT_CONTEXT_WINDOW': '1000000',
+    }
+
+
 def capture(binary, port, workspace, prompt, cols, rows, settle_s, extra):
     """fork 一个真 TUI，喂 prompt 之后把整段字节流收回来。"""
-    home = os.path.join(workspace, '..', 'shot-agent-home')
+    home = os.path.abspath(os.path.join(workspace, '..', 'shot-agent-home'))
     shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home, exist_ok=True)
     args = [binary, '--no-dsh-config', '--no-stream', '--api=chat',
+            '--provider', 'mock',
             '--base-url', 'http://127.0.0.1:%s/v1' % port,
             '--api-key', 'shot', '--model', 'mock-model',
             '--workspace', workspace, '--agent-home', home,
-            '--tls-verify=none', '--no-save', '--no-title-auto'] + extra
+            '--no-proxy', '--tls-verify=none', '--no-save',
+            '--no-title-auto'] + extra
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ['TERM'] = 'xterm-256color'
-        os.environ.pop('UYA_AGENT_MODEL', None)
-        os.environ.pop('UYA_AGENT_BASE_URL', None)
-        os.execv(args[0], args)
+        os.execve(args[0], args, shot_env(home))
     fcntl.ioctl(fd, termios.TIOCSWINSZ,
                 struct.pack('HHHH', rows, cols, 0, 0))
     buf = bytearray()

@@ -609,8 +609,9 @@ probe: build
 # docs/tui-demo.svg（进仓，README 首屏引用）+ .png（有 rsvg-convert 才生成）。
 # 为什么要一条 make：README 里那句「界面改了就重出这张图」必须是一条命令，
 # 否则图会悄悄与真界面脱节 —— 而这一屏的全部价值就在「它真的长这样」。
-# 判据：同样的二进制跑两次，SVG 逐行相同 —— **只有脚注里的 `cpu N%` 例外**
-# （那是真采样；写死它就成了假图）。脚本化网关本身没有时钟与随机。
+# 判据：同样的二进制在任意外部环境下（调用方的 UYA_AGENT_* 被 shot.py 白名单隔离）
+# 跑两次，SVG / PNG 逐字节相同；脚注里的 cpu/内存/LLM 采样由 shot.py 在渲染层
+# 归一化为固定示例值（产品界面仍真采样，见 shot.py 文件头）。
 shot: build
 	@python3 testdata/shot.py --bin $(OUT) --out docs/tui-demo
 
