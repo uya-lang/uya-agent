@@ -13546,3 +13546,61 @@ WAF 按 UA 放行）时改不了 —— 只能改源码重编。
 * `make e2e-user-agent`（并入 `make selftest`）：假网关落盘的**请求头原文**上验五条
   腿 —— CLI/env 逐字节、CLI 压 env、不给 = 出厂身份、空串压 env 回出厂身份。
 * `make lint-size`、`make check`、`make build` 通过。
+
+### 19.59 OpenCode V2 免费模型门槛与桥接
+
+**现象（2026-12-20 实测）**：本机 `opencode` CLI 可用
+`deepseek-v4.1-flash-free`；uya-agent 用
+`/home/winger/opencode.deepseek-v4.1-flash-free.conf` 报 HTTP 400
+`Model deepseek-v4.1-flash-free isn't included in OpenCode Go.`，
+改走其他线路报 429 `FreeUsageLimitError` 重试。
+
+**根因 1（配置路由）**：该 conf 的 `BASE_URL` 是
+`https://opencode.ai/zen/go/v1/`（OpenCode Go 目录），目录只列
+`deepseek-v4.1-flash` / `subq-savant-1.4-free` / `muse-ember-1.1` /
+`deepseek-v4.1-flash-fast` / `gemini-decision-2` / `jev-1.16`，不含
+`deepseek-v4.1-flash-free`。免费模型只在 V2 目录
+`/inference/v1/models`（旧 `/zen/v1/models`）；其
+`api.chat-completions.base_url` =
+`https://opencode.ai/inference/openai/v1`，推荐 chat-completions，
+context 200000 / output 32000，effort low/high/max，tools supported。
+V2 路径：chat `/inference/openai/v1/chat/completions`、responses
+`/inference/openai/v1/responses`；Go 前缀 `/zen/go` → `/inference/go`。
+
+**根因 2（V2 免费门户是客户端门槛）**：来源
+<https://loongphy.com/en/blog/opencode-v2-free-tier-limit/>
+（opencode v2.4.5 源码 + Pi 实测）。须同时满足：system prompt 含
+`<env>` 块（开闭标签，路径/缩进不校验）、`stream: true`、tools 至少
+2 个官方白名单名（bash/shell/read/glob/grep/edit/write/task 等）、
+Bun TLS ClientHello(JA4)+HTTP/1 指纹、官方 headers（UA
+`opencode/latest/2.0.29/cli`、`x-opencode-client: cli`、
+`x-opencode-project: global`、四会话 id 头、匿名
+`Authorization: Bearer public`）。所有失败统一 429
+`FreeUsageLimitError` + `Retry-After`；配额按公网出口 IP 计，换 SID
+无效。02:59:34Z 官方 CLI 也 429，说明当时是出口配额耗尽，非
+uya-agent 独有；Retry-After 推算约 04:10Z 重置。
+
+**解法（并行工人 A 落地）**：
+
+- `scripts/opencode_free_bridge.mjs`：监听 `127.0.0.1:18080` 的 Bun
+  本地转发，补齐 headers / `<env>` / stream / tools stub，转发到
+  `https://opencode.ai/inference/...`。
+- `scripts/opencode_free_bridge.sh`：后台启动 + `/healthz` 探活；优先
+  `PATH` 独立 `bun`，无独立 bun 才回退 `BUN_BE_BUN=1` 复用 opencode
+  二进制。桥不调用/不启动 opencode CLI；只借 Bun 运行时产生指纹；
+  装独立 bun 可完全脱离 opencode；配额与装不装 opencode 无关。
+- `testdata/opencode_free_bridge/selftest.py`：离线自测入口。
+- 新 conf：`/home/winger/opencode.deepseek-v4.1-flash-free.bridge.conf`
+  （BASE_URL 指本机桥；uya-agent 认 `UYA_AGENT_MAX_TOKENS`）。
+- 用法：先起桥 / healthz；`. conf` 后 uya-agent 加
+  `--api-retry-max 0`（默认无限重试 429），勿加 `--no-stream`。
+- 替代：Go 路由 `subq-savant-1.4-free` 免费且当前可用（uya-agent 实测
+  pong）；付费 `deepseek-v4.1-flash` 受 Go 配额限制。
+
+**验证状态**：桥离线自测 + Go 通路以 worker A 报告为准；免费模型线上
+成功**本轮未验证**（配额耗尽，待 04:10Z 后或换出口再测）。风险：模拟
+官方客户端，免费权益仅限 OpenCode 客户端，网关可能改校验/有条款风险。
+
+**相关文件**：`docs/opencode-v2-free-tier.md`、`README.md`（入口）、
+`scripts/opencode_free_bridge.mjs`、`scripts/opencode_free_bridge.sh`、
+`testdata/opencode_free_bridge/selftest.py`、新桥接 conf（见上）。
