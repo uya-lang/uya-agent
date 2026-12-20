@@ -23,10 +23,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "uya-agent")
-SID_RE = re.compile(r"^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$")
+SID_RE = re.compile(r"^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$")
 WHITELIST = {"bash", "shell", "read", "glob", "grep", "edit", "write",
              "task"}
 OLD_HDRS = {"Session-Id", "x-deepseek-harness-session-id",
@@ -259,6 +260,14 @@ def assert_oc_headers(hdrs, req):
     sid = vals.pop()
     if not SID_RE.match(sid):
         fail("会话 id 形状不对: %r" % sid, reqs=[req])
+    comp = int(sid[4:16], 16)
+    r = (~comp) & 0xffffffffffff
+    n_ms = r >> 12
+    now_lo = int(time.time() * 1000) % (1 << 36)
+    diff = (now_lo - n_ms) % (1 << 36)
+    if diff >= 60000:
+        fail("会话 id 时间戳不接近当前: n_ms=%d now_lo=%d diff=%d"
+             % (n_ms, now_lo, diff), reqs=[req])
     return sid
 
 
