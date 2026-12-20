@@ -1,0 +1,464 @@
+// src/selftest/st_maxtokens.uya — P202：DSH 默认模型的 maxTokens 不泄漏到 env 覆盖后的模型
+//
+// 本文件：`maxtokens_round`（一轮跑完下面全部腿）与夹具/小工具 ——
+//   `mt_set_home` / `mt_fixture_write`（一份只含关心几节的 settings.yaml）、
+//   `mt_dsh_new`（DshCfg = m-default/p-default + 32768/131072）、
+//   `mt_apply_round`（agent_apply_dsh：env 覆盖不灌 / 默认一致才灌 / 缺字段保守 / env 钉子）、
+//   `mt_settle_round`（agent_maxtokens_settle：钉住 / 命中 / 清空 / 跟随 / 幂等）、
+//   `mt_entry_round`（agent_model_apply 与 agent_session_model_pick 真入口）、
+//   `mt_nocfg_case`（--no-dsh-config：目录没加载 ⇒ 陈旧上限清 0）。
+// 不变量：① 判据看**值 + 来源码**两个字段（只看值分不出「显式钉住」与「目录命中」）；
+//   ② 宿主导出的 UYA_AGENT_MODEL / UYA_AGENT_PROVIDER 不能污染夹具 —— 断前保存、
+//   断中 unset、断后原样恢复（同 st_responses 的 api_dsh_env_case）；
+//   ③ 夹具与 MX_HOME / CW_HOME / VS_HOME **分开**；轮末 agent_models_reset()；
+//   ④ 本轮不联网、不起子进程（纯函数 + 假目录），几毫秒。
+// 依赖：见锚点 selftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：`mt_*`。
+
+// 这一轮的 DSH home（与 MX_HOME / CW_HOME / VS_HOME 分开）
+const MT_HOME: &const byte = "build/selftest_p202_home" as &const byte;
+
+// 把 DSH home 指到这一轮的 fixture（口径与 mx_set_home 同：可变 Buf 的切片）
+fn mt_set_home() void {
+    var hb: Buf = buf_new(128);
+    defer { buf_free(&hb); }
+    _ = buf_append_cstr(&hb, MT_HOME);
+    _ = agent_set_dsh_home(hb.ptr[0: hb.len]);
+}
+
+// 造这一轮的 settings.yaml：
+//   alpha/m-cap   maxTokens: 4096
+//   alpha/m-bare  **没写** maxTokens（陈旧上限必须被清 0 的那条腿）
+//   delta/m-cap2  maxTokens: 8192（有 maxTokens 切到另一个有 maxTokens）
+fn mt_fixture_write() bool {
+    _ = sess_mkdir_p(MT_HOME);
+    var p: Buf = buf_new(256);
+    defer { buf_free(&p); }
+    _ = buf_append_cstr(&p, MT_HOME);
+    _ = buf_append_cstr_z(&p, "/settings.yaml");
+    var b: Buf = buf_new(1024);
+    defer { buf_free(&b); }
+    // 行宽豁免：夹具就是 settings.yaml 的原文（断行会把这些条目切碎）
+    _ = buf_append_cstr(&b,
+        "llm-pi-ai:\n  providers:\n    {\n      alpha:\n        {\n");
+    _ = buf_append_cstr(&b, "          api: openai-responses,\n");
+    _ = buf_append_cstr(&b, "          baseURL: https://alpha.example/v1,\n");
+    _ = buf_append_cstr(&b, "          models:\n            [\n");
+    _ = buf_append_cstr(&b, "              { id: m-cap, maxTokens: 4096 },\n");
+    _ = buf_append_cstr(&b, "              { id: m-bare }\n");
+    _ = buf_append_cstr(&b, "            ]\n        },\n");
+    _ = buf_append_cstr(&b, "      delta:\n        {\n");
+    _ = buf_append_cstr(&b, "          api: openai-completions,\n");
+    _ = buf_append_cstr(&b, "          baseURL: https://delta.example/v1,\n");
+    _ = buf_append_cstr(&b, "          models:\n            [\n");
+    _ = buf_append_cstr(&b, "              { id: m-cap2, maxTokens: 8192 }\n");
+    _ = buf_append_cstr(&b, "            ]\n        }\n    }\n");
+    return write_text_file(p.ptr as &const byte, b.ptr as &const byte);
+}
+
+// DSH 设置夹具：默认模型 m-default / p-default，能力 32768 / 131072
+fn mt_dsh_new(out: &DshCfg) void {
+    out.ok = true;
+    _ = buf_append_cstr(&out.model, "m-default");
+    _ = buf_append_cstr(&out.provider, "p-default");
+    out.max_tokens = 32768;
+    out.context_window = 131072;
+}
+
+// 保存一个环境变量（值带尾 NUL，供 setenv 原样写回）。空值按「没有」处理。
+fn mt_env_save(name: &const byte, saved: &Buf, had: &bool) void {
+    const old: &byte = getenv(name);
+    if (old as usize) != 0 && bufx_cstr_len(old) > 0 {
+        had[0] = true;
+        _ = buf_append_cstr_z(saved, old as &const byte);
+    } else {
+        had[0] = false;
+    }
+}
+
+// 原样恢复环境变量（原来有就按原值写回，原来没有就保持 unset）
+fn mt_env_restore(name: &const byte, saved: &const Buf, had: bool) void {
+    if had {
+        _ = setenv(name, saved.ptr as &const byte, 1);
+    } else {
+        _ = unsetenv(name);
+    }
+}
+
+// (a) env 覆盖后的模型（src_model/src_provider = 2）：DSH 默认模型的能力一个字节都不许灌
+fn mt_apply_env_override(tag: &const byte, dsh: &const DshCfg,
+        ok: &bool) void {
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.model = buf_from_cstr("deepseek-v4.1-flash");
+    cfg.provider = buf_from_cstr("p-other");
+    cfg.provider_set = true;
+    cfg.src_model = 2;
+    cfg.src_provider = 2;
+    cfg.context_window = 1000000;
+    cfg.src_context = 2;
+    agent_apply_dsh(&cfg, dsh);
+    if cfg.max_tokens != 0 || cfg.src_max_tokens != 0 {
+        ty_fail(tag, "env 覆盖后的模型继承了 DSH 默认模型的 maxTokens", ok);
+    }
+    if cfg.context_window != 1000000 || cfg.src_context != 2 {
+        ty_fail(tag, "env 覆盖后的模型继承了 DSH 默认模型的 contextWindow",
+            ok);
+    }
+}
+
+// (b) 当前 (provider, model) 就是 DSH 默认那条：32768 / 131072 且 src=1
+fn mt_apply_default_match(tag: &const byte, dsh: &const DshCfg,
+        ok: &bool) void {
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.model = buf_from_cstr("m-default");
+    cfg.provider = buf_from_cstr("p-default");
+    cfg.provider_set = true;
+    agent_apply_dsh(&cfg, dsh);
+    stx_num_eq(tag, "默认路线 max_tokens", cfg.max_tokens, 32768, ok);
+    stx_num_eq(tag, "默认路线 src_max_tokens",
+        cfg.src_max_tokens as i64, 1, ok);
+    stx_num_eq(tag, "默认路线 context_window",
+        cfg.context_window, 131072, ok);
+    stx_num_eq(tag, "默认路线 src_context", cfg.src_context as i64, 1, ok);
+}
+
+// (c) 模型或提供方被换掉（但没走 env 来源码）：两边都不灌，既有窗口不动
+fn mt_apply_mismatch(tag: &const byte, dsh: &const DshCfg, ok: &bool) void {
+    // 提供方一致、模型不同
+    var c1: Config = cfg_default();
+    defer { cfg_free(&c1); }
+    c1.model = buf_from_cstr("other-model");
+    c1.provider = buf_from_cstr("p-default");
+    c1.provider_set = true;
+    c1.context_window = 777000;
+    c1.src_context = 5;
+    agent_apply_dsh(&c1, dsh);
+    if c1.max_tokens != 0 || c1.src_max_tokens != 0 {
+        ty_fail(tag, "模型不一致时仍灌入了 DSH 默认模型的 maxTokens", ok);
+    }
+    if c1.context_window != 777000 || c1.src_context != 5 {
+        ty_fail(tag, "模型不一致时仍灌入了 DSH 默认模型的 contextWindow", ok);
+    }
+    // 模型一致、提供方不同
+    var c2: Config = cfg_default();
+    defer { cfg_free(&c2); }
+    c2.model = buf_from_cstr("m-default");
+    c2.provider = buf_from_cstr("p-other");
+    c2.provider_set = true;
+    c2.context_window = 888000;
+    c2.src_context = 0;
+    agent_apply_dsh(&c2, dsh);
+    if c2.max_tokens != 0 || c2.src_max_tokens != 0 {
+        ty_fail(tag, "提供方不一致时仍灌入了 DSH 默认模型的 maxTokens", ok);
+    }
+    if c2.context_window != 888000 || c2.src_context != 0 {
+        ty_fail(tag, "提供方不一致时仍灌入了 DSH 默认模型的 contextWindow",
+            ok);
+    }
+}
+
+// (d) DSH 默认条目的 provider / model 没写：保守不灌 max_tokens
+fn mt_apply_missing(tag: &const byte, ok: &bool) void {
+    // provider 空、model 写了且一致：保守不灌 max_tokens；context_window 按既有
+    // 行为（模型一致且 src_context 非 2/3）照灌
+    var dshp: DshCfg = dsh_cfg_empty();
+    defer { dsh_cfg_free(&dshp); }
+    dshp.ok = true;
+    _ = buf_append_cstr(&dshp.model, "m-default");
+    dshp.max_tokens = 32768;
+    dshp.context_window = 131072;
+    var c1: Config = cfg_default();
+    defer { cfg_free(&c1); }
+    c1.model = buf_from_cstr("m-default");
+    c1.context_window = 444000;
+    c1.src_context = 0;
+    agent_apply_dsh(&c1, &dshp);
+    if c1.max_tokens != 0 || c1.src_max_tokens != 0 {
+        ty_fail(tag, "dsh.provider 没写时仍灌入了 max_tokens", ok);
+    }
+    if c1.context_window != 131072 || c1.src_context != 1 {
+        ty_fail(tag, "模型一致时 context_window 的既有行为不该变", ok);
+    }
+    // model 空：两边都不灌
+    var dshm: DshCfg = dsh_cfg_empty();
+    defer { dsh_cfg_free(&dshm); }
+    dshm.ok = true;
+    _ = buf_append_cstr(&dshm.provider, "p-default");
+    dshm.max_tokens = 32768;
+    dshm.context_window = 131072;
+    var c2: Config = cfg_default();
+    defer { cfg_free(&c2); }
+    c2.model = buf_from_cstr("other-model");
+    c2.provider = buf_from_cstr("p-default");
+    c2.provider_set = true;
+    c2.context_window = 444000;
+    c2.src_context = 0;
+    agent_apply_dsh(&c2, &dshm);
+    if c2.max_tokens != 0 || c2.src_max_tokens != 0
+        || c2.context_window != 444000 || c2.src_context != 0 {
+        ty_fail(tag, "dsh.model 没写时仍灌入了默认模型的能力", ok);
+    }
+}
+
+// (e) 环境变量存在即「显式覆盖」：即使 cfg 字段碰巧与 dsh 一致也不灌
+fn mt_apply_env_gate(tag: &const byte, dsh: &const DshCfg, ok: &bool) void {
+    _ = setenv("UYA_AGENT_MODEL" as &const byte,
+        "env-model" as &const byte, 1);
+    var c1: Config = cfg_default();
+    defer { cfg_free(&c1); }
+    c1.model = buf_from_cstr("m-default");
+    c1.provider = buf_from_cstr("p-default");
+    c1.provider_set = true;
+    c1.context_window = -1;
+    c1.src_context = 0;
+    agent_apply_dsh(&c1, dsh);
+    _ = unsetenv("UYA_AGENT_MODEL" as &const byte);
+    if c1.max_tokens != 0 || c1.src_max_tokens != 0
+        || c1.context_window != -1 || c1.src_context != 0 {
+        ty_fail(tag, "UYA_AGENT_MODEL 存在时仍灌入了 DSH 默认模型的能力", ok);
+    }
+    _ = setenv("UYA_AGENT_PROVIDER" as &const byte,
+        "env-prov" as &const byte, 1);
+    var c2: Config = cfg_default();
+    defer { cfg_free(&c2); }
+    c2.model = buf_from_cstr("m-default");
+    c2.provider = buf_from_cstr("p-default");
+    c2.provider_set = true;
+    c2.context_window = -1;
+    c2.src_context = 0;
+    agent_apply_dsh(&c2, dsh);
+    _ = unsetenv("UYA_AGENT_PROVIDER" as &const byte);
+    if c2.max_tokens != 0 || c2.src_max_tokens != 0
+        || c2.context_window != -1 || c2.src_context != 0 {
+        ty_fail(tag,
+            "UYA_AGENT_PROVIDER 存在时仍灌入了 DSH 默认模型的能力", ok);
+    }
+}
+
+// 一轮：agent_apply_dsh 的四组判据（调用方已 unset 两个 env）
+fn mt_apply_round(tag: &const byte, ok: &bool) void {
+    var dsh: DshCfg = dsh_cfg_empty();
+    defer { dsh_cfg_free(&dsh); }
+    mt_dsh_new(&dsh);
+    mt_apply_env_override(tag, &dsh, ok);
+    mt_apply_default_match(tag, &dsh, ok);
+    mt_apply_mismatch(tag, &dsh, ok);
+    mt_apply_missing(tag, ok);
+    mt_apply_env_gate(tag, &dsh, ok);
+}
+
+// 给 (provider, model) 跑一次 settle，再比「值 + 来源码」两个字段
+fn mt_settle_case(tag: &const byte, cfg: &Config, prov: &const byte,
+        model: &const byte, want_mt: i64, want_src: u8, ok: &bool) void {
+    buf_free(&cfg.provider);
+    cfg.provider = buf_from_cstr(prov);
+    cfg.provider_set = true;
+    buf_free(&cfg.model);
+    cfg.model = buf_from_cstr(model);
+    agent_maxtokens_settle(cfg);
+    if cfg.max_tokens != want_mt || cfg.src_max_tokens != want_src {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] FAIL: ");
+        out_err(prov);
+        out_err("/");
+        out_err(model);
+        out_err(" 的 max_tokens 应当是 ");
+        out_err_dec(want_mt as usize);
+        out_err(" (src ");
+        out_err_dec(want_src as usize);
+        out_err(")，实际是 ");
+        out_err_dec(cfg.max_tokens as usize);
+        out_err(" (src ");
+        out_err_dec(cfg.src_max_tokens as usize);
+        out_err(")\n");
+        ok[0] = false;
+    }
+}
+
+// (b) agent_maxtokens_settle 的全部腿：钉住 / 目录命中 / 跟随 / 清空 / 目录外
+fn mt_settle_cases(tag: &const byte, cfg: &Config, ok: &bool) void {
+    // 目录有 maxTokens ⇒ 采用（4096 / src=1）
+    mt_settle_case(tag, cfg, "alpha" as &const byte,
+        "m-cap" as &const byte, 4096, 1, ok);
+    // 幂等：再调一次结果不变
+    mt_settle_case(tag, cfg, "alpha" as &const byte,
+        "m-cap" as &const byte, 4096, 1, ok);
+    // 有 maxTokens 切到另一个有 maxTokens ⇒ 跟随新值（8192）
+    mt_settle_case(tag, cfg, "delta" as &const byte,
+        "m-cap2" as &const byte, 8192, 1, ok);
+    // 陈旧上限切到没声明 maxTokens 的模型 ⇒ 清成 0 / src=0
+    cfg.max_tokens = 32768;
+    cfg.src_max_tokens = 1;
+    mt_settle_case(tag, cfg, "alpha" as &const byte,
+        "m-bare" as &const byte, 0, 0, ok);
+    // 目录外 ⇒ 同样清成 0 / src=0
+    cfg.max_tokens = 32768;
+    cfg.src_max_tokens = 1;
+    mt_settle_case(tag, cfg, "alpha" as &const byte,
+        "m-ghost" as &const byte, 0, 0, ok);
+    // 显式钉住（env=2）：切到有 maxTokens 的模型也不动
+    cfg.max_tokens = 11111;
+    cfg.src_max_tokens = 2;
+    mt_settle_case(tag, cfg, "alpha" as &const byte,
+        "m-cap" as &const byte, 11111, 2, ok);
+    // 显式钉住（cli=3）：切到没 maxTokens 的模型也不动
+    cfg.max_tokens = 22222;
+    cfg.src_max_tokens = 3;
+    mt_settle_case(tag, cfg, "alpha" as &const byte,
+        "m-bare" as &const byte, 22222, 3, ok);
+}
+
+// 一轮：造夹具、载目录、跑 settle 的各条腿
+fn mt_settle_round(tag: &const byte, ok: &bool) void {
+    agent_models_reset();
+    if !mt_fixture_write() {
+        ty_fail(tag, "造 settings.yaml fixture 失败", ok);
+        return;
+    }
+    mt_set_home();
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.model = buf_from_cstr("m-cap");
+    cfg.provider = buf_from_cstr("alpha");
+    cfg.provider_set = true;
+    agent_models_ensure(&cfg);
+    mt_settle_cases(tag, &cfg, ok);
+}
+
+// (c) 真入口：agent_model_apply 切模型时上限跟着目录走 / 清空 / 钉住不动
+fn mt_entry_apply_cases(tag: &const byte, ok: &bool) void {
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.model = buf_from_cstr("x");
+    cfg.provider = buf_from_cstr("y");
+    cfg.provider_set = true;
+    cfg.max_tokens = 32768;      // 陈旧上限（等价于 DSH 默认模型泄漏过来）
+    cfg.src_max_tokens = 1;
+    const r1: i32 = agent_model_apply(&cfg, "alpha" as &const byte, 5,
+        "m-cap" as &const byte, 5, "human" as &const byte, false);
+    if r1 != 0 {
+        ty_fail(tag, "切到 alpha/m-cap 应当返回 0", ok);
+    }
+    stx_num_eq(tag, "切到有 maxTokens 的模型：max_tokens",
+        cfg.max_tokens, 4096, ok);
+    stx_num_eq(tag, "切到有 maxTokens 的模型：src",
+        cfg.src_max_tokens as i64, 1, ok);
+    const r2: i32 = agent_model_apply(&cfg, "alpha" as &const byte, 5,
+        "m-bare" as &const byte, 6, "human" as &const byte, false);
+    if r2 != 0 {
+        ty_fail(tag, "切到 alpha/m-bare 应当返回 0", ok);
+    }
+    stx_num_eq(tag, "切到没 maxTokens 的模型：陈旧上限要清掉",
+        cfg.max_tokens, 0, ok);
+    stx_num_eq(tag, "切到没 maxTokens 的模型：src 退回 0",
+        cfg.src_max_tokens as i64, 0, ok);
+    const r3: i32 = agent_model_apply(&cfg, "delta" as &const byte, 5,
+        "m-cap2" as &const byte, 6, "human" as &const byte, false);
+    if r3 != 0 {
+        ty_fail(tag, "切到 delta/m-cap2 应当返回 0", ok);
+    }
+    stx_num_eq(tag, "切到另一个有 maxTokens 的模型：跟随新值",
+        cfg.max_tokens, 8192, ok);
+    // 显式钉住（cli=3）：切模型也不许把 777 改掉
+    var pin: Config = cfg_default();
+    defer { cfg_free(&pin); }
+    pin.model = buf_from_cstr("x");
+    pin.provider = buf_from_cstr("y");
+    pin.provider_set = true;
+    pin.max_tokens = 777;
+    pin.src_max_tokens = 3;
+    _ = agent_model_apply(&pin, "alpha" as &const byte, 5,
+        "m-cap" as &const byte, 5, "human" as &const byte, false);
+    stx_num_eq(tag, "cli 钉住 max_tokens 切模型不动",
+        pin.max_tokens, 777, ok);
+    stx_num_eq(tag, "cli 钉住 src 保持 3",
+        pin.src_max_tokens as i64, 3, ok);
+}
+
+// (d) 真入口：agent_session_model_pick 恢复会话时也按会话模型重算上限
+fn mt_entry_pick_cases(tag: &const byte, ok: &bool) void {
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.model = buf_from_cstr("x");
+    cfg.provider = buf_from_cstr("y");
+    cfg.provider_set = true;
+    cfg.max_tokens = 32768;
+    cfg.src_max_tokens = 1;
+    var meta: SessMeta = sess_meta_empty();
+    defer { sess_meta_free(&meta); }
+    meta.provider = buf_from_cstr("alpha");
+    meta.model = buf_from_cstr("m-cap");
+    agent_session_model_pick(&cfg, &meta);
+    if !ty_buf_is(&cfg.model, "m-cap" as &const byte) {
+        ty_fail(tag, "会话恢复没有跟随到 alpha/m-cap", ok);
+    }
+    stx_num_eq(tag, "恢复会话：max_tokens 按会话模型重算",
+        cfg.max_tokens, 4096, ok);
+    stx_num_eq(tag, "恢复会话：src 为目录来源",
+        cfg.src_max_tokens as i64, 1, ok);
+    // 再恢复到一个没写 maxTokens 的会话模型 ⇒ 上限清 0
+    buf_free(&meta.model);
+    meta.model = buf_from_cstr("m-bare");
+    agent_session_model_pick(&cfg, &meta);
+    stx_num_eq(tag, "恢复会话到没 maxTokens 的模型：上限清 0",
+        cfg.max_tokens, 0, ok);
+    stx_num_eq(tag, "恢复会话到没 maxTokens 的模型：src 为 0",
+        cfg.src_max_tokens as i64, 0, ok);
+}
+
+// 一轮：agent_model_apply 与 agent_session_model_pick 两条真入口
+fn mt_entry_round(tag: &const byte, ok: &bool) void {
+    mt_entry_apply_cases(tag, ok);
+    mt_entry_pick_cases(tag, ok);
+}
+
+// (e) --no-dsh-config：目录没加载 ⇒ 陈旧上限清 0（不假装还在用目录里的值）
+fn mt_nocfg_case(tag: &const byte, ok: &bool) void {
+    agent_models_reset();
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.no_dsh_config = true;
+    cfg.model = buf_from_cstr("m-cap");
+    cfg.provider = buf_from_cstr("alpha");
+    cfg.provider_set = true;
+    cfg.max_tokens = 32768;
+    cfg.src_max_tokens = 1;
+    agent_maxtokens_settle(&cfg);
+    stx_num_eq(tag, "--no-dsh-config：陈旧上限清 0", cfg.max_tokens, 0, ok);
+    stx_num_eq(tag, "--no-dsh-config：src 退回 0",
+        cfg.src_max_tokens as i64, 0, ok);
+}
+
+// 入口：P202 的一轮（env 钉住 / DSH 默认不泄漏 / settle 与真入口）
+fn maxtokens_round(tag: &const byte) bool {
+    var ok: bool = true;
+    var saved_m: Buf = buf_new(256);
+    defer { buf_free(&saved_m); }
+    var had_m: bool = false;
+    mt_env_save("UYA_AGENT_MODEL" as &const byte, &saved_m, &had_m);
+    var saved_p: Buf = buf_new(256);
+    defer { buf_free(&saved_p); }
+    var had_p: bool = false;
+    mt_env_save("UYA_AGENT_PROVIDER" as &const byte, &saved_p, &had_p);
+    // 断中 unset：宿主导出的 env 会挡住「默认路线一致才灌」那几个判据
+    _ = unsetenv("UYA_AGENT_MODEL" as &const byte);
+    _ = unsetenv("UYA_AGENT_PROVIDER" as &const byte);
+    mt_apply_round(tag, &ok);
+    mt_settle_round(tag, &ok);
+    mt_entry_round(tag, &ok);
+    mt_nocfg_case(tag, &ok);
+    // 恢复宿主环境（原来有就按原值写回，原来没有就保持 unset）
+    mt_env_restore("UYA_AGENT_MODEL" as &const byte, &saved_m, had_m);
+    mt_env_restore("UYA_AGENT_PROVIDER" as &const byte, &saved_p, had_p);
+    agent_models_reset();
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（DSH 默认模型能力不泄漏到 env 覆盖后的模型；");
+        out_err("settle 目录采用/清空/跟随/钉住；两条真入口一致）\n");
+    }
+    return ok;
+}
