@@ -13509,3 +13509,40 @@ waker 那一改是全局的，必须看它们）；本次新增行逐行 ≤80 �
 
 **验证**：`notify-selftest` PASS（含 `turn-nudge` 轮）；`make lint-size`
 通过（本次改动的 6 个文件满足 AGENTS.md 三条指标）。
+
+### 19.58 P186：请求的 User-Agent 可由 `--user-agent` / `UYA_AGENT_USER_AGENT` 配置
+
+**症状**：UA 写死在 `net/httpc.uya`（`ver_ident_into` 现拼的 `uya-agent/<版本>`
++ 网关契约后缀 ` (deepseek-harness-compatible)`），换一个对端（自建网关 / 反代 /
+WAF 按 UA 放行）时改不了 —— 只能改源码重编。
+
+**修法**（整串覆盖，不做「拼一半」）：
+
+* `net/httpc.uya` 新增 `hc_set_user_agent(ptr, len)` / `hc_user_agent_now()`；
+  `build_request` 里显式给过就**逐字节照发**用户那一串（不拼身份段、也不拼网关
+  后缀），空值回到出厂身份。三条发送路径（`httpc` / `httpstream` / `ahttp`）
+  都经 `build_request`，所以只改这一处。
+* `Config` 新增 `user_agent` + `user_agent_src`（0 默认 / 2 env / 3 cli，与 proxy
+  同形）；main 第 2.2 步读 `UYA_AGENT_USER_AGENT`，第 4 步解析 `--user-agent VALUE`
+  与 `--user-agent=VALUE`（CLI 压过 env），随后在 `agent_setup_user_agent`
+  定稿（紧挨 `agent_setup_proxy`：**必须赶在第一次请求之前**）。
+  UA 是自由文本，**没有「非法值即退出」这一档**（与 proxy 刻意不同）；唯一会失败的
+  是分配，那时打一行 warning 并按出厂身份继续（「UA 没钉上」不该让整个回合失败）。
+* `--user-agent=`（空串）= 显式回到出厂身份，并压过继承来的 env。`web_child_env_cfg2`
+  同口径注入（给值就覆盖继承项；空值 + src 2/3 注一个空串挡住继承），
+  否则终端里是自定义 UA、`--web` 标签页里还是旧串。
+* `--print-config` 新增 `user_agent = <值>  (source: default|env|cli)` 一行：
+  默认档印的是**真会发出去的整串**（走 `ver_ident_into + HC_USER_AGENT` 同一条
+  拼装路径，不另抄字面量）。
+* 帮助 / shell 补全（`--completion bash|zsh`）同步 `--user-agent` 与 env 名。
+
+**验证**：
+
+* `selftest[version]` 新增判据⑤（`st_version.uya` 的 `ver_check_ua_override`）：
+  走真 `build_request` 断言自定义串逐字节进请求头、且**不带**网关后缀；清空后回到
+  出厂身份。
+* `selftest[web-childcfg]` 新增 `UYA_AGENT_USER_AGENT` 注入与 `--user-agent=` 注空值
+  两条腿。
+* `make e2e-user-agent`（并入 `make selftest`）：假网关落盘的**请求头原文**上验五条
+  腿 —— CLI/env 逐字节、CLI 压 env、不给 = 出厂身份、空串压 env 回出厂身份。
+* `make lint-size`、`make check`、`make build` 通过。

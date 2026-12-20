@@ -209,7 +209,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -564,7 +564,7 @@ lint-size-all:
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
 # 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -1997,6 +1997,79 @@ e2e-version: build
 	[ "$$sv" = "$$v" ] \
 		|| { echo "FAIL: 设置读不到时印不出同一个版本（版本查询没有排到读设置之前）"; exit 1; }; \
 	echo "e2e-version: 通过（一行 · 语义版本形状 · -V 同输出 · 不依赖设置）"
+
+# P186：请求的 User-Agent 可配（`--user-agent` / `UYA_AGENT_USER_AGENT`）。
+# 判据落在**线上字节**（假网关落盘的请求头原文），不是 `--print-config` 的自述 ——
+# 只验解析能把值收进 cfg 证不了「它真的进了请求头」（漏了 main 里那次定稿就全绿）。
+# 五条腿：① CLI 逐字节照发、且**不拼**出厂身份/网关后缀；② env 同效；③ CLI 压过 env；
+# ④ 不给 = 出厂身份；⑤ `--user-agent=`（空串）显式回到出厂身份并压过继承来的 env。
+e2e-user-agent: build
+	@set -e; \
+	ws=$$(pwd)/build/selftest_ua_e2e; hd=$$ws/heads.bin; req=$$ws/req.bin; \
+	rm -rf $$ws; mkdir -p $$ws; \
+	gwlog=$$ws/gw.log; \
+	cleanup() { kill $$gwp 2>/dev/null || true; rm -rf $$ws; }; \
+	trap cleanup EXIT; \
+	python3 testdata/mock_gateway_portable.py 0 $$req $$hd > $$gwlog 2>&1 & gwp=$$!; \
+	sleep 0.6; \
+	port=$$(awk '/^PORT/{print $$2}' $$gwlog); \
+	[ -n "$$port" ] || { echo "FAIL: 假网关没起来"; cat $$gwlog; exit 1; }; \
+	ua_args="--no-dsh-config --no-tui --no-stream --api=chat --model ua-m"; \
+	ua_tail="--base-url http://127.0.0.1:$$port/v1 --workspace $$ws --agent-home $$ws/home --timeout-ms 20000 --api-retry-max 0 hi"; \
+	: "---- ① CLI：逐字节照发（不拼身份段/网关后缀）----"; \
+	rm -f $$hd; rc=0; \
+	env -u UYA_AGENT_USER_AGENT -u UYA_AGENT_BASE_URL UYA_AGENT_API_KEY=k \
+		$(OUT) $$ua_args --user-agent "ua-cli/7 (e2e)" $$ua_tail \
+		> $$ws/out.txt 2>&1 || rc=$$?; \
+	[ "$$rc" = "0" ] || { echo "FAIL: --user-agent 那一轮没跑通（rc=$$rc）"; \
+		cat $$ws/out.txt; exit 1; }; \
+	tr -d '\r' < $$hd | grep -qx "User-Agent: ua-cli/7 (e2e)" \
+		|| { echo "FAIL: --user-agent 没逐字节进请求头"; \
+			tr -d '\r' < $$hd | grep -i user-agent; exit 1; }; \
+	tr -d '\r' < $$hd | grep -q "deepseek-harness-compatible" \
+		&& { echo "FAIL: 自定义 UA 还拼着网关后缀（覆盖不是整串覆盖）"; exit 1; }; \
+	: "---- ② env：同效 ----"; \
+	rm -f $$hd; rc=0; \
+	env -u UYA_AGENT_BASE_URL UYA_AGENT_USER_AGENT="ua-env/8 (e2e)" UYA_AGENT_API_KEY=k \
+		$(OUT) $$ua_args $$ua_tail > $$ws/out.txt 2>&1 || rc=$$?; \
+	[ "$$rc" = "0" ] || { echo "FAIL: UYA_AGENT_USER_AGENT 那一轮没跑通（rc=$$rc）"; \
+		cat $$ws/out.txt; exit 1; }; \
+	tr -d '\r' < $$hd | grep -qx "User-Agent: ua-env/8 (e2e)" \
+		|| { echo "FAIL: UYA_AGENT_USER_AGENT 没进请求头"; \
+			tr -d '\r' < $$hd | grep -i user-agent; exit 1; }; \
+	: "---- ③ CLI 压过 env ----"; \
+	rm -f $$hd; rc=0; \
+	env -u UYA_AGENT_BASE_URL UYA_AGENT_USER_AGENT="ua-env/8 (e2e)" UYA_AGENT_API_KEY=k \
+		$(OUT) $$ua_args --user-agent "ua-cli/9 (e2e)" $$ua_tail \
+		> $$ws/out.txt 2>&1 || rc=$$?; \
+	[ "$$rc" = "0" ] || { echo "FAIL: CLI 压 env 那一轮没跑通（rc=$$rc）"; \
+		cat $$ws/out.txt; exit 1; }; \
+	tr -d '\r' < $$hd | grep -qx "User-Agent: ua-cli/9 (e2e)" \
+		|| { echo "FAIL: --user-agent 没压过 UYA_AGENT_USER_AGENT"; \
+			tr -d '\r' < $$hd | grep -i user-agent; exit 1; }; \
+	: "---- ④ 不给：出厂身份 ----"; \
+	rm -f $$hd; rc=0; \
+	env -u UYA_AGENT_USER_AGENT -u UYA_AGENT_BASE_URL UYA_AGENT_API_KEY=k \
+		$(OUT) $$ua_args $$ua_tail > $$ws/out.txt 2>&1 || rc=$$?; \
+	[ "$$rc" = "0" ] || { echo "FAIL: 出厂身份那一轮没跑通（rc=$$rc）"; \
+		cat $$ws/out.txt; exit 1; }; \
+	tr -d '\r' < $$hd | grep -q "^User-Agent: uya-agent/[0-9]" \
+		|| { echo "FAIL: 默认 UA 不是出厂身份"; \
+			tr -d '\r' < $$hd | grep -i user-agent; exit 1; }; \
+	tr -d '\r' < $$hd | grep -q "(deepseek-harness-compatible)" \
+		|| { echo "FAIL: 默认 UA 的网关后缀丢了（网关会落 unknown）"; exit 1; }; \
+	: "---- ⑤ --user-agent=（空串）：显式回到出厂身份并压过 env ----"; \
+	rm -f $$hd; rc=0; \
+	env -u UYA_AGENT_BASE_URL UYA_AGENT_USER_AGENT="ua-env/8 (e2e)" UYA_AGENT_API_KEY=k \
+		$(OUT) $$ua_args --user-agent= $$ua_tail > $$ws/out.txt 2>&1 || rc=$$?; \
+	[ "$$rc" = "0" ] || { echo "FAIL: --user-agent= 那一轮没跑通（rc=$$rc）"; \
+		cat $$ws/out.txt; exit 1; }; \
+	tr -d '\r' < $$hd | grep -q "^User-Agent: uya-agent/[0-9]" \
+		|| { echo "FAIL: --user-agent= 没回到出厂身份"; \
+			tr -d '\r' < $$hd | grep -i user-agent; exit 1; }; \
+	tr -d '\r' < $$hd | grep -q "ua-env/8" \
+		&& { echo "FAIL: --user-agent=（空串）没压过继承来的 env"; exit 1; }; \
+	echo "e2e-user-agent: 通过（CLI/env 逐字节进请求头 · CLI 压过 env · 空串回到出厂身份 · 默认出厂身份）"
 
 # CLI flag 回归：--dsh-home / --no-dsh-config / --strict-dsh-config 决定「去哪儿读设置」，
 # 必须在下一次加载之前生效（曾经因为完整 CLI 解析排在加载之后而三个 flag 全部静默失效，

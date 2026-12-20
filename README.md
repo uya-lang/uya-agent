@@ -261,6 +261,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--bwrap PATH` | 指定 bwrap 可执行文件（默认探测 `/usr/bin/bwrap`、`/bin/bwrap`、`/usr/local/bin/bwrap`） |
 | `--proxy URL` | **出站请求走代理**：`host:port` / `http://host:port` / `http://user:pass@host:port`（端口省了按 8080）。只支持 **`http://` 明文代理**：HTTPS 目标打 `CONNECT` 隧道（TLS 仍与目标主机谈，指纹/pin/TOFU 判据一个字不变），HTTP 目标用绝对形式转发。**本机目标一律直连**（`localhost` / `127.0.0.0/8` / `::1`）。值非法**报错退出**（`1`），不静默直连。env 档是 `UYA_AGENT_PROXY`，CLI 压过它；也可以用 `--provider-config` 文件根上的 `proxy:`（同一套写法，空串 = 直连；`--proxy` / `--no-proxy` 仍然压过它）。运行中用 `/proxy on|off` 当场开关（进程内生效，不写会话日志） |
 | `--no-proxy` | 不走代理（**压过** `UYA_AGENT_PROXY`）；`--web` / `--dsh-web` 的会话子进程也会拿到空值，挡住继承来的代理 |
+| `--user-agent VALUE` | **请求的 User-Agent**（也认 `--user-agent=VALUE`，env 档是 `UYA_AGENT_USER_AGENT`，CLI 压过 env）。显式给过就**逐字节照发**（不拼出厂身份、也不拼网关后缀）；默认 = 出厂身份 `uya-agent/<语义版本> (deepseek-harness-compatible)`（网关认客户端的那条契约，见下「客户身份」）。`--user-agent=`（空串）= 显式回到出厂身份并压过继承来的 env。`--web` / `--dsh-web` 的会话子进程也会拿到同一个值；`--print-config` 的 `user_agent = …` 打印实际会发出去的那一串与来源 |
 | `--no-worktree` | **关掉独立工作区执行**（逃生口）。它**默认就是开**：会话开始建 git worktree + `dsh/<slug>` 分支，干完用 `worktree` 工具 `finish` 提交/合并/删除。非 git 目录会自动 fail soft（不建、照常在原工作区干活）；CI / 只想动主检出时用这个开关或 `/worktree off` 关掉（P111 之后没有 `--worktree` —— 打开不再需要参数） |
 | `--skill-dir DIR` | 额外的技能根（冒号分隔，可多次） |
 | `--mcp-server SPEC` | 加一个 MCP 插件 server（可多次）。`SPEC = name=command [args…] [K=V…]`，例：`--mcp-server "fs=npx -y @mcp/server-filesystem ."`。见 [§2.1](#21-插件mcp) |
@@ -511,6 +512,9 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 静默直连 —— 静默直连在只有代理能出网的环境里等于把失败说成「网络不好」。
 `--print-config` 的 `proxy = …` 会打印实际生效的值与来源；也可以用 `--provider-config`
 文件根上的 `proxy:`，同一套写法、空串 = 直连，`--proxy` / `--no-proxy` 仍然压过它）、
+`UYA_AGENT_USER_AGENT`（**请求的 User-Agent**，同 `--user-agent`：给出就逐字节照发、
+不拼出厂身份，空串 = 回到出厂身份；`--print-config` 的 `user_agent = …` 打印实际
+会发出去的那一串与来源）、
 以及 key（三选一）：`UYA_AGENT_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`。
 
 **退出码**：`0` 成功 · `1` 用法/配置错 · `2` 传输错（DNS/TCP/TLS/超时）· `3` 模型或协议错
@@ -1381,10 +1385,12 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
   两个头，正文再带一份 `client_metadata.session_id`（responses）/ `metadata.session_id`
   （chat）。运行时上下文里另有 `session workspace: "<JSON 路径>"` 机读句。网关据此把请求
   归到一次会话、取到工作区，并把标题调用认成 `call_kind=title` —— 见 [DESIGN.md](DESIGN.md) §15.4。
-* **客户身份靠 User-Agent**（P71）：发 `uya-agent/0.1 (deepseek-harness-compatible)` ——
+* **客户身份靠 User-Agent**（P71）：默认发 `uya-agent/<语义版本> (deepseek-harness-compatible)`
+  （版本段与 `--version` / `/status` 同一个源，见 [DESIGN.md](DESIGN.md) §19.32）——
   网关（`~/ai-gateway`）的客户端词表是封闭的 `dsh | codex | console | unknown`，只有
   UA 这条接缝；认不出客户端时它**连工作区一起丢**（那条维度只在 dsh/codex 分支里取）。
-  代价：控制台上本仓与真 DSH 同桶。机读句 `session workspace:` 报的是**归类键** ——
+  代价：控制台上本仓与真 DSH 同桶。要换成对端要求的串用 `--user-agent` /
+  `UYA_AGENT_USER_AGENT`（整串覆盖，见上表）。机读句 `session workspace:` 报的是**归类键** ——
   Git worktree 会话折回**主工作区**（否则每个会话一条唯一 worktree 路径，工作区维度会
   退化成会话维度）；人读的 `Current workspace:` 仍是会话真正的路径。
 * **起标题的提示词与 DSH 逐字同形**（唯一偏离是词数句「15 字以内」）：system 段以 `Create a concise title for an AI

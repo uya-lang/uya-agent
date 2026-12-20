@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""可搬运性验收用的假网关 —— 把收到的**请求体**落盘，再回一条最小合法答复。
+"""可搬运性验收用的假网关 —— 把收到的**请求体**（可选：请求头）落盘，再回一条最小合法答复。
 
 为什么需要它：`e2e-portable` 要断言的「system prompt 里有没有那一节」只能在
 **发出去的请求**里看。本仓已有的出口都不够用：
@@ -15,8 +15,11 @@
 两种都给（脚本按请求路径选），免得验收腿被协议牵着走。
 
 用法（首行打印 PORT）：
-    python3 testdata/mock_gateway_portable.py <port> <dump-path>
+    python3 testdata/mock_gateway_portable.py <port> <dump-path> [head-dump-path]
     PORT=$(awk '/^PORT/{print $2}' /tmp/gw.log)
+
+第三个可选参数 = 把每个请求的**请求头原文**也追加落盘（判 User-Agent 这类只看
+头的断言用；不传时行为与从前逐字节相同 —— 只落请求体）。
 
 这不是产品的一部分（产品是纯 Uya，只依赖 Uya 标准库）；它只是本地验收用的假端点。
 """
@@ -27,6 +30,8 @@ import threading
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 DUMP = sys.argv[2] if len(sys.argv) > 2 else "/tmp/portable_req.json"
+# 请求头落盘路径（空 = 不落；见文件头用法第三条）
+HEAD_DUMP = sys.argv[3] if len(sys.argv) > 3 else ""
 # 落盘用「追加 + 分隔」：一轮里可能有多次请求（工具轮），全部都留证据
 LOCK = threading.Lock()
 
@@ -74,6 +79,11 @@ def reply_for(head):
 
 def handle(conn):
     head, body = read_request(conn)
+    if HEAD_DUMP and head:
+        with LOCK:
+            with open(HEAD_DUMP, "ab") as fh:
+                fh.write(b"\n===HEAD===\n")
+                fh.write(head)
     if body:
         with LOCK:
             with open(DUMP, "ab") as fh:
