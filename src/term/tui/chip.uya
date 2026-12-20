@@ -1,0 +1,423 @@
+// src/term/tui/chip.uya — 全屏 TUI：图片 chip（输入行里的 `[img <8hex> x]` 标签）
+//
+// 本文件：chip token 的编解码与识别（`tui_chip_encode` / `tui_chip_at`）、
+//   输入缓冲插入与剥离（`tui_chip_insert` / `tui_chip_strip` /
+//   `tui_chip_strip_input_all`）、编辑原子化（`tui_chip_erase_covered` /
+//   `tui_chip_span_before` / `tui_chip_span_after` / `tui_chip_clamp`）、帧内
+//   命中表（`tui_chip_hit_add` / `tui_chip_close_hit` / `tui_chip_click`）与
+//   待撤图 FIFO（`tui_take_chip_detach`）。
+//
+// 不变量：
+//   ① **只认字节、不认识 `imgx` / agent**（与 `keys.uya` 的分工纪律同一条：TUI 层
+//      不 include 媒体层）；调用方（agent 侧）把 8 位 hex 塞进来，撤图动作由
+//      agent 侧消费后再做；
+//   ② token **恰好 16 字节**：`SOH + "img " + 8 位小写 hex + " x" + STX`，payload
+//      全 ASCII（1 字节 = 1 列），分隔符 `\x01`/`\x02` 在不走 chip 绘制的老路径上
+//      会被 `tui_clean_into` 清洗成 `·`（也恰好 1 列）⇒ **字节数 == 显示列数**，
+//      `tui_input_rows` / 光标 row,col / `tty_clip_bytes` 一处都不必改；
+//   ③ 选 `\x01`/`\x02` 是因为键盘打不出来（ctrl+a/b 是编辑键，不产生字符事件）；
+//      粘贴带控制字节也只会多一个 `·`；解析要求 payload 严格合法，非法就当普通
+//      文本，绝不崩；
+//   ④ 设计口径：**chip ⊆ 待发图**（正向不成立）—— 只有整颗删掉 chip（点 × /
+//      退格 / Del / ctrl+w / ctrl+k）才撤对应那张图；`tui_input_clear`（ctrl+u、
+//      发送后清行、`/title` 采纳）**不动附件**，它只清输入缓冲；
+//   ⑤ 命中表**不跨帧信任**（仿 `screen.uya` 的 `g_tui_in_vis_*`）：每帧开头
+//      `tui_chip_hits_reset`，没画出来的 `x` 格不登记（点不到 = 诚实）。
+// 依赖：foundation/bufx（Buf）、term/tui/screen（`g_tui_in` / `tui_in_insert` /
+//   `tui_in_erase` / `tui_mark_dirty`）、term/tui/keys（`tui_in_erase` 语义）。
+// 命名：`tui_chip_*` / `TUI_CHIP_*` / `TuiChip`；内部 `g_tui_chip_*`。
+
+use libc.syscall;
+use libc.unistd;
+use libc.heap;
+
+// ============================================================
+// token 语法（唯一权威定义）
+//
+// 字节序列（恰好 16 字节）：
+//   \x01  i  m  g  <sp>  h h h h h h h h  <sp>  x  \x02
+// 即 SOH + "img " + 8 位小写十六进制 + " x" + STX。
+// 画出来是 `[img a1b2c3d4 x]`（16 显示列）。
+// ============================================================
+
+export const TUI_CHIP_OPEN: byte = 1;
+export const TUI_CHIP_CLOSE: byte = 2;
+export const TUI_CHIP_LEN: usize = 16;
+export const TUI_CHIP_ID_HEX: usize = 8;
+
+// 一颗合法 token 在缓冲里的位置：start/end 是字节区间 [start, end)，id 是
+// 「8 位 hex 起点」的缓冲内偏移（不拷字节）。
+export struct TuiChip {
+    start: usize,
+    end: usize,
+    id: usize,
+    id_len: usize,
+}
+
+// 是不是小写 hex 字节
+fn tui_chip_is_hex(c: byte) bool {
+    if c >= 48 as byte && c <= 57 as byte {
+        return true;
+    }
+    return c >= 97 as byte && c <= 102 as byte;
+}
+
+// 编码一颗 token 进 out（先 reset，不写 NUL）。取 id 前 8 位、必须全是
+// `[0-9a-f]`，写出 16 字节；不合法（id 短于 8 / 含非 hex / out 没缓冲）返回
+// false 且 out 为空。
+export fn tui_chip_encode(id: &const byte, n: usize, out: &Buf) bool {
+    buf_reset(out);
+    if n < TUI_CHIP_ID_HEX || !buf_valid(out) {
+        return false;
+    }
+    var i: usize = 0;
+    while i < TUI_CHIP_ID_HEX {
+        if !tui_chip_is_hex(id[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    _ = buf_append_byte(out, TUI_CHIP_OPEN);
+    _ = buf_append_cstr(out, "img ");
+    _ = buf_append(out, id, TUI_CHIP_ID_HEX);
+    _ = buf_append_cstr(out, " x");
+    _ = buf_append_byte(out, TUI_CHIP_CLOSE);
+    return true;
+}
+
+// i 处是否一个**合法完整** token（长度 / 固定前缀 / 8 hex / 固定收尾全对）。
+// 是就填 c（start=i, end=i+16, id=i+5, id_len=8）并返回 true。
+export fn tui_chip_at(p: &const byte, n: usize, i: usize, c: &TuiChip) bool {
+    if i + TUI_CHIP_LEN > n {
+        return false;
+    }
+    if p[i] != TUI_CHIP_OPEN {
+        return false;
+    }
+    if p[i + 1] != 105 as byte || p[i + 2] != 109 as byte
+        || p[i + 3] != 103 as byte || p[i + 4] != 32 as byte {
+        return false;
+    }
+    // 结构：open(0) i(1) m(2) g(3) sp(4) id(5..12) sp(13) x(14) close(15)
+    if p[i + 13] != 32 as byte || p[i + 14] != 120 as byte {
+        return false;
+    }
+    if p[i + 15] != TUI_CHIP_CLOSE {
+        return false;
+    }
+    var k: usize = 0;
+    while k < TUI_CHIP_ID_HEX {
+        if !tui_chip_is_hex(p[i + 5 + k]) {
+            return false;
+        }
+        k = k + 1;
+    }
+    c[0].start = i;
+    c[0].end = i + TUI_CHIP_LEN;
+    c[0].id = i + 5;
+    c[0].id_len = TUI_CHIP_ID_HEX;
+    return true;
+}
+
+// 把 token 插到 `g_tui_in` 光标处（内部走 `tui_in_insert`，它已管标脏）。
+// 取 id 前 8 位编码；不合法或**装不下整颗**（输入行贴近 TUI_IN_MAX 时会截成半截
+// 非法 token）返回 false 且输入缓冲一个字节都不动。
+export fn tui_chip_insert(id: &const byte, n: usize) bool {
+    var tok: Buf = buf_new(TUI_CHIP_LEN + 4);
+    defer { buf_free(&tok); }
+    if !tui_chip_encode(id, n, &tok) {
+        return false;
+    }
+    tui_in_ensure();
+    if g_tui_in.len + tok.len > TUI_IN_MAX {
+        return false;
+    }
+    tui_in_insert(tok.ptr as &const byte, tok.len);
+    return true;
+}
+
+// 剥掉 p 里全部合法 token、其余字节**逐字节原样**写进 out，返回剥掉颗数。
+// out 可以先有内容（追加语义？——不：调用方约定 out 先 reset；这里自己 reset
+// 更安全，见 `tui_submit_push` 与自测）。
+export fn tui_chip_strip(p: &const byte, n: usize, out: &Buf) usize {
+    buf_reset(out);
+    var cnt: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+        if tui_chip_at(p, n, i, &c) {
+            cnt = cnt + 1;
+            i = c.end;
+            continue;
+        }
+        _ = buf_append_byte(out, p[i]);
+        i = i + 1;
+    }
+    return cnt;
+}
+
+// 直接清掉 `g_tui_in` 里所有合法 token（其余字节保留），返回剥掉颗数。
+// 光标按「被删掉的 token 里落在光标之前的字节数」前移（保持相对位置；光标落在
+// token 内部时落到该 token 起点）。给 `/image clear` 用：待发图全清了，输入行里
+// 的 chip 必须跟着没。
+export fn tui_chip_strip_input_all() usize {
+    tui_in_ensure();
+    const p: &const byte = g_tui_in.ptr as &const byte;
+    const n: usize = g_tui_in.len;
+    var old_cur: usize = g_tui_in_cursor;
+    if old_cur > n {
+        old_cur = n;
+    }
+    var out: Buf = buf_new(n + 16);
+    defer { buf_free(&out); }
+    if !buf_valid(&out) {
+        return 0;
+    }
+    var cnt: usize = 0;
+    var new_cur: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+        if tui_chip_at(p, n, i, &c) {
+            cnt = cnt + 1;
+            i = c.end;
+            continue;
+        }
+        if i < old_cur {
+            new_cur = new_cur + 1;
+        }
+        _ = buf_append_byte(&out, p[i]);
+        i = i + 1;
+    }
+    if cnt > 0 {
+        buf_reset(&g_tui_in);
+        _ = buf_append(&g_tui_in, out.ptr as &const byte, out.len);
+        g_tui_in_cursor = new_cur;
+        tui_mark_dirty();
+    }
+    return cnt;
+}
+
+// ============================================================
+// 待撤图 FIFO（TUI 侧攒、agent 侧取）
+// ============================================================
+
+const TUI_CHIP_PENDING_MAX: usize = 32;
+const TUI_CHIP_ID_MAX: usize = 8;
+var g_tui_chip_pend: [byte: TUI_CHIP_PENDING_MAX * TUI_CHIP_ID_MAX] =
+    [0: TUI_CHIP_PENDING_MAX * TUI_CHIP_ID_MAX];
+var g_tui_chip_pend_n: usize = 0;      // 待撤几颗（条数）
+var g_tui_chip_pend_head: usize = 0;   // FIFO 头（已取走的条数游标）
+
+// 底部登记一颗待撤图 id（8 字节 hex）。满了丢新（不顶旧）。
+fn tui_chip_pend_add(id: &const byte, n: usize) void {
+    if n < TUI_CHIP_ID_HEX {
+        return;
+    }
+    if g_tui_chip_pend_n - g_tui_chip_pend_head >= TUI_CHIP_PENDING_MAX {
+        return;
+    }
+    const slot: usize = g_tui_chip_pend_n % TUI_CHIP_PENDING_MAX;
+    var k: usize = 0;
+    while k < TUI_CHIP_ID_HEX {
+        g_tui_chip_pend[slot * TUI_CHIP_ID_HEX + k] = id[k];
+        k = k + 1;
+    }
+    g_tui_chip_pend_n = g_tui_chip_pend_n + 1;
+}
+
+// FIFO 消费一颗待撤图 id（8 hex 拷进 id_out，先 reset）。没有就返回 false、
+// id_out 不动。
+export fn tui_take_chip_detach(id_out: &Buf) bool {
+    if g_tui_chip_pend_n <= g_tui_chip_pend_head {
+        return false;
+    }
+    const slot: usize = g_tui_chip_pend_head % TUI_CHIP_PENDING_MAX;
+    buf_reset(id_out);
+    _ = buf_append(id_out, &g_tui_chip_pend[slot * TUI_CHIP_ID_HEX],
+        TUI_CHIP_ID_HEX);
+    g_tui_chip_pend_head = g_tui_chip_pend_head + 1;
+    if g_tui_chip_pend_head >= TUI_CHIP_PENDING_MAX {
+        // 游标绕回（FIFO 环形）：条数仍按已取走计
+        g_tui_chip_pend_n = g_tui_chip_pend_n - g_tui_chip_pend_head;
+        g_tui_chip_pend_head = 0;
+    }
+    return true;
+}
+
+// 清空待撤列表（自测复位 / 换会话）。
+export fn tui_chip_pending_reset() void {
+    g_tui_chip_pend_n = 0;
+    g_tui_chip_pend_head = 0;
+}
+
+// 从缓冲偏移 off 处的合法 token 登记待撤（id 是缓冲里的 8 字节段）。
+fn tui_chip_register(p: &const byte, c: &const TuiChip) void {
+    tui_chip_pend_add(p + c.id, c.id_len);
+}
+
+// 扫描 [from, to) 里**被完整覆盖**的合法 token（start >= from && end <= to），
+// 把 id 依次登记进待撤图列表（按出现顺序）。挪字节之前调。
+export fn tui_chip_erase_covered(from: usize, to: usize) void {
+    tui_in_ensure();
+    const p: &const byte = g_tui_in.ptr as &const byte;
+    if to > g_tui_in.len || from > to {
+        return;
+    }
+    var i: usize = from;
+    while i < to {
+        var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+        if tui_chip_at(p, g_tui_in.len, i, &c) {
+            if c.end <= to {
+                tui_chip_register(p, &c);
+                i = c.end;
+                continue;
+            }
+            // 只被部分覆盖（尾端越过 to）：不算整颗删，继续逐字节扫
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+}
+
+// 光标紧前方是否整颗 token（退格 / ctrl+w 用）：是就填 from = 该 token 的
+// start，返回 true。
+export fn tui_chip_span_before(cursor: usize, from: &usize) bool {
+    tui_in_ensure();
+    if cursor < TUI_CHIP_LEN || cursor > g_tui_in.len {
+        return false;
+    }
+    const s: usize = cursor - TUI_CHIP_LEN;
+    var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+    if tui_chip_at(g_tui_in.ptr as &const byte, g_tui_in.len, s, &c) {
+        if c.end == cursor {
+            from[0] = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+// 光标处是否整颗 token（Del 用）：是就填 from = cursor 并返回 true。
+export fn tui_chip_span_after(cursor: usize, n: usize, from: &usize) bool {
+    tui_in_ensure();
+    if cursor + TUI_CHIP_LEN > n || n > g_tui_in.len {
+        return false;
+    }
+    var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+    if tui_chip_at(g_tui_in.ptr as &const byte, g_tui_in.len, cursor, &c) {
+        from[0] = cursor;
+        return true;
+    }
+    return false;
+}
+
+// 光标落在 token 内部则吸附到该 token 的 start；在边界 / 正常位置原样返回。
+export fn tui_chip_clamp(cursor: usize) usize {
+    tui_in_ensure();
+    if !buf_valid(&g_tui_in) || g_tui_in.len < TUI_CHIP_LEN || cursor == 0 {
+        return cursor;
+    }
+    const p: &const byte = g_tui_in.ptr as &const byte;
+    var n: usize = g_tui_in.len;
+    var i: usize = 0;
+    while i < n {
+        var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+        if tui_chip_at(p, n, i, &c) {
+            if cursor > c.start && cursor < c.end {
+                return c.start;
+            }
+            if cursor == c.start || cursor == c.end {
+                return cursor;
+            }
+            i = c.end;
+            continue;
+        }
+        i = i + 1;
+    }
+    return cursor;
+}
+
+// ============================================================
+// 帧内命中表（不跨帧信任，仿 g_tui_in_vis_*）
+// ============================================================
+
+export const TUI_CHIP_HIT_MAX: usize = 16;
+var g_tui_chip_hit_row: [usize: TUI_CHIP_HIT_MAX] =
+    [0: TUI_CHIP_HIT_MAX];
+var g_tui_chip_hit_col: [usize: TUI_CHIP_HIT_MAX] =
+    [0: TUI_CHIP_HIT_MAX];
+var g_tui_chip_hit_id: [byte: TUI_CHIP_HIT_MAX * TUI_CHIP_ID_MAX] =
+    [0: TUI_CHIP_HIT_MAX * TUI_CHIP_ID_MAX];
+var g_tui_chip_hit_n: usize = 0;
+
+// 每帧开头清空命中表（在画输入行之前调）。
+export fn tui_chip_hits_reset() void {
+    g_tui_chip_hit_n = 0;
+}
+
+// 登记本帧实际画出来的某颗 chip 的 `x` 那格（屏幕行 + 屏幕列）与它的 8 hex id。
+// 表满丢弃（少一颗可点，不比写越界坏）。
+export fn tui_chip_hit_add(row: usize, col: usize, id: &const byte,
+    n: usize) void {
+    if g_tui_chip_hit_n >= TUI_CHIP_HIT_MAX || n < TUI_CHIP_ID_HEX {
+        return;
+    }
+    const k: usize = g_tui_chip_hit_n;
+    g_tui_chip_hit_row[k] = row;
+    g_tui_chip_hit_col[k] = col;
+    var i: usize = 0;
+    while i < TUI_CHIP_ID_HEX {
+        g_tui_chip_hit_id[k * TUI_CHIP_ID_HEX + i] = id[i];
+        i = i + 1;
+    }
+    g_tui_chip_hit_n = g_tui_chip_hit_n + 1;
+}
+
+// 命中某颗 chip 的 `x` 那格：把 8 hex 拷进 id_out（先 reset）并返回 true。
+export fn tui_chip_close_hit(row: usize, col: usize, id_out: &Buf) bool {
+    var i: usize = 0;
+    while i < g_tui_chip_hit_n {
+        if g_tui_chip_hit_row[i] == row && g_tui_chip_hit_col[i] == col {
+            buf_reset(id_out);
+            _ = buf_append(id_out, &g_tui_chip_hit_id[i * TUI_CHIP_ID_HEX],
+                TUI_CHIP_ID_HEX);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 点击命中：在输入缓冲里找到**那一颗** id 匹配的合法 token 并整颗删掉（走
+// `tui_in_erase` 语义 ⇒ 自动登记待撤图请求），标脏、返回 true；未命中 false。
+// 按「第一颗 id 匹配的 token」删：同一张图重复挂会被去重（见 agent 侧），
+// 即便手工复制出两颗，点一颗也只删一颗。
+export fn tui_chip_click(row: usize, col: usize) bool {
+    var id: Buf = buf_new(TUI_CHIP_ID_HEX + 8);
+    defer { buf_free(&id); }
+    if !tui_chip_close_hit(row, col, &id) || id.len < TUI_CHIP_ID_HEX {
+        return false;
+    }
+    tui_in_ensure();
+    const p: &const byte = g_tui_in.ptr as &const byte;
+    const n: usize = g_tui_in.len;
+    var i: usize = 0;
+    while i < n {
+        var c: TuiChip = TuiChip{ start: 0, end: 0, id: 0, id_len: 0 };
+        if tui_chip_at(p, n, i, &c) {
+            if c.id_len == TUI_CHIP_ID_HEX
+                && bufx_mem_eq(p + c.id, id.ptr as &const byte,
+                    TUI_CHIP_ID_HEX) {
+                tui_in_erase(c.start, c.end);
+                tui_mark_dirty();
+                return true;
+            }
+            i = c.end;
+            continue;
+        }
+        i = i + 1;
+    }
+    return false;
+}
