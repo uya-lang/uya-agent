@@ -1,0 +1,172 @@
+// lib/tls/ssl/record13.uya - TLS 1.3 记录层 AEAD（RFC 8446 §5）
+//
+// 外层记录：type=23 (application_data), legacy_version=0303,
+//           payload = ciphertext(content || inner_type) || tag(16)。
+// AAD 就是 5 字节外层记录头；nonce = iv(12) XOR seq（seq 放在低 8 字节）；
+// 握手期和应用期各自从 seq=0 起算。
+// 只处理 AES-GCM（1301 key16 / 1302 key32）；1303 的 ChaCha20 本仓仍是占位。
+
+use tls.common;
+use tls.crypto.gcm.aes_gcm_encrypt;
+use tls.crypto.gcm.aes_gcm_decrypt;
+use std.mem.mem.mem_copy;
+
+export const RECORD13_HEADER_LEN: usize = 5;
+export const RECORD13_TAG_LEN: usize = 16;
+export const RECORD13_IV_LEN: usize = 12;
+export const RECORD13_MAX_PLAIN: usize = 16384;
+
+fn r13_write_header(out: &byte, typ: byte, version: u16,
+    payload_len: usize) void {
+    out[0] = typ;
+    out[1] = (((version >> 8) & 0xffu16) as! byte).value;
+    out[2] = ((version & 0xffu16) as! byte).value;
+    out[3] = (((payload_len >> 8) & 0xffusize) as! byte).value;
+    out[4] = ((payload_len & 0xffusize) as! byte).value;
+}
+
+fn r13_read_u16(src: &const byte) usize {
+    return ((src[0] as usize) << 8) | (src[1] as usize);
+}
+
+fn r13_read_u64(src: &const byte) u64 {
+    return
+        ((src[0] as u64) << 56) |
+        ((src[1] as u64) << 48) |
+        ((src[2] as u64) << 40) |
+        ((src[3] as u64) << 32) |
+        ((src[4] as u64) << 24) |
+        ((src[5] as u64) << 16) |
+        ((src[6] as u64) << 8) |
+        (src[7] as u64);
+}
+
+fn r13_seq_xor_nonce(iv: &const byte, seq: u64, nonce_out: &byte) void {
+    var i: usize = 0;
+    while i < RECORD13_IV_LEN {
+        nonce_out[i] = iv[i];
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while j < 8 {
+        const sh: i32 = ((7 - j) * 8) as i32;
+        const b: u64 = (seq >> sh) & (0xff as u64);
+        nonce_out[4 + j] = nonce_out[4 + j] ^ ((b as! byte).value);
+        j = j + 1;
+    }
+}
+
+// 加密一条 TLS 1.3 记录。
+// inner_type: 22=握手（Client Finished）、23=应用数据。
+// 输出总长 = 5 + plain_len + 1 + 16；返回 0 成功。
+export fn record13_encrypt(
+    key: &const byte,
+    key_len: usize,
+    iv: &const byte,
+    seq: u64,
+    inner_type: byte,
+    plain: &const byte,
+    plain_len: usize,
+    cipher_out: &byte,
+    out_max: usize,
+    out_len: &usize
+) i32 {
+    if key_len != 16 && key_len != 32 {
+        return 1;
+    }
+    if plain_len > RECORD13_MAX_PLAIN {
+        return 2;
+    }
+    const ct_len: usize = plain_len + 1;
+    const total: usize = RECORD13_HEADER_LEN + ct_len + RECORD13_TAG_LEN;
+    if total > out_max {
+        return 3;
+    }
+    r13_write_header(cipher_out, TLS_RECORD_APPLICATION_DATA as byte,
+        0x0303 as u16, ct_len + RECORD13_TAG_LEN);
+    var nonce: [byte: RECORD13_IV_LEN] = [0:RECORD13_IV_LEN];
+    r13_seq_xor_nonce(iv, seq, &nonce[0]);
+    // plain || inner_type：先拷明文，再补最后 1 字节。
+    var i: usize = 0;
+    while i < plain_len {
+        cipher_out[RECORD13_HEADER_LEN + i] = plain[i];
+        i = i + 1;
+    }
+    cipher_out[RECORD13_HEADER_LEN + plain_len] = inner_type;
+    const ct_ptr: &byte = &cipher_out[RECORD13_HEADER_LEN];
+    const tag_ptr: &byte = &cipher_out[RECORD13_HEADER_LEN + ct_len];
+    const rc: i32 = aes_gcm_encrypt(
+        key, key_len, &nonce[0], RECORD13_IV_LEN,
+        cipher_out, RECORD13_HEADER_LEN,
+        ct_ptr, ct_len, ct_ptr, tag_ptr);
+    if rc != 0 {
+        return 4;
+    }
+    out_len[0] = total;
+    return 0;
+}
+
+// 解密一条 TLS 1.3 记录。
+// plain_out 输出完整内层明文（content || inner_type；长度 = ciphertext_len），
+// plain_len_out 输出解密后的总长度（含 inner_type；调用方读最后一个字节取类型）。
+// 返回：0 成功；1 参数/长度错误；2 tag 校验失败（TlsInvalidMac）。
+export fn record13_decrypt(
+    key: &const byte,
+    key_len: usize,
+    iv: &const byte,
+    seq: u64,
+    cipher_in: &const byte,
+    cipher_len: usize,
+    plain_out: &byte,
+    plain_max: usize,
+    plain_len_out: &usize,
+    consumed_out: &usize
+) i32 {
+    if key_len != 16 && key_len != 32 {
+        return 1;
+    }
+    if cipher_len < RECORD13_HEADER_LEN + 1 + RECORD13_TAG_LEN {
+        return 1;
+    }
+    if cipher_in[0] != (TLS_RECORD_APPLICATION_DATA as byte) {
+        return 1;
+    }
+    const payload_len: usize = r13_read_u16(&cipher_in[3]);
+    if payload_len < 1 + RECORD13_TAG_LEN {
+        return 1;
+    }
+    if RECORD13_HEADER_LEN + payload_len > cipher_len {
+        return 1;
+    }
+    const ct_len: usize = payload_len - RECORD13_TAG_LEN;
+    if ct_len > plain_max || ct_len > RECORD13_MAX_PLAIN + 1 {
+        return 1;
+    }
+    var nonce: [byte: RECORD13_IV_LEN] = [0:RECORD13_IV_LEN];
+    r13_seq_xor_nonce(iv, seq, &nonce[0]);
+    const ct_ptr: &const byte = &cipher_in[RECORD13_HEADER_LEN];
+    const tag_ptr: &const byte = &cipher_in[RECORD13_HEADER_LEN + ct_len];
+    const dec: i32 = aes_gcm_decrypt(
+        key, key_len, &nonce[0], RECORD13_IV_LEN,
+        cipher_in, RECORD13_HEADER_LEN,
+        ct_ptr, ct_len, tag_ptr, plain_out);
+    if dec == 4 {
+        return 2;
+    }
+    if dec != 0 {
+        return 1;
+    }
+    plain_len_out[0] = ct_len;
+    consumed_out[0] = RECORD13_HEADER_LEN + payload_len;
+    return 0;
+}
+
+// 把 seq 从大端 8 字节还原（调试/测试用，也可给密钥更新计数）。
+export fn record13_seq_from_bytes(src: &const byte) u64 {
+    return r13_read_u64(src);
+}
+
+// 拷贝一条记录头（AAD）的 5 字节（测试用）。
+export fn record13_copy_aad(rec: &const byte, out: &byte) void {
+    mem_copy(out, rec, RECORD13_HEADER_LEN);
+}

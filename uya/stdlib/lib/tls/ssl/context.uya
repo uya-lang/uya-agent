@@ -3,6 +3,7 @@
 use tls.common;
 use tls.ssl.handshake;
 use tls.ssl.handshake13;
+use tls.ssl.tls13;
 use tls.ssl.record;
 use tls.crypto.rsa.RsaPrivateKey;
 use tls.x509.verify.hostname_match;
@@ -57,6 +58,9 @@ export struct SslContext {
     server_identities: [SslServerIdentity: SSL_SERVER_ID_MAX],
     insecure_skip_verify: bool,
     skip_hostname_verify: bool,
+    // TLS 1.3 Bun profile（默认 0 = 旧 TLS 1.2 路径逐字节不变）。
+    profile: u8,
+    hs13: &Tls13Ctx,
 }
 
 fn ssl_server_identity_const_ptr(ctx: &const SslContext, slot: usize) &const SslServerIdentity {
@@ -318,7 +322,41 @@ fn ssl_verify_peer_hostname(ctx: &SslContext) void {
     ctx.peer_verified = true;
 }
 
+fn ssl_sync_state13(ctx: &SslContext) void {
+    const h13: &Tls13Ctx = ctx.hs13;
+    ctx.negotiated_version = h13.version;
+    ctx.negotiated_ciphersuite = h13.ciphersuite;
+    ctx.handshake_done = tls13_is_done(h13);
+    ctx.appdata_ready = h13.appdata_ready;
+    ctx.hostname_len = ctx.hs.sni_len;
+    var i: usize = 0;
+    while i < ctx.hostname_len && i < @len(ctx.hostname)
+        && i < @len(ctx.hs.hostname) {
+        ctx.hostname[i] = ctx.hs.hostname[i];
+        i = i + 1;
+    }
+    if ctx.handshake_done {
+        ctx.peer_verified = true;
+        if ctx.role == HS_ROLE_CLIENT {
+            if ctx.peer_leaf == null as &const Cert {
+                ssl_capture_peer_chain_from_server_flight(ctx);
+            }
+            ssl_verify_peer_chain(ctx);
+            if ctx.peer_verified {
+                ssl_verify_peer_hostname(ctx);
+            }
+        }
+        ctx.rec.version = ctx.negotiated_version;
+        ctx.rec.ciphersuite = ctx.negotiated_ciphersuite;
+        ctx.rec.aead_ready = true;
+    }
+}
+
 fn ssl_sync_state(ctx: &SslContext) void {
+    if ctx.profile == 1 && ctx.hs13 != null as &Tls13Ctx {
+        ssl_sync_state13(ctx);
+        return;
+    }
     ctx.negotiated_version = ctx.hs.version;
     ctx.negotiated_ciphersuite = ctx.hs.ciphersuite;
     ctx.handshake_done = handshake_is_done(ctx.hs);
@@ -383,6 +421,27 @@ export fn ssl_init(ctx: &SslContext) void {
     ctx.selected_server_identity = 0;
     ctx.insecure_skip_verify = false;
     ctx.skip_hostname_verify = false;
+    ctx.profile = 0;
+    ctx.hs13 = null as &Tls13Ctx;
+}
+
+export fn ssl_set_profile(ctx: &SslContext, p: u8) void {
+    ctx.profile = p;
+}
+
+export fn ssl_set_tls13(ctx: &SslContext, hs13: &Tls13Ctx) void {
+    ctx.hs13 = hs13;
+}
+
+export fn ssl_profile_now(ctx: &const SslContext) u8 {
+    return ctx.profile;
+}
+
+export fn ssl_peer_closed(ctx: &const SslContext) bool {
+    if ctx.profile != 1 || ctx.hs13 == null as &Tls13Ctx {
+        return false;
+    }
+    return tls13_peer_closed(ctx.hs13);
 }
 
 export fn ssl_set_insecure_skip_verify(ctx: &SslContext, skip: bool) void {
@@ -474,6 +533,20 @@ export fn ssl_server_set_identity_credentials(ctx: &SslContext, slot: usize, cer
 
 export fn ssl_handshake_step(ctx: &SslContext, recv_buf: &const byte, recv_len: usize, send_buf: &byte, send_max: usize, send_len_out: &usize) i32 {
     var status: i32 = HS_STATUS_ERROR;
+    if ctx.role == HS_ROLE_CLIENT && ctx.profile == 1 {
+        if ctx.hs13 == null as &Tls13Ctx {
+            return HS_STATUS_ERROR;
+        }
+        if ctx.hs13.state == T13_STATE_INIT {
+            status = tls13_client_start(ctx.hs13, ctx.hs, send_buf, send_max,
+                send_len_out);
+        } else {
+            status = tls13_client_step(ctx.hs13, ctx.hs, recv_buf, recv_len,
+                send_buf, send_max, send_len_out);
+        }
+        ssl_sync_state(ctx);
+        return status;
+    }
     if ctx.role == HS_ROLE_CLIENT {
         if handshake_is_done(ctx.hs) {
             ssl_sync_state(ctx);
@@ -517,6 +590,16 @@ export fn ssl_write(ctx: &SslContext, plain: &const byte, plain_len: usize, ciph
     if !ctx.appdata_ready {
         return error.TlsHandshakeFailure;
     }
+    if ctx.profile == 1 && ctx.hs13 != null as &Tls13Ctx {
+        tls13_write(ctx.hs13, plain, plain_len, cipher_out, out_max,
+            out_len) catch |err| {
+            if @error_id(err) == @error_id(error.TlsBadInput) {
+                return error.TlsBadInput;
+            }
+            return error.TlsCryptoFailure;
+        };
+        return;
+    }
     const need: usize = RECORD_HEADER_LEN + 8 +% plain_len +% 16;
     if need > out_max {
         return error.TlsBadInput;
@@ -529,6 +612,22 @@ export fn ssl_write(ctx: &SslContext, plain: &const byte, plain_len: usize, ciph
 export fn ssl_read(ctx: &SslContext, cipher_in: &const byte, cipher_len: usize, plain_out: &byte, plain_max: usize, plain_len_out: &usize, consumed_out: &usize) !void {
     if !ctx.appdata_ready {
         return error.TlsHandshakeFailure;
+    }
+    if ctx.profile == 1 && ctx.hs13 != null as &Tls13Ctx {
+        tls13_read(ctx.hs13, cipher_in, cipher_len, plain_out, plain_max,
+            plain_len_out, consumed_out) catch |err| {
+            if @error_id(err) == @error_id(error.TlsInvalidMac) {
+                return error.TlsInvalidMac;
+            }
+            if @error_id(err) == @error_id(error.TlsHandshakeFailure) {
+                return error.TlsHandshakeFailure;
+            }
+            if @error_id(err) == @error_id(error.TlsBadInput) {
+                return error.TlsBadInput;
+            }
+            return error.TlsDecodeError;
+        };
+        return;
     }
     record_decrypt(ctx.rec, cipher_in, cipher_len, plain_out, plain_max, plain_len_out, consumed_out) catch |err| {
         if @error_id(err) == @error_id(error.TlsInvalidMac) {

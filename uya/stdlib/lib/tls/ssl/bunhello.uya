@@ -1,0 +1,253 @@
+// lib/tls/ssl/bunhello.uya - Bun 兼容 TLS 1.3 ClientHello（变体 B）
+//
+// 指纹对齐报告 §3.1（变体 B：supported_groups/key_share 仅 x25519）：
+//   * record 头 16 03 01；legacy_version 0303；random 32；session_id 32 随机；
+//   * 17 个密码套件（顺序照 Bun）；压缩 0100；
+//   * 13 扩展按 Bun 顺序：SNI、0017、ff01、000a、000b、0023、0010、0005、
+//     000d、0012、0033、002d、002b；key_share 只有 001d+32B 真公钥；
+//   * SNI 取 hostname；IP 字面量省略 SNI（与 Bun 本地抓包同口径）。
+// 随机数/私钥一律来自真实熵（fill_entropy），不用确定性填充。
+
+use tls.common;
+use tls.base.entropy.fill_entropy;
+use tls.crypto.x25519.x25519_uya;
+use std.mem.mem.mem_copy;
+
+const BH_RANDOM_LEN: usize = 32;
+const BH_SID_LEN: usize = 32;
+const BH_NON_SNI_EXT_TOTAL: usize = 136;
+const BH_CIPHERS: [byte: 34] = [
+    0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f,
+    0xc0, 0x2c, 0xc0, 0x30, 0xcc, 0xa9, 0xcc, 0xa8, 0xc0, 0x09,
+    0xc0, 0x13, 0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x9c, 0x00, 0x9d,
+    0x00, 0x2f, 0x00, 0x35,
+];
+const BH_FF01: [byte: 1] = [0];
+const BH_GROUPS: [byte: 4] = [0, 2, 0, 0x1d];
+const BH_POINT: [byte: 2] = [1, 0];
+const BH_ALPN: [byte: 11] = [
+    0, 9, 8, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31,
+];
+const BH_STATUS: [byte: 5] = [1, 0, 0, 0, 0];
+const BH_SIGALGS: [byte: 20] = [
+    0, 0x12, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1,
+];
+const BH_PSKMODES: [byte: 2] = [1, 1];
+const BH_VERSIONS: [byte: 5] = [4, 3, 4, 3, 3];
+const BH_GROUPD: [byte: 2] = [0, 0x1d];
+const BH_KEYLEN: [byte: 2] = [0, 0x20];
+const BH_KS_LISTLEN: [byte: 2] = [0, 0x24];
+
+fn bh_put_u16(out: &byte, off: usize, v: u16) void {
+    out[off] = (((v >> 8) & 0xffu16) as! byte).value;
+    out[off + 1] = ((v & 0xffu16) as! byte).value;
+}
+
+fn bh_put_u24(out: &byte, off: usize, v: usize) void {
+    out[off] = (((v >> 16) & 0xffusize) as! byte).value;
+    out[off + 1] = (((v >> 8) & 0xffusize) as! byte).value;
+    out[off + 2] = ((v & 0xffusize) as! byte).value;
+}
+
+fn bh_append(out: &byte, out_max: usize, pos: &usize, data: &const byte,
+    len: usize) !void {
+    const p: usize = pos[0];
+    if p + len > out_max {
+        return error.TlsBadInput;
+    }
+    mem_copy(&out[p], data, len);
+    pos[0] = p + len;
+}
+
+fn bh_ext(out: &byte, out_max: usize, pos: &usize, typ: u16,
+    data: &const byte, len: usize) !void {
+    if pos[0] + 4 + len > out_max {
+        return error.TlsBadInput;
+    }
+    const p: usize = pos[0];
+    bh_put_u16(out, p, typ);
+    bh_put_u16(out, p + 2, len as u16);
+    pos[0] = p + 4;
+    try bh_append(out, out_max, pos, data, len);
+}
+
+// 4 字节点分 IPv4 字面量判断（用于省略 SNI）。
+fn bh_is_ipv4(host: &const byte, len: usize) bool {
+    if len < 7 || len > 15 {
+        return false;
+    }
+    var parts: usize = 0;
+    var digits: usize = 0;
+    var i: usize = 0;
+    while i < len {
+        const c: byte = host[i];
+        if c >= 48 as byte && c <= 57 as byte {
+            digits = digits + 1;
+            if digits > 3 {
+                return false;
+            }
+        } else if c == 46 as byte {
+            if digits == 0 {
+                return false;
+            }
+            parts = parts + 1;
+            digits = 0;
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return parts == 3 && digits > 0;
+}
+
+export fn bunhello_is_ip_literal(host: &const byte, len: usize) bool {
+    if bh_is_ipv4(host, len) {
+        return true;
+    }
+    var i: usize = 0;
+    while i < len {
+        if host[i] == 58 as byte {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bh_write_sni(out: &byte, max: usize, pos: &usize,
+    host: &const byte, host_len: usize) !void {
+    const dlen: usize = host_len +% (5 as usize);
+    if pos[0] + 4 + dlen > max {
+        return error.TlsBadInput;
+    }
+    bh_put_u16(out, pos[0], 0);
+    bh_put_u16(out, pos[0] + 2, dlen as u16);
+    pos[0] = pos[0] + 4;
+    var tmp: [byte: 5] = [0:5];
+    bh_put_u16(&tmp[0], 0, (host_len + 3) as u16);
+    tmp[2] = 0;
+    bh_put_u16(&tmp[3], 0, host_len as u16);
+    try bh_append(out, max, pos, &tmp[0], 5);
+    try bh_append(out, max, pos, host, host_len);
+}
+
+fn bh_write_key_share(out: &byte, max: usize, pos: &usize,
+    pub_key: &const byte) !void {
+    if pos[0] + 4 + 38 > max {
+        return error.TlsBadInput;
+    }
+    bh_put_u16(out, pos[0], 0x0033 as u16);
+    bh_put_u16(out, pos[0] + 2, 38);
+    pos[0] = pos[0] + 4;
+    try bh_append(out, max, pos, &BH_KS_LISTLEN[0], 2);
+    try bh_append(out, max, pos, &BH_GROUPD[0], 2);
+    try bh_append(out, max, pos, &BH_KEYLEN[0], 2);
+    try bh_append(out, max, pos, pub_key, 32);
+}
+
+// 写满 13 个扩展（顺序与 Bun CH 一致；无 SNI 时跳过 0000）。
+fn bh_write_extensions(out: &byte, max: usize, pos: &usize,
+    host: &const byte, host_len: usize, pub_key: &const byte) !void {
+    if host_len > 0 {
+        try bh_write_sni(out, max, pos, host, host_len);
+    }
+    try bh_ext(out, max, pos, 0x0017 as u16, null as &const byte, 0);
+    try bh_ext(out, max, pos, 0xff01 as u16, &BH_FF01[0], 1);
+    try bh_ext(out, max, pos, 0x000a as u16, &BH_GROUPS[0], 4);
+    try bh_ext(out, max, pos, 0x000b as u16, &BH_POINT[0], 2);
+    try bh_ext(out, max, pos, 0x0023 as u16, null as &const byte, 0);
+    try bh_ext(out, max, pos, 0x0010 as u16, &BH_ALPN[0], 11);
+    try bh_ext(out, max, pos, 0x0005 as u16, &BH_STATUS[0], 5);
+    try bh_ext(out, max, pos, 0x000d as u16, &BH_SIGALGS[0], 20);
+    try bh_ext(out, max, pos, 0x0012 as u16, null as &const byte, 0);
+    try bh_write_key_share(out, max, pos, pub_key);
+    try bh_ext(out, max, pos, 0x002d as u16, &BH_PSKMODES[0], 2);
+    try bh_ext(out, max, pos, 0x002b as u16, &BH_VERSIONS[0], 5);
+}
+
+// 构建完整 ClientHello 记录 + 紧随的 dummy CCS（6 字节）。
+// 输出中 out[5..] 为裸 ClientHello 握手消息（4B 头 + body），供 transcript 使用；
+// 随机数、会话 ID、X25519 私钥/公钥回填给调用方。
+// 函数较长是因为整条 hello 的字段顺序/长度耦合在一起（逐字节指纹即协议）；
+// 拆开会把 record/handshake 两级长度判据分到两处。
+export fn bunhello_build_client_hello(
+    host: &const byte,
+    host_len: usize,
+    out: &byte,
+    out_max: usize,
+    out_len: &usize,
+    client_random_out: &byte,
+    session_id_out: &byte,
+    priv_out: &byte,
+    pub_out: &byte
+) !void {
+    if host_len > 255 {
+        return error.TlsBadInput;
+    }
+    const has_sni: bool = host_len > 0
+        && !bunhello_is_ip_literal(host, host_len);
+    var ext_total: usize = BH_NON_SNI_EXT_TOTAL;
+    if has_sni {
+        ext_total = BH_NON_SNI_EXT_TOTAL + 9 + host_len;
+    }
+    // body = legacy(2)+random(32)+sidlen(1)+sid(32)+cslen(2)+cs(34)
+    //        +comp(2)+extlen(2)+ext(ext_total) = 107 + ext_total
+    const body_len: usize = 107 + ext_total;
+    const record_len: usize = 4 + body_len;
+    const total: usize = 5 + record_len;
+    if out_max < total + 6 {
+        return error.TlsBadInput;
+    }
+    fill_entropy(client_random_out, BH_RANDOM_LEN) catch {
+        return error.TlsCryptoFailure;
+    };
+    fill_entropy(session_id_out, BH_SID_LEN) catch {
+        return error.TlsCryptoFailure;
+    };
+    fill_entropy(priv_out, 32) catch {
+        return error.TlsCryptoFailure;
+    };
+    var base: [byte: 32] = [0:32];
+    base[0] = 9;
+    x25519_uya(pub_out, priv_out, &base[0]) catch {
+        return error.TlsCryptoFailure;
+    };
+    var pos: usize = 0;
+    out[0] = 0x16;
+    out[1] = 0x03;
+    out[2] = 0x01;
+    bh_put_u16(out, 3, record_len as u16);
+    pos = 5;
+    out[pos] = 1;
+    bh_put_u24(out, pos + 1, body_len);
+    pos = pos + 4;
+    bh_put_u16(out, pos, 0x0303 as u16);
+    pos = pos + 2;
+    try bh_append(out, out_max, &pos, client_random_out, BH_RANDOM_LEN);
+    out[pos] = (BH_SID_LEN as! byte).value;
+    pos = pos + 1;
+    try bh_append(out, out_max, &pos, session_id_out, BH_SID_LEN);
+    bh_put_u16(out, pos, 34);
+    pos = pos + 2;
+    try bh_append(out, out_max, &pos, &BH_CIPHERS[0], 34);
+    out[pos] = 1;
+    out[pos + 1] = 0;
+    pos = pos + 2;
+    bh_put_u16(out, pos, ext_total as u16);
+    pos = pos + 2;
+    var h_use: &const byte = host;
+    var h_len: usize = host_len;
+    if !has_sni {
+        h_use = null as &const byte;
+        h_len = 0;
+    }
+    try bh_write_extensions(out, out_max, &pos, h_use, h_len, pub_out);
+    // dummy CCS：14 03 03 00 01 01
+    out[pos] = 0x14;
+    out[pos + 1] = 0x03;
+    out[pos + 2] = 0x03;
+    out[pos + 3] = 0;
+    out[pos + 4] = 1;
+    out[pos + 5] = 1;
+    out_len[0] = total + 6;
+}
