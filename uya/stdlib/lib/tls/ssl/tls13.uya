@@ -1,0 +1,1039 @@
+// lib/tls/ssl/tls13.uya - 真 TLS 1.3 1-RTT 客户端状态机（RFC 8446）
+//
+// 状态机按「单条完整 TLS record」推进（驱动读一条 record 调一次 step）：
+//   INIT -> 输出 ClientHello(record 16 03 01)+CCS；WAIT_SH 收 ServerHello 并派生
+//   握手密钥；WAIT_ENCRYPTED 逐条解密服务端握手记录（支持分片/一 record 多消息），
+//   解析 EE / Certificate / CertificateVerify / Finished 并验证 Finished 与 CV；
+//   随后输出加密的 Client Finished（NEED_SEND），切应用流量密钥；驱动写完再以空
+//   recv 调一次即可 DONE。
+// 证书：TLS 1.3 Certificate 归一化成 TLS 1.2 布局写入 hs.server_flight_msg，
+// 供 httpc.tls_capture_leaf / context.peer_chain / cachain.cc_flight_cert 复用。
+// 密钥：1301(AES-128-GCM-SHA256) / 1302(AES-256-GCM-SHA384) 完整；1303 暂拒。
+
+use tls.common;
+use tls.ssl.handshake;
+use tls.ssl.hkdf13;
+use tls.ssl.record13;
+use tls.ssl.bunhello;
+use tls.crypto.x25519.x25519_uya;
+use tls.crypto.ec.ecdsa_verify_p256;
+use tls.crypto.sha256.sha256;
+use tls.x509.cert.Cert;
+use tls.x509.cert.cert_parse;
+use std.mem.mem.mem_copy;
+
+const T13_HASH_MAX: usize = 48;
+const T13_KEY_MAX: usize = 32;
+const T13_IV_LEN: usize = 12;
+const T13_TRANSCRIPT_MAX: usize = 16384;
+const T13_PENDING_MAX: usize = 8192;
+const T13_PLAIN_MAX: usize = 16385;
+const T13_MSG_EE: byte = 8;
+const T13_MSG_CERT: byte = 11;
+const T13_MSG_CV: byte = 15;
+const T13_MSG_FINISHED: byte = 20;
+const T13_CV_CTX_LEN: usize = 33;
+const T13_CV_CTX: &const byte = "TLS 1.3, server CertificateVerify"
+    as &const byte;
+
+export const T13_STATE_INIT: i32 = 0;
+export const T13_STATE_WAIT_SH: i32 = 1;
+export const T13_STATE_WAIT_ENCRYPTED: i32 = 2;
+export const T13_STATE_WAIT_DONE: i32 = 3;
+export const T13_STATE_DONE: i32 = 4;
+
+// HRR 的固定 special random（RFC 8446 §4.1.4）；变体 B 不应触发。
+const T13_HRR_RANDOM: [byte: 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+    0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+export struct Tls13Ctx {
+    state: i32,
+    role: i32,
+    version: u16,
+    ciphersuite: u16,
+    hash_len: usize,
+    key_len: usize,
+    handshake_done: bool,
+    appdata_ready: bool,
+    peer_closed: bool,
+    hs_read_seq: u64,
+    read_seq: u64,
+    write_seq: u64,
+    client_random: [byte: 32],
+    server_random: [byte: 32],
+    session_id: [byte: 32],
+    x25519_priv: [byte: 32],
+    x25519_pub: [byte: 32],
+    early_secret: [byte: T13_HASH_MAX],
+    derived_secret: [byte: T13_HASH_MAX],
+    handshake_secret: [byte: T13_HASH_MAX],
+    master_secret: [byte: T13_HASH_MAX],
+    c_hs_secret: [byte: T13_HASH_MAX],
+    s_hs_secret: [byte: T13_HASH_MAX],
+    c_ap_secret: [byte: T13_HASH_MAX],
+    s_ap_secret: [byte: T13_HASH_MAX],
+    c_hs_key: [byte: T13_KEY_MAX],
+    s_hs_key: [byte: T13_KEY_MAX],
+    c_ap_key: [byte: T13_KEY_MAX],
+    s_ap_key: [byte: T13_KEY_MAX],
+    c_hs_iv: [byte: T13_IV_LEN],
+    s_hs_iv: [byte: T13_IV_LEN],
+    c_ap_iv: [byte: T13_IV_LEN],
+    s_ap_iv: [byte: T13_IV_LEN],
+    transcript: [byte: T13_TRANSCRIPT_MAX],
+    transcript_len: usize,
+    pending: [byte: T13_PENDING_MAX],
+    pending_len: usize,
+    plain_buf: [byte: T13_PLAIN_MAX],
+    plain_len: usize,
+    leaf_der: &const byte,
+    leaf_der_len: usize,
+    seen_ee: bool,
+    seen_cert: bool,
+    seen_cv: bool,
+    seen_fin: bool,
+}
+
+fn t13_read_u16(src: &const byte) usize {
+    return ((src[0] as usize) << 8) | (src[1] as usize);
+}
+
+fn t13_read_u24(src: &const byte) usize {
+    return ((src[0] as usize) << 16) | ((src[1] as usize) << 8)
+        | (src[2] as usize);
+}
+
+fn t13_write_u24(dst: &byte, v: usize) void {
+    dst[0] = (((v >> 16) & 0xffusize) as! byte).value;
+    dst[1] = (((v >> 8) & 0xffusize) as! byte).value;
+    dst[2] = ((v & 0xffusize) as! byte).value;
+}
+
+export fn tls13_ctx_init(ctx: &Tls13Ctx, role: i32) void {
+    ctx.state = T13_STATE_INIT;
+    ctx.role = role;
+    ctx.version = TLS_VERSION_1_3;
+    ctx.ciphersuite = TLS_CIPHERSUITE_TLS_AES_128_GCM_SHA256;
+    ctx.hash_len = 32;
+    ctx.key_len = 16;
+    ctx.handshake_done = false;
+    ctx.appdata_ready = false;
+    ctx.peer_closed = false;
+    ctx.hs_read_seq = 0;
+    ctx.read_seq = 0;
+    ctx.write_seq = 0;
+    ctx.transcript_len = 0;
+    ctx.pending_len = 0;
+    ctx.plain_len = 0;
+    ctx.leaf_der = null as &const byte;
+    ctx.leaf_der_len = 0;
+    ctx.seen_ee = false;
+    ctx.seen_cert = false;
+    ctx.seen_cv = false;
+    ctx.seen_fin = false;
+}
+
+export fn tls13_is_done(ctx: &const Tls13Ctx) bool {
+    return ctx.state == T13_STATE_DONE && ctx.handshake_done;
+}
+
+export fn tls13_peer_closed(ctx: &const Tls13Ctx) bool {
+    return ctx.peer_closed;
+}
+
+fn t13_append_transcript(ctx: &Tls13Ctx, msg: &const byte,
+    len: usize) bool {
+    if ctx.transcript_len + len > T13_TRANSCRIPT_MAX {
+        return false;
+    }
+    if len > 0 {
+        if ctx.transcript_len >= T13_TRANSCRIPT_MAX {
+            return false;
+        }
+        mem_copy(&ctx.transcript[ctx.transcript_len], msg, len);
+        ctx.transcript_len = ctx.transcript_len + len;
+    }
+    return true;
+}
+
+fn t13_transcript_hash(ctx: &const Tls13Ctx, out: &byte) void {
+    tls13_hash(ctx.hash_len, &ctx.transcript[0], ctx.transcript_len, out);
+}
+
+fn t13_set_cipher(ctx: &Tls13Ctx, suite: u16) bool {
+    if suite == (TLS_CIPHERSUITE_TLS_AES_128_GCM_SHA256 as u16) {
+        ctx.ciphersuite = suite;
+        ctx.hash_len = 32;
+        ctx.key_len = 16;
+        return true;
+    }
+    if suite == (TLS_CIPHERSUITE_TLS_AES_256_GCM_SHA384 as u16) {
+        ctx.ciphersuite = suite;
+        ctx.hash_len = 48;
+        ctx.key_len = 32;
+        return true;
+    }
+    // 1303 (ChaCha20-Poly1305) 本仓加密占位不可用，拒绝而非假装成功。
+    return false;
+}
+
+// 解析 EncryptedExtensions；有 ALPN 时必须是 http/1.1（我们只 offer 该项）。
+fn t13_parse_ee(msg: &const byte, msg_len: usize) bool {
+    if msg_len < 6 || msg[0] != T13_MSG_EE {
+        return false;
+    }
+    const body_len: usize = msg_len - 4;
+    if t13_read_u24(&msg[1]) != body_len {
+        return false;
+    }
+    const ext_len: usize = t13_read_u16(&msg[4]);
+    const ext_end: usize = ext_len +% (6 as usize);
+    if ext_end != msg_len {
+        return false;
+    }
+    var p: usize = 6;
+    const end: usize = ext_end;
+    while p + 4 <= end {
+        const et: usize = t13_read_u16(&msg[p]);
+        const el: usize = t13_read_u16(&msg[p + 2]);
+        p = p + 4;
+        if p + el > end {
+            return false;
+        }
+        if et == 0x0010 {
+            // ALPN: u16 list len + u8 name len + protocol；只接受 http/1.1
+            if el < 11 {
+                return false;
+            }
+            const list_len: usize = t13_read_u16(&msg[p]);
+            if list_len + 2 > el {
+                return false;
+            }
+            if msg[p + 2] != 8 as byte || msg[p + 3] != 0x68
+                || msg[p + 4] != 0x74 || msg[p + 5] != 0x74
+                || msg[p + 6] != 0x70 || msg[p + 7] != 0x2f
+                || msg[p + 8] != 0x31 || msg[p + 9] != 0x2e
+                || msg[p + 10] != 0x31 {
+                return false;
+            }
+        }
+        p = p + el;
+    }
+    return p == end;
+}
+
+// 解析 ServerHello 的扩展，要求 supported_versions=0304 且 key_share
+// 为 x25519 的 32 字节公钥（HRR 的 2 字节 selected_group 形态直接拒绝）。
+fn t13_parse_sh_exts(exts: &const byte, ext_len: usize,
+    pub_out: &byte, pub_len_out: &usize) bool {
+    var p: usize = 0;
+    var got_sv: bool = false;
+    var got_ks: bool = false;
+    while p + 4 <= ext_len {
+        const et: usize = t13_read_u16(&exts[p]);
+        const el: usize = t13_read_u16(&exts[p + 2]);
+        p = p + 4;
+        if p + el > ext_len {
+            return false;
+        }
+        if et == 0x002b {
+            if el != 2 || t13_read_u16(&exts[p]) != 0x0304 {
+                return false;
+            }
+            got_sv = true;
+        } else if et == 0x0033 {
+            if el < 4 {
+                return false;
+            }
+            const grp: usize = t13_read_u16(&exts[p]);
+            if grp != 0x001d {
+                return false;
+            }
+            const kl: usize = t13_read_u16(&exts[p + 2]);
+            const need: usize = kl +% (4 as usize);
+            if el != need || kl != 32 {
+                return false;
+            }
+            mem_copy(pub_out, &exts[p + 4], 32);
+            pub_len_out[0] = 32;
+            got_ks = true;
+        }
+        p = p + el;
+    }
+    return p == ext_len && got_sv && got_ks;
+}
+
+fn t13_parse_server_hello(ctx: &Tls13Ctx, msg: &const byte,
+    msg_len: usize, pub_out: &byte, pub_len_out: &usize) bool {
+    if msg_len < 38 + 12 || msg[0] != 2 {
+        return false;
+    }
+    const body_len: usize = msg_len - 4;
+    if t13_read_u24(&msg[1]) != body_len {
+        return false;
+    }
+    const body: &const byte = &msg[4];
+    if t13_read_u16(&body[0]) != 0x0303 {
+        return false;
+    }
+    mem_copy(&ctx.server_random[0], &body[2], 32);
+    var same_hrr: bool = true;
+    var i: usize = 0;
+    while i < 32 {
+        if ctx.server_random[i] != T13_HRR_RANDOM[i] {
+            same_hrr = false;
+            break;
+        }
+        i = i + 1;
+    }
+    if same_hrr {
+        return false;   // HelloRetryRequest：变体 B 不应出现，直接失败
+    }
+    const sid_len: usize = body[34] as usize;
+    if sid_len != 32 {
+        return false;
+    }
+    i = 0;
+    while i < 32 {
+        if body[35 + i] != ctx.session_id[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    var pos: usize = 35 + sid_len;
+    if pos + 5 > body_len {
+        return false;
+    }
+    const suite: u16 = ((body[pos] as u16) << 8) | (body[pos + 1] as u16);
+    if !t13_set_cipher(ctx, suite) {
+        return false;
+    }
+    if body[pos + 2] != 0 {
+        return false;
+    }
+    const el: usize = t13_read_u16(&body[pos + 3]);
+    pos = pos + 5;
+    if pos + el != body_len {
+        return false;
+    }
+    return t13_parse_sh_exts(&body[pos], el, pub_out, pub_len_out);
+}
+
+// DER 通用 TLV：只接受期望的 tag 与确定边界。
+fn t13_der_tlv(src: &const byte, len: usize, pos: usize, tag: byte,
+    val_off: &usize, val_len: &usize, next: &usize) bool {
+    if pos + 2 > len || src[pos] != tag {
+        return false;
+    }
+    const l0: byte = src[pos + 1];
+    var l: usize = 0;
+    var p: usize = 0;
+    if l0 < 0x80 as byte {
+        l = l0 as usize;
+        p = pos + 2;
+    } else {
+        const n: usize = (l0 & 0x7f as byte) as usize;
+        if n == 0 || n > 2 || pos + 2 + n > len {
+            return false;
+        }
+        var i: usize = 0;
+        var v: usize = 0;
+        while i < n {
+            v = (v << 8) | (src[pos + 2 + i] as usize);
+            i = i + 1;
+        }
+        l = v;
+        p = pos + 2 + n;
+    }
+    if p + l > len {
+        return false;
+    }
+    val_off[0] = p;
+    val_len[0] = l;
+    next[0] = p + l;
+    return true;
+}
+
+fn t13_pad32(src: &const byte, off: usize, len: usize, out: &byte) bool {
+    var start: usize = 0;
+    while start < len && src[off + start] == 0 as byte {
+        start = start + 1;
+    }
+    const n: usize = len - start;
+    if n > 32 {
+        return false;
+    }
+    var i: usize = 0;
+    while i < 32 {
+        out[i] = 0;
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        out[32 - n + i] = src[off + start + i];
+        i = i + 1;
+    }
+    return true;
+}
+
+fn t13_ecdsa_rs(sig: &const byte, sig_len: usize,
+    r32: &byte, s32: &byte) bool {
+    var vo: usize = 0;
+    var vl: usize = 0;
+    var next: usize = 0;
+    if !t13_der_tlv(sig, sig_len, 0, 0x30 as byte, &vo, &vl, &next) {
+        return false;
+    }
+    const seq_end: usize = vo + vl;
+    if !t13_der_tlv(sig, seq_end, vo, 0x02 as byte, &vo, &vl, &next) {
+        return false;
+    }
+    const r_off: usize = vo;
+    const r_len: usize = vl;
+    if !t13_der_tlv(sig, seq_end, next, 0x02 as byte, &vo, &vl, &next) {
+        return false;
+    }
+    if !t13_pad32(sig, r_off, r_len, r32) {
+        return false;
+    }
+    return t13_pad32(sig, vo, vl, s32);
+}
+
+// 验证 CertificateVerify（scheme 0403 = ECDSA P-256 + SHA-256）。
+// 待验内容 = 64*0x20 || "TLS 1.3, server CertificateVerify" || 0x00
+//            || Transcript-Hash(CH..Certificate)，再用 SHA-256 作摘要。
+fn t13_verify_cv(ctx: &Tls13Ctx, msg: &const byte, msg_len: usize) bool {
+    if msg_len < 8 || msg[0] != T13_MSG_CV {
+        return false;
+    }
+    const body_len: usize = msg_len - 4;
+    if t13_read_u24(&msg[1]) != body_len {
+        return false;
+    }
+    const scheme: usize = t13_read_u16(&msg[4]);
+    const sig_len: usize = t13_read_u16(&msg[6]);
+    const cv_total: usize = sig_len +% (8 as usize);
+    if scheme != 0x0403 || cv_total != msg_len {
+        return false;
+    }
+    if ctx.leaf_der == null as &const byte || ctx.leaf_der_len == 0 {
+        return false;
+    }
+    var leaf: Cert = Cert{};
+    cert_parse(ctx.leaf_der, ctx.leaf_der_len, &leaf) catch {
+        return false;
+    };
+    if leaf.pub_kind != 2 || leaf.ec_pub_len != 65 {
+        return false;
+    }
+    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    t13_transcript_hash(ctx, &th[0]);
+    var data: [byte: 64 + T13_CV_CTX_LEN + 1 + T13_HASH_MAX] =
+        [0:64 + T13_CV_CTX_LEN + 1 + T13_HASH_MAX];
+    var i: usize = 0;
+    while i < 64 {
+        data[i] = 0x20;
+        i = i + 1;
+    }
+    mem_copy(&data[64], T13_CV_CTX, T13_CV_CTX_LEN);
+    data[64 + T13_CV_CTX_LEN] = 0;
+    const content_len: usize = ctx.hash_len +% (98 as usize);
+    mem_copy(&data[64 + T13_CV_CTX_LEN + 1], &th[0], ctx.hash_len);
+    var digest: [byte: 32] = [0:32];
+    sha256(&data[0], content_len, &digest[0]);
+    var r32: [byte: 32] = [0:32];
+    var s32: [byte: 32] = [0:32];
+    if !t13_ecdsa_rs(&msg[8], sig_len, &r32[0], &s32[0]) {
+        return false;
+    }
+    return ecdsa_verify_p256(&leaf.ec_pub[0], &digest[0],
+        &r32[0], &s32[0]) == 0;
+}
+
+fn t13_verify_server_finished(ctx: &Tls13Ctx, msg: &const byte,
+    msg_len: usize) bool {
+    const fin_total: usize = ctx.hash_len +% (4 as usize);
+    if msg_len != fin_total || msg[0] != T13_MSG_FINISHED {
+        return false;
+    }
+    if t13_read_u24(&msg[1]) != ctx.hash_len {
+        return false;
+    }
+    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    t13_transcript_hash(ctx, &th[0]);
+    var fkey: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    tls13_finished_key(ctx.hash_len, &ctx.s_hs_secret[0], &fkey[0]) catch {
+        return false;
+    };
+    var expected: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    tls13_hmac(ctx.hash_len, &fkey[0], ctx.hash_len,
+        &th[0], ctx.hash_len, &expected[0]);
+    var diff: byte = 0;
+    var i: usize = 0;
+    while i < ctx.hash_len {
+        diff = diff ^ (msg[4 + i] ^ expected[i]);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+// 把 TLS 1.3 Certificate 归一化成 TLS 1.2 布局写进 hs.server_flight_msg：
+//   type 11 + u24(3+chain_len) + u24(chain_len) + [u24(cert_len)+DER]...
+// 同时把 leaf DER 指针钉在归一化缓冲里（生命周期跟随 TlsConn）。
+fn t13_normalize_certificate(ctx: &Tls13Ctx, hs: &HandshakeCtx,
+    msg: &const byte, msg_len: usize) bool {
+    if msg_len < 8 || msg[0] != T13_MSG_CERT {
+        return false;
+    }
+    const body_len: usize = msg_len - 4;
+    if t13_read_u24(&msg[1]) != body_len {
+        return false;
+    }
+    const ctx_len: usize = msg[4] as usize;
+    const p0: usize = ctx_len +% (5 as usize);
+    var p: usize = p0;
+    if p + 3 > msg_len {
+        return false;
+    }
+    const list_len: usize = t13_read_u24(&msg[p]);
+    p = p + 3;
+    const end: usize = p + list_len;
+    if end > msg_len {
+        return false;
+    }
+    var dst: usize = 7;
+    var first: bool = true;
+    while p + 3 <= end {
+        const cl: usize = t13_read_u24(&msg[p]);
+        p = p + 3;
+        if cl == 0 || p + cl > end {
+            return false;
+        }
+        if dst + 3 + cl > @len(hs.server_flight_msg) {
+            return false;
+        }
+        t13_write_u24(&hs.server_flight_msg[dst], cl);
+        mem_copy(&hs.server_flight_msg[dst + 3], &msg[p], cl);
+        if first {
+            ctx.leaf_der = &hs.server_flight_msg[dst + 3] as &const byte;
+            ctx.leaf_der_len = cl;
+            first = false;
+        }
+        dst = dst + 3 + cl;
+        p = p + cl;
+        if p + 2 > end {
+            return false;
+        }
+        const el: usize = t13_read_u16(&msg[p]);
+        p = p + 2;
+        if p + el > end {
+            return false;
+        }
+        p = p + el;
+    }
+    if p != end || first {
+        return false;
+    }
+    const chain_len: usize = dst - 7;
+    const cert_body_len: usize = chain_len +% (3 as usize);
+    hs.server_flight_msg[0] = T13_MSG_CERT;
+    t13_write_u24(&hs.server_flight_msg[1], cert_body_len);
+    t13_write_u24(&hs.server_flight_msg[4], chain_len);
+    hs.server_flight_msg_len = dst;
+    return true;
+}
+
+// 用 ECDHE 共享密钥 + transcript(CH..SH) 派生握手期流量密钥。
+fn t13_derive_handshake_keys(ctx: &Tls13Ctx,
+    server_pub: &const byte) bool {
+    var shared: [byte: 32] = [0:32];
+    x25519_uya(&shared[0], &ctx.x25519_priv[0], server_pub) catch {
+        return false;
+    };
+    // early_secret = HKDF-Extract(0, 0)：salt 用 HashLen 零、IKM 用 HashLen 零。
+    var z: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    var i: usize = 0;
+    while i < ctx.hash_len {
+        z[i] = 0;
+        i = i + 1;
+    }
+    tls13_extract(ctx.hash_len, &z[0], ctx.hash_len, &z[0],
+        ctx.hash_len, &ctx.early_secret[0]) catch {
+        return false;
+    };
+    // Derive-Secret(early, "derived", "") 的 context 是 Transcript-Hash("")
+    // （空字符串的哈希），不是零长度 context（RFC 8446 §7.1）。
+    var eth: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    tls13_hash(ctx.hash_len, &ctx.transcript[0], 0, &eth[0]);
+    tls13_expand_label(ctx.hash_len, &ctx.early_secret[0],
+        "derived" as &const byte, 7, &eth[0], ctx.hash_len,
+        &ctx.derived_secret[0], ctx.hash_len) catch {
+        return false;
+    };
+    tls13_extract(ctx.hash_len, &ctx.derived_secret[0], ctx.hash_len,
+        &shared[0], 32, &ctx.handshake_secret[0]) catch {
+        return false;
+    };
+    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    t13_transcript_hash(ctx, &th[0]);
+    tls13_derive_secret(ctx.hash_len, &ctx.handshake_secret[0],
+        "c hs traffic" as &const byte, 12, &th[0],
+        &ctx.c_hs_secret[0]) catch {
+        return false;
+    };
+    tls13_derive_secret(ctx.hash_len, &ctx.handshake_secret[0],
+        "s hs traffic" as &const byte, 12, &th[0],
+        &ctx.s_hs_secret[0]) catch {
+        return false;
+    };
+    tls13_traffic_key_iv(ctx.hash_len, ctx.key_len, &ctx.c_hs_secret[0],
+        &ctx.c_hs_key[0], &ctx.c_hs_iv[0]) catch {
+        return false;
+    };
+    tls13_traffic_key_iv(ctx.hash_len, ctx.key_len, &ctx.s_hs_secret[0],
+        &ctx.s_hs_key[0], &ctx.s_hs_iv[0]) catch {
+        return false;
+    };
+    ctx.hs_read_seq = 0;
+    return true;
+}
+
+// 服务端 Finished 已进 transcript 之后派生应用流量密钥（读/写 seq 归零）。
+fn t13_derive_app_keys(ctx: &Tls13Ctx) bool {
+    var z: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    var i: usize = 0;
+    while i < ctx.hash_len {
+        z[i] = 0;
+        i = i + 1;
+    }
+    var eth: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    tls13_hash(ctx.hash_len, &ctx.transcript[0], 0, &eth[0]);
+    tls13_expand_label(ctx.hash_len, &ctx.handshake_secret[0],
+        "derived" as &const byte, 7, &eth[0], ctx.hash_len,
+        &ctx.derived_secret[0], ctx.hash_len) catch {
+        return false;
+    };
+    tls13_extract(ctx.hash_len, &ctx.derived_secret[0], ctx.hash_len,
+        &z[0], ctx.hash_len, &ctx.master_secret[0]) catch {
+        return false;
+    };
+    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    t13_transcript_hash(ctx, &th[0]);
+    tls13_derive_secret(ctx.hash_len, &ctx.master_secret[0],
+        "c ap traffic" as &const byte, 12, &th[0],
+        &ctx.c_ap_secret[0]) catch {
+        return false;
+    };
+    tls13_derive_secret(ctx.hash_len, &ctx.master_secret[0],
+        "s ap traffic" as &const byte, 12, &th[0],
+        &ctx.s_ap_secret[0]) catch {
+        return false;
+    };
+    tls13_traffic_key_iv(ctx.hash_len, ctx.key_len, &ctx.c_ap_secret[0],
+        &ctx.c_ap_key[0], &ctx.c_ap_iv[0]) catch {
+        return false;
+    };
+    tls13_traffic_key_iv(ctx.hash_len, ctx.key_len, &ctx.s_ap_secret[0],
+        &ctx.s_ap_key[0], &ctx.s_ap_iv[0]) catch {
+        return false;
+    };
+    ctx.read_seq = 0;
+    ctx.write_seq = 0;
+    return true;
+}
+
+// 生成并加密 Client Finished 记录（用握手密钥、写 seq=0），追加其消息到 transcript。
+fn t13_build_client_finished(ctx: &Tls13Ctx, send_buf: &byte,
+    send_max: usize, send_len_out: &usize) bool {
+    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    t13_transcript_hash(ctx, &th[0]);
+    var fkey: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    tls13_finished_key(ctx.hash_len, &ctx.c_hs_secret[0], &fkey[0]) catch {
+        return false;
+    };
+    var verify: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    tls13_hmac(ctx.hash_len, &fkey[0], ctx.hash_len,
+        &th[0], ctx.hash_len, &verify[0]);
+    var msg: [byte: 4 + T13_HASH_MAX] = [0:4 + T13_HASH_MAX];
+    msg[0] = T13_MSG_FINISHED;
+    t13_write_u24(&msg[1], ctx.hash_len);
+    mem_copy(&msg[4], &verify[0], ctx.hash_len);
+    const msg_len: usize = ctx.hash_len +% (4 as usize);
+    if !t13_append_transcript(ctx, &msg[0], msg_len) {
+        return false;
+    }
+    var out_len: usize = 0;
+    // 客户端握手写 seq 从 0 起（此前没有发过加密记录；CCS 不占 seq）。
+    if record13_encrypt(&ctx.c_hs_key[0], ctx.key_len, &ctx.c_hs_iv[0],
+        0 as u64, TLS_RECORD_HANDSHAKE as byte,
+        &msg[0], msg_len, send_buf, send_max, &out_len) != 0 {
+        return false;
+    }
+    send_len_out[0] = out_len;
+    return true;
+}
+
+// 处理一条已装配完整的 TLS 1.3 服务端握手消息。
+// 返回 1 = 已生成 Client Finished 待发；0 = 继续等；-1 = 失败。
+fn t13_process_message(ctx: &Tls13Ctx, hs: &HandshakeCtx,
+    msg: &const byte, msg_len: usize, send_buf: &byte, send_max: usize,
+    send_len_out: &usize) i32 {
+    const mt: byte = msg[0];
+    if mt == T13_MSG_EE {
+        if ctx.seen_ee || ctx.seen_cert || ctx.seen_cv || ctx.seen_fin {
+            return 0 - 1;
+        }
+        if !t13_parse_ee(msg, msg_len) {
+            return 0 - 1;
+        }
+        if !t13_append_transcript(ctx, msg, msg_len) {
+            return 0 - 1;
+        }
+        ctx.seen_ee = true;
+        return 0;
+    }
+    if mt == T13_MSG_CERT {
+        if !ctx.seen_ee || ctx.seen_cert || ctx.seen_cv || ctx.seen_fin {
+            return 0 - 1;
+        }
+        if !t13_normalize_certificate(ctx, hs, msg, msg_len) {
+            return 0 - 1;
+        }
+        if !t13_append_transcript(ctx, msg, msg_len) {
+            return 0 - 1;
+        }
+        ctx.seen_cert = true;
+        return 0;
+    }
+    if mt == T13_MSG_CV {
+        if !ctx.seen_cert || ctx.seen_cv || ctx.seen_fin {
+            return 0 - 1;
+        }
+        if !t13_verify_cv(ctx, msg, msg_len) {
+            return 0 - 1;
+        }
+        if !t13_append_transcript(ctx, msg, msg_len) {
+            return 0 - 1;
+        }
+        ctx.seen_cv = true;
+        return 0;
+    }
+    if mt == T13_MSG_FINISHED {
+        if !ctx.seen_cv || ctx.seen_fin {
+            return 0 - 1;
+        }
+        if !t13_verify_server_finished(ctx, msg, msg_len) {
+            return 0 - 1;
+        }
+        if !t13_append_transcript(ctx, msg, msg_len) {
+            return 0 - 1;
+        }
+        if !t13_derive_app_keys(ctx) {
+            return 0 - 1;
+        }
+        if !t13_build_client_finished(ctx, send_buf, send_max,
+            send_len_out) {
+            return 0 - 1;
+        }
+        ctx.seen_fin = true;
+        return 1;
+    }
+    return 0 - 1;
+}
+
+// 从 pending 缓冲里按 4B 消息头拆出完整消息逐个处理。
+// 返回 1 = 待发 Client Finished；0 = 需要更多记录；-1 = 失败。
+fn t13_pump_pending(ctx: &Tls13Ctx, hs: &HandshakeCtx, send_buf: &byte,
+    send_max: usize, send_len_out: &usize) i32 {
+    var guard: usize = 0;
+    while guard < 64 {
+        guard = guard + 1;
+        if ctx.pending_len < 4 {
+            return 0;
+        }
+        const mlen: usize = t13_read_u24(&ctx.pending[1]);
+        const total: usize = mlen +% (4 as usize);
+        if total > T13_PENDING_MAX {
+            return 0 - 1;
+        }
+        if ctx.pending_len < total {
+            return 0;
+        }
+        const st: i32 = t13_process_message(ctx, hs, &ctx.pending[0],
+            total, send_buf, send_max, send_len_out);
+        if st < 0 {
+            return 0 - 1;
+        }
+        const rest: usize = ctx.pending_len - total;
+        if rest > 0 {
+            var i: usize = 0;
+            while i < rest {
+                ctx.pending[i] = ctx.pending[total + i];
+                i = i + 1;
+            }
+        }
+        ctx.pending_len = rest;
+        if st == 1 {
+            return 1;
+        }
+    }
+    return 0 - 1;
+}
+
+fn t13_append_pending(ctx: &Tls13Ctx, data: &const byte,
+    len: usize) bool {
+    if len == 0 {
+        return true;
+    }
+    if ctx.pending_len + len > T13_PENDING_MAX {
+        return false;
+    }
+    if ctx.pending_len >= T13_PENDING_MAX {
+        return false;
+    }
+    mem_copy(&ctx.pending[ctx.pending_len], data, len);
+    ctx.pending_len = ctx.pending_len + len;
+    return true;
+}
+
+// WAIT_SH：收明文 ServerHello；先跳过 CCS，SH 可以跨 record。
+fn t13_step_wait_sh(ctx: &Tls13Ctx, hs: &HandshakeCtx,
+    recv_buf: &const byte, recv_len: usize, send_buf: &byte,
+    send_max: usize, send_len_out: &usize) i32 {
+    if recv_len < 5 {
+        return HS_STATUS_ERROR;
+    }
+    const rt: byte = recv_buf[0];
+    if rt == (TLS_RECORD_CHANGE_CIPHER_SPEC as byte) {
+        return HS_STATUS_NEED_RECV;
+    }
+    if rt != (TLS_RECORD_HANDSHAKE as byte) {
+        return HS_STATUS_ERROR;
+    }
+    const plen: usize = t13_read_u16(&recv_buf[3]);
+    const rtot: usize = plen +% (5 as usize);
+    if rtot > recv_len {
+        return HS_STATUS_ERROR;
+    }
+    if !t13_append_pending(ctx, &recv_buf[5], plen) {
+        return HS_STATUS_ERROR;
+    }
+    if ctx.pending_len < 4 {
+        return HS_STATUS_NEED_RECV;
+    }
+    if ctx.pending[0] != 2 {
+        return HS_STATUS_ERROR;
+    }
+    const mlen: usize = t13_read_u24(&ctx.pending[1]);
+    const total: usize = mlen +% (4 as usize);
+    if total > T13_PENDING_MAX {
+        return HS_STATUS_ERROR;
+    }
+    if ctx.pending_len < total {
+        return HS_STATUS_NEED_RECV;
+    }
+    var spub: [byte: 32] = [0:32];
+    var spub_len: usize = 0;
+    if !t13_parse_server_hello(ctx, &ctx.pending[0], total, &spub[0],
+        &spub_len) {
+        return HS_STATUS_ERROR;
+    }
+    if spub_len != 32 {
+        return HS_STATUS_ERROR;
+    }
+    if !t13_append_transcript(ctx, &ctx.pending[0], total) {
+        return HS_STATUS_ERROR;
+    }
+    if !t13_derive_handshake_keys(ctx, &spub[0]) {
+        return HS_STATUS_ERROR;
+    }
+    ctx.pending_len = 0;
+    ctx.state = T13_STATE_WAIT_ENCRYPTED;
+    _ = hs;
+    _ = send_buf;
+    _ = send_max;
+    _ = send_len_out;
+    return HS_STATUS_NEED_RECV;
+}
+
+// WAIT_ENCRYPTED：解密服务端加密记录，处理内层握手消息 / alert / CCS 跳过。
+fn t13_step_wait_enc(ctx: &Tls13Ctx, hs: &HandshakeCtx,
+    recv_buf: &const byte, recv_len: usize, send_buf: &byte,
+    send_max: usize, send_len_out: &usize) i32 {
+    if recv_len < 5 {
+        return HS_STATUS_ERROR;
+    }
+    const rt: byte = recv_buf[0];
+    if rt == (TLS_RECORD_CHANGE_CIPHER_SPEC as byte) {
+        return HS_STATUS_NEED_RECV;
+    }
+    if rt == (TLS_RECORD_ALERT as byte) {
+        return HS_STATUS_ERROR;
+    }
+    if rt != (TLS_RECORD_APPLICATION_DATA as byte) {
+        return HS_STATUS_ERROR;
+    }
+    var in_len: usize = 0;
+    var consumed: usize = 0;
+    const rc: i32 = record13_decrypt(&ctx.s_hs_key[0], ctx.key_len,
+        &ctx.s_hs_iv[0], ctx.hs_read_seq, recv_buf, recv_len,
+        &ctx.plain_buf[0], T13_PLAIN_MAX, &in_len, &consumed);
+    if rc != 0 || in_len < 1 || in_len > T13_PLAIN_MAX {
+        return HS_STATUS_ERROR;
+    }
+    if consumed != recv_len {
+        return HS_STATUS_ERROR;
+    }
+    ctx.hs_read_seq = ctx.hs_read_seq + 1;
+    const inner: byte = ctx.plain_buf[in_len - 1];
+    const clen: usize = in_len - 1;
+    if inner == (TLS_RECORD_ALERT as byte) {
+        return HS_STATUS_ERROR;
+    }
+    if inner != (TLS_RECORD_HANDSHAKE as byte) {
+        return HS_STATUS_ERROR;
+    }
+    if !t13_append_pending(ctx, &ctx.plain_buf[0], clen) {
+        return HS_STATUS_ERROR;
+    }
+    const st: i32 = t13_pump_pending(ctx, hs, send_buf, send_max,
+        send_len_out);
+    if st < 0 {
+        return HS_STATUS_ERROR;
+    }
+    if st == 1 {
+        ctx.state = T13_STATE_WAIT_DONE;
+        return HS_STATUS_NEED_SEND;
+    }
+    return HS_STATUS_NEED_RECV;
+}
+
+export fn tls13_client_start(ctx: &Tls13Ctx, hs: &HandshakeCtx,
+    send_buf: &byte, send_max: usize, send_len_out: &usize) i32 {
+    if ctx.state != T13_STATE_INIT {
+        return HS_STATUS_ERROR;
+    }
+    var out_len: usize = 0;
+    bunhello_build_client_hello(&hs.hostname[0], hs.sni_len,
+        send_buf, send_max, &out_len, &ctx.client_random[0],
+        &ctx.session_id[0], &ctx.x25519_priv[0], &ctx.x25519_pub[0]) catch {
+        return HS_STATUS_ERROR;
+    };
+    const rec_len: usize = ((send_buf[3] as usize) << 8)
+        | (send_buf[4] as usize);
+    const expect: usize = rec_len +% (11 as usize);
+    if expect != out_len {
+        return HS_STATUS_ERROR;
+    }
+    if !t13_append_transcript(ctx, &send_buf[5], rec_len) {
+        return HS_STATUS_ERROR;
+    }
+    ctx.state = T13_STATE_WAIT_SH;
+    send_len_out[0] = out_len;
+    return HS_STATUS_NEED_SEND;
+}
+
+export fn tls13_client_step(ctx: &Tls13Ctx, hs: &HandshakeCtx,
+    recv_buf: &const byte, recv_len: usize, send_buf: &byte,
+    send_max: usize, send_len_out: &usize) i32 {
+    send_len_out[0] = 0;
+    if ctx.state == T13_STATE_DONE {
+        return HS_STATUS_DONE;
+    }
+    if ctx.state == T13_STATE_WAIT_DONE {
+        if recv_len != 0 {
+            return HS_STATUS_ERROR;
+        }
+        ctx.state = T13_STATE_DONE;
+        ctx.handshake_done = true;
+        ctx.appdata_ready = true;
+        return HS_STATUS_DONE;
+    }
+    if recv_len == 0 {
+        return HS_STATUS_NEED_RECV;
+    }
+    if ctx.state == T13_STATE_WAIT_SH {
+        return t13_step_wait_sh(ctx, hs, recv_buf, recv_len, send_buf,
+            send_max, send_len_out);
+    }
+    if ctx.state == T13_STATE_WAIT_ENCRYPTED {
+        return t13_step_wait_enc(ctx, hs, recv_buf, recv_len, send_buf,
+            send_max, send_len_out);
+    }
+    return HS_STATUS_ERROR;
+}
+
+// 应用数据加密（TLS 1.3 record，写 seq 从 0 起）。
+export fn tls13_write(ctx: &Tls13Ctx, plain: &const byte,
+    plain_len: usize, cipher_out: &byte, out_max: usize,
+    out_len: &usize) !void {
+    if !ctx.appdata_ready {
+        return error.TlsHandshakeFailure;
+    }
+    var olen: usize = 0;
+    const rc: i32 = record13_encrypt(&ctx.c_ap_key[0], ctx.key_len,
+        &ctx.c_ap_iv[0], ctx.write_seq, TLS_RECORD_APPLICATION_DATA as byte,
+        plain, plain_len, cipher_out, out_max, &olen);
+    if rc == 1 || rc == 2 || rc == 3 {
+        return error.TlsBadInput;
+    }
+    if rc != 0 {
+        return error.TlsCryptoFailure;
+    }
+    ctx.write_seq = ctx.write_seq + 1;
+    out_len[0] = olen;
+}
+
+// 应用数据解密（TLS 1.3 record，读 seq 从 0 起）。
+// 返回：inner 23 数据；22 后握手消息/NST/KeyUpdate 跳过（plain_len=0）；
+//       21 alert：close_notify 置 peer_closed 并返回 0，其余错误。
+export fn tls13_read(ctx: &Tls13Ctx, cipher_in: &const byte,
+    cipher_len: usize, plain_out: &byte, plain_max: usize,
+    plain_len_out: &usize, consumed_out: &usize) !void {
+    if !ctx.appdata_ready {
+        return error.TlsHandshakeFailure;
+    }
+    plain_len_out[0] = 0;
+    consumed_out[0] = 0;
+    var plen: usize = 0;
+    var cons: usize = 0;
+    const rc: i32 = record13_decrypt(&ctx.s_ap_key[0], ctx.key_len,
+        &ctx.s_ap_iv[0], ctx.read_seq, cipher_in, cipher_len,
+        &ctx.plain_buf[0], T13_PLAIN_MAX, &plen, &cons);
+    if rc == 2 {
+        return error.TlsInvalidMac;
+    }
+    if rc != 0 || plen < 1 || plen > T13_PLAIN_MAX {
+        return error.TlsDecodeError;
+    }
+    ctx.read_seq = ctx.read_seq + 1;
+    consumed_out[0] = cons;
+    const inner: byte = ctx.plain_buf[plen - 1];
+    const clen: usize = plen - 1;
+    if inner == (TLS_RECORD_APPLICATION_DATA as byte) {
+        if clen > plain_max {
+            return error.TlsBadInput;
+        }
+        if clen > 0 {
+            mem_copy(plain_out, &ctx.plain_buf[0], clen);
+        }
+        plain_len_out[0] = clen;
+        return;
+    }
+    if inner == (TLS_RECORD_HANDSHAKE as byte) {
+        return;   // 后握手消息（NST / KeyUpdate）：跳过
+    }
+    if inner == (TLS_RECORD_ALERT as byte) {
+        if clen >= 2 && ctx.plain_buf[1] == 0 as byte {
+            ctx.peer_closed = true;
+            return;
+        }
+        ctx.peer_closed = true;
+        return error.TlsHandshakeFailure;
+    }
+    return error.TlsDecodeError;
+}
