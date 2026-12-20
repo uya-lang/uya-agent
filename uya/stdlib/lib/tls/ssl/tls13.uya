@@ -18,6 +18,8 @@ use tls.ssl.bunhello;
 use tls.crypto.x25519.x25519_uya;
 use tls.crypto.ec.ecdsa_verify_p256;
 use tls.crypto.sha256.sha256;
+use tls.crypto.rsa;
+use tls.base.mpi;
 use tls.x509.cert.Cert;
 use tls.x509.cert.cert_parse;
 use std.mem.mem.mem_copy;
@@ -403,9 +405,76 @@ fn t13_ecdsa_rs(sig: &const byte, sig_len: usize,
     return t13_pad32(sig, vo, vl, s32);
 }
 
-// 验证 CertificateVerify（scheme 0403 = ECDSA P-256 + SHA-256）。
-// 待验内容 = 64*0x20 || "TLS 1.3, server CertificateVerify" || 0x00
-//            || Transcript-Hash(CH..Certificate)，再用 SHA-256 作摘要。
+// CertificateVerify 的待验内容（RFC 8446 §4.4.3）：
+//   64*0x20 || "TLS 1.3, server CertificateVerify" || 0x00
+//   || Transcript-Hash(CH..Certificate)
+// 返回内容长度（98 + 握手哈希长度）。摘要用哪支哈希由签名方案决定。
+fn t13_cv_content(ctx: &const Tls13Ctx, data: &byte) usize {
+    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
+    t13_transcript_hash(ctx, &th[0]);
+    var i: usize = 0;
+    while i < 64 {
+        data[i] = 0x20;
+        i = i + 1;
+    }
+    mem_copy(&data[64], T13_CV_CTX, T13_CV_CTX_LEN);
+    data[64 + T13_CV_CTX_LEN] = 0;
+    mem_copy(&data[64 + T13_CV_CTX_LEN + 1], &th[0], ctx.hash_len);
+    return ctx.hash_len +% (98 as usize);
+}
+
+// scheme 0403 = ECDSA P-256 + SHA-256。
+fn t13_cv_ecdsa(leaf: &const Cert, data: &const byte,
+    content_len: usize, sig: &const byte, sig_len: usize) bool {
+    if leaf.pub_kind != 2 || leaf.ec_pub_len != 65 {
+        return false;
+    }
+    var digest: [byte: 32] = [0:32];
+    sha256(data, content_len, &digest[0]);
+    var r32: [byte: 32] = [0:32];
+    var s32: [byte: 32] = [0:32];
+    if !t13_ecdsa_rs(sig, sig_len, &r32[0], &s32[0]) {
+        return false;
+    }
+    return ecdsa_verify_p256(&leaf.ec_pub[0], &digest[0],
+        &r32[0], &s32[0]) == 0;
+}
+
+// scheme 0804/0805/0806 = RSA-PSS（摘要 SHA-256/384/512）。
+// RSA 证书在 TLS 1.3 里只能用 PSS（RFC 8446 §4.4.3），不能走 PKCS#1 v1.5。
+fn t13_cv_rsa(leaf: &const Cert, scheme: usize, data: &const byte,
+    content_len: usize, sig: &const byte, sig_len: usize) bool {
+    if leaf.pub_kind != 1 || leaf.rsa_n_len == 0 || leaf.rsa_e_len == 0 {
+        return false;
+    }
+    var kind: i32 = RSA_PSS_SHA256;
+    if scheme == 0x0805 {
+        kind = RSA_PSS_SHA384;
+    } else if scheme == 0x0806 {
+        kind = RSA_PSS_SHA512;
+    } else if scheme != 0x0804 {
+        return false;
+    }
+    var digest: [byte: 64] = [0:64];
+    const dh: usize = rsa_pss_digest(kind, data, content_len, &digest[0]);
+    if dh == 0 {
+        return false;
+    }
+    var n_mpi: Mpi = Mpi{};
+    var e_mpi: Mpi = Mpi{};
+    mpi_from_bytes_be(&n_mpi, &leaf.rsa_n[0], leaf.rsa_n_len) catch {
+        return false;
+    };
+    mpi_from_bytes_be(&e_mpi, &leaf.rsa_e[0], leaf.rsa_e_len) catch {
+        return false;
+    };
+    rsa_verify_pss(&n_mpi, &e_mpi, kind, &digest[0], dh,
+        sig, sig_len) catch {
+        return false;
+    };
+    return true;
+}
+
 fn t13_verify_cv(ctx: &Tls13Ctx, msg: &const byte, msg_len: usize) bool {
     if msg_len < 8 || msg[0] != T13_MSG_CV {
         return false;
@@ -417,7 +486,7 @@ fn t13_verify_cv(ctx: &Tls13Ctx, msg: &const byte, msg_len: usize) bool {
     const scheme: usize = t13_read_u16(&msg[4]);
     const sig_len: usize = t13_read_u16(&msg[6]);
     const cv_total: usize = sig_len +% (8 as usize);
-    if scheme != 0x0403 || cv_total != msg_len {
+    if cv_total != msg_len {
         return false;
     }
     if ctx.leaf_der == null as &const byte || ctx.leaf_der_len == 0 {
@@ -427,31 +496,18 @@ fn t13_verify_cv(ctx: &Tls13Ctx, msg: &const byte, msg_len: usize) bool {
     cert_parse(ctx.leaf_der, ctx.leaf_der_len, &leaf) catch {
         return false;
     };
-    if leaf.pub_kind != 2 || leaf.ec_pub_len != 65 {
-        return false;
-    }
-    var th: [byte: T13_HASH_MAX] = [0:T13_HASH_MAX];
-    t13_transcript_hash(ctx, &th[0]);
     var data: [byte: 64 + T13_CV_CTX_LEN + 1 + T13_HASH_MAX] =
         [0:64 + T13_CV_CTX_LEN + 1 + T13_HASH_MAX];
-    var i: usize = 0;
-    while i < 64 {
-        data[i] = 0x20;
-        i = i + 1;
+    const content_len: usize = t13_cv_content(ctx, &data[0]);
+    if scheme == 0x0403 {
+        return t13_cv_ecdsa(&leaf, &data[0], content_len,
+            &msg[8], sig_len);
     }
-    mem_copy(&data[64], T13_CV_CTX, T13_CV_CTX_LEN);
-    data[64 + T13_CV_CTX_LEN] = 0;
-    const content_len: usize = ctx.hash_len +% (98 as usize);
-    mem_copy(&data[64 + T13_CV_CTX_LEN + 1], &th[0], ctx.hash_len);
-    var digest: [byte: 32] = [0:32];
-    sha256(&data[0], content_len, &digest[0]);
-    var r32: [byte: 32] = [0:32];
-    var s32: [byte: 32] = [0:32];
-    if !t13_ecdsa_rs(&msg[8], sig_len, &r32[0], &s32[0]) {
-        return false;
+    if scheme == 0x0804 || scheme == 0x0805 || scheme == 0x0806 {
+        return t13_cv_rsa(&leaf, scheme, &data[0], content_len,
+            &msg[8], sig_len);
     }
-    return ecdsa_verify_p256(&leaf.ec_pub[0], &digest[0],
-        &r32[0], &s32[0]) == 0;
+    return false;
 }
 
 fn t13_verify_server_finished(ctx: &Tls13Ctx, msg: &const byte,
