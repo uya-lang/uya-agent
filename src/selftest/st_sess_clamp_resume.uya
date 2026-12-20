@@ -1,0 +1,444 @@
+// src/selftest/st_sess_clamp_resume.uya — P198：resume 不许把输出上限钳到 16
+//
+// 本文件：`sess-clamp-resume` 轮。恢复一份「现场形状」的会话日志（每条
+//   `assistant/message` 都带 usage，历史里挂着大段思考），钉四件事：
+//   ① 压力取**实测** prompt_tokens（`g_last_prompt_tokens` /
+//      `agent_pressure_tokens`），不是「字节 / 2.5」那条虚高估算；
+//   ② 钳制给出的是「窗口 − 实测 − 新增字节的保守估算」这一档，**远大于**下限；
+//   ③ 同一份历史在没有实测时确实会把预算压到 16（夹具形状有效），而那种场合
+//      step 循环走「强制压缩后重发」那道闸（`clamp_starved_compact_gate`），
+//      且此时确实有可遮蔽的段（`cmp_shadow_count` > 0）—— 闸门不是空转；
+//   ④ 没有 usage 的老日志、以及以 checkpoint 收尾的日志 ⇒ **不播种**；上一条会话
+//      留下的实测必须被折日志那一步清掉（同进程 `/resume` 换会话的漏口）。
+// 不变量：① 不起 mock、不联网：只读夹具日志 + 调纯函数；② 夹具每轮 O_TRUNC
+//   重写，连跑两次同一份起点；③ 轮末把进程级钳制/压力状态还原，不留给后面的
+//   轮次；④ 断言只看**数**（token 数、输出上限、旗子），不看屏幕上的一句话。
+// 依赖：见锚点 selftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）。
+// 命名：本文件私有小工具 `scr_` 前缀，轮次入口 `sess_clamp_resume_round`。
+//
+// 现场（session-6b247cc9，monitor，jsonl 3.65 MB）：重启后最后一发
+//   in=514777 / cr=0 / out=16，turn/end reason=max-tokens —— 每一发都是空正文，
+//   而「学到实测 B/token」需要一发成功请求，第一发正是被毁掉的那一发。
+//   根因与口径见 ag_tools_schema.uya 的 `clamp_seed_resume`。
+
+// 夹具 home（每轮重建；日志一律 O_TRUNC 重写）
+const SCR_HOME: &const byte =
+    "build/selftest_sess_clamp_resume" as &const byte;
+
+// 三份夹具：① 带 usage（主现场）；② 老日志，无 usage；③ 以 checkpoint 收尾。
+const SCR_ID: &const byte =
+    "session-a198a198-0000-4000-8000-000000000001" as &const byte;
+const SCR_ID_NOUSE: &const byte =
+    "session-a198a198-0000-4000-8000-000000000002" as &const byte;
+const SCR_ID_CKPT: &const byte =
+    "session-a198a198-0000-4000-8000-000000000003" as &const byte;
+
+// 窗口 300K token。历史约 820 KB（其中 800 KB 是**思考**：它进请求体，却不进
+// `cmp_fit_history` 的预算账 —— 那正是「恢复后被 fit 闸门放行、却仍然超窗」的口子），
+// 按 2.5 B/token 估成 ~330K > 窗口 ⇒ 压到下限；实测只有 150K（5.4 B/token）。
+const SCR_WINDOW: i64 = 300000;
+const SCR_ROUNDS: usize = 20;       // user + assistant 成对，各一条
+const SCR_RSN: usize = 40000;       // 每条思考的字节数
+// 最后一条 `assistant/message` 的实测读数（口径 = inputTokens + cacheReadTokens，
+// 与 P9 的 `g_last_prompt_tokens` 同源）。前面几条故意给不同的数（验「最后一条赢」）。
+const SCR_IN: i64 = 120000;
+const SCR_CR: i64 = 30000;
+const SCR_TOK: i64 = SCR_IN +% SCR_CR;
+// 钳制断言里「比播种那一发多出来的请求体字节数」（tools 表 + JSON 外壳的量级）
+const SCR_EXTRA: usize = 8000;
+
+// <home><suffix> + NUL
+fn scr_zpath(home: &const byte, suffix: &const byte, out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, home);
+    _ = buf_append_cstr(out, suffix);
+    _ = buf_append_byte(out, 0);
+}
+
+// 夹具日志路径（NUL 结尾）：目录名与 header 里的 id 一致
+fn scr_path(cwdz: &const byte, id: &const byte, out: &Buf) bool {
+    if !sess_session_path(SCR_HOME, cwdz, id, bufx_cstr_len(id), out) {
+        return false;
+    }
+    return buf_append_byte(out, 0);
+}
+
+// 路径的**目录部分**建出来（照 `mr_mkdir_of` 的口径：Buf 没 NUL 就别量长）
+fn scr_mkdir_of(path: &const byte) bool {
+    const n: usize = bufx_cstr_len(path);
+    var cut: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        if path[i] == 47 as byte {
+            cut = i;
+        }
+        i = i + 1;
+    }
+    if cut == 0 {
+        return false;
+    }
+    var d: Buf = buf_new(cut + 1);
+    defer { buf_free(&d); }
+    _ = buf_append(&d, path, cut);
+    _ = buf_append_byte(&d, 0);
+    return sess_mkdir_p(d.ptr as &const byte);
+}
+
+// 整份 Buf 写到 path（O_TRUNC：连跑两次都从同一份夹具开始）
+fn scr_write_file(path: &const byte, body: &const Buf) bool {
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(path as *const byte, flags, 420 as u32) catch {
+        return false;
+    };
+    var ok: bool = true;
+    if body.len > 0 {
+        ok = write_all_fd(fd, body.ptr as &const byte, body.len);
+    }
+    _ = sys_close(fd) catch {};
+    return ok;
+}
+
+// n 个 'a'（正文本身不参与判据，只吃长度）
+fn scr_fill(out: &Buf, n: usize) void {
+    buf_reset(out);
+    var i: usize = 0;
+    while i < n {
+        _ = buf_append_byte(out, 97 as byte);
+        i = i + 1;
+    }
+}
+
+// header 一行（形状与 session.uya 写出来的一致）
+fn scr_header_into(out: &Buf, cwdz: &const byte, id: &const byte) void {
+    _ = buf_append_cstr(out,
+        "{\"type\":\"session\",\"version\":0,\"id\":\"");
+    _ = buf_append_cstr(out, id);
+    _ = buf_append_cstr(out,
+        "\",\"createdAt\":1790993000000,\"cwd\":");
+    _ = jw_str_into(out, cwdz, bufx_cstr_len(cwdz));
+    _ = buf_append_cstr(out,
+        ",\"delegationDepth\":0,\"agentPreset\":\"standard\",");
+    _ = buf_append_cstr(out,
+        "\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}");
+    _ = buf_append_byte(out, 10);
+}
+
+// 帧首（type / seq / time / data 的开头）：四条记录共用
+fn scr_open_event(out: &Buf, typ: &const byte, seq: i64) void {
+    _ = buf_append_cstr(out, "{\"type\":\"");
+    _ = buf_append_cstr(out, typ);
+    _ = buf_append_cstr(out, "\",\"seq\":");
+    _ = buf_append_i64(out, seq);
+    _ = buf_append_cstr(out, ",\"time\":1790993000001,\"data\":{");
+}
+
+// `user/message` 一条（正文几十字节：它进 `cmp_fit_history` 的预算账，要小）
+fn scr_user(out: &Buf, seq: i64, turn: i64) void {
+    scr_open_event(out, "user/message" as &const byte, seq);
+    _ = buf_append_cstr(out, "\"role\":\"user\",\"content\":[{");
+    _ = buf_append_cstr(out, "\"type\":\"text\",\"text\":\"task ");
+    _ = buf_append_i64(out, turn);
+    _ = buf_append_cstr(out, "\"}],\"source\":{\"kind\":\"user\"}}}");
+    _ = buf_append_byte(out, 10);
+}
+
+// `assistant/reasoning` 一条：大段思考（进请求体，却不进 fit 闸门）
+fn scr_reason(out: &Buf, seq: i64, turn: i64, fill: &const Buf) void {
+    scr_open_event(out, "assistant/reasoning" as &const byte, seq);
+    _ = buf_append_cstr(out, "\"turn\":");
+    _ = buf_append_i64(out, turn);
+    _ = buf_append_cstr(out, ",\"step\":1,\"message\":{\"role\":");
+    _ = buf_append_cstr(out, "\"assistant\",\"reasoning_content\":\"");
+    _ = buf_append(out, fill.ptr, fill.len);
+    _ = buf_append_cstr(out, "\"}}}");
+    _ = buf_append_byte(out, 10);
+}
+
+// `assistant/message` 一条。`with_usage` = false 时**整个 usage 键都没有**
+// （老日志的形状：sess_json_i64 认不出键 ⇒ 回 -1 ⇒ 不许被当成实测）。
+fn scr_assist(out: &Buf, seq: i64, turn: i64, with_usage: bool,
+    in_tok: i64, cr_tok: i64) void {
+    scr_open_event(out, "assistant/message" as &const byte, seq);
+    _ = buf_append_cstr(out, "\"turn\":");
+    _ = buf_append_i64(out, turn);
+    _ = buf_append_cstr(out, ",\"step\":1,\"message\":{\"role\":");
+    _ = buf_append_cstr(out, "\"assistant\",\"content\":\"done\"}");
+    if with_usage {
+        _ = buf_append_cstr(out, ",\"usage\":{\"inputTokens\":");
+        _ = buf_append_i64(out, in_tok);
+        _ = buf_append_cstr(out, ",\"outputTokens\":12,");
+        _ = buf_append_cstr(out, "\"cacheReadTokens\":");
+        _ = buf_append_i64(out, cr_tok);
+        _ = buf_append_cstr(out, ",\"cacheWriteTokens\":0}");
+    }
+    _ = buf_append_cstr(out, "}}");
+    _ = buf_append_byte(out, 10);
+}
+
+// `compaction` checkpoint 一条（P88 落盘的那条 user 消息，kind=compaction）
+fn scr_ckpt(out: &Buf, seq: i64) void {
+    scr_open_event(out, "user/message" as &const byte, seq);
+    _ = buf_append_cstr(out, "\"role\":\"user\",\"kind\":\"compaction\",");
+    _ = buf_append_cstr(out, "\"text\":\"checkpoint of earlier turns\"}");
+    _ = buf_append_byte(out, 10);
+}
+
+// 整份夹具正文：header + `SCR_ROUNDS` 轮（+ 可选的收尾 checkpoint）。
+// 最后一条 usage 用真数，前面的用 1000/0 —— 「取最后一条」才有判据。
+fn scr_log_body(out: &Buf, cwdz: &const byte, id: &const byte,
+    fill: &const Buf, with_usage: bool, tail_ckpt: bool) void {
+    scr_header_into(out, cwdz, id);
+    var seq: i64 = 0;
+    var i: usize = 0;
+    while i < SCR_ROUNDS {
+        const turn: i64 = (i as i64) +% 1;
+        scr_user(out, seq, turn);
+        seq = seq +% 1;
+        scr_reason(out, seq, turn, fill);
+        seq = seq +% 1;
+        var tin: i64 = SCR_IN;
+        var tcr: i64 = SCR_CR;
+        if i < SCR_ROUNDS -% 1 {
+            tin = 1000;
+            tcr = 0;
+        }
+        scr_assist(out, seq, turn, with_usage, tin, tcr);
+        seq = seq +% 1;
+        i = i + 1;
+    }
+    if tail_ckpt {
+        scr_ckpt(out, seq);
+    }
+}
+
+// 写一份夹具（路径当场算，返回是否写成功）
+fn scr_write_log(cwdz: &const byte, id: &const byte, fill: &const Buf,
+    with_usage: bool, tail_ckpt: bool) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !scr_path(cwdz, id, &p) {
+        return false;
+    }
+    if !scr_mkdir_of(p.ptr as &const byte) {
+        return false;
+    }
+    var body: Buf = buf_new(1024);
+    defer { buf_free(&body); }
+    scr_log_body(&body, cwdz, id, fill, with_usage, tail_ckpt);
+    return scr_write_file(p.ptr as &const byte, &body);
+}
+
+// 恢复一份夹具（`agent_session_open` 要的恢复路径**不带** NUL）
+fn scr_resume(cfg: &Config, cwdz: &const byte, id: &const byte,
+    h: &History) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !scr_path(cwdz, id, &p) {
+        return false;
+    }
+    var rp: Buf = buf_new(1200);
+    defer { buf_free(&rp); }
+    _ = buf_append(&rp, p.ptr as &const byte, p.len - 1);
+    return agent_session_open(cfg, h, &rp);
+}
+
+// 播种之后：压力取实测值（①），钳制给出「窗口 − 实测 − 新增估算」（②）。
+// 顺带钉住 P198 的第二件事：**不许**用裸比值外推整份历史 —— 这里期望的数
+// 是 `实测 + 新增字节的保守估算`，裸比值会给出另一个数（旧口径当场变红）。
+fn scr_case_seeded(tag: &const byte, cfg: &Config, h: &const History,
+    ok: &bool) void {
+    stx_num_eq(tag, "resume 之后 g_last_prompt_tokens 不是实测值",
+        g_last_prompt_tokens, SCR_TOK, ok);
+    stx_num_eq(tag, "压力没取实测值（还是虚高的字节估算）",
+        agent_pressure_tokens(cfg, h), SCR_TOK, ok);
+    stx_num_eq(tag, "播种的实测比例没写进校准器",
+        g_clamp_real_tokens, SCR_TOK, ok);
+    if g_clamp_body_bytes == 0 {
+        ty_fail(tag, "播种时请求体代理字节数为 0", ok);
+    }
+    // 现场形状：真值远小于「字节 / 2.5」的估算，否则夹具没测到东西
+    const est_bytes: i64 = cmp_est_tokens(g_clamp_body_bytes);
+    if est_bytes <= SCR_TOK {
+        ty_fail(tag, "夹具不是现场形状（字节估算不比实测虚高）", ok);
+    }
+    const used: usize = g_clamp_body_bytes +% SCR_EXTRA;
+    const want_mt: i64 = SCR_WINDOW -% (SCR_TOK
+        +% cmp_est_tokens(SCR_EXTRA));
+    g_clamp_starved = false;
+    const mt: i64 = clamp_output_to_window(cfg, used,
+        DEFAULT_MAX_OUTPUT_TOKENS);
+    stx_num_eq(tag, "钳制不是「窗口 − 实测 − 新增估算」", mt, want_mt, ok);
+    if mt < CLAMP_TINY_OUTPUT {
+        ty_fail(tag, "有实测时输出上限仍被压到下限以下", ok);
+    }
+    if g_clamp_starved {
+        ty_fail(tag, "有实测时不该判成「窗口被占满」", ok);
+    }
+    // 缩：历史被裁短（`used < 实测那发的体量`）时按实测比值缩着估，不照抄实测。
+    // 这里另给一对**整数好算**的实测（200K token / 1M 字节 = 5 B/token），免得
+    // 拿播种那对的奇偶性当判据。
+    const real_bytes: usize = g_clamp_body_bytes;
+    clamp_note_prompt(200000, 1000000);
+    const mt_half: i64 = clamp_output_to_window(cfg, 500000,
+        DEFAULT_MAX_OUTPUT_TOKENS);
+    stx_num_eq(tag, "历史变短时应按实测比值缩着估", mt_half,
+        SCR_WINDOW -% 100000, ok);
+    clamp_note_prompt(SCR_TOK, real_bytes);
+}
+
+// 反证 + 闸门（③）：把实测忘掉，同一份请求确实会被钳到 16 —— 而那种场合
+// step 循环不许把它发出去，而是先强制压缩（额度一次，用过即止）。
+fn scr_case_starved_gate(tag: &const byte, cfg: &Config, h: &History,
+    ok: &bool) void {
+    const saved_compact: bool = g_compact_enabled;
+    const saved_left: bool = g_clamp_compact_left;
+    defer {
+        g_compact_enabled = saved_compact;
+        g_clamp_compact_left = saved_left;
+        clamp_reset_measurement();
+        g_last_prompt_tokens = SCR_TOK;
+    }
+    const used: usize = g_clamp_body_bytes +% SCR_EXTRA;
+    // 忘掉实测（= 修前的 resume 现场）：字节估算占满窗口 ⇒ 钉到下限
+    clamp_reset_measurement();
+    g_clamp_starved = false;
+    const mt: i64 = clamp_output_to_window(cfg, used,
+        DEFAULT_MAX_OUTPUT_TOKENS);
+    stx_num_eq(tag, "无实测时这一发应当被钳到下限", mt,
+        RESP_MSG_MIN_TOKENS, ok);
+    stx_num_eq(tag, "钳到下限却没立「占满窗口」旗子",
+        b2i(g_clamp_starved), 1, ok);
+    // 闸门：有额度时拦下（返回 true = 压完重发），且只用一次
+    g_compact_enabled = true;
+    g_clamp_compact_left = true;
+    stx_num_eq(tag, "注定空正文的那一发没被拦下（应强制压缩）",
+        b2i(clamp_starved_compact_gate()), 1, ok);
+    stx_num_eq(tag, "强制压缩的额度被用掉了还拦第二次",
+        b2i(clamp_starved_compact_gate()), 0, ok);
+    // --no-compact：人不许动历史，那就照发（拦下来也没有出路）
+    g_clamp_starved = true;
+    g_compact_enabled = false;
+    g_clamp_compact_left = true;
+    stx_num_eq(tag, "--no-compact 时仍去强制压缩",
+        b2i(clamp_starved_compact_gate()), 0, ok);
+    // 窗口未知（没钳制这回事）⇒ 旗子必须是灭的（`clamp_output_to_window`）
+    g_compact_enabled = saved_compact;
+    var cw0: Config = cfg_default();
+    defer { cfg_free(&cw0); }
+    cw0.context_window = -1;
+    g_clamp_starved = true;
+    _ = clamp_output_to_window(&cw0, used, DEFAULT_MAX_OUTPUT_TOKENS);
+    stx_num_eq(tag, "窗口未知时立了「占满窗口」旗子",
+        b2i(g_clamp_starved), 0, ok);
+    // 拦下来之后压得动吗：这一段必须真有可遮蔽的消息（否则闸门是空转）
+    if cmp_shadow_count(h, SCR_TOK) == 0 {
+        ty_fail(tag, "超线夹具里没有可遮蔽的段（强制压缩会空转）", ok);
+    }
+}
+
+// 老日志（无 usage）与「checkpoint 收尾」的日志：都不许播种（④）。
+// 两份连着跑，顺带钉住「上一条会话的实测必须被折日志清掉」——
+// 同进程 `/resume` 换会话时不清就会带着别人的比例来估这一份历史。
+fn scr_case_no_seed(tag: &const byte, cfg: &Config, cwdz: &const byte,
+    id: &const byte, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !scr_resume(cfg, cwdz, id, &h) {
+        ty_fail(tag, "恢复无实测夹具失败", ok);
+        return;
+    }
+    stx_num_eq(tag, "无 usage 的老日志被播种了压力",
+        g_last_prompt_tokens, 0, ok);
+    stx_num_eq(tag, "无 usage 的老日志没清掉上一条会话的实测比例",
+        g_clamp_real_tokens, 0, ok);
+    agent_session_close();
+}
+
+// sess-clamp-resume 轮（P198）。返回 false = 本轮红。
+fn sess_clamp_resume_round(tag: &const byte) bool {
+    var ok: bool = true;
+    // 进程级状态还原：压力 / 校准对 / 旗子 / 模式都属于本会话
+    const saved_press: i64 = g_last_prompt_tokens;
+    const saved_tokens: i64 = g_clamp_real_tokens;
+    const saved_bytes: usize = g_clamp_body_bytes;
+    const saved_sent: i64 = g_clamp_sent_tokens;
+    const saved_starved: bool = g_clamp_starved;
+    const saved_noted: bool = g_clamp_floor_noted;
+    const saved_mode: u8 = g_plan.mode;
+    defer {
+        g_last_prompt_tokens = saved_press;
+        g_clamp_real_tokens = saved_tokens;
+        g_clamp_body_bytes = saved_bytes;
+        g_clamp_sent_tokens = saved_sent;
+        g_clamp_starved = saved_starved;
+        g_clamp_floor_noted = saved_noted;
+        agent_mode_force(saved_mode);
+    }
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    _ = sess_mkdir_p(SCR_HOME);
+    c.agent_home = buf_new(64);
+    _ = buf_append_cstr(&c.agent_home, SCR_HOME);
+    c.model = buf_from_cstr("selftest-model");
+    c.workspace = buf_empty();
+    _ = agent_workspace_set_cwd(&c);
+    c.save_session = true;
+    c.max_tokens = 0;
+    c.context_window = SCR_WINDOW;
+    agent_texts_ensure(&c);
+    agent_mode_force(MODE_CHAT);
+    var cwdz: Buf = buf_new(c.workspace.len + 1);
+    defer { buf_free(&cwdz); }
+    _ = buf_append(&cwdz, c.workspace.ptr, c.workspace.len);
+    _ = buf_append_byte(&cwdz, 0);
+    var fill: Buf = buf_new(SCR_RSN);
+    defer { buf_free(&fill); }
+    scr_fill(&fill, SCR_RSN);
+    if !scr_write_log(cwdz.ptr as &const byte, SCR_ID, &fill, true,
+        false) {
+        ty_fail(tag, "写不出带 usage 的夹具", &ok);
+        return false;
+    }
+    if !scr_write_log(cwdz.ptr as &const byte, SCR_ID_NOUSE, &fill,
+        false, false) {
+        ty_fail(tag, "写不出老日志夹具", &ok);
+        return false;
+    }
+    if !scr_write_log(cwdz.ptr as &const byte, SCR_ID_CKPT, &fill,
+        true, true) {
+        ty_fail(tag, "写不出 checkpoint 收尾的夹具", &ok);
+        return false;
+    }
+    // 起点：把实测清零，模拟「新进程 / 换会话」
+    clamp_reset_measurement();
+    g_last_prompt_tokens = 0;
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !scr_resume(&c, cwdz.ptr as &const byte, SCR_ID, &h) {
+        ty_fail(tag, "恢复带 usage 的夹具失败", ok);
+        agent_session_close();
+        return false;
+    }
+    if h.len <= 3 {
+        ty_fail(tag, "夹具折不出历史（记录形状不对）", ok);
+    }
+    scr_case_seeded(tag, &c, &h, &ok);
+    scr_case_starved_gate(tag, &c, &h, &ok);
+    agent_session_close();
+    // 无 usage 的老日志：不播种，且清掉上一份会话留下的实测
+    scr_case_no_seed(tag, &c, cwdz.ptr as &const byte, SCR_ID_NOUSE,
+        &ok);
+    // 以 checkpoint 收尾的日志：usage 描述的是被压掉之前的历史 ⇒ 同样不播种
+    clamp_reset_measurement();
+    g_last_prompt_tokens = SCR_TOK;
+    scr_case_no_seed(tag, &c, cwdz.ptr as &const byte, SCR_ID_CKPT,
+        &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（resume 播种实测 usage：压力取实测、钳制按「实测+新增」");
+        out_err("而不是下限 16；无实测时同一条请求确实钳到 16 且被强制");
+        out_err("压缩闸门拦下；老日志与 checkpoint 收尾的日志都不播种）\n");
+    }
+    return ok;
+}

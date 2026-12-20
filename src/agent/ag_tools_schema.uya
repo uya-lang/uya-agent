@@ -797,6 +797,12 @@ const CLAMP_ROOM_COMFORT: i64 = 4096;
 // 本函数把预算压扁了，不是模型思考太多（见上面那段现场）。
 export const CLAMP_TINY_OUTPUT: i64 = 256;
 
+// P198：上一发钳制**是不是被压到下限**（`room < RESP_MSG_MIN_TOKENS`）。
+// 与 `clamp_note_floor` 那句提示不同：旗子是**每发重算**的状态量，提示只喊一次。
+// step 循环据此决定「这一发注定空正文，别发，先就地压缩」（见 ag_request_stream
+// 的 `clamp_starved_compact_gate`）。窗口未知（<=0）时恒 false —— 没钳就没有这事。
+export var g_clamp_starved: bool = false;
+
 // 记下**上一发**的真实用量（`agent_finish_step` 拿到 usage 时调）。
 // tokens <= 0 = 提供方没回 usage：保持上一对，不做任何事。
 export fn clamp_note_prompt(tokens: i64, body_bytes: usize) void {
@@ -814,17 +820,54 @@ export fn clamp_reset_measurement() void {
     g_clamp_real_tokens = 0;
 }
 
+// P198：**resume 播种实测口径**（`agent_hist_from_log` 折日志时调）。
+//
+// 为什么必须有这一发：`clamp_note_prompt` 只在**拿到活 usage 之后**写（见
+// ag_request_stream.uya 的 `agent_finish_step`），`g_last_prompt_tokens` 同理 ——
+// 于是新进程里两者都是 0，而 P134 的校准与 P9 的压力口径全靠它们。现场
+// （session-6b247cc9，monitor，jsonl 3.65 MB）：恢复后第一发就是
+//   估算（裸字节 / 2.5）把整份历史报成 > 窗口 ⇒ 输出上限钉到 16 ⇒
+//   正文必空 ⇒ 而**学比例需要一发成功请求，第一发正是被毁掉的那一发** —— 死锁。
+// 会话日志里本来就有答案：每条 `assistant/message` 都带 `usage`
+// （inputTokens + cacheReadTokens，与 P9 的压力口径同源），取**最后一条**播种即可。
+//
+// `body_bytes` 的口径 = 折到那一刻的 `h.bytes`（system + 注入段 + 历史正文 +
+// extra + reasoning）。它与真正的请求体**不是同一个数**：请求体还含 tools 表与
+// JSON 外壳（实测本仓约 20–60 KB），所以这个比值**略微偏保守**（每 token 摊到的
+// 字节数偏小 ⇒ 估出来的 token 偏多）。偏的方向安全，且 `clamp_est_input_tokens`
+// 只对**新增字节**用保守口径补估，不会把这个偏差乘到整份历史上。
+export fn clamp_seed_resume(tokens: i64, body_bytes: usize) void {
+    if tokens <= 0 || body_bytes == 0 {
+        return;
+    }
+    clamp_note_prompt(tokens, body_bytes);
+    g_last_prompt_tokens = tokens;
+}
+
 // 输入侧的 token 估算：有实测比例就按它，没有就退回 `cmp_est_tokens`。
+//
+// P198：**不许用裸比值把整份历史外推**。原来这里是 `used * 实测token / 实测body`，
+// 实测 4 B/token 时它比 `bytes / 2.5` 温和，但方向仍是「按上一发的 B/token 重算
+// 整份请求体」—— 而请求体每发都在长（tools 表、JSON 外壳、注入段），于是每发都比
+// 上一发**虚高一点**，`room` 被一点点啃掉。现在的口径把实测值当**锚点**：
+//   * `used <= 实测那发的体量` ⇒ 按比值缩（历史被裁短了，token 也该跟着少）；
+//   * 变大 ⇒ 实测部分照抄，只对**新增的那几字节**用保守口径（2.5 B/token）补估。
+// 也就是「实测 + 新增字节的保守估算」：稳态（体量差不多）时估算 ≈ 实测。
 fn clamp_est_input_tokens(used_bytes: usize) i64 {
     if g_clamp_real_tokens > 0 && g_clamp_body_bytes > 0 && used_bytes > 0 {
         // 左操作数先落进具名局部：`*%` 挂在强制转换/括号表达式上会退成 32 位
         // （见 uya 的算术纪律），这里的乘积是 1e13 量级。
         var ub: i64 = used_bytes as i64;
-        const prod: i64 = ub *% g_clamp_real_tokens;
-        var den: i64 = g_clamp_body_bytes as i64;
-        const est: i64 = prod / den;
-        if est > 0 {
-            return est;
+        var mb: i64 = g_clamp_body_bytes as i64;
+        if ub <= mb {
+            const prod: i64 = ub *% g_clamp_real_tokens;
+            const shrink: i64 = prod / mb;
+            if shrink > 0 {
+                return shrink;
+            }
+        } else {
+            return g_clamp_real_tokens
+                +% cmp_est_tokens((ub -% mb) as usize);
         }
     }
     return cmp_est_tokens(used_bytes);
@@ -852,12 +895,14 @@ fn clamp_note_floor(cfg: &const Config, est: i64) void {
 fn clamp_output_to_window(cfg: &const Config, used_bytes: usize,
                           want: i64) i64 {
     var mt: i64 = want;
+    g_clamp_starved = false;
     if cfg.context_window > 0 {
         const est: i64 = clamp_est_input_tokens(used_bytes);
         var room: i64 = cfg.context_window -% est;
         if room < RESP_MSG_MIN_TOKENS {
             // 再小只会被端点直接拒掉（OpenAI 那条 <16 的硬约束），不如给下限。
             room = RESP_MSG_MIN_TOKENS;
+            g_clamp_starved = true;
             clamp_note_floor(cfg, est);
         } else if room >= CLAMP_ROOM_COMFORT {
             g_clamp_floor_noted = false;
