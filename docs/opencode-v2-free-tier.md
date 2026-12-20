@@ -1,7 +1,8 @@
 # OpenCode V2 免费模型：CLI 能用而 uya-agent 不能用
 
 > 记录日期：2026-12-20（UTC；本机时区 +0800）。
-> 范围：根因、证据、可用方案与桥接配置；不改 uya-agent 源码，不改已有 conf。
+> 范围：根因、证据与**单文件部署下的可行路径**（不推荐/不交付外部
+> Bun 桥）；不改 uya-agent 源码，不改已有 conf。
 
 ## 1. 现象与一句话结论
 
@@ -29,8 +30,8 @@ Model deepseek-v4.1-flash-free isn't included in OpenCode Go.
 |---|---|---|
 | Go 目录 + conf key | `/zen/go/v1` + chat | 免费模型 400；`subq-savant-1.4-free` 200 |
 | V2 直连 + API key | `/inference/openai/v1` | 免费模型 429；还需客户端门槛 |
+| 原生 uya-agent 直连 V2 free | `/inference/openai/v1` | 429（TLS/HTTP 指纹不满足） |
 | 官方 CLI（Bun） | V2 主目录 | 平时 200；02:59:34Z 配额耗尽时同样 429 |
-| 本地 Bun 桥 | `127.0.0.1:18080` | 门槛方案；离线自测由工人 A 报告，线上成功待验证 |
 
 ## 2. 根因一：conf 路由到了 OpenCode Go 目录
 
@@ -193,137 +194,88 @@ curl 与官方 CLI 实测。
 Go 目录的 `subq-savant-1.4-free` 不受上述限制（实测 200）；付费
 `deepseek-v4.1-flash` 走 Go 会得到 `GoUsageLimitError`。
 
-## 5. 可用方案
+## 5. 单文件前提下的方案
 
-### 5.1 方案 A：本地 Bun 桥接（目标：免费 `deepseek-v4.1-flash-free`）
+### 5.1 单文件边界
 
-原理：uya-agent 不改代码，只把 `BASE_URL` 指到本机桥；桥用 Bun 出站，
-补齐 §3 的门槛，再由上游按 `public` / 真 key 与出口配额放行。
+uya-agent 是单文件静态二进制，不依赖 Bun / opencode 运行时。任何需要
+Bun 侧车、外部进程或本机转发的桥接方案，都违背单文件部署的初衷。
+因此本轮已停止并撤回桥接方案：桥脚本未合入本仓库，本轮新建的桥接
+conf 也已删除；不交付外部 Bun 桥，也不在仓库保留桥接配置。
 
-相关文件（桥实现与离线自测由并行工人 A 落地；验证以 worker A 报告为准）：
+### 5.2 方案 A（推荐，纯 uya-agent 单文件）：Go 路由免费模型
 
-- `scripts/opencode_free_bridge.mjs`：Bun 上的本地转发服务，监听
-  `127.0.0.1:18080`，把 uya-agent 的 OpenAI-compatible 请求转发到
-  `https://opencode.ai/inference/...`。
-- `scripts/opencode_free_bridge.sh`：后台起桥；`GET /healthz` 探就绪。
-- `testdata/opencode_free_bridge/selftest.py`：离线自测脚本。
-- Bun 运行时：launcher 优先用 `PATH` 里的独立 `bun`；本机没有独立
-  `bun` 时才回退复用已安装的 opencode 二进制当 Bun 运行时：
-  `BUN_BE_BUN=1 /home/winger/.opencode/bin/opencode`。
+走 OpenCode Go 路由，用 Go 目录里免费的 `subq-savant-1.4-free`：
 
-**桥不等于 opencode CLI**：桥只是本地转发服务，不是调用 opencode CLI，
-也不需要启动 opencode 进程或服务；它只需要一个 Bun 运行时来产生 Bun 的
-TLS/HTTP 指纹。`scripts/opencode_free_bridge.sh` 优先用 `PATH` 里的独立
-`bun`；本机没有独立 `bun` 时才回退复用已安装的 opencode 二进制当 Bun
-运行时（`BUN_BE_BUN=1`）。因此本机不需要额外安装 opencode CLI（已经在
-了），也不必启动它；装了独立 `bun` 后桥可以完全脱离 opencode。免费配额
-按公网出口 IP 计，装不装 opencode 不改变配额。
+- 现有 `/home/winger/opencode.subq-savant-1.4-free.conf` 无需改动即可
+  使用：`BASE_URL=https://opencode.ai/zen/go/v1/`、
+  `api=openai-completions`、context 4M、Go 真 key。
+- uya-agent 实测输出 `pong`（HTTP 200）。
+- Go 目录另有等价前缀 `/inference/go/v1`
+  （chat 为 `/inference/go/openai/v1/chat/completions`）。
+- 付费 `deepseek-v4.1-flash` 受 Go 配额限制：conf key 的
+  weekly/monthly 100% → `GoUsageLimitError`；opencode CLI 存的 key
+  monthly 100%。
+- `deepseek-v4.1-flash-free` **不在 Go 目录**。
 
-桥对免费模型做的补齐：
+### 5.3 方案 B（若必须 `deepseek-v4.1-flash-free`）
 
-- 官方 headers：UA `opencode/latest/2.0.29/cli`、`x-opencode-client:
-  cli`、`x-opencode-project: global`、会话头（`x-opencode-session-id`
-  / `x-opencode-session` / `x-session-affinity` / `X-Session-Id`）；
-  `Authorization` 为空时补 `Bearer public`。
-- system prompt 补 `<env>` 块（`Working directory:` 可填任意路径）。
-- 确保 `stream: true`；`tools` 不足 2 个官方白名单名时补 stub。
-- 出站在 Bun 内完成，因此带 Bun 的 TLS ClientHello/HTTP1 指纹。
+目前只有官方 OpenCode 客户端（CLI/App，自带 Bun 运行时）在免费配额
+可用时能用；它不在 uya-agent 单文件部署链上。免费配额按出口 IP 计、
+当前耗尽（约 04:10Z / 本机 12:10 重置），官方 CLI 在 02:59:34Z 也
+同样 429，所以此刻也无法作为可用替代。
 
-启动与探活（仓库根）：
+### 5.4 方案 C（保持单文件的唯一原生路线，未做/不建议）
 
-```bash
-bash scripts/opencode_free_bridge.sh
-curl -fsS http://127.0.0.1:18080/healthz
-```
+在 uya-agent 自有 TLS 栈里仿制 Bun 的 TLS ClientHello(JA4)+HTTP/1
+指纹。刚实测的 ClientHello 对比：
 
-离线自测入口（具体参数以 worker A 脚本为准）：
+- Bun fetch：ClientHello 1478 字节、TLS1.3、17 个密码套件
+  （1301/1302/1303/c02b/.../0035）、12 个扩展（含 ALPN http/1.1、
+  key_share、supported_versions、psk 等）。
+- uya-agent 自有 ClientHello：TLS1.2、3 个套件、4 个扩展
+  （SNI/supported_groups/ec_point_formats/sig_algs），无
+  ALPN/TLS1.3/key_share。
 
-```bash
-python3 testdata/opencode_free_bridge/selftest.py
-```
+要过门槛需大改 TLS 栈（TLS1.3 握手/扩展/GREASE/ALPN/key_share/
+握手成功），工程大且脆弱，网关也可能再改校验。本轮不做，只作为
+记录；是否值得上线由用户决定。
 
-新建配置 `/home/winger/opencode.deepseek-v4.1-flash-free.bridge.conf`
-（权限 644）。内容：
+### 5.5 两条运行提醒
 
-```bash
-unset UYA_AGENT_PROXY
-export UYA_AGENT_BASE_URL="http://127.0.0.1:18080/inference/openai/v1"
-export UYA_AGENT_MODEL="deepseek-v4.1-flash-free"
-export UYA_AGENT_API="openai-completions"
-export UYA_AGENT_REASONING_EFFORT="max"
-export UYA_AGENT_API_KEY="public"
-export UYA_AGENT_CONTEXT_WINDOW="200000"
-export UYA_AGENT_MAX_TOKENS="32000"
-export UYA_AGENT_PROVIDER="opencode"
-export UYA_AGENT_USER_AGENT="opencode/latest/2.0.29/cli"
-```
-
-核对：uya-agent **认** `UYA_AGENT_MAX_TOKENS`（`src/agent/agent.uya`
-的 env 解析 + `Makefile` 的 `e2e-maxtokens`），写 `32000` 合法；
-`--print-config` 会显示 `max_tokens = 32000  (source: env)`。
-
-使用：
-
-```bash
-. /home/winger/opencode.deepseek-v4.1-flash-free.bridge.conf
-build/uya-agent --api-retry-max 0 --print-config
-build/uya-agent --api-retry-max 0 "只回复 pong"
-```
-
-两条运行注意：
-
-- **流式不能关**：门槛要求 `stream: true`，不要加 `--no-stream`。
 - **429 防无限重试**：uya-agent 默认 `api_retry_max` 不限（见
-  `src/agent/ag_config.uya`），免费配额 429 会无限退避重发。排障时
-  用 `--api-retry-max 0`（或 `UYA_AGENT_API_RETRY_MAX=0`）让失败立停。
+  `src/agent/ag_config.uya`），遇到 429 会无限退避。排障用
+  `--api-retry-max 0`（或 `UYA_AGENT_API_RETRY_MAX=0`）。
+- **流式不能关**：V2 free 门槛要求 `stream: true`；若将来做原生
+  兼容，勿加 `--no-stream`。
 
-### 5.2 当前限制与验证状态
+### 5.6 当前限制与验证状态
 
-- **离线自测 + Go 通路**：由并行工人 A 实现并验证，以 worker A 报告
-  为准；复跑入口见 §5.1。
-- **免费模型线上成功**：**本轮未做，不能宣称已成功**。02:59Z 时免费
-  配额耗尽，预计约 04:10Z（本机 12:10）重置；届时或换公网出口后可
-  再测。官方 CLI 在 02:59:34Z 同样 429。
-- 免费配额按公网出口 IP 计；桥不绕过配额，换 SID 无效。
-
-### 5.3 替代方案（目前可用）
-
-1. **Go 免费模型 `subq-savant-1.4-free`**：免费、当前可用；
-   `/zen/go/v1` 或 `/inference/go/v1` + `openai-completions` +
-   Go 真 key。uya-agent 实测输出 `pong`（200）。可用现有 Go conf
-   的 key、只覆盖模型名复测（不改已有 conf）：
-
-   ```bash
-   . /home/winger/opencode.deepseek-v4.1-flash-free.conf
-   UYA_AGENT_MODEL=subq-savant-1.4-free \
-   UYA_AGENT_API=openai-completions \
-   build/uya-agent --api-retry-max 0 "只回复 pong"
-   ```
-
-2. **`deepseek-v4.1-flash` 付费模型走 Go**：受 Go 配额限制。
-   conf key 的 weekly/monthly 为 100%；opencode CLI 存 key 的
-   monthly 为 100%（resets 6d8h）；付费请求会得 `GoUsageLimitError`。
-3. **官方 opencode CLI**：同样要等配额；`subq-savant-1.4-free` 在
-   `opencode-go` 上继续成功。
+- **免费模型线上成功**：本轮未做，不能宣称已成功。02:59Z 时免费
+  配额耗尽，预计约 04:10Z（本机 12:10）重置；届时或换出口后可再测。
+  官方 CLI 在 02:59:34Z 同样 429。
+- 免费配额按公网出口 IP 计；换 SID 无效。
+- 桥已撤回，不再作为方案或验证对象。
 
 ## 6. 风险与边界
 
-- 桥是在**模拟 OpenCode 官方客户端**（UA、会话头、`<env>`、工具 stub、
-  Bun 传输指纹），不是官方 API。免费权益仅限 OpenCode 客户端；网关
-  可能随时更新或改变校验，并存在服务条款风险。
-- 仅用于兼容性研究与个人路由；不绕过配额：出口 IP 配额耗尽仍 429，
-  换 SID 无用。
-- 本仓不改 uya-agent 源码；现有 conf 一律不动；新 conf 只用 `public`。
-- 建议在配额重置后再补一次免费模型线上成功验证，并更新 §5.2。
+- **单文件边界**：uya-agent 是单文件静态二进制，不依赖 Bun / opencode
+  运行时；任何需要 Bun 侧车或外部进程的桥接都违背单文件部署初衷。
+  本轮已停止/撤回桥脚本，并删除新建的桥接 conf；本仓不保留桥文件。
+- **原生指纹仿制（方案 C，若将来做）**：是在模拟 OpenCode 官方
+  客户端传输指纹，不是官方 API。免费权益仅限 OpenCode 客户端；
+  网关可能随时更新或改变校验，并存在服务条款风险；TLS 栈改动大、
+  脆弱。
+- 仅用于兼容性研究与个人路由；不绕过配额：出口 IP 配额耗尽仍会
+  429，换 SID 无用。
+- 本仓不改 uya-agent 源码；现有 conf 一律不动。
+- 免费模型线上成功仍待配额重置或换出口后补测（见 §5.6）。
 
 ## 7. 相关文件
 
-- 新建桥接 conf：
-  `/home/winger/opencode.deepseek-v4.1-flash-free.bridge.conf`
-- 原 Go conf（未改）：
-  `/home/winger/opencode.deepseek-v4.1-flash-free.conf`
-- 桥脚本/自测（工人 A）：
-  `scripts/opencode_free_bridge.mjs`、
-  `scripts/opencode_free_bridge.sh`、
-  `testdata/opencode_free_bridge/selftest.py`
+- 本文：`docs/opencode-v2-free-tier.md`
 - 设计索引：`DESIGN.md` §19.59
+- 可用的 Go 免费模型 conf（未改）：
+  `/home/winger/opencode.subq-savant-1.4-free.conf`
+- 原 Go conf（未改，Go 路由仍会 400 not included）：
+  `/home/winger/opencode.deepseek-v4.1-flash-free.conf`
