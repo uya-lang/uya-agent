@@ -165,7 +165,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/net/httpc.uya src/net/tlsa.uya src/net/httpsrv.uya src/net/httpstream.uya src/net/ahttp.uya src/net/llm.uya src/net/allm.uya src/net/retryx.uya src/net/sse.uya src/net/webx.uya \
        src/term/emu.uya src/term/emu_op.uya src/term/emu_vt.uya \
        src/term/oscin.uya src/term/mdview.uya src/term/tasks.uya src/term/tty.uya src/term/pty.uya src/term/pane.uya \
-       src/term/tui/style.uya src/term/tui/keys.uya src/term/tui/frame.uya src/term/tui/entry.uya src/term/tui/screen.uya src/term/tui/queue.uya src/term/tui/sel.uya src/term/tui/overlay.uya src/term/tui/tabs.uya src/term/tui/paneblit.uya src/term/tui/panein.uya src/term/tui/status.uya src/term/tui/ask.uya src/term/tui/watch.uya src/term/tui/diff.uya src/term/tui/hook.uya src/term/tui/inp.uya \
+       src/term/tui/style.uya src/term/tui/chip.uya src/term/tui/keys.uya src/term/tui/frame.uya src/term/tui/entry.uya src/term/tui/screen.uya src/term/tui/queue.uya src/term/tui/sel.uya src/term/tui/overlay.uya src/term/tui/tabs.uya src/term/tui/paneblit.uya src/term/tui/panein.uya src/term/tui/status.uya src/term/tui/ask.uya src/term/tui/watch.uya src/term/tui/diff.uya src/term/tui/hook.uya src/term/tui/inp.uya \
        src/term/view.uya src/term/watch.uya \
        src/ui/ui_port.uya src/ui/be_null.uya src/ui/be_tui.uya src/ui/be_events.uya src/ui/ui_reg.uya src/ui/ui_fwd.uya \
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
@@ -184,7 +184,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/selftest/st_sess_clamp_auto.uya \
        src/selftest/st_wt_worker.uya \
        src/selftest/st_redact_bgn.uya \
-       src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_tabs.uya src/selftest/tuis_pane.uya src/selftest/tuis_user.uya src/selftest/tuis_panein.uya src/selftest/tuis_ptytab.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya src/selftest/tuis_input_wrap.uya src/selftest/tuis_pane_scroll.uya src/selftest/emu_vt.uya \
+       src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_tabs.uya src/selftest/tuis_pane.uya src/selftest/tuis_user.uya src/selftest/tuis_panein.uya src/selftest/tuis_ptytab.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya src/selftest/tuis_input_wrap.uya src/selftest/tuis_imgchip.uya src/selftest/tuis_pane_scroll.uya src/selftest/emu_vt.uya \
        src/selftest/tuis_overlay_wheel.uya \
        src/selftest/tuis_overlay_budget.uya \
        src/selftest/tuis_hint_caret.uya \
