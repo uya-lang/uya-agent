@@ -13,7 +13,8 @@
 //   ④ 结果**不许超过触发阈值**（否则下一轮会被再剪一次）也**不许比原文长**；
 //   ⑤ 预算太小或保留量不足预算 1/4 时**退回通用规则**（任何输入都不比旧行为更差）；
 //   ⑥ 压缩压力口径 = `usage_in + usage_cache_read`（= prompt_tokens，与 DSH tokenMeter 一致），
-//   拿不到 usage 时退化成「字节 / 4」估算；触发线 `floor(window × 0.8)`；
+//   拿不到 usage 时退化成「字节 / 4」估算；硬触发线 `floor(window × 0.8)`，
+//   增量线 = 压后基线 + `floor(window × 50%)`（窗口未知退回 150k 兜底）；
 //   ⑦ 压缩的**硬规则**：摘要不比被遮蔽内容短就**拒绝**（否则「压缩」会反而撑大上下文）；
 //   ⑧ **两套 token 口径不许合并**：调度用 `bytes / 4`（中位口径，估偏只是早晚一步的事），
 //   安全用 `CMP_EST_*`（2.5 B/tok，低估会让请求发出去被窗口拒掉 —— 那条路上没有第二次机会）。
@@ -27,8 +28,8 @@
 //      只在**构请求**时生效（不动历史），所以天然幂等；标记逐字对齐 DSH：
 //      "\n\n[... tool result middle pruned ...]\n\n"
 //   2) **自动压缩**：step 边界测压，过窗口硬线 floor(contextWindow×0.8) 或
-//      绝对/增长线（大窗口按比例抬高：1M 下 450k/350k）时，
-//      调一次模型把**较早的一段**对话压成 checkpoint，替换成一条 user 消息：
+//      增量线（上次压后基线 + floor(contextWindow×50%)；窗口未知退回 150k）
+//      时，调一次模型把**较早的一段**对话压成 checkpoint，替换成一条 user 消息：
 //      CHECKPOINT_PREAMBLE + "\n\n" + <compacted-summary>…</compacted-summary>。
 //      保留最近 retainRatio(0.16) 的原文；摘要不比被遮蔽内容短就拒绝（DSH 的硬规则）。
 //
@@ -673,40 +674,27 @@ export fn cmp_project_pressure(pressure: i64, before_bytes: usize,
 //   **大窗口模型上「占满 0.8 窗口才压」等于永不压**。这条线对小窗口是对的
 //   （那里 0.8 窗口就是几十 k），对大窗口就失效了。
 //
-// 判据（三条任一成立就该压，都只看「体量」）：
-//   ① 窗口线：`pressure >= window × 0.8` —— 原有行为，一字不改（硬安全线）；
-//   ② 绝对线：`pressure >= cmp_soft_limit_for(window)`（小窗口仍是
-//      cmp_soft_limit_tokens）。超过它以后每一步的边际成本
-//      （每轮重发全部历史）已经明显高于压一次的损失；
-//   ③ 增长线：`pressure >= cmp_growth_floor_for(window)` 且
-//      `pressure >= 基线 × cmp_growth_permille/1000`（小窗口地板仍是
-//      cmp_growth_floor_tokens）。基线是**上一次压缩之后**的压力，
-//      所以这条线天然带滞回：压完掉到基线以下，要重新长到 N 倍才会再压，
-//      不会每步都压。
-// 三条都只回答「该不该压」，真正压不压还要过 `cmp_shadow_count` 与摘要预算闸门
+// 2026-12 用户指令：压缩控制的**增量**应为 `window × 50%` —— 以上次压缩后的
+// 压力基线为起点，压力再涨满 `floor(window × 50%)` 才再次触发。
+// 判据（只看「体量」，按窗口是否已知分两档）：
+//   ① 窗口硬线：`pressure >= floor(window × 0.8)` —— 原有行为，一字不改；
+//   ② 已知窗口的增量线：`pressure >= cmp_growth_target(基线, window)`，即
+//      `基线 + floor(window × cmp_growth_increment_permille / 1000)`。
+//      基线是**上一次压缩之后**的压力（首次采到压力时播种），所以这条线
+//      天然带滞回：压完掉到基线以下，要再涨满 window×50% 才会再压；
+//   ③ 窗口未知（<=0）：退回固定兜底线 `cmp_soft_limit_tokens`（150k 兜底）。
+// 判据只回答「该不该压」，真正压不压还要过 `cmp_shadow_count` 与摘要预算闸门
 // （见 agent_maybe_compact）—— 没有可遮蔽的段就压不动，这里不越权。
 
-// 单请求体量的经验上限（token）。0 = 关掉这条线（回到只看窗口的老行为）。
+// 窗口未知（<=0）时的固定兜底线（token）；已知窗口**不**看它（只走 0.8 硬线
+// 与增量线）。0 = 关掉这条线。
 // 150000 是实测调出来的，不是拍的：60k 时 webcore 压了 17 次、token 反而涨到
 // 2.43 倍（每次压缩都要多发一发摘要请求，压得太勤就是纯亏）；150k 只压 4 次，
 // token 与不压缩持平（2,559k vs 2,587k）、轮数 53 vs 47。
 export var cmp_soft_limit_tokens: i64 = 150000;
 
-// 增长线：涨到基线的多少千分比就收敛。2500‰ = 2.5 倍。0 = 关掉这条线。
-export var cmp_growth_permille: i64 = 2500;
-
-// 增长线的地板：压力低于它不谈「涨了没涨」（几千 token 的小会话不该被压）。
-export var cmp_growth_floor_tokens: i64 = 60000;
-
-// 大窗口下固定 150k/60k 太早：超过 1M 窗口的 15%/6% 就压，
-// 实测 webcore 89 步里压了 6 次、dsh 0 次。按窗口比例抬高下限，
-// 0 = 关掉比例项（回到固定值，便于 A/B）。
-// 2026-12 二调：300‰/200‰ 让 1M 窗口的增长地板停在 200k —— session-34a65f3b
-// 155 步里压了 8 次（触发压力 203,689–235,373），每次清空前缀约 34–63k fresh。
-// 抬到 450‰/350‰（1M：绝对线 450k、增长地板 350k）后模拟同轨迹压 8→4 次，
-// 压缩 fresh 417,979→约 305k；窗口硬线 800k 不动，固定 150k/60k 仍托住小窗口。
-export var cmp_soft_window_permille: i64 = 450;
-export var cmp_growth_window_permille: i64 = 350;
+// 增量线的窗口比例（千分比）：默认 500‰ = 窗口的 50%。0 = 关掉增量线。
+export var cmp_growth_increment_permille: i64 = 500;
 
 // 上一次压缩之后的压力基线（token）。-1 = 还没采到过。
 export var cmp_growth_base_tokens: i64 = -1;
@@ -716,84 +704,47 @@ export fn cmp_growth_reset(pressure: i64) void {
     cmp_growth_base_tokens = pressure;
 }
 
+// 增量线的触发目标：`base + floor(context_window × 增量千分比)`。
+// base<=0 / 窗口未知 / 旋钮<=0 / 算出的增量<=0 时返回 0（= 这条线不成立）。
+export fn cmp_growth_target(base: i64, context_window: i64) i64 {
+    if base <= 0 || context_window <= 0
+        || cmp_growth_increment_permille <= 0 {
+        return 0;
+    }
+    const inc: i64 =
+        (context_window *% cmp_growth_increment_permille) / 1000;
+    if inc <= 0 {
+        return 0;
+    }
+    return base +% inc;
+}
+
 // 该不该压？`pressure` = 当前 prompt 压力（token），`window` = 上下文窗口。
+// 已知窗口走 0.8 硬线 + 基线增量线；窗口未知走固定 150k 兜底。
 export fn cmp_should_compact(pressure: i64, context_window: i64) bool {
     if pressure <= 0 {
         return false;
     }
-    // ① 窗口线（原行为，逐字不变）
+    // ① 窗口硬线（原行为，逐字不变）
     const limit: i64 = cmp_pressure_limit(context_window);
     if limit > 0 && pressure >= limit {
         return true;
     }
-    // ② 绝对线
-    if cmp_soft_limit_tokens > 0 && pressure >= cmp_soft_limit_tokens {
-        return true;
+    // ② 窗口未知：退回固定兜底线（原行为）
+    if context_window <= 0 {
+        return cmp_soft_limit_tokens > 0
+            && pressure >= cmp_soft_limit_tokens;
     }
-    // ③ 增长线：只跟「上一次压完之后」的基线比，天然带滞回
-    if cmp_growth_permille > 0 && cmp_growth_base_tokens > 0
-        && pressure >= cmp_growth_floor_tokens {
-        const target: i64 =
-            (cmp_growth_base_tokens *% cmp_growth_permille) / 1000;
-        if pressure >= target {
-            return true;
-        }
-    }
-    return false;
+    // ③ 已知窗口：基线 + floor(window × 增量千分比)
+    const target: i64 =
+        cmp_growth_target(cmp_growth_base_tokens, context_window);
+    return target > 0 && pressure >= target;
 }
 
-// 窗口相对版的绝对线：大窗口下按比例抬高，小窗口仍用固定下限。
-export fn cmp_soft_limit_for(context_window: i64) i64 {
-    var limit: i64 = cmp_soft_limit_tokens;
-    if cmp_soft_window_permille > 0 && context_window > 0 {
-        const rel: i64 =
-            (context_window *% cmp_soft_window_permille) / 1000;
-        if rel > limit {
-            limit = rel;
-        }
-    }
-    return limit;
-}
-
-// 窗口相对版的增长线地板：同上。
-export fn cmp_growth_floor_for(context_window: i64) i64 {
-    var floor: i64 = cmp_growth_floor_tokens;
-    if cmp_growth_window_permille > 0 && context_window > 0 {
-        const rel: i64 =
-            (context_window *% cmp_growth_window_permille) / 1000;
-        if rel > floor {
-            floor = rel;
-        }
-    }
-    return floor;
-}
-
-// 窗口相对版：窗口线不变；绝对线/增长线用 for() 的窗口比例。
-// 这是 agent_maybe_compact 实际用的判据；cmp_should_compact 保留
-// 固定阈值语义，给旧测试/旧配置做对照。
+// 同一条判据的兼容入口（保留给旧测试/调用方）：直接转调 cmp_should_compact。
 export fn cmp_should_compact_window(pressure: i64,
     context_window: i64) bool {
-    if pressure <= 0 {
-        return false;
-    }
-    const limit: i64 = cmp_pressure_limit(context_window);
-    if limit > 0 && pressure >= limit {
-        return true;
-    }
-    const soft: i64 = cmp_soft_limit_for(context_window);
-    if soft > 0 && pressure >= soft {
-        return true;
-    }
-    const floor: i64 = cmp_growth_floor_for(context_window);
-    if cmp_growth_permille > 0 && cmp_growth_base_tokens > 0
-        && pressure >= floor {
-        const target: i64 =
-            (cmp_growth_base_tokens *% cmp_growth_permille) / 1000;
-        if pressure >= target {
-            return true;
-        }
-    }
-    return false;
+    return cmp_should_compact(pressure, context_window);
 }
 
 // ── 上下文感知闸门（2026-10-23）────────────────────────────
@@ -835,7 +786,7 @@ fn cmp_est_gain_bytes(shadow_bytes: usize) usize {
 }
 
 // 上下文感知版：先过原来的体量线，再过“值不值得压”的三道闸门。
-// 窗口线是安全线，仍然无条件生效；绝对线/增长线要过：
+// 窗口线是安全线，仍然无条件生效；增量线/未知窗口兜底要过：
 //   ① 阴影段至少 cmp_min_shadow_bytes；
 //   ② 估算净收益至少 cmp_min_gain_bytes；
 //   ③ 距上次自动压缩至少 cmp_compact_cooldown_steps 步，
