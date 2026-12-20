@@ -13625,3 +13625,28 @@ JSON；leaf SHA256、JA4 一致。05:2xZ Console key+时间编码 sid 官方头/
   夹具思考量缩到 440 KB（fit 预算内，仍保留字节估算虚高形状），starve 反证
   改用显式超大请求体。
 
+### 19.61 P202：DSH 默认模型 maxTokens/contextWindow 泄漏 → env 覆盖模型后反复 max-tokens 截断
+
+现场与修法见 `docs/diag-maxtokens-dsh-leak.md`。要点：
+
+- 症状：env 指定 `UYA_AGENT_MODEL=deepseek-v4.1-flash`（窗口 1M）+ `reasoning_effort=max`，
+  但 `--print-config` 的 `max_tokens` 仍是 `32768 (source: dsh-settings)`；每步
+  `outputTokens=reasoningTokens=32768`、正文为空、`turn/end max-tokens`。
+- 根因：`agent_apply_dsh` 无条件把 `$DSH_HOME/settings.yaml` 里 `agent-default-model`
+  模型的 `maxTokens`/`contextWindow` 灌进 `cfg`（本机默认模型是 `qwen4-35b`，
+  `maxTokens: 32768`），哪怕生效模型已被 env/CLI/pf 换掉；`agent_model_adopt_caps`
+  只在 `cfg.max_tokens == 0` 时补值，陈旧上限不随 `/model`、`--model`、`--resume`
+  重算。
+- 修法：`agent_apply_dsh` 仅在生效 `(provider, model)` 仍是 DSH `agent-default-model`
+  那一条时才灌 `dsh.max_tokens`/`dsh.context_window`；新增
+  `agent_maxtokens_settle(cfg)`（与 `agent_ctxwin_settle` 同形：显式 env/cli 钉住
+  不动，否则按当前 `(provider, model)` 查目录取 `maxTokens`，没有就清成 0 交给
+  P199 的自动窗口/默认 256000），在 main 收尾、`agent_model_apply` 两支与
+  `agent_session_model_pick` 调用。
+- 自测：新增 `selftest[maxtokens]`（`src/selftest/st_maxtokens.uya`）：env 覆盖模型
+  不继承 DSH 默认模型能力、settle 采用目录 `maxTokens` / 清陈旧上限 / 显式钉住不动 /
+  切换跟随。
+- 验收：`make build`、`make lint-size`、`MODEL_ONLY` / `SESS_ONLY` 全绿；真机
+  `--print-config`（env 覆盖模型）→ `max_tokens = 1000000 (source: auto-window)`，
+  默认模型仍 `32768 (source: dsh-settings)`。
+
