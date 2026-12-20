@@ -403,10 +403,12 @@ fn agent_emit_images_json(w: &JsonWriter, att: &const byte, att_len: usize, resp
     return true;
 }
 
-// 请求缓冲要装得下「附件读进来再 base64」的那一份（4/3 膨胀 + data URI 前缀）。
-// 不把这一份算进去的话，构请求会在 jw_overflow 上静默失败（见 request_bytes_needed）。
+// 请求缓冲要装得下「附件读进来再 base64」的那一份（4/3 膨胀 + data URI 前缀 +
+// 每张图的 JSON 外壳余量）。不把这一份算进去的话，构请求会在 jw_overflow 上静默
+// 失败（见 request_bytes_needed）。
 fn agent_request_img_extra(h: &const History) usize {
     var total: usize = 0;
+    var imgs: usize = 0;
     var i: usize = 0;
     while i < h.len {
         const m: &const Msg = msg_at(h, i);
@@ -416,7 +418,8 @@ fn agent_request_img_extra(h: &const History) usize {
             if imgx_list_parse(m.extra as &const byte, m.extra_len, &list) {
                 var k: usize = 0;
                 while k < list.len {
-                    total = total + list.items[k].bytes;
+                    total = total +% list.items[k].bytes;
+                    imgs = imgs +% 1;
                     k = k + 1;
                 }
             }
@@ -426,11 +429,52 @@ fn agent_request_img_extra(h: &const History) usize {
     if total == 0 {
         return 0;
     }
-    return total + (total / 3) + 4096;
+    // 每张图另有 data URI 前缀与 JSON 外壳（4/3 只算 base64 本体）。
+    return total +% (total / 3) +% 4096 +% (imgs *% 256);
 }
 
-// 估出这一次请求要多大的缓冲：`h.bytes*2 + 8192 + 8192 + model.len*2 + img_extra`。
-// 多算不亏（够用一次分配），少算就是构请求失败。
+// 一条消息在请求体里的最坏字节数（chat / responses 取大者）：固定外壳 +
+// 正文/思考的真实 JSON 转义长度 + extra 的最坏膨胀。
+// P203：文本与思考按 `jw_str_esc_len` 精确算（控制字节最坏 6 倍，不能再拿
+// `h.bytes * 2` 拍脑袋）；assistant tool_calls 的 extra 在 chat 侧走 jw_raw、
+// 在 responses 侧解析后重新 `jw_str`（最坏 6 倍 + 每条调用外壳），按 8 倍留足。
+// user 消息带图片时 extra 只是路径清单，图片字节由 `img_extra` 另算。
+fn msg_request_bound(m: &const Msg) usize {
+    var total: usize = 512;
+    if m.text_len > 0 {
+        total = total +% jw_str_esc_len(m.text as &const byte, m.text_len);
+    } else {
+        total = total +% 2;
+    }
+    if m.reasoning_len > 0 {
+        total = total
+            +% jw_str_esc_len(m.reasoning as &const byte, m.reasoning_len);
+    }
+    if m.extra_len > 0 {
+        if m.role == ROLE_USER {
+            total = total +% 256;
+        } else {
+            total = total +% (m.extra_len *% 8 +% 128);
+        }
+    }
+    return total;
+}
+
+// 整份历史在请求体里的最坏字节数（逐条按 `msg_request_bound` 累加）。
+fn history_request_bound(h: &const History) usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    while i < h.len {
+        total = total +% msg_request_bound(msg_at(h, i));
+        i = i + 1;
+    }
+    return total;
+}
+
+// 估出这一次请求要多大的缓冲：历史最坏转义上界 + 固定开销 + 真实 tools 长度 +
+// model 转义余量 + 图片附件。多算不亏（够用一次分配），少算就是构请求失败。
+// P203：历史侧改为按 `jw_str_esc_len` / 最坏 extra 膨胀累加（见 `msg_request_bound`）
+// —— 旧口径 `h.bytes * 2` 在工具结果含大量控制字节时会低估到 4 倍以上。
 fn request_bytes_needed(h: &const History, cfg: &const Config) usize {
     const overhead: usize = 8192;
     // tools schema 的真实长度（**不是**拍脑袋的 8192）：两种协议的工具 JSON 形状不同
@@ -444,29 +488,44 @@ fn request_bytes_needed(h: &const History, cfg: &const Config) usize {
     // P51：附件要按「读进来 + base64」之后的大小算（4/3 膨胀）。不算这一份的话，
     // 挂一张大图就会让构请求在 jw_overflow 上静默失败（请求体被截断）。
     const img_extra: usize = agent_request_img_extra(h);
-    return h.bytes * 2 + overhead + tools_max + cfg.model.len * 2 + img_extra;
+    const hist_bound: usize = history_request_bound(h);
+    return hist_bound +% overhead +% tools_max
+        +% (cfg.model.len *% 2) +% img_extra;
 }
 
 // tools schema 序列化后的最大长度（chat / responses 两种形状取大者）。
 // 用**独立**的临时缓冲，绝不碰 g_tools_scratch（那是构请求时的共享 scratch，
 // 在这里改写会把接下来真正要发出去的 tools 换成错的形状）。
+// 缓冲不够就翻倍重试（MCP 插件工具可把 schema 撑过 16 KiB；固定 16 KiB 时
+// 两个形状都会失败，退回 8192 兜底反而低估 —— P203 一并修掉）。
 fn tools_json_max_bytes(allow_shell: bool) usize {
-    var tmp: Buf = buf_new(16384);
-    defer { buf_free(&tmp); }
-    if !buf_valid(&tmp) {
-        return 8192;   // 兜底：分配失败时退回旧口径，构请求自己会再报 overflow
+    var cap: usize = 16384;
+    var tries: i32 = 0;
+    while tries < 5 {
+        var tmp: Buf = buf_new(cap);
+        if !buf_valid(&tmp) {
+            return 8192;   // 分配失败：构请求自己会再报失败
+        }
+        var best: usize = 0;
+        const ok_c: bool = tools_json(&tmp, allow_shell, false);
+        if ok_c && tmp.len > best {
+            best = tmp.len;
+        }
+        const ok_r: bool = tools_json(&tmp, allow_shell, true);
+        if ok_r && tmp.len > best {
+            best = tmp.len;
+        }
+        buf_free(&tmp);
+        if ok_c && ok_r {
+            if best == 0 {
+                return 8192;
+            }
+            return best;
+        }
+        cap = cap * 2;
+        tries = tries + 1;
     }
-    var best: usize = 0;
-    if tools_json(&tmp, allow_shell, false) && tmp.len > best {
-        best = tmp.len;
-    }
-    if tools_json(&tmp, allow_shell, true) && tmp.len > best {
-        best = tmp.len;
-    }
-    if best == 0 {
-        return 8192;
-    }
-    return best;
+    return 8192;
 }
 
 
@@ -532,6 +591,21 @@ fn agent_push_user_with_imgs(h: &History, line: &const Buf, att_out: &Buf, have_
         agent_imgs_clear();
     }
     return pushed;
+}
+
+// P203：构请求失败的原因（诊断与回合级闸门共用一份真值，不靠猜）。
+// 0 = 成功；1 = 请求缓冲溢出；2 = tool_calls JSON 解析失败；3 = 内存不足；
+// 4 = 工具 schema 序列化失败。
+const REQ_BUILD_OK: i32 = 0;
+export const REQ_BUILD_FAIL_OVERFLOW: i32 = 1;
+export const REQ_BUILD_FAIL_CALLS: i32 = 2;
+export const REQ_BUILD_FAIL_OOM: i32 = 3;
+export const REQ_BUILD_FAIL_TOOLS: i32 = 4;
+var g_req_build_fail: i32 = REQ_BUILD_OK;
+
+// 最近一次 `build_model_request` 失败的原因（成功时是 0）。
+export fn request_build_fail_kind() i32 {
+    return g_req_build_fail;
 }
 
 // 构 `chat/completions` 请求体。**字段顺序固定**：model / messages / stream /
@@ -641,6 +715,7 @@ fn build_chat_request(cfg: &const Config, h: &const History, out: &Buf) bool {
     jw_byte(&w, 44);
     jw_key(&w, "tools");
     if !tools_json(&g_tools_scratch, cfg.allow_shell, false) {
+        g_req_build_fail = REQ_BUILD_FAIL_TOOLS;
         return false;
     }
     jw_raw(&w, g_tools_scratch.ptr as &const byte, g_tools_scratch.len);
@@ -697,6 +772,7 @@ fn build_chat_request(cfg: &const Config, h: &const History, out: &Buf) bool {
     }
     jw_byte(&w, 125);
     if jw_overflow(&w) {
+        g_req_build_fail = REQ_BUILD_FAIL_OVERFLOW;
         return false;
     }
     out.len = jw_used(&w);
@@ -1161,6 +1237,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
     const arena_cap: usize = max_extra + 8192;
     const arena_raw: &void = malloc(arena_cap);
     if ((arena_raw as &byte) as usize) == 0 {
+        g_req_build_fail = REQ_BUILD_FAIL_OOM;
         return false;
     }
     defer { free(arena_raw); }
@@ -1259,6 +1336,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
                 }
                 if !resp_emit_calls(&arena, msg_at(h, i).extra, msg_at(h, i).extra_len, &w) {
                     out_err("error: cannot parse tool_calls while building the responses request\n");
+                    g_req_build_fail = REQ_BUILD_FAIL_CALLS;
                     return false;
                 }
                 items = req_map_add(items, REQ_ITEM_CALL, i);
@@ -1310,6 +1388,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
     jw_byte(&w, 44);
     jw_key(&w, "tools");
     if !tools_json(&g_tools_scratch, cfg.allow_shell, true) {
+        g_req_build_fail = REQ_BUILD_FAIL_TOOLS;
         return false;
     }
     jw_raw(&w, g_tools_scratch.ptr as &const byte, g_tools_scratch.len);
@@ -1363,6 +1442,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
     }
     jw_byte(&w, 125);
     if jw_overflow(&w) {
+        g_req_build_fail = REQ_BUILD_FAIL_OVERFLOW;
         return false;
     }
     out.len = jw_used(&w);
@@ -1371,6 +1451,7 @@ fn build_responses_request(cfg: &const Config, h: &const History, out: &Buf) boo
 
 // 按协议组装请求（style 由 api_style_now() 决定，见「线协议」一节）
 fn build_model_request(cfg: &const Config, h: &const History, out: &Buf, style: u8) bool {
+    g_req_build_fail = REQ_BUILD_OK;
     if style == LLM_STYLE_RESPONSES {
         return build_responses_request(cfg, h, out);
     }

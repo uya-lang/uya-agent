@@ -74,6 +74,14 @@ const TR_FAIL_BODY_SHOW: usize = 200;
 // 上游 error.code / error.type 留多少字节。
 const TR_FAIL_CODE_MAX: usize = 64;
 
+// P203：本地构请求失败（还没发出去，没有 HTTP 状态码）的哨兵状态。
+// 负数与真实 HTTP 状态码（>= 100）绝不冲突；不同 kind 取不同哨兵值，
+// 于是「同签名」天然区分请求缓冲溢出 / tool_calls 解析失败 / 内存不足。
+const TR_FAIL_BUILD_OVERFLOW: i32 = -1;
+const TR_FAIL_BUILD_CALLS: i32 = -2;
+const TR_FAIL_BUILD_OOM: i32 = -3;
+const TR_FAIL_BUILD_TOOLS: i32 = -4;
+
 // 预算（进程级：`turn_retry_set_max` 写、`tr_should` 读）。
 var g_turn_retry_max: i32 = TURN_RETRY_MAX;
 // 人（CLI / env）或自测**显式**设过预算吗。没设过且这一进程又不在交互态 ⇒ 一次都不续
@@ -189,6 +197,9 @@ fn tr_why(rc: i32) &const byte {
     }
     if g_turn_retry_hint == TR_HINT_DEGENERATE {
         return "模型空响应（无正文、无工具调用）" as &const byte;
+    }
+    if g_tr_fail_status < 0 {
+        return "本地构请求失败（请求缓冲 / tool_calls 解析）" as &const byte;
     }
     return "这一回合按协议错收场" as &const byte;
 }
@@ -322,6 +333,29 @@ export fn turn_retry_note_proto_fail(status: i32, body: &const byte,
     g_tr_fail_code_len = tr_code_from_body();
 }
 
+// 把构请求失败的类别（`REQ_BUILD_FAIL_*`）映射成负哨兵状态。
+fn tr_build_fail_status(kind: i32) i32 {
+    if kind == REQ_BUILD_FAIL_CALLS {
+        return TR_FAIL_BUILD_CALLS;
+    }
+    if kind == REQ_BUILD_FAIL_OOM {
+        return TR_FAIL_BUILD_OOM;
+    }
+    if kind == REQ_BUILD_FAIL_TOOLS {
+        return TR_FAIL_BUILD_TOOLS;
+    }
+    return TR_FAIL_BUILD_OVERFLOW;
+}
+
+// 记一笔「本回合在发请求之前就构不出请求」（P203）：按失败类别记成负状态码
+// 哨兵，让窄闸门把它当确定性失败数（同一类连续 3 次就落闸，不再无限自动继续）。
+// 顺带清掉上一回合的上游 body/code，免得旧 HTTP 现场混进本地失败签名。
+export fn turn_retry_note_build_fail(kind: i32) void {
+    g_tr_fail_status = tr_build_fail_status(kind);
+    g_tr_fail_code_len = 0;
+    g_tr_fail_body_len = 0;
+}
+
 // 从 body 前缀里解析 `error.code`（没有就 `error.type`）写进 `g_tr_fail_code`。
 // 解析不出来 = 长度 0：签名里这一项就是空的，闸门照常工作（状态码 + 历史长度还在）。
 // 为什么不手写扫描：`foundation/jsonx` 已经有解析器，自己再扫一遍是两份真值。
@@ -396,12 +430,13 @@ fn tr_hist_real_len(h: &const History) usize {
     return n;
 }
 
-// 这条闸门管得着哪一档失败？**只**管「协议错 + 真拿到了 HTTP 错误状态」。
+// 这条闸门管得着哪一档失败？只管「协议错 + 确定性失败现场」：真拿到了 HTTP 错误
+// 状态（>= 400），或 P203 的本地构请求失败（负哨兵状态）。
 // 四条边界是硬要求（P96 的「一直续」不许被这条闸门改写）：
 //   * 网络错 / 传输错（AGENT_NET）—— 照旧无限续；
 //   * 空响应（hint = DEGENERATE，状态码 200）—— 照旧无限续；
 //   * 截断（AGENT_MAX_TOKENS，有正文）—— 照旧无限续；
-//   * 没走到 HTTP 的协议错（状态码 0：malformed SSE 之类）—— 不算「同一签名」。
+//   * 没走到 HTTP、也没有本地哨兵的协议错（状态码 0）—— 不算「同一签名」。
 fn tr_sig_eligible(rc: i32) bool {
     if rc != AGENT_PROTO {
         return false;
@@ -409,7 +444,7 @@ fn tr_sig_eligible(rc: i32) bool {
     if g_turn_retry_hint == TR_HINT_DEGENERATE {
         return false;
     }
-    return g_tr_fail_status >= 400;
+    return g_tr_fail_status >= 400 || g_tr_fail_status < 0;
 }
 
 // 把「这一次的签名」记下来（下一个失败拿它比）。
@@ -437,11 +472,43 @@ fn tr_sig_code_same() bool {
                        &g_tr_fail_code[0] as &const byte, g_tr_sig_code_len);
 }
 
+// 本地构请求失败（P203）落闸时那一行可执行诊断：说清是哪一类本地失败，并给出
+// 这一步能做的事（/compact、/new、检查带二进制输出的工具结果、--context-window）。
+fn tr_no_heal_local_note() void {
+    out_err("[turn-retry] 本地构请求失败（");
+    if g_tr_fail_status == TR_FAIL_BUILD_CALLS {
+        out_err("tool_calls JSON 解析失败");
+    } else if g_tr_fail_status == TR_FAIL_BUILD_OOM {
+        out_err("内存不足");
+    } else if g_tr_fail_status == TR_FAIL_BUILD_TOOLS {
+        out_err("工具 schema 序列化失败");
+    } else {
+        out_err("请求缓冲溢出");
+    }
+    out_err("）连续 ");
+    out_err_dec(g_tr_sig_n as usize);
+    out_err(" 次同一处失败 —— 停止自动继续\n");
+    out_err("  重算同一个请求只会再得到同一个结果（这不是抖动）。\n");
+    if g_tr_fail_status == TR_FAIL_BUILD_OVERFLOW {
+        out_err("  下一步：/compact 压小上下文，或 /new 开个新会话；");
+        out_err("检查带二进制输出的工具结果（控制字节会转义膨胀）；\n");
+        out_err("  也可 --context-window 配合 /compact，或 /continue");
+        out_err(" 手动再试一次\n");
+        return;
+    }
+    out_err("  下一步：/compact 压掉可疑的历史，或 /new 开个新会话；");
+    out_err("也可以 /continue 手动再试一次\n");
+}
+
 // 闸门落下时那一行**可执行**的诊断 —— 屏幕上唯一能救人的东西。
 // 三件事必须说清：上游到底拒了什么（状态码 + 上游 error.code）、body 前 200 字节、
 // 下一步该干什么（/compact 或 /new；手动 /continue 也还能再试）。
 // body 走 `out_diag`（唯一诊断出口）：外来字节**不许**以原文进转录（P19）。
 fn tr_no_heal_note() void {
+    if g_tr_fail_status < 0 {
+        tr_no_heal_local_note();
+        return;
+    }
     out_err("[turn-retry] 上游 HTTP ");
     out_err_dec(g_tr_fail_status as usize);
     out_err(" 连续 ");
