@@ -49,6 +49,11 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 | **为什么这么设计**（分层、不变量、设计取舍） | [DESIGN.md](DESIGN.md) |
 | 改代码的约定（目录/命名/验收纪律/编译器约束） | [CODING.md](CODING.md) |
 
+> **OpenCode V2 免费模型**（`deepseek-v4.1-flash-free`）：根因/门槛、
+> 单文件原生 `UYA_AGENT_OPENCODE_FREE` + native conf（TLS1.3+Bun
+> ClientHello/HTTP1+compat）、零改动 Go 替代 `subq-savant-1.4-free`，见
+> [docs/opencode-v2-free-tier.md](docs/opencode-v2-free-tier.md)。
+
 **English readers**: [README.en.md](README.en.md)（同一份内容的英文版）。
 
 ---

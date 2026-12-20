@@ -49,6 +49,7 @@ use tls.crypto.sha256;
 use tls.ssl.handshake;
 use tls.ssl.context;
 use tls.ssl.record;
+use tls.ssl.tls13;
 use tls.x509.cert.Cert;
 use tls.x509.trust_store;
 use tls.x509.verify.KU_DIGITAL_SIGNATURE;
@@ -1699,6 +1700,22 @@ export fn hc_connect(u: &const Url, timeout_ms: u32, route: &u8) !i32 {
 }
 
 // ============================================================
+// Bun / OpenCode 免费模型 profile 开关
+// ============================================================
+// 读环境变量 `UYA_AGENT_OPENCODE_FREE`：非空且不为 "0" 即开。
+// 默认关 —— profile=0 时 TLS 1.2 与 HTTP/1 请求字节全部走旧路径。
+export fn hc_bun_profile_now() bool {
+    const v: &byte = getenv("UYA_AGENT_OPENCODE_FREE" as &const byte);
+    if (v as usize) == 0 || v[0] == 0 as byte {
+        return false;
+    }
+    if v[0] == 48 as byte && v[1] == 0 as byte {
+        return false;
+    }
+    return true;
+}
+
+// ============================================================
 // TLS 会话
 // ============================================================
 export struct TlsConn {
@@ -1706,6 +1723,7 @@ export struct TlsConn {
     hs: &HandshakeCtx,
     rec: &RecordCtx,
     ctx: &SslContext,
+    tls13: &Tls13Ctx,
     ts: &TrustStore,
     leaf_der: &byte,
     leaf_der_len: usize,
@@ -1724,6 +1742,7 @@ export fn tls_conn_empty() TlsConn {
         hs: null as &HandshakeCtx,
         rec: null as &RecordCtx,
         ctx: null as &SslContext,
+        tls13: null as &Tls13Ctx,
         ts: null as &TrustStore,
         leaf_der: null,
         leaf_der_len: 0,
@@ -1874,6 +1893,18 @@ fn tls_conn_prepare(
     }
     ssl_set_hostname(ctx, host, host_len);
     ssl_set_peer_identity(ctx, host, host_len, host, host_len);
+    c.tls13 = null as &Tls13Ctx;
+    if hc_bun_profile_now() {
+        const t13: &Tls13Ctx = malloc(@size_of(Tls13Ctx)) as &Tls13Ctx;
+        if (t13 as usize) == 0 {
+            return error.HcOutOfMemory;
+        }
+        t13[0] = Tls13Ctx{};
+        tls13_ctx_init(t13, HS_ROLE_CLIENT);
+        c.tls13 = t13;
+        ssl_set_tls13(ctx, t13);
+        ssl_set_profile(ctx, 1);
+    }
 }
 
 // 握手之后按 verify 档位判定信任（`verify` 各档的含义见 `tls_open` 的注释）。
@@ -2271,9 +2302,13 @@ export fn tls_conn_free(c: &TlsConn) void {
     if (c.ts as usize) != 0 {
         free(c.ts as &void);
     }
+    if (c.tls13 as usize) != 0 {
+        free(c.tls13 as &void);
+    }
     c.hs = null as &HandshakeCtx;
     c.rec = null as &RecordCtx;
     c.ctx = null as &SslContext;
+    c.tls13 = null as &Tls13Ctx;
     c.ts = null as &TrustStore;
 }
 
@@ -2346,6 +2381,12 @@ export fn tls_read_some(c: &TlsConn, out: &byte, cap: usize) !usize {
         ssl_read(c.ctx, &cipher[0], clen, out, cap, &plen, &consumed) catch {
             return error.HcIoFailed;
         };
+        if plen == 0 && c.ctx.profile == 1 {
+            if ssl_peer_closed(c.ctx) {
+                return 0 as usize;
+            }
+            continue;   // inner NST / KeyUpdate 等后握手消息：跳过
+        }
         return plen;
     }
 }
@@ -2458,12 +2499,230 @@ fn hc_append_target(u: &const Url, route: u8, out: &Buf) bool {
     return buf_append(out, url_path(u), u.path_len);
 }
 
+// ============================================================
+// Bun profile 的 HTTP/1 头排序（默认 profile=0 不走这里）
+// ============================================================
+const HC_BUN_HDR_MAX: usize = 64;
+
+fn hc_hdr_name_len(raw: &const byte, off: usize, len: usize) usize {
+    var i: usize = 0;
+    while i < len {
+        const c: byte = raw[off + i];
+        if c == 58 as byte || c == 13 as byte || c == 10 as byte {
+            return i;
+        }
+        i = i + 1;
+    }
+    return len;
+}
+
+fn hc_hdr_name_less(raw: &const byte, o1: usize, l1: usize,
+    o2: usize, l2: usize) bool {
+    const n1: usize = hc_hdr_name_len(raw, o1, l1);
+    const n2: usize = hc_hdr_name_len(raw, o2, l2);
+    var m: usize = n1;
+    if n2 < m {
+        m = n2;
+    }
+    var i: usize = 0;
+    while i < m {
+        const a: usize = raw[o1 + i] as usize;
+        const b: usize = raw[o2 + i] as usize;
+        if a != b {
+            return a < b;
+        }
+        i = i + 1;
+    }
+    if n1 != n2 {
+        return n1 < n2;
+    }
+    return false;
+}
+
+fn hc_hdr_is_ci(raw: &const byte, off: usize, len: usize,
+    name: &const byte, nlen: usize) bool {
+    if hc_hdr_name_len(raw, off, len) != nlen {
+        return false;
+    }
+    var i: usize = 0;
+    while i < nlen {
+        if byte_lower(raw[off + i]) != byte_lower(name[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bun_collect_headers(extra_headers: &[byte], route: u8,
+    raw: &Buf) bool {
+    if !buf_append_cstr(raw, "User-Agent: ") {
+        return false;
+    }
+    if hc_ua.len > 0 {
+        if !buf_append(raw, hc_ua.ptr, hc_ua.len) {
+            return false;
+        }
+    } else {
+        if !ver_ident_into(raw) {
+            return false;
+        }
+        if !buf_append_cstr(raw, HC_USER_AGENT) {
+            return false;
+        }
+    }
+    if !buf_append_cstr(raw, "\r\n") {
+        return false;
+    }
+    if route == HC_ROUTE_PROXY_ABS && hpx_auth_len() > 0 {
+        if !buf_append(raw, hpx_auth_ptr(), hpx_auth_len()) {
+            return false;
+        }
+    }
+    if extra_headers.len > 0 {
+        if !buf_append(raw, extra_headers.ptr, extra_headers.len) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn bun_parse_headers(raw: &const byte, raw_len: usize, starts: &usize,
+    lens: &usize, count_out: &usize, has_host_out: &i32,
+    has_conn_out: &i32) void {
+    var count: usize = 0;
+    var has_host: i32 = 0;
+    var has_conn: i32 = 0;
+    var i: usize = 0;
+    while i < raw_len {
+        var le: usize = i;
+        while le < raw_len && raw[le] != 10 as byte {
+            le = le + 1;
+        }
+        var l: usize = le - i;
+        if l > 0 && raw[i + l - 1] == 13 as byte {
+            l = l - 1;
+        }
+        if l > 0 && count < HC_BUN_HDR_MAX {
+            starts[count] = i;
+            lens[count] = l;
+            if hc_hdr_is_ci(raw, i, l, "host" as &const byte, 4) {
+                has_host = 1;
+            }
+            if hc_hdr_is_ci(raw, i, l, "connection" as &const byte, 10) {
+                has_conn = 1;
+            }
+            count = count + 1;
+        }
+        i = le + 1;
+    }
+    var a: usize = 1;
+    while a < count {
+        const so: usize = starts[a];
+        const sl: usize = lens[a];
+        var b: usize = a;
+        while b > 0 && hc_hdr_name_less(raw, so, sl,
+            starts[b - 1], lens[b - 1]) {
+            starts[b] = starts[b - 1];
+            lens[b] = lens[b - 1];
+            b = b - 1;
+        }
+        starts[b] = so;
+        lens[b] = sl;
+        a = a + 1;
+    }
+    count_out[0] = count;
+    has_host_out[0] = has_host;
+    has_conn_out[0] = has_conn;
+}
+
+fn bun_emit_request(u: &const Url, method: &[byte], raw: &const byte,
+    starts: &usize, lens: &usize, count: usize, route: u8, body_len: usize,
+    has_host: i32, has_conn: i32, out: &Buf) bool {
+    if !buf_append_slice(out, method) {
+        return false;
+    }
+    if !buf_append_byte(out, 32) {
+        return false;
+    }
+    if !hc_append_target(u, route, out) {
+        return false;
+    }
+    if !buf_append_cstr(out, " HTTP/1.1\r\n") {
+        return false;
+    }
+    var i: usize = 0;
+    while i < count {
+        if !buf_append(out, &raw[starts[i]], lens[i]) {
+            return false;
+        }
+        if !buf_append_cstr(out, "\r\n") {
+            return false;
+        }
+        i = i + 1;
+    }
+    if has_conn == 0 {
+        if !buf_append_cstr(out, "Connection: keep-alive\r\n") {
+            return false;
+        }
+    }
+    if has_host == 0 {
+        if !buf_append_cstr(out, "Host: ") {
+            return false;
+        }
+        if !hc_append_host_header(u, out) {
+            return false;
+        }
+        if !buf_append_cstr(out, "\r\n") {
+            return false;
+        }
+    }
+    // Accept-Encoding 暂不发：仓内无 gzip/br/zstd 解压器（见报告 §2.5）。
+    if body_len > 0 {
+        if !buf_append_cstr(out, "Content-Length: ") {
+            return false;
+        }
+        if !buf_append_u64(out, body_len as u64) {
+            return false;
+        }
+        if !buf_append_cstr(out, "\r\n") {
+            return false;
+        }
+    }
+    return buf_append_cstr(out, "\r\n");
+}
+
+fn build_request_bun(u: &const Url, method: &[byte], extra_headers: &[byte],
+    body_len: usize, route: u8, out: &Buf) bool {
+    var raw: Buf = buf_new(extra_headers.len + 512);
+    defer { buf_free(&raw); }
+    if !buf_valid(&raw) {
+        return false;
+    }
+    if !bun_collect_headers(extra_headers, route, &raw) {
+        return false;
+    }
+    var starts: [usize: HC_BUN_HDR_MAX] = [0:HC_BUN_HDR_MAX];
+    var lens: [usize: HC_BUN_HDR_MAX] = [0:HC_BUN_HDR_MAX];
+    var count: usize = 0;
+    var has_host: i32 = 0;
+    var has_conn: i32 = 0;
+    bun_parse_headers(raw.ptr as &const byte, raw.len, &starts[0], &lens[0],
+        &count, &has_host, &has_conn);
+    return bun_emit_request(u, method, raw.ptr as &const byte, &starts[0],
+        &lens[0], count, route, body_len, has_host, has_conn, out);
+}
+
 // 拼请求头（追加进 out，不清空）：请求行 + Host（非默认端口才带 :port）+ User-Agent +
 // extra_headers 原样（走明文代理时前面先加 Proxy-Authorization）+ Content-Length +
 // `Connection: close`。body 由调用方另行追加。分配失败返回 false。
 // route 取自 `hc_connect` 写回的那个值 —— 路由与请求形态**同源**，不会半对。
 fn build_request(u: &const Url, method: &[byte], extra_headers: &[byte],
     body_len: usize, route: u8, out: &Buf) bool {
+    if hc_bun_profile_now() {
+        return build_request_bun(u, method, extra_headers, body_len, route,
+            out);
+    }
     if !buf_append_slice(out, method) {
         return false;
     }
@@ -2636,6 +2895,111 @@ fn decode_chunked_inplace(src: &Buf, from: usize) i64 {
     return -1;
 }
 
+// 扫描 chunked 体是否已完整（只读，不改 rx）。1=完整；0=还差；-1=畸形。
+fn hc_chunked_complete(view: &[byte], total: usize, start: usize) i32 {
+    var p: usize = start;
+    var guard: usize = 0;
+    while guard < 100000 {
+        guard = guard + 1;
+        var le: usize = p;
+        while le < total && view.ptr[le] != 10 as byte {
+            le = le + 1;
+        }
+        if le >= total {
+            return 0;
+        }
+        var hlen: usize = le - p;
+        if hlen > 0 && view.ptr[p + hlen - 1] == 13 as byte {
+            hlen = hlen - 1;
+        }
+        var hex_len: usize = hlen;
+        var k: usize = 0;
+        while k < hlen {
+            if view.ptr[p + k] == 59 as byte {
+                hex_len = k;
+                break;
+            }
+            k = k + 1;
+        }
+        if hex_len == 0 {
+            return 0 - 1;
+        }
+        const clen: i64 = parse_hex_at(view, p, hex_len);
+        if clen < 0 {
+            return 0 - 1;
+        }
+        p = le + 1;
+        if clen == 0 {
+            while guard < 100000 {
+                guard = guard + 1;
+                var te: usize = p;
+                while te < total && view.ptr[te] != 10 as byte {
+                    te = te + 1;
+                }
+                if te >= total {
+                    return 0;
+                }
+                var tl: usize = te - p;
+                if tl > 0 && view.ptr[te - 1] == 13 as byte {
+                    tl = tl - 1;
+                }
+                p = te + 1;
+                if tl == 0 {
+                    return 1;
+                }
+            }
+            return 0 - 1;
+        }
+        const csz: usize = clen as usize;
+        if p + csz > total {
+            return 0;
+        }
+        p = p + csz;
+        if p >= total {
+            return 0;
+        }
+        if view.ptr[p] == 13 as byte {
+            if p + 1 >= total {
+                return 0;
+            }
+            if view.ptr[p + 1] != 10 as byte {
+                return 0 - 1;
+            }
+            p = p + 2;
+        } else if view.ptr[p] == 10 as byte {
+            p = p + 1;
+        } else {
+            return 0 - 1;
+        }
+    }
+    return 0 - 1;
+}
+
+// keep-alive 下判断响应是否已按 Content-Length / chunked 读完。
+// 1=完整；0=还没；-1=畸形。
+fn hc_response_complete_rc(view: &[byte], total: usize, head_end: usize) i32 {
+    var te_off: usize = 0;
+    var te_len: usize = 0;
+    if head_value(view, head_end, &"transfer-encoding"[0: 17],
+        &te_off, &te_len) && te_len >= 7
+        && eq_ignore_case(view[te_off: te_len], &"chunked"[0: 7]) {
+        return hc_chunked_complete(view, total, head_end);
+    }
+    var cl_off: usize = 0;
+    var cl_len: usize = 0;
+    if head_value(view, head_end, &"content-length"[0: 14],
+        &cl_off, &cl_len) && cl_len > 0 {
+        const want: i64 = parse_u64_at(view, cl_off, cl_len);
+        if want < 0 {
+            return 0 - 1;
+        }
+        if total >= head_end + (want as usize) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // 整段式 HTTP 请求（**非流式**路径，`--no-stream` 用）：连接 → 写请求 → 发
 // `Connection: close` 一直读到 EOF，再把头/体解析完才返回。体上限 `max_body + HC_HEAD_MAX`，
 // 超出报 `HcTooLarge`；chunked 会就地解码，content-length 不足报 `HcBadResponse`。
@@ -2695,6 +3059,7 @@ export fn http_request(
     // 「一口气阻塞读到 EOF」，长回答期间界面完全不刷、esc 也进不来（用户看到的就是卡死）。
     // 现在改成 poll(≤50ms) + 泵点：没有数据就转一圈界面与命令派发，超时按 timeout_ms 判。
     // 与流式那条路（httpstream 的 hc_fill_wait）同一套做法，TLS 也一样是先 poll 再读。
+    const bun_prof: bool = hc_bun_profile_now();
     const t0: u64 = ua_now_ms();
     while true {
         // 交互模式（TUI 与滚动 REPL）先切片等可读：等待期间泵点照常读键/刷帧，
@@ -2715,6 +3080,21 @@ export fn http_request(
         }
         if rx.len > limit {
             return error.HcTooLarge;
+        }
+        if bun_prof {
+            const hd2: isize = find_sub(rx.ptr[0: rx.len],
+                &"\r\n\r\n"[0: 4], 0);
+            if hd2 >= 0 {
+                const he2: usize = (hd2 as usize) + 4;
+                const v2: &[byte] = rx.ptr[0: rx.len];
+                const crc: i32 = hc_response_complete_rc(v2, rx.len, he2);
+                if crc == 1 {
+                    break;   // keep-alive：体读完即停，不等 EOF
+                }
+                if crc < 0 {
+                    return error.HcBadResponse;
+                }
+            }
         }
     }
     if rx.len == 0 {
