@@ -43,7 +43,7 @@ runtime」，把 worktree、goal/monitor、subagent/workflow、离线自测
 | 扩展机制 | Extensions（TS 模块）+ Skills（`SKILL.md`）+ Prompt 模板 + 主题，可打包为 npm/git 包，`pi install` | 内建 skill 发现（5 个根、两种布局）；MCP 插件；无通用扩展/装包市场 | [P5][P6][P7][P8] / [U13][U15] |
 | 编排/协作 | 默认无 sub-agent/plan mode；可自行写扩展 | 内建 monitor/build/plan/chat 四模式，worktree 三道写闸门，goal CAS 状态机，subagent fork + workflow 脚本 | [P1] / [U10][U11][U12] |
 | 模型接入 | 30+ provider（各厂 + OpenAI 兼容 + 本地 llama.cpp/Ollama/vLLM）；`models.json` 自定义 baseUrl；鉴权优先级明确 | 无插件式 provider 层；仅 OpenAI 兼容，chat/responses 两种线协议，404/405/501 才协商回退；凭据链 env→`.credentials.yaml`→`.env`→DSH | [P12][P13][P22] / [U5][U6] |
-| 上下文/压缩 | `usage.totalTokens`，之后按字符数/4 估算；`contextWindow - 16384` 触发，保留最近 20000 token，LLM 摘要 + 原条目不删 | `prompt_tokens`（缺则字节/4）测压；`floor(window×0.8)` + 绝对/增长线；安全估算 2.5 B/token；摘要不比遮蔽段短则拒绝 | [P11] / [U7] |
+| 上下文/压缩 | `usage.totalTokens`，之后按字符数/4 估算；`contextWindow - 16384` 触发，保留最近 20000 token，LLM 摘要 + 原条目不删 | `prompt_tokens`（缺则字节/4）测压；`floor(window×0.8)` + 增量线（基线 + window×50%，窗口未知 150k 兜底）；安全估算 2.5 B/token；摘要不比遮蔽段短则拒绝 | [P11] / [U7] |
 | 会话/分支 | JSONL 树（`id`/`parentId`），`/tree`、`/fork`、`/clone`、`/compact`，resume 恢复工作目录 | 追加式 `session.jsonl` + `index.jsonl`，按归一化 cwd 分目录；恢复时重注入 system/记忆并识别 compaction checkpoint | [P10] / [U8][U9][U20] |
 | TUI | 差分渲染 + synchronized output（CSI 2026），编辑器键位、`/hotkeys`、可覆盖键位、JSON 主题/OKLCH | 逐行 SGR + 脏行 diff，滚动贴尾、鼠标选择、`/diff` 两栏、`/watch`、ask/queue/status 浮层 | [P14][P15][P16] / [U14] |
 | 权限/安全 | 官方明确**无内建权限系统**、每次工具调用不询问；有 project trust（`.pi/` 配置需信任）；容器化靠扩展/沙箱方案 | 内建 monitor 模式为路径级写闸门（拒代码、放行文档）；另有 `UYA_AGENT_PERMISSION/SANDBOX` 配置入口，具体执行语义本次未核实 | [P9] / [U10][U6] |
@@ -119,10 +119,10 @@ Pi 的 token 口径是 provider 的 `usage.totalTokens`，之后的消息按
 
 uya-agent 的口径是上次响应的 `prompt_tokens`（`usage_in +
 cache_read`），缺失才按字节/4 估；触发线 `floor(window×0.8)`（硬安全线），
-另有绝对线 `max(150k, window×45%)`、增长地板 `max(60k, window×35%)`、
-增长线 2.5 倍、阴影段 ≥16 KiB、净收益 ≥8 KiB、冷却 2 步等闸门；
-摘要请求预算 `window×85%`，且摘要不比被遮蔽内容短就
-拒绝应用 [U7]。剪枝在构请求层生效、不动历史 [U7]。判断：两者都
+另有增量线「上次压后压力基线 + `floor(window×50%)`」（窗口未知退回固定
+150k 兜底），以及阴影段 ≥16 KiB、净收益 ≥8 KiB、冷却 2 步、压力比上次
+压缩后至少涨 8192 token 等闸门；摘要请求预算 `window×85%`，且摘要不比
+被遮蔽内容短就拒绝应用 [U7]。剪枝在构请求层生效、不动历史 [U7]。判断：两者都
 「摘要 + 保留最近」，uya-agent 的额外闸门明显是为长会话稳定性和
 不可靠 token 统计做的防御。
 
