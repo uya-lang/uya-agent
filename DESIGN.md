@@ -13650,3 +13650,35 @@ JSON；leaf SHA256、JA4 一致。05:2xZ Console key+时间编码 sid 官方头/
   `--print-config`（env 覆盖模型）→ `max_tokens = 1000000 (source: auto-window)`，
   默认模型仍 `32768 (source: dsh-settings)`。
 
+### 19.62 P203：构请求缓冲低估 JSON 转义膨胀 → 无限自动继续（session-70518738）
+
+现场与修法见 `docs/diag-session-70518738-build-overflow.md`。要点：
+
+- 症状：会话 `session-70518738-4136-4363-b653-f51f80b59708` 每步都报
+  `error: cannot build request（历史可能过大，试 /compact 或 --context-window）`
+  并无限 `[turn-retry]` 自动续；`/compact` 也动不了（摘要请求同样构不出来）。
+- 根因 1：`request_bytes_needed` 按 `h.bytes * 2 + 固定项` 估缓冲，而 `jw_str`
+  把其余控制字节写成 6 字节 `\u00XX`；现场工具结果混入 ELF（49 KB / 27K NUL），
+  转义后 205 KB（4.19 倍），整份历史仅 ~75 KB ⇒ `jw_overflow` ⇒ 构请求失败。
+- 根因 2：失败发生在发请求之前，`g_tr_fail_status` 仍为 0；
+  `tr_sig_eligible` 只认 `status >= 400` ⇒ 窄闸门永不落 ⇒ P96 无限自动继续。
+- 修法 A：`msg_request_bound` 用 `jw_str_esc_len` 精确算正文 / 思考转义长度，
+  `extra` 按最坏 8 倍 + 每条消息固定外壳（图片消息只加 256、字节另走
+  `img_extra`，每张图加 256）；`tools_json_max_bytes` 缓冲不够时翻倍重试。
+  `build_model_request` 记录失败类别，`--dry-run` 与 step 循环按类别分别诊断
+  （缓冲溢出 / `tool_calls` 解析失败 / OOM / 工具序列化失败）。
+- 修法 B：本地构请求失败记成负哨兵状态（`turn_retry_note_build_fail`，
+  值 -1..-4 对应缓冲溢出 / 解析失败 / OOM / 工具序列化失败），`tr_sig_eligible`
+  也认它；同签名连续 3 次落闸，日志记 `outcome=no-self-heal`，诊断给出
+  `/compact`、`/new`、检查带二进制输出的工具结果、`--context-window`；历史尾部
+  「继续」照旧被 `tr_hist_real_len` 剥掉。网络错 / 传输错 / 截断 / 空响应 /
+  真实 HTTP ≥400 的口径与人按 esc/ctrl+c 行为不变。
+- 自测：`selftest[req-build-bounds]`（50 KB 含 27K NUL 工具结果，chat 与
+  responses 都能按 `request_bytes_needed` 构出请求）；`build-fail-gate` 腿
+  （`st_turn_retry.uya::trbf_leg`：连续 3 次本地失败落闸、日志 1 条
+  `no-self-heal`、不再有第 4 次自动继续）。挂在 `API_ONLY` 与 `RETRY_ONLY`。
+- 验收：`make build`、`make lint-size`、`API_ONLY` / `RETRY_ONLY` /
+  `SESS_ONLY` / 全量离线 selftest 全绿；真机只读 `--dry-run --resume
+  session-70518738-4136-4363-b653-f51f80b59708` 打印
+  `[dry-run] ... request_bytes=...`。
+
