@@ -26,12 +26,15 @@ Model deepseek-v4.1-flash-free isn't included in OpenCode Go.
    V2 主目录 `/inference/v1/models`（以及旧 `/zen/v1/models`）里。
 2. **V2 免费门户是客户端门槛**：即使把请求打对 V2 端点，仍必须同时满足
    `<env>` system 块、`stream: true`、至少 2 个白名单工具、Bun 的
-   TLS ClientHello(JA4)+HTTP/1 栈指纹，以及官方请求头。普通 API key
-   加 curl / uya-agent 直连都不行；官方 CLI 跑在 Bun 上所以正常。
+   TLS ClientHello(JA4)+HTTP/1 栈指纹、官方请求头，以及**与会话 id 前缀
+   绑定的官方时间编码**（2026-12-20 05:0xZ 补证，见 §3、§4.6）。普通
+   API key 加 curl / uya-agent 直连都不行；官方 CLI 跑在 Bun 上所以正常。
 
-原生单文件方案已实现（方案 B，P187）：uya-agent 自带 TLS1.3 与 Bun
-ClientHello/HTTP1 profile，并内置 compat 头集/`<env>`/强制流式。当前
-剩余阻塞是**出口 IP 免费配额耗尽**，不是客户端门槛或代码失败。
+原生单文件方案已实现（方案 B，P187 + sub-15 `25a9cf9`）：uya-agent 自带
+TLS1.3 与 Bun ClientHello/HTTP1 profile，并内置 compat 头集/`<env>`/
+强制流式/时间编码会话 id。当前剩余阻塞是**出口 IP 免费配额窗口反复
+耗尽**，不是客户端门槛或代码失败；uya 端线上 200 尚待配额窗口可用后
+按 §5.4 单发复测。
 
 | 路线 | 端点 | 结果（2026-12-20 实测/核对） |
 |---|---|---|
@@ -135,14 +138,24 @@ V2 实际协议路径：
    - `x-opencode-project: global`（真实客户端是仓库 hash，但门槛不校验）。
    - 会话头：`x-opencode-session-id` / `x-opencode-session` /
      `x-session-affinity` / `X-Session-Id` = 同一个会话 id。
-   - 会话 id 形状：`ses_<12hex><14base62>`；本机 DB 实例
+   - 会话 id 形状：`ses_<12hex><14base62>`（总长 30）；本机 DB 实例
      `ses_d6e9c1038ffe9tNDaGnBrLl7Ug`；二进制选值逻辑
      `YO(h)=parentID??fork.sessionID??id`。
+   - **12hex 前缀必须是官方时间编码**（2026-12-20 05:0xZ 补证，见
+     §4.6）：官方二进制 `mY(e,n=Date.now())` 生成
+     `r = BigInt(now_ms) * 0x1000n + BigInt(counter)`，`a = ~r` 取低
+     48 位，转 12 位小写 hex（counter=1 时末三位恒为 `ffe`）；后 14
+     位是 `[0-9A-Za-z]` 随机后缀。网关会解码前缀里的时间（近 60 天
+     窗口内通过），任意非时间编码的“合法形状”hex 或过期时间会被拒。
    - 匿名可用 `Authorization: Bearer public`；有真 API key 也可替。
-6. **所有失败统一回同一个 429**：缺 env、工具不足、指纹不对、真配额
-   耗尽，都返回 `429 FreeUsageLimitError` + `Retry-After`，看起来都像
-   「配额没了」。
-7. **配额按公网出口 IP 计**：不是 per session；换 SID 无效。
+   - Bun 官方请求还带 `x-opencode-org-id`、真实 project hash、
+     `b3`/`traceparent`、`Accept-Encoding`；05:0xZ Bun 实测这些**非
+     必需**（不发也 200，见 §4.6；其中 `Accept-Encoding` 本仓暂未发）。
+6. **所有失败统一回同一个 429**：缺 env、工具不足、指纹不对、会话 id
+   非时间编码/过期、真配额耗尽，都返回 `429 FreeUsageLimitError` +
+   `Retry-After`，看起来都像「配额没了」。
+7. **配额按公网出口 IP 计**：不是 per session；换会话 id 不改变额度
+   （且任意假 hex 会被直接拒）。
 
 因此：uya-agent 直接带着 key / `Bearer public` 打 V2 端点仍会被挡；
 官方 CLI 之所以能用，是因为它同时具备以上全部条件。本轮原生方案已
@@ -215,6 +228,47 @@ Go 目录的 `subq-savant-1.4-free` 不受上述限制（实测 200）；付费
 - 04:14:39Z Bun 探针 `Retry-After: 3879`（约 05:19Z 重置）。
 - 结论：免费 200 成功线上验证仍未完成，被配额/网络窗口阻塞；原生请求
   目前只证明到「TLS1.3+Bun JA4+HTTP1 通路握手成功、拿到 429 JSON」。
+  （05:0xZ 的后续实测与时间编码结论见 §4.6。）
+
+### 4.6 05:0xZ 实测：429 的真正根源是会话 id 时间编码
+
+05:0xZ 用 Bun 直发 `POST /inference/openai/v1/chat/completions`
+（原生 conf 的 Console key，与 `/home/winger/opencode.deepseek-v4.1-
+flash-free.conf` 同一把；官方头 + 最小 `<env>` 体 + `stream: true` +
+2 个白名单工具）做对照实验：
+
+- **网关解码前缀里的时间戳**：从 opencode 二进制 `mY(e,n=Date.now())`
+  核对，`r = BigInt(now_ms) * 0x1000n + BigInt(counter)`，
+  `a = ~r` 取低 48 位，转 12 位小写 hex（counter=1 时末三位 `ffe`）；
+  `sid = "ses_" + <12hex> + <14base62>`。
+- **真实近期 sid / 当前时间生成的假 sid**：`ses_d6e24e095ffe...` 等
+  （甚至 `now-60d`）→ HTTP 200 流式响应。
+- **非时间编码的假 12hex**（`ses_01234567affe...`、
+  `ses_abcdef123ffe...`）或**旧 sid**（`ses_02d619ed0ffe...`）→ 429
+  `FreeUsageLimitError`。
+- 结论：**非时间编码的“合法形状”会被网关直接拒**；§3 第 5 条原先
+  只要求形状，补上「12hex 必须是官方时间编码」这条硬门槛。
+- 头集合实测：只要 uya 现在这套就够——`x-opencode-client: cli`、
+  `x-opencode-project: global`、四会话头（含大写 `X-Session-Id`）、
+  `Authorization: Bearer`（Console key）、UA
+  `opencode/latest/2.0.29/cli`、`Accept`（`text/event-stream` 或 `*/*`
+  都行）、`Connection: keep-alive`；**`x-opencode-org-id`、真实 project
+  hash、`b3`/`traceparent`、`Accept-Encoding` 都不是必需**（Bun 官方
+  请求带，本仓暂未发；实测非必需）。
+- key 差别：旧 `opencode-suppurt.conf` 的 key 已被 opencode CLI 移除
+  Go 集成（`credential removed integrationID=opencode-go`），当前 CLI
+  存的是 OpenCode Console 集成（与本机
+  `/home/winger/opencode.deepseek-v4.1-flash-free.conf` 同一把）；
+  native conf 已改用这把 Console key（值不抄进文档）。原
+  `/home/winger/opencode.deepseek-v4.1-flash-free.conf` 仍指向
+  zen/go 路由（会 400），不要改它。
+- 05:2xZ–05:27Z 期间：同一把 Console key + 真实 pid（时间编码
+  sid）的 Bun 请求 200；官方 `opencode run --model
+  opencode/deepseek-v4.1-flash-free` 05:25Z 也 `pong`。但 05:44Z 起
+  官方 CLI 与 uya 都 429（`FreeLimitGoActiveError` /
+  `FreeUsageLimitError`，`Retry-After` 约 3600–4400s；05:48Z 的
+  `Retry-After` 为 4078）；05:46Z native conf 单发 429、05:54Z 仍 429。
+  说明是账号/出口的免费配额窗口反复耗尽，不是代码失败。
 
 ## 5. 方案与单文件边界
 
@@ -227,12 +281,14 @@ Bun 侧车、外部进程或本机转发的桥接方案，都违背单文件部�
 
 ### 5.2 方案 B（已实现，单文件原生）：TLS1.3 + compat env
 
-提交 `5567802`（原生 TLS1.3 + Bun ClientHello/HTTP1 profile）与
-`b57c58f`（OpenCode V2 免费 compat + native conf），P187。只要设置
+提交 `5567802`（原生 TLS1.3 + Bun ClientHello/HTTP1 profile）、
+`b57c58f`（OpenCode V2 免费 compat + native conf）与 `25a9cf9`
+（会话 id 官方时间编码 + native conf 改用 Console key），P187。只要设置
 `UYA_AGENT_OPENCODE_FREE`（非空且 ≠ `"0"`）即同时打开：
 
 1. 传输层：TLS1.3 握手 + Bun ClientHello(JA4) + Bun HTTP/1 头序；
-2. 应用层：强制 `stream: true`、官方 UA、官方头集、`<env>` system 块。
+2. 应用层：强制 `stream: true`、官方 UA、官方头集、`<env>` system 块、
+   时间编码会话 id。
 
 未设置或 `=0` 时，TLS1.2 旧路径与旧请求字节逐字节不变。细节见 §6–§8。
 
@@ -243,12 +299,13 @@ Bun 侧车、外部进程或本机转发的桥接方案，都违背单文件部�
   `--api-retry-max 0`（或 `UYA_AGENT_API_RETRY_MAX=0`）。
 - **流式不能关**：V2 free 门槛要求 `stream: true`；开启 compat 后
   `--no-stream` 会被强制覆盖成 `true`，但仍建议不要传它。
-- 免费配额按公网出口 IP 计；换 SID 无效。
+- 免费配额按公网出口 IP 计；换会话 id 不改变额度（任意假 hex 会被
+  网关直接拒，见 §4.6）。
 
 ### 5.4 配额恢复后单发验证
 
-配额恢复（约 05:19Z / 本机 13:19 之后，以实际 `Retry-After` 为准）后
-做一次单发验证：
+配额恢复（05:44Z 起又耗尽，`Retry-After` 约 4078s，即约 06:5xZ 之后，
+以实际 `Retry-After` 为准）后做一次单发验证：
 
 ```bash
 source /home/winger/opencode.deepseek-v4.1-flash-free.native.conf
@@ -257,8 +314,9 @@ build/uya-agent --api-retry-max 0 "ping"
 
 - 期望：HTTP 200、输出正常；若仍 429，先看 `Retry-After` 与官方 CLI
   同刻结果。
-- 若官方 CLI 200 而本仓 429：按 §10 缺口继续查（`Accept-Encoding` /
-  gzip、CH 内容级校验 / ML-KEM、TLS 支持面）。
+- 若官方 CLI 200 而本仓 429：先确认 native conf 的 key 是 Console 那把
+  且 sid 前缀是当前时间的官方式编码（§4.6），再按 §10 剩余差异继续查
+  （gzip inflate / CH 内容级校验 / ML-KEM、TLS 支持面）。
 
 ## 6. 原生 TLS1.3 实现（提交 5567802）
 
@@ -347,8 +405,9 @@ build/uya-agent --api-retry-max 0 "ping"
   `x-opencode-project`、`x-opencode-session`、`x-opencode-session-id`、
   `x-session-affinity`，再接 `Connection`、`Host`、`Content-Length`。
 - **暂不发 `Accept-Encoding`**：仓内没有 gzip/br/zstd 解压器，避免
-  服务端压缩响应；`opencode_native_selftest.py` 也断言缺它。这是已知
-  缺口（见 §10）。
+  服务端压缩响应；`opencode_native_selftest.py` 也断言缺它。05:0xZ
+  Bun 实测 `Accept-Encoding` 非必需（见 §4.6），它只是本仓与官方请求
+  的未发差异（见 §10）。
 - keep-alive 下同步 `http_request` 读到 body 完成即停（按
   `Content-Length` 或 `chunked` 判定，`hc_response_complete_rc`），
   不再等 EOF；否则 keep-alive 响应会等满超时。
@@ -377,10 +436,16 @@ build/uya-agent --api-retry-max 0 "ping"
 - `Content-Type: application/json`、`Accept: text/event-stream`；
 - `Authorization: Bearer <api_key>`（空则 `public`）。
 
-会话 id 形状 `ses_<12hex><14base62>`（总长 30），由 `g_sess.id` 做
-SHA-256 确定性映射（前 6 字节 hex + 随后 14 字节取 base62）；无会话
-id 时退回固定种子。开启 compat 后**不发**旧头
-`x-deepseek-harness-session-id` / `Session-Id` / `x-uya-subagent`。
+会话 id 形状 `ses_<12hex><14base62>`（总长 30），**12hex 前缀是官方
+时间编码**（`25a9cf9` 修复）：`r = now_ms * 4096 + 1` 取低 48 位按位
+取反写成 12 位小写 hex（counter=1 时末三位恒为 `ffe`），即
+`ses_<~((now_ms*4096+1)&0xffffffffffff) 12hex><14base62>`；后 14 位
+`base62` 仍由 `g_sess.id` 的 SHA-256 映射（无会话 id 时退回固定种子）。
+旧实现「12hex 也由 g_sess.id 任意确定性映射」已过时，会被网关判 429。
+新增模块缓存 `g_oc_sid` / `g_oc_sid_ready` / `g_oc_src_dig`：同一
+`g_sess.id` 复用首次生成的 sid（跨请求稳定），换会话才按当前时间重新
+生成。开启 compat 后**不发**旧头 `x-deepseek-harness-session-id` /
+`Session-Id` / `x-uya-subagent`。
 
 ### 8.3 system prompt 的 `<env>` 块
 
@@ -397,8 +462,9 @@ id 时退回固定种子。开启 compat 后**不发**旧头
 - `BASE_URL=https://opencode.ai/inference/openai/v1`
 - `MODEL=deepseek-v4.1-flash-free`
 - `API=openai-completions`；`REASONING_EFFORT=max`
-- `API_KEY` 来自 `opencode-suppurt.conf`（即 opencode CLI stored key；
-  值不抄进文档）
+- `API_KEY` 是 OpenCode Console key（与
+  `/home/winger/opencode.deepseek-v4.1-flash-free.conf` 同一把；即
+  opencode CLI 当前存的 `opencode`/Console 集成；值不抄进文档）
 - `CONTEXT_WINDOW=200000`；`MAX_TOKENS=32000`
 - `PROVIDER=opencode`；`USER_AGENT=opencode/latest/2.0.29/cli`
 - `UYA_AGENT_OPENCODE_FREE=1`
@@ -411,13 +477,15 @@ id 时退回固定种子。开启 compat 后**不发**旧头
 ### 9.1 离线验收（已 PASS）
 
 - `testdata/opencode_native_selftest.py`（先 `make build`）3 场景 PASS：
-  1) opencode_free：mock 落盘原始请求字节验头集/头序/UA/sid 形状/
-     Authorization/stream/tools（≥2 白名单名）/<env> 开闭与原文保留/
-     无旧头；
+  1) opencode_free：mock 落盘原始请求字节验头集/头序/UA/sid 形状与
+     **时间编码**（正则 `^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$`、解出
+     时间差 <60s）/Authorization/stream/tools（≥2 白名单名）/<env>
+     开闭与原文保留/无旧头；
   2) opencode_free + `--no-stream`：stream 被强制为 `true`；
   3) 默认模式回归：旧会话头仍在、UA 不被覆盖、无 opencode 头。
 - 已有 selftest（TLS/VERSION/TITLE/PROXY/ASYNC/MODEL/SESS/EMPTY/
-  PROMBUDGET 等）PASS；`make build` 与 `make lint-size` 通过。
+  PROMBUDGET 等）PASS；`make build` 与 `make lint-size` 通过；
+  sub-15 在 `25a9cf9` 上复跑 `./build/uya-agent --selftest` 307 ok PASS。
 
 ### 9.2 真机验证（TLS1.3 通路已过，200 待配额）
 
@@ -429,22 +497,40 @@ id 时退回固定种子。开启 compat 后**不发**旧头
   默认 TLS1.2 自测/回归全过。
 - 配额状态：见 §4.5。04:13:56Z 官方 CLI 也 429；04:14:39Z Bun 探测
   `Retry-After: 3879`（约 05:19Z）；之前 02:24:17Z 首次耗尽（02:16–
-  02:24 成功 226 条）。因此**免费 200 成功线上验证仍未完成**，不是
-  代码失败。
+  02:24 成功 226 条）。
+- 05:0xZ 实测（§4.6）：`25a9cf9` 修复后 native conf 用 Console key，
+  时间编码 sid + 官方头/体已具备；05:2xZ–05:27Z 期间同一把 Console
+  key + 真实 pid 的 Bun 请求 200，官方 `opencode run --model
+  opencode/deepseek-v4.1-flash-free` 05:25Z 也 `pong`；但 05:44Z 起
+  官方 CLI 与 uya 都 429（`FreeLimitGoActiveError` /
+  `FreeUsageLimitError`，`Retry-After` 约 3600–4400s，05:48Z 为
+  4078）；05:46Z native conf 单发 429、05:54Z 仍 429。说明是账号/出口
+  的免费配额窗口反复耗尽，不是代码失败。
+- 结论：uya 已证明到「时间编码 sid + 官方头/体 + 原生 TLS1.3/Bun JA4 +
+  HTTP1 profile」能到网关；一旦配额窗口可用，官方同样请求 200。
+  **不可写“线上 200 已由 uya-agent 达成”**：uya 端 200 尚待配额窗口
+  可用后按 §5.4 单发复测。
 
 ## 10. 已知缺口与后续
 
+05:0xZ 实测已把原先怀疑的差异降级（见 §4.6）：`Accept-Encoding`、
+`x-opencode-org-id`、真实 project hash、`b3`/`traceparent` **都不是
+200 的必要条件**（Bun 官方请求带、本仓暂未发，实测非必需）；导致 429
+的真正原因是会话 id 前缀必须是官方时间编码（已由 `25a9cf9` 修复）。
+剩余「尚未实测需要」的差异与真实缺口：
+
 - **`Accept-Encoding` / gzip 未发**：当前刻意不发 `Accept-Encoding`；
-  若网关检查完整 HTTP1 指纹或需要压缩响应，需补 gzip inflate +
-  `Accept-Encoding`。
+  仓内没有 gzip/br/zstd 解压器，避免服务端压缩响应；实测非必需，仅
+  与官方请求不同。若将来要带，需补 gzip inflate。
 - **ClientHello 变体 B 去掉了 0x11ec（ML-KEM）**：JA4 不变；若网关
   还做 CH 字节内容级校验或要求 ML-KEM，可能需 ML-KEM-768 / SHA3 /
   SHAKE。
 - **TLS 支持面**：1303 ChaCha20 不可用；CertificateVerify 仅 ECDSA
   P-256（无 RSA-PSS）；密钥交换仅 x25519（无 P-256）；拒绝 HRR；
   无会话恢复。遇到 RSA/P-256/ChaCha 站点会握手失败，需按站点扩展。
-- **线上 200 验证**：等配额恢复（约 05:19Z 及之后）后按 §5.4 单发
-  验证；若官方 CLI 200 而本仓 429，再按上面缺口继续排查。
+- **线上 200 验证**：05:44Z 起配额窗口又耗尽（约 06:5xZ 后，以实际
+  `Retry-After` 为准），等窗口可用后按 §5.4 单发验证；若官方 CLI 200
+  而本仓 429，再按上面差异继续排查。
 - 网关规则可能变化，且模拟官方传输指纹存在服务条款风险；只用于
   兼容性研究与个人路由，不绕过配额。
 
@@ -469,7 +555,8 @@ id 时退回固定种子。开启 compat 后**不发**旧头
 - 门槛来源：<https://loongphy.com/en/blog/opencode-v2-free-tier-limit/>
 - 提交：`5567802`（原生 TLS1.3 + Bun ClientHello/HTTP1 profile）、
   `b57c58f`（OpenCode V2 免费 compat 头集/`<env>`/stream 与 native
-  conf）；设计索引 `DESIGN.md` §19.59。
+  conf）、`25a9cf9`（会话 id 官方时间编码 + native conf 改用 Console
+  key）；设计索引 `DESIGN.md` §19.59。
 - 本仓文件：`src/agent/{ag_config,agent,ag_tools_schema,`
   `ag_title_prompt,ag_interactive_tasks,deleg}.uya`；
   `src/net/{httpc,tlsa,ahttp}.uya`；
