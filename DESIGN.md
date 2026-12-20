@@ -13682,3 +13682,12 @@ JSON；leaf SHA256、JA4 一致。05:2xZ Console key+时间编码 sid 官方头/
   session-70518738-4136-4363-b653-f51f80b59708` 打印
   `[dry-run] ... request_bytes=...`。
 
+
+### 19.63 TUI 输入行图片 chip（`[img <8hex> x]` 标签）
+
+挂图（`/image` / `ctrl+v` / `/paste`）成功后在输入行光标处插入 16 字节 token
+（`\x01 + "img " + 8 hex + " x" + \x02`，字节数 == 显示列数），绘制成带反差底色的
+`[img a1b2c3d4 x]`；点 `x` / 退格 / Del / ctrl+w / ctrl+k 整颗删 chip 即撤对应待发图，
+`/image clear` 同步清输入行 token，提交入队前 `tui_submit_push` 剥离 token。
+滚动模式不加 chip（只有 notice）；web 端靠帧 SGR 自动生效。详情见
+`docs/tui-image-chip-design.md`。

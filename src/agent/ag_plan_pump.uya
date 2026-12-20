@@ -100,6 +100,9 @@ fn agent_pump_block() i32 {
     // 的用法（图要赶在下一次发请求之前挂上去才发得出去）。粘贴是用户显式按下的动作，
     // 只读一次剪贴板 + 插输入行 / 挂附件，历史与 cfg 一个字节都不碰，当场执行安全。
     agent_pump_paste_request();
+    // 图片 chip 点 × / 整颗删 chip 攒下的待撤图，也在泵点上消费 —— 回合运行中
+    // 主循环整段不跑，点 × 必须当场撤掉对应附件（只动 g_pending_imgs，零历史改动）。
+    agent_pump_chip_detach_request();
     // P137：撤回待发（ctrl+z）也在这里消费 —— 理由与上一条一字不差：回合运行中主循环
     // 整段不跑，而「待发块里有东西」正是回合运行时的状态。它只动两份待发来源（提交槽 /
     // steer 收件箱），历史与 cfg 一个字节都不碰，所以当场执行安全。
@@ -119,6 +122,28 @@ fn agent_pump_block() i32 {
     // B1：转录标签的 1 Hz 对账也挂在这个泵点上（内部自己节流；与 tasks_tick 共用同一份）
     atabs_tick();
     return ab;
+}
+
+// 第 4 步取到提交行之后、第 5 步之前的闸门 + 纯图占位：返回 true = 这行该丢掉。
+//
+// 空文本（纯图提交：输入行只有 chip、没打字）且有待发图 ⇒ 放行（返回 false），
+// 并把 `line` 就地填成占位文本 `AGENT_USER_IMG_PLACEHOLDER`（「（图片）」）——
+// 之后历史 / 会话日志 / 请求体 / 回放 / 屏显 `▎ 你` 全走正常路径，全仓不出现
+// 「空 text + 附件」的消息形状（completions/responses 的 text 块都不吃空串）。
+// 真空白提交（空文本且无待发图）照旧丢。运行中（steer 路径）不走这里，纯图提交
+// 被 llm.uya 明确拒绝并提示（路 B，见 docs/tui-image-chip-design.md）。
+fn agent_submit_skip(line: &Buf) bool {
+    if line.len > 0 {
+        return false;
+    }
+    agent_imgs_ensure();
+    if g_pending_imgs.len == 0 {
+        return true;
+    }
+    buf_reset(line);
+    _ = buf_append(line, AGENT_USER_IMG_PLACEHOLDER,
+        bufx_cstr_len(AGENT_USER_IMG_PLACEHOLDER));
+    return false;
 }
 
 // P46：泵点上收「运行中刚提交的那一行」——只读命令当场派发，别的一律不动队列
@@ -275,6 +300,21 @@ fn agent_pump_paste_request() void {
         return;
     }
     agent_clip_paste(g_pump_cfg);
+}
+
+// 图片 chip 点 ×（或退格 / Del / ctrl+w / ctrl+k 整颗删 chip）的待撤图消费口：
+// 键层把 8 hex id 攒进 chip.uya 的待撤 FIFO（`tui_take_chip_detach`），这里
+// 逐个取出来把 `g_pending_imgs` 里对应的附件撤掉。泵点与空闲主循环两头都调，
+// 没有待撤时是 O(1) 早退。
+fn agent_pump_chip_detach_request() void {
+    var id: Buf = buf_new(TUI_CHIP_ID_HEX + 8);
+    defer { buf_free(&id); }
+    while true {
+        if !tui_take_chip_detach(&id) {
+            break;
+        }
+        agent_detach_image_by_id(&id);
+    }
 }
 
 // P143：会话浮层切口径（ctrl+s）的泵点取用口（**只认 SESS_ALL**）。
@@ -1050,7 +1090,14 @@ fn agent_tui_seed_history(h: &const History) void {
                 i = i + 1;
                 continue;
             }
-            tui_add_user(m.text as &const byte, m.text_len);
+            if m.text_len > 0 {
+                tui_add_user(m.text as &const byte, m.text_len);
+            } else if m.extra_len > 0 {
+                // 旧历史（占位进 text 之前）的空文本 + 附件：按同一份占位回放，
+                // 不许调 `tui_add_user(..., 0)`（ui_entry 的 n==0 闸门会把它吞掉）。
+                const ph: &const byte = AGENT_USER_IMG_PLACEHOLDER;
+                tui_add_user(ph, bufx_cstr_len(ph));
+            }
         } else if m.role == ROLE_ASSISTANT {
             if m.text_len > 0 {
                 tui_sink_bytes(1, m.text as &const byte, m.text_len);
@@ -1320,6 +1367,9 @@ fn agent_run_tui_body(cfg: &Config, tui_fd: i32) i32 {
         }
         // 1) 模式切换请求（tab = 会话模式轮转 / shift+tab = 访问模式选择器）
         const req: i32 = tui_take_request();
+        // 图片 chip 的待撤图（点 × / 退格 / Del / ctrl+w / ctrl+k 整颗删 chip）：
+        // 待撤 FIFO 不占请求槽，空闲主循环也在这里收一次（回合运行中由泵点收）。
+        agent_pump_chip_detach_request();
         if req == TUI_REQ_MODE {
             // P126：键层已经把 chip 翻到下一个模式并同步了 g_tui_mode，这里只负责把
             // **权威状态**跟上（agent_mode_apply 内部走 mode_set，会再把 chip 设一遍，
@@ -1470,14 +1520,17 @@ fn agent_run_tui_body(cfg: &Config, tui_fd: i32) i32 {
                 continue;
             }
         }
-        if line.len == 0 {
+        // 纯图提交（输入行只有 chip、没打字）剥完是空串：只要还有待发图就放行，
+        // 并由 `agent_submit_skip` 把 `line` 就地填成占位文本「（图片）」—— 之后
+        // 历史 / 日志 / 请求 / 回放 / 屏显全按普通带图消息走。真空白提交照旧丢掉。
+        if agent_submit_skip(&line) {
             continue;
         }
         if tui_quit_wanted() {
             run = false;
             continue;
         }
-        if line.ptr[0] == 47 as byte {
+        if line.len > 0 && line.ptr[0] == 47 as byte {
             // P31：命令期间登记泵点上下文（理由同上面那条）
             agent_pump_ctx_begin(cfg, &h);
             const stop: bool = agent_tui_command(cfg, &h, &line);
@@ -1504,6 +1557,8 @@ fn agent_run_tui_body(cfg: &Config, tui_fd: i32) i32 {
                 bufx_cstr_len("error: 无法把任务写入历史" as &const byte));            continue;
         }
         agent_log_user_att(line.ptr as &const byte, line.len, false, &att, &have_att);
+        // 纯图提交的 `line` 已被 agent_submit_skip 填成占位「（图片）」，所以
+        // `▎ 你` 照常拿到非空文本；顺序与普通带图提交一致（user 条目在前、notice 在后）。
         tui_add_user(line.ptr as &const byte, line.len);
         agent_echo_imgs(&att, &have_att);
         tui_set_run(TUI_RUN_THINK, "" as &const byte, 0);
