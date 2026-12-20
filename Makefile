@@ -200,6 +200,8 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/diff/model.uya src/diff/gitcmd.uya src/diff/rows.uya src/diff/view.uya src/diff/render.uya
 # clip-x11 的 INCR / TARGETS 回退自测分片（挂在 st_clip.uya 的 clipx_round 里）
 SRC += src/selftest/st_clip_incr.uya
+# P202：DSH 默认模型的 maxTokens 不泄漏到 env 覆盖后的模型
+SRC += src/selftest/st_maxtokens.uya
 OUT := build/uya-agent
 
 BASE ?= https://api.deepseek.com/v1
