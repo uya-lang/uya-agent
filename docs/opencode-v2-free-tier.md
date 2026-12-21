@@ -11,7 +11,7 @@
 > 与 P205（`1c17247` / `3527085`）落地后，本文把「预先按 `-free`
 > 后缀改路」「compat 按 host + 后缀自动开」这类**已被砍掉的旧判据**
 > 描述一律改成**反应式**口径（§5.5 / §6.1 / §8.1 / §9.1 / §11）；
-> 离线判据从 7 条腿跟到现状 **18 条腿（A–R）**（§9.1）。同日
+> 离线判据从 7 条腿跟到现状 **20 条腿（A–T）**（§9.1）。同日
 > 11:14–11:58Z 两组实验（CH 的 `0x11ec` 变体探针 + node 零代码
 > 判据）记在新增的 **§4.10**，§10 的成本排序据此重排。
 > 范围：现象、根因、V2 免费门户客户端门槛、uya-agent 单文件原生方案
@@ -483,6 +483,28 @@ key 这一支已排除（credential 表，只读查）：
   `RA 4016`；`….active2.conf` 单发 `RA 3786`）⇒ key 因素排除，
   与上面那张对照表合起来，剩下的解释只剩**请求指纹**这一支。
 
+**P206 之后的同分钟复照（14:33Z / 14:34Z，`/tmp/p207/`）**：三腿都跑
+在含 P206 的产物上 —— U1 = 配了抓包里那对真 org-id / project 身份
+env，U2 = 同一产物**不配**身份 env，C = 官方 CLI v2.0.29。身份值只
+从 `/tmp/cap133` 读进 shell 变量，不落盘、不进仓（timeline 里只留
+`org_len=30`、`proj_len=40` 两个长度）。
+
+| 时刻（UTC） | 腿 | 结果 |
+|---|---|---|
+| 14:33:23–14:33:25 | U1（P206 + 身份头） | 429 `FreeUsageLimitError` |
+| 14:33:25–14:33:27 | U2（P206 无身份 env） | 429 `FreeUsageLimitError`，`RA 3960` |
+| 14:33:27–14:33:33 | C 官方 CLI | **200** `pong`，rc=0 |
+| 14:34:49–14:34:51 | U1 第二发 | 429 `FreeUsageLimitError`，`RA 4167` |
+| 14:34:51–14:34:54 | C 第二发 | **200** `pong`，rc=0 |
+
+⇒ 与上面 09:2xZ 那张表是同一个分桶事实，但**变量已经换过一轮**：
+P206 的逐字节头序、小写 `x-session-id`、`Accept: */*`、
+`b3` + `traceparent`、真 org-id 与真 project hash **都没有换桶**——
+配身份头的 U1 与不配的 U2 落**同一个** `FreeUsageLimitError`，同分钟
+的 CLI 仍是 200（U1/U2 两发的 stdout 全空、rc=3）。所以「HTTP 层
+的身份与报文形状」这一支到此**试过并排除**：§4.10 末句与 §10 原第
+2 条那个「下一轮做身份对齐」的方向已作废（见 §10）。
+
 ### 4.9 2026-12-21 官方 CLI 真身逐字节抓包
 
 方法（产物 `/tmp/cap133/`，仓内零改动）：只读 CONNECT 中继
@@ -520,7 +542,7 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   当「CH 一致」的证据 —— §3 第 4 条与 §6.2 据此下过的「指纹一致」
   类结论一律降级为「JA4 相等，CH 内容级另有两处已知差」。
 
-**HTTP**（MITM 抓到主 POST 全量明文 23041B = 头 + body 22232B）：
+**HTTP**（MITM 抓到主 POST 全量明文 23041B = 头 805 + CRLFCRLF 4 + body 22232B）：
 
 - 官方 body 顶层键：`model`、`messages`、`tools`、`stream`、
   `stream_options{include_usage:true}`、**`max_completion_tokens`
@@ -656,8 +678,12 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   （3 ciphers / 11 扩展：`t13d0311h1_55b375c5d22e_4385a920e12e`）。
   头/body 逐字节照抄官方模板
   `caps/p2704632-003/10_plain_req.bin`，落盘
-  `/tmp/mlkemprobe/req.bin`（22955B = 头 719 + body 22232），只
-  重签官方时间编码 sid、并**删掉 `Accept-Encoding`**（声明的偏离）。
+  `/tmp/mlkemprobe/req.bin`（22955B = 头 719 + CRLFCRLF 4 +
+  body 22232），只重签官方时间编码 sid、并**删掉
+  `Accept-Encoding`**（声明的偏离）。头块 719 对官方 805 的 86B
+  差额可逐项对上：删掉那一行 42B + `Authorization` 写成占位符
+  `__KEY__`（发送时才注入，见 §12）省 44B；body 与官方同长。
+  两处「头 + body」都不含分隔头与 body 的那个 CRLFCRLF。
   该腿 stdout 未落盘，所以本文**不记**它的 `Retry-After`。
 - uya 腿（11:58:34Z 起，盘据见上）：`/tmp/mlkemprobe/uya_err.txt`
   —— `网关 error.type=FreeUsageLimitError`、`Retry-After=4167`。
@@ -684,6 +710,10 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   `Authorization` 最前、`Accept: */*`、小写 `x-session-id`、
   `b3`/`traceparent`、`x-opencode-org-id`、真实 project hash
   （逐项现场见 §4.9）——**不是**先补 ML-KEM。
+  **（14:33Z / 14:34Z 订正）**这一支 P206 已照做完：头序与大小写
+  逐字节对齐、身份头取本机真值——**桶没换**，uya 仍独吃
+  `FreeUsageLimitError`（§4.8 末）。故这句作为**当时的推论**成立，
+  作为**后续方向**已出局；剩下未定的分桶项在 TLS 栈与 body 之间。
 - 这条腿**同时**排除两个假设：既不是「有 `11ec` 就能换桶」（它与
   无 `11ec` 的 MITM 腿同桶），也不是「JA4 不等才是因」（它 JA4 就
   与官方不等，却仍不进 `FreeUsageLimitError` 那一桶）。
@@ -806,9 +836,9 @@ IP 同分钟 CLI 是 200、uya 仍 429（§4.8）。所以「到点再单发」*
 
 > 本节是**本轮代码改动**的规格，与 §4.7 的实测事实分开写。三条**已
 > 落地**（P187/P188 → P189 `e5f3921`/`a3c6d12` 起改为反应式判据）；
-> 离线判据 `testdata/opencode_native_selftest.py` 现为 **18 条腿
-> （A–R）**，本树实跑 `make e2e-opencode-free` rc=0、**PASS 18 /
-> SKIP 0 / FAIL 0**（脚本 0.32 s，§9.1）。**线上 200 至今未达成**；
+> 离线判据 `testdata/opencode_native_selftest.py` 现为 **20 条腿
+> （A–T）**，本树实跑 `make e2e-opencode-free` rc=0、**PASS 20 /
+> SKIP 0 / FAIL 0**（脚本 0.37 s，§9.1）。**线上 200 至今未达成**；
 > 2026-12-21 改判：阻塞点**不是**出口 IP 配额窗，而是请求构造差异
 > （§4.8/§4.9，排序见 §10）。所以本节既不能写成「已线上验证」，
 > 也不能写成「只差配额窗」。
@@ -873,8 +903,10 @@ IP 同分钟 CLI 是 200、uya 仍 429（§4.8）。所以「到点再单发」*
    - compat 的自动开启随之**收窄**：不再按 host + 后缀推，改为
      「这一发实际打到的端点已在 V2」+ `-free` 后缀（第 2 项）。
    - 离线判据随之从 7 条腿扩到 13 条，P205（`1c17247`/`3527085`）
-     与发版那轮（`3432892`）再加 N/O/P/Q/R 五条 ⇒ **现状 18 条腿
-     （A–R）**；本树实跑 rc=0、PASS 18 / SKIP 0 / FAIL 0（§9.1）。
+     与发版那轮（`3432892`）再加 N/O/P/Q/R 五条成 18 腿（到 R），
+     P206（`a31e6fc`/`3d2eb77`）再加 S/T 两条 ⇒ **现状 20 条腿
+     （A–T）**；本树（tip `2bcd68c`）实跑 rc=0、PASS 20 /
+     SKIP 0 / FAIL 0（0.37 s，§9.1）。
 
 ## 6. 原生 TLS1.3 实现（提交 5567802）
 
@@ -1095,14 +1127,16 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
 
 ## 9. 验证状态
 
-### 9.1 离线验收（现状：18 条腿 A–R 全绿）
+### 9.1 离线验收（现状：20 条腿 A–T 全绿）
 
 - `testdata/opencode_native_selftest.py` 从「3 场景」→ 7 条腿（P187
-  / P188 那轮）→ 13 条腿（P189 反应式）→ **现状 18 条腿（A–R）**：
-  P205 加 N/O，发版那轮加 P、Q、R。接为 `make e2e-opencode-free`
-  （依赖 `build`）。**本树（tip `3432892`）实跑**：`make
-  e2e-opencode-free` rc=0，合计 18 条 **PASS 18 / SKIP 0 / FAIL 0**，
-  脚本自身耗时 **0.32 s**（2026-12-21 本轮测得）。
+  / P188 那轮）→ 13 条腿（P189 反应式）→ 18 腿（P205 加 N/O，发版
+  那轮加 P、Q、R）→ **现状 20 条腿（A–T）**：P206 加 S、T 两条。
+  接为 `make e2e-opencode-free`（依赖 `build`）。**本树（tip
+  `2bcd68c`，含 P206 `a31e6fc`/`3d2eb77`）实跑**：`make
+  e2e-opencode-free` rc=0，合计 20 条 **PASS 20 / SKIP 0 / FAIL 0**，
+  脚本自身耗时 **0.37 s**（2026-12-21 14:38Z 本轮测得；整条 target
+  连 `make build` 实测量 38.6 s）。
 
   | 腿 | 判据 | 结果 |
   |---|---|---|
@@ -1124,6 +1158,8 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   | P | 429 第四态：抠不出类型 ⇒ 不编名字，只报 `Retry-After` 窗口 | PASS |
   | Q | 提示族门**内**但 free 为假（host=`opencode.ai`）：报窗口但不提「免费档」 | PASS |
   | R | 提示族门**外**（非 free + 非 opencode host）：429 一个字都不多印 | PASS |
+  | S | P206 门**内**：400 只有 message 原文 ⇒ 点名 `x-opencode-session` | PASS |
+  | T | P206 门**外**：同一发 400 落在非 free 非 opencode host ⇒ 沉默 | PASS |
 
 - **写就的当天早上曾是 FAIL 3 / SKIP 2 / PASS 2**（src 未落地）：
   A/B 打在「body 的 `metadata.session_id` /
@@ -1160,9 +1196,15 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   + 解出的毫秒时间戳与当前差 <60s，**头侧逐个会话头都校验**。旧
   「3 场景」版只有 `^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$` 且单侧查
   头；原先那 3 场景的判据（头集/头序/UA/stream/tools/`<env>`/无旧头、
-  `--no-stream` 被强制成 `true`、默认模式回归）仍在这 18 条腿里，
+  `--no-stream` 被强制成 `true`、默认模式回归）仍在这 20 条腿里，
   只是拆得更细。
-- **为什么没进快档（耗时）**：脚本自身 **0.32 s**（18 条腿），但
+- **P206 的逐字节头序没有单独一条腿**：它加在既有 free 腿
+  （A–E）的断言里 —— 全头序逐条等于 `OFFICIAL_HDR_ORDER`、小写
+  `x-session-id`、`Accept: */*` 落运行时尾段、`b3` + `traceparent`
+  （同发共用 trace 与 span、trace 会话级复用、值不许是常量）、两
+  个身份 env 配了才发。S/T 两条钉的是同期放宽的 `MissingSessionID`
+  触发面（认 message 原文）：门内必须点名、门外必须沉默。
+- **为什么没进快档（耗时）**：脚本自身 **0.37 s**（20 条腿），但
   `make e2e-opencode-free` 总耗时里 `make build` 占 ≈39s（本树实测
   合计 rc=0）。这就是它挂进 `make selftest` 依赖串、却**不进
   `selftest-fast` 的 `FAST_ROUNDS`** 的理由。
@@ -1204,9 +1246,11 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   + 原生 TLS1.3 + JA4 相等的 HTTP1 profile」能打到网关业务层。但
   原句里的「官方头/体」**过头了**：抓包显示本仓与官方在 body 字段名、
   头集、头序、CH 的 `0x11ec` 上都有实测差（§4.9）。
-- **不可写「线上 200 已由 uya-agent 达成」**：至今未达成；也不能再
-  写成「等配额窗后按 §5.4 复测」—— 同分钟对照已把那条解释证伪
-  （§4.8），下一步是 §10 的构造对齐。
+- **不可写「线上 200 已由 uya-agent 达成」**：至今未达成，P206 之后
+  仍未达成（14:33Z / 14:34Z 三腿见 §4.8 末）；也不能再写成「等配额窗
+  后按 §5.4 复测」—— 同分钟对照已把那条解释证伪（§4.8）。§10 的构造
+  对齐里 **HTTP 身份与头序这一档 P206 已做完且没换桶**，下一步不是
+  再补头，而是二分 TLS 栈与 body 之间那一段。
 
 ### 9.3 2026-12-21 复测后的状态
 
@@ -1225,7 +1269,7 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
 | sid 头侧同源、role=`system`、chat 正文无 `metadata` | 离线 A/B/C/N **PASS** | §9.1 |
 | 非 `-free` 不改路 / `GO_KEEP` / 每进程一次 / 默认模式回归 | 离线 F/J/L/G **PASS** | §9.1 |
 | 429 文案（不排除请求指纹、抠不出类型不编名字） | 离线 O/P **PASS**；门外/门内 R/Q **PASS** | §9.1 |
-| `make e2e-opencode-free` | 本树 rc=0、PASS 18 / FAIL 0（0.32 s） | §9.1 |
+| `make e2e-opencode-free` | 本树 rc=0、PASS 20 / FAIL 0（0.37 s） | §9.1 |
 
 **明确写清（12-20 23:17Z 当时的读法，数据保留）**：线上 200 未由
 uya-agent 达成；当时记的 `Retry-After` 约 3600–3637s、Go 侧 weekly
@@ -1239,8 +1283,8 @@ uya 429 `FreeUsageLimitError`。同一分钟里换 active key 也仍是 429
 经 uya 200」也**不能**当旁证 —— 那是 Go 目录另一条路由，与 V2 免费
 门户的判定不是同一件事（§4.7/§11）。
 
-**还压着的那一层**：§5.5 的改动已随离线判据全绿落地（本树 18 腿
-PASS 18 / SKIP 0 / FAIL 0，0.32 s，见 §9.1），但「客户端门槛已全部
+**还压着的那一层**：§5.5 与 P206 的改动已随离线判据全绿落地（本树
+20 腿 PASS 20 / SKIP 0 / FAIL 0，0.37 s，见 §9.1），但「客户端门槛已全部
 补齐」这句现在**已知过头**：真过了的只有原生 TLS1.3 握手、时间编码
 sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
 `Accept-Encoding` 与 CH 的 `0x11ec` 都有实测差（§4.9、§4.10）。这条
@@ -1256,7 +1300,8 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
 **P205 已经对齐**（见下第 1 条）。**当前没有任何一条被证明是 429
 的因**；下面的排序按 **可能性 × 实现成本**估，是开工顺序，不是结论
 （11:14–11:58Z 那两组实验的判读见 §4.10，它把 `0x11ec` 从第一梯队
-整档挪走）：
+整档挪走；P206 之后第 2 条那档（HTTP 身份与头序）也已做完并出局，
+见下）：
 
 1. **body 字段（已落地，不再是待办）**：P205（`1c17247` /
    `3527085`）把 free chat 的顶层键集**逐键对齐**官方抓包 ——
@@ -1268,13 +1313,19 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
    ⇒ **但线上 uya 仍是 429 `FreeUsageLimitError`**（11:58Z，
    `/tmp/mlkemprobe/uya_err.txt`，`Retry-After=4167`）：body 对齐
    **没有**把 uya 送出这个桶，所以它降级成「已排除的一条」。
-2. **第一梯队 = HTTP 层的身份与报文形状**（§4.10 的实测推论；
-   下一轮方向，**本轮不写它的实现结果**）：按 §4.9 的实测序改成
-   插入序（`Authorization` 最前、`Accept` 在 `Connection` 之后、
-   `Content-Length` 收尾），补小写 `x-session-id`、
-   `Accept: */*`、`b3`/`traceparent`（每请求随机 32hex/16hex）、
-   `x-opencode-org-id` 与真实 project hash（账号态，取本机值，
-   不抄进文档）。判据仍是**同分钟对照官方 CLI 并比 `error.type`**。
+2. **HTTP 层的身份与报文形状 = 已做完并排除的一档**（不再是待办，
+   与第 1 条同批出局）：P206（`a31e6fc`/`3d2eb77`）已按 §4.9 的实测
+   序**逐字节**对齐 —— 插入序（`Authorization` 最前、`Accept` 落在
+   `Connection` 之后、`Content-Length` 收尾）、小写 `x-session-id`、
+   `Accept: */*` 落运行时尾段、`b3`（zipkin 单头四段形）+
+   `traceparent`（同发共用 trace 与 span、trace 会话级复用），身份头
+   只走 `UYA_AGENT_OPENCODE_ORG_ID` / `UYA_AGENT_OPENCODE_PROJECT`
+   （取本机值，不抄进文档）。**但 14:33Z / 14:34Z 两轮同分钟实测：
+   配了真 org-id 与真 project hash 的 uya 仍 429
+   `FreeUsageLimitError`，不配身份 env 的同一发同桶，同分钟官方 CLI
+   仍是 200**（§4.8 末，`/tmp/p207/`）⇒ 头序与身份头**没换桶**。于是
+   未定的分桶项只剩 **TLS 栈与 body 之间那一段**，正在按 §4.10 的
+   口径二分；判据仍是**同分钟对照官方 CLI 并比 `error.type`**。
 3. **`Accept-Encoding: gzip,deflate,br,zstd` + 解压器**（等价项里
    最贵的一档，数百行）：发同名头就会拿到压缩响应，本仓没有
    gzip/br/zstd inflate ⇒ 必须先补解压器，否则只能继续不发。
@@ -1383,7 +1434,9 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
   key，P187）；`e5f3921` / `a3c6d12`（**P189**：改路与 compat 自动
   开启改成网关 400 现场触发的**反应式**判据，砍掉 `-free` 后缀
   预判）；`1c17247` / `3527085`（**P205**：free chat 正文对齐官方
-  字段集 + 429 文案重写）；设计索引 `DESIGN.md` §19.59。
+  字段集 + 429 文案重写）；`a31e6fc` / `3d2eb77`（**P206**：free 报文
+  头序与大小写逐字节对齐官方抓包、`MissingSessionID` 改认 message
+  原文，离线判据随之加 S/T 两腿）；设计索引 `DESIGN.md` §19.59。
 - 本仓文件：`src/agent/{ag_config,agent,ag_tools_schema,`
   `ag_title_prompt,ag_interactive_tasks,deleg}.uya`；
   **P189 起改路 / 自动开启 / 429 文案 / 官方头集这几段搬到了**
@@ -1392,7 +1445,7 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
   `uya/stdlib/lib/tls/ssl/{bunhello,hkdf13,record13,tls13}.uya`；
   `uya/stdlib/lib/tls/ssl/context.uya`、
   `uya/stdlib/lib/tls/https.uya`；
-  `testdata/opencode_native_selftest.py`（现状 18 条腿 A–R）；
+  `testdata/opencode_native_selftest.py`（现状 20 条腿 A–T）；
   `Makefile` 的 `e2e-opencode-free`（§9.1 末条）。
 - 本机 conf：原生
   `/home/winger/opencode.deepseek-v4.1-flash-free.native.conf`；
@@ -1416,7 +1469,8 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
     `caps/p2997719-001_*`（node 自己的 CH）。
   - `/tmp/mlkemprobe/`：§4.10B 的 node 零代码判据 ——
     `build_req.py`（照抄官方模板、只重签 sid 与 key、删
-    `Accept-Encoding`）、`req.bin`（22955B = 头 719 + body 22232）、
+    `Accept-Encoding`）、`req.bin`（22955B = 头 719 + CRLFCRLF 4 +
+    body 22232，与官方头块 805 的差额见 §4.10B）、
     `probe.mjs`、`relay.out`、同分钟 uya 基线腿的
     `uya_err.txt` / `uya_out.txt`。**该目录里没有任何明文 key**
     （`req.bin` 只写占位符 `__KEY__`，发送时才注入）。
