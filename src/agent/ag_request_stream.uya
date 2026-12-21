@@ -63,6 +63,18 @@ export const STEP_RETRY_OVERFLOW: i32 = 103;
 // 把同一步重发一次；第二次再命中就按协议错收口，绝不原地抖动。
 export const STEP_RETRY_REROUTE: i32 = 104;
 
+// P209：免费档 429 → **换 tools 段重发同一发**（状态机与门控在 ag_oc_route 的
+// P209 段：每进程每 (base, model) 一次，命中后本进程后续请求直接发官方清单）。
+//
+// 为什么单独一条码而不是 `STEP_RETRY_NET` 的一种：那一条是「同一发原样再试」，
+// 会把同一个 429 再吃一遍（预算用尽后还得多耗一次退避），而这一条重发的是
+// **换了 tools 的另一发**——与改路 / 协议协商同形，都属「换一条腿再试」，因此
+// 都**不占** `--api-retry-max` 的失败预算（上一发不是失败，是问路）。
+//
+// 去重在 `oc_down_arm` 里（每 (base, model) 只一次，且已经用官方清单还吃 429
+// 时不再换），所以这条码最多把同一步重发一次，绝不原地抖动。
+export const STEP_RETRY_DOWNGRADE: i32 = 105;
+
 // 交互模式：本回合被用户 Ctrl-C 打断（不是错误，回到提示符即可）
 export const AGENT_INTERRUPTED: i32 = 130;
 
@@ -263,9 +275,321 @@ fn print_usage_line(o: &const ChatOut) void {
     out_err("\n");
 }
 
+// ============================================================
+// P208/P209：入站映射 —— 把官方 12 项清单的名字与参数翻译成 uya 的口径，再进
+// **既有**分派链（清单本身内嵌在 ag_tools_schema；什么时候发它见 ag_oc_route
+// 的 P209 段：默认 429 才降级，forced 时一开始就发）。
+//
+// 为什么必须有一层：清单生效之后，模型回来的 `tool_calls[].name` 就是官方那
+// 12 个名字、参数是官方 schema 的键名（`path` / `oldString` / `query`…）。
+// 不翻译等于全部落 `error: unknown tool`，这条通路就成了「连得上、不能用」。
+// 映射**不看模式**（官方名在 uya 表里根本不存在，32 项那条路一个字都不受影响），
+// 所以降级发生在回合中间也不会出现「名字翻不动」的窗口。
+//
+// 口径（四条，逐条对着两份 schema 比过）：
+//   * 只碰官方清单里那 12 个名字。uya 原生名与 MCP 插件工具（`mcp__…`）一律
+//     原样透传 —— 原生入站路径的字节与改前一致（判据腿 V/W）；
+//   * 与 uya 重名的 7 个（edit/glob/grep/read/skill/subagent/write）**不改名字**，
+//     且只在「官方键在场、uya 同义键缺席」时才重建参数对象；glob/grep 两份
+//     schema 的键名本来就一致 ⇒ 根本不触发翻译；
+//   * 值一律搬**原始字节**：JsonStrView 是未反转义的视图，抄原文既不丢 `\n`
+//     这类转义、也不会双重转义（同 foundation/jsonx 里 `arguments` 那层的坑）；
+//     数组/对象不搬（`question` 走「参数原样透传」那一条腿，见下）；
+//   * `execute` 在 uya 没有对应实现 ⇒ 回一句可读的 error，不崩、不静默。
+// ============================================================
+const OC_IN_NONE: u8 = 0;         // 不是官方清单的名字（或不需要翻）：原样分派
+const OC_IN_MAPPED: u8 = 1;       // tname / targs 已是 uya 口径
+const OC_IN_UNSUPPORTED: u8 = 2;  // 官方有、uya 没有：调用方回 error 文案
+
+// 官方 12 项的名字集合（顺序与资产里一致；`execute` 也在里面）。
+fn oc_in_official_name(name: &const Buf) bool {
+    return sv_eq_cstr(name, "edit" as &const byte)
+        || sv_eq_cstr(name, "glob" as &const byte)
+        || sv_eq_cstr(name, "grep" as &const byte)
+        || sv_eq_cstr(name, "question" as &const byte)
+        || sv_eq_cstr(name, "read" as &const byte)
+        || sv_eq_cstr(name, "shell" as &const byte)
+        || sv_eq_cstr(name, "skill" as &const byte)
+        || sv_eq_cstr(name, "subagent" as &const byte)
+        || sv_eq_cstr(name, "webfetch" as &const byte)
+        || sv_eq_cstr(name, "websearch" as &const byte)
+        || sv_eq_cstr(name, "write" as &const byte)
+        || sv_eq_cstr(name, "execute" as &const byte);
+}
+
+// 需要**换名字**的那五个：其余七个官方名与 uya 同名，只翻参数。
+fn oc_in_swap_name(name: &const Buf) bool {
+    return sv_eq_cstr(name, "shell" as &const byte)
+        || sv_eq_cstr(name, "websearch" as &const byte)
+        || sv_eq_cstr(name, "webfetch" as &const byte)
+        || sv_eq_cstr(name, "question" as &const byte)
+        || sv_eq_cstr(name, "execute" as &const byte);
+}
+
+// a 里有没有这个键（非空指针即可，值类型不管）。
+fn oc_in_has(a: &JsonValue, key: &const byte) bool {
+    var v: JsonValue = JsonValue.json_null();
+    return js_obj_get(a, key, bufx_cstr_len(key), &v);
+}
+
+// 把 v 按原文写进 w：字符串补回引号、整数与布尔按数值写。
+// 返回 false = 这一项搬不动（数组/对象/浮点），调用方回滚已写的字节。
+fn oc_in_put_value(w: &JsonWriter, v: &JsonValue) bool {
+    const val: JsonValue = v[0];
+    match val {
+        .str(s) => {
+            jw_byte(w, 34);   // 34 = '"'：视图本身不含引号
+            jw_raw(w, s.ptr as &const byte, s.len);
+            jw_byte(w, 34);
+            return true;
+        },
+        .int_val(n) => {
+            jw_i64(w, n);
+            return true;
+        },
+        .bool_val(b) => {
+            jw_bool(w, b);
+            return true;
+        },
+        else => {
+            return false;
+        },
+    }
+}
+
+// 把 a 的 `from` 键搬到写出对象的 `to` 键；键不存在或值搬不动 ⇒ 一个字节不留。
+fn oc_in_copy_key(w: &JsonWriter, a: &JsonValue, from: &const byte,
+                  to: &const byte, first: &bool) bool {
+    var v: JsonValue = JsonValue.json_null();
+    if !js_obj_get(a, from, bufx_cstr_len(from), &v) {
+        return false;
+    }
+    const mark: usize = jw_used(w);
+    if !first[0] {
+        jw_byte(w, 44);   // 44 = ','
+    }
+    jw_key(w, to);
+    if !oc_in_put_value(w, &v) {
+        w.used = mark;   // 退回到写这一项之前（逗号与 `"key":` 一起撤）
+        return false;
+    }
+    first[0] = false;
+    return true;
+}
+
+// 补一个固定的字符串字段（只用于 uya 有、官方 schema 没有的必填项）。
+fn oc_in_str_lit(w: &JsonWriter, key: &const byte, val: &const byte,
+                 first: &bool) void {
+    if !first[0] {
+        jw_byte(w, 44);
+    }
+    first[0] = false;
+    jw_key(w, key);
+    jw_str_cstr(w, val);
+}
+
+// websearch.query / webfetch.url → web_search.queries:[原文]（uya 那份收 1-4 条）。
+fn oc_in_one_query(w: &JsonWriter, a: &JsonValue, from: &const byte,
+                   first: &bool) bool {
+    var v: JsonValue = JsonValue.json_null();
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get(a, from, bufx_cstr_len(from), &v) || !js_str_of(&v, &sv)
+        || sv.len == 0 {
+        return false;
+    }
+    if !first[0] {
+        jw_byte(w, 44);
+    }
+    first[0] = false;
+    jw_key(w, "queries");
+    jw_byte(w, 91);   // 91 = '['
+    jw_byte(w, 34);
+    jw_raw(w, sv.ptr as &const byte, sv.len);
+    jw_byte(w, 34);
+    jw_byte(w, 93);   // 93 = ']'
+    return true;
+}
+
+// 与 uya 重名的那 7 个：参数到底需不需要翻（官方键在场、uya 同义键缺席）。
+// 都不需要时返回 false ⇒ 调用方原样分派，原生入站路径一个字节都不过这里。
+fn oc_in_needs_args(name: &const Buf, a: &JsonValue) bool {
+    if sv_eq_cstr(name, "read" as &const byte)
+        || sv_eq_cstr(name, "write" as &const byte)
+        || sv_eq_cstr(name, "edit" as &const byte) {
+        return oc_in_has(a, "path" as &const byte)
+            && !oc_in_has(a, "file_path" as &const byte);
+    }
+    if sv_eq_cstr(name, "skill" as &const byte) {
+        return oc_in_has(a, "id" as &const byte)
+            && !oc_in_has(a, "name" as &const byte);
+    }
+    if sv_eq_cstr(name, "subagent" as &const byte) {
+        return oc_in_has(a, "background" as &const byte)
+            && !oc_in_has(a, "run_in_background" as &const byte);
+    }
+    return false;   // glob / grep：两份 schema 的键名一致，不翻
+}
+
+// 重名族的新参数对象（名字保持原样，只搬 uya 认的键）。
+fn oc_in_build_shared(name: &const Buf, a: &JsonValue, w: &JsonWriter) void {
+    var first: bool = true;
+    jw_byte(w, 123);   // 123 = '{'
+    if sv_eq_cstr(name, "read" as &const byte) {
+        _ = oc_in_copy_key(w, a, "path", "file_path", &first);
+        _ = oc_in_copy_key(w, a, "offset", "offset", &first);
+        _ = oc_in_copy_key(w, a, "limit", "limit", &first);
+    } else if sv_eq_cstr(name, "write" as &const byte) {
+        _ = oc_in_copy_key(w, a, "path", "file_path", &first);
+        _ = oc_in_copy_key(w, a, "content", "content", &first);
+    } else if sv_eq_cstr(name, "edit" as &const byte) {
+        _ = oc_in_copy_key(w, a, "path", "file_path", &first);
+        _ = oc_in_copy_key(w, a, "oldString", "old_string", &first);
+        _ = oc_in_copy_key(w, a, "newString", "new_string", &first);
+        _ = oc_in_copy_key(w, a, "replaceAll", "replace_all", &first);
+    } else if sv_eq_cstr(name, "skill" as &const byte) {
+        _ = oc_in_copy_key(w, a, "id", "name", &first);
+    } else if sv_eq_cstr(name, "subagent" as &const byte) {
+        _ = oc_in_copy_key(w, a, "prompt", "prompt", &first);
+        _ = oc_in_copy_key(w, a, "description", "description", &first);
+        _ = oc_in_copy_key(w, a, "background", "run_in_background", &first);
+        if first {
+            // 官方 subagent 没有 description 这一说（它有 agent 类型）——
+            // uya 的 subagent 要求 description 非空，补一个标签免得打死。
+            oc_in_str_lit(w, "description", "subagent", &first);
+        }
+    }
+    jw_byte(w, 125);   // 125 = '}'
+}
+
+// 换名族的新参数对象（shell / websearch / webfetch；question 不在这里，
+// 它的 `questions` 是数组，搬不动也不必要 —— 调用方直接透传参数原文）。
+fn oc_in_build_swap(name: &const Buf, a: &JsonValue, w: &JsonWriter) void {
+    var first: bool = true;
+    jw_byte(w, 123);
+    if sv_eq_cstr(name, "shell" as &const byte) {
+        _ = oc_in_copy_key(w, a, "command", "command", &first);
+        _ = oc_in_copy_key(w, a, "workdir", "workdir", &first);
+        _ = oc_in_copy_key(w, a, "timeout", "timeoutMs", &first);
+        _ = oc_in_copy_key(w, a, "background", "run_in_background", &first);
+        // uya 的 bash 把 description 列为必填（sh_tool_bash 会直接回
+        // 「invalid description」），官方 shell 没有这一项 ⇒ 补一个固定标签。
+        if !oc_in_copy_key(w, a, "description", "description", &first) {
+            oc_in_str_lit(w, "description", "shell", &first);
+        }
+    } else {
+        _ = oc_in_one_query(w, a, "query", &first)
+            || oc_in_one_query(w, a, "url", &first);
+    }
+    jw_byte(w, 125);
+}
+
+// 官方名 → uya 名（写进 tname）。换名族那五个在这里落地。
+fn oc_in_fill_name(name: &const Buf, tname: &Buf) void {
+    buf_reset(tname);
+    if sv_eq_cstr(name, "shell" as &const byte) {
+        _ = buf_append_cstr(tname, "bash");
+        return;
+    }
+    if sv_eq_cstr(name, "websearch" as &const byte)
+        || sv_eq_cstr(name, "webfetch" as &const byte) {
+        _ = buf_append_cstr(tname, "web_search");
+        return;
+    }
+    if sv_eq_cstr(name, "question" as &const byte) {
+        _ = buf_append_cstr(tname, "ask_user_question");
+        return;
+    }
+    _ = buf_append(tname, name.ptr, name.len);
+}
+
+// `execute` 的用户可读错（W 腿钉的就是这句话在场、且进程不崩）。
+// 分三段写：Uya 没有相邻字面量拼接（一行一条，别指望编译器串起来）。
+fn oc_in_unsupported_text(name: &const Buf, out: &Buf) void {
+    _ = buf_append_cstr(out, "error: tool \"");
+    _ = buf_append(out, name.ptr, name.len);
+    _ = buf_append_cstr(out,
+        "\" is in the OpenCode free tool manifest but has no uya");
+    _ = buf_append_cstr(out,
+        " implementation; use bash (run commands), web_search (search or");
+    _ = buf_append_cstr(out,
+        " fetch a URL), or ask_user_question. Nothing was run.\n");
+}
+
+// 命中官方清单 ⇒ 填 tname/targs 并返回 OC_IN_MAPPED；`execute` 返回
+// OC_IN_UNSUPPORTED；其余（原生名、MCP 工具、参数不是对象、容量不够）一律
+// OC_IN_NONE —— 调用方把参数原样交给既有分派链，行为与改前逐字一致。
+fn oc_inbound_map(name: &const Buf, args_json: &const Buf, arena: &Arena,
+                  tname: &Buf, targs: &Buf) u8 {
+    if !oc_in_official_name(name) {
+        return OC_IN_NONE;
+    }
+    if sv_eq_cstr(name, "execute" as &const byte) {
+        return OC_IN_UNSUPPORTED;
+    }
+    if sv_eq_cstr(name, "question" as &const byte) {
+        oc_in_fill_name(name, tname);   // 参数原样透传（questions 数组同形）
+        if !buf_append(targs, args_json.ptr, args_json.len) {
+            return OC_IN_NONE;
+        }
+        return OC_IN_MAPPED;
+    }
+    var a: JsonValue = JsonValue.json_null();
+    if args_json.len == 0
+        || !js_parse(arena, args_json.ptr, args_json.len, &a) {
+        return OC_IN_NONE;   // 参数不可解析：让既有分派去报同一句 invalid JSON
+    }
+    if !oc_in_swap_name(name) && !oc_in_needs_args(name, &a) {
+        return OC_IN_NONE;
+    }
+    oc_in_fill_name(name, tname);
+    var w: JsonWriter = JsonWriter{ buf: null, cap: 0, used: 0,
+                                    overflow: false };
+    jw_init(&w, targs.ptr, targs.cap);
+    if oc_in_swap_name(name) {
+        oc_in_build_swap(name, &a, &w);
+    } else {
+        oc_in_build_shared(name, &a, &w);
+    }
+    if jw_overflow(&w) || jw_used(&w) == 0 {
+        buf_reset(targs);   // 估算不够 / 什么都没搬动 ⇒ 退回原参数
+        return OC_IN_NONE;
+    }
+    targs.len = jw_used(&w);
+    return OC_IN_MAPPED;
+}
+
 // 工具分发的「正文」版本：只写结果文本，不带 [tool name] 前缀。
 // 严格协议下工具名由 assistant 的 tool_calls + tool_call_id 表达，前缀是冗余。
+//
+// P208：这一层现在只做**入站映射 + 转调**，真正的分派链搬进
+// `dispatch_tool_native`（那一段代码一行没动，包括 P55 的收尾钩子 ——
+// 钩子看到的是翻译后的名字，所以官方 `shell` 一样记进执行期纪律）。
 fn dispatch_tool_body(cfg: &Config, name: &const Buf, args_json: &const Buf, arena: &Arena, out: &Buf) void {
+    var tname: Buf = buf_new(32);
+    var targs: Buf = buf_new(args_json.len + 2048);
+    defer { buf_free(&tname); buf_free(&targs); }
+    if !buf_valid(&tname) || !buf_valid(&targs) {
+        dispatch_tool_native(cfg, name, args_json, arena, out);
+        return;
+    }
+    const plan: u8 = oc_inbound_map(name, args_json, arena, &tname, &targs);
+    if plan == OC_IN_UNSUPPORTED {
+        oc_in_unsupported_text(name, out);
+        return;
+    }
+    if plan == OC_IN_MAPPED {
+        dispatch_tool_native(cfg, &tname, &targs, arena, out);
+        return;
+    }
+    dispatch_tool_native(cfg, name, args_json, arena, out);
+}
+
+// 既有分派链的**本体**：P208 之前 `dispatch_tool_body` 的全部内容，一行没动
+//（包括 P55 的收尾钩子 —— 钩子看到的是翻译后的名字，官方 `shell` 一样记账），
+// 只是让出了名字给上面那个带入站映射的入口。
+fn dispatch_tool_native(cfg: &Config, name: &const Buf,
+                        args_json: &const Buf, arena: &Arena,
+                        out: &Buf) void {
     var parsed: bool = false;
     var arg_val: JsonValue = JsonValue.json_null();
     if args_json.len > 0 {
@@ -1118,6 +1442,11 @@ fn agent_step_stream(cfg: &Config, style: u8, url: &const Buf, hdrs: &const Buf,
         // 协商探测那一次**不**重试：404 是「这个端点不存在」，重发一百次也还是 404
         // （它是本仓唯一一处「换个协议再试」的正当理由，走 api_negotiate）。
         if rtx_retryable_status(status) {
+            // P209：免费档的 429 先判「换 tools 重发」（每 (base, model) 一次）。
+            // 判定放在记 rtx 现场之前 —— 这一发不是失败，是问路，不留退避现场。
+            if oc_down_arm(cfg, status, style) {
+                return STEP_RETRY_DOWNGRADE;
+            }
             g_rtx_kind = RTX_K_STATUS;
             g_rtx_status = status;
             g_rtx_printed = o.printed_chars;
@@ -2066,6 +2395,12 @@ fn agent_step_plain(cfg: &const Config, style: u8, url: &const Buf, hdrs: &const
         }
         // P82：瞬时状态码走重试（与流式同一条判据）；其余照旧当场收口
         if rtx_retryable_status(resp.status) {
+            // P209：与流式那条同一处 —— 免费档的 429 先判「换 tools 重发」，
+            // 判定在记 rtx 现场之前（这一发不是失败，是问路）。
+            if oc_down_arm(cfg, resp.status, style) {
+                resp_free(&resp);
+                return STEP_RETRY_DOWNGRADE;
+            }
             g_rtx_kind = RTX_K_STATUS;
             g_rtx_status = resp.status;
             // P188：同流式那条 —— 留一段错误体给收口文案认特征串
@@ -2434,6 +2769,16 @@ fn agent_turn_loop_inner(cfg: &Config, h: &History) i32 {
                 attempt = attempt - 1;
                 oc_rr_free_on(cfg);
                 oc_rr_resys(cfg, h);
+                continue;
+            }
+            if rc == STEP_RETRY_DOWNGRADE {
+                // P209：429 已记账（每 (base, model) 一次）+ 已印那一行人话 ⇒
+                // 同一步把 tools 换成官方清单重算同一发。`oc_tools_use_manifest`
+                // 已经置真，所以这里只需要把计数退回去（**不占** --api-retry-max：
+                // 上一发是问路，真失败时用户看到的仍是「第 1 次」）再来一轮。
+                // 缓冲不变量：req 在本步入口按 uya 表量好，官方清单那份更小 ⇒
+                // 重算一定放得下（见 ag_tools_schema 的 tools_budget_bytes_for）。
+                attempt = attempt - 1;
                 continue;
             }
             if rc == STEP_RETRY {
