@@ -1,0 +1,641 @@
+// src/agent/ag_oc_route.uya — OpenCode 网关适配：V2 免费档兼容层 + Go 目录反应式改路
+//
+// 本文件：ses_ 会话 id 生成、兼容层官方头集、Go→V2 反应式改路的判据与状态、
+// 兼容层自动开启与它的共同后果、opencode 网关错误的人话提示。
+// 不变量：改路只换 **path 前缀**（scheme/host/端口/协议后缀原样保留）；同一进程
+// 对同一 (base, model) 最多改路一次；`UYA_AGENT_OPENCODE_GO_KEEP=1` 时一个字节
+// 都不改。改路由**网关的回话**触发（400 + `isn't included in OpenCode Go`），
+// 不按模型名后缀预判（P189：P188 那版按 `-free` 后缀预改路，把 Go 目录里唯一
+// 真能用的 `subq-savant-1.4-free` 也搬去了 V2 —— 见 docs/opencode-v2-free-tier.md）。
+// 依赖：libc（getenv）、std（sha256）、foundation/bufx、net/httpc（Bun 指纹
+// 强制位、Retry-After 记账）、agent 侧的 Config/History 与输出小工具。
+// 命名：`oc_` / `opencode_`（本仓是合并命名空间，前缀即命名空间）。
+
+// ============================================================
+// P187：OpenCode V2 免费模型兼容（`UYA_AGENT_OPENCODE_FREE`）
+// ============================================================
+// 会话 id 形状：ses_<12 位小写 hex><14 位 base62>，总长 30。
+// 12 位 hex 是官方会话 id 的**时间编码**：r = now_ms * 4096 + 1，
+// 取低 48 位后按位取反（补码）写 hex（counter=1 时末三位恒为 ffe）；
+// 官方二进制由 Date.now() 派生会话 id，任意假 hex 会被网关判 429。
+// 14 位 base62 仍由 g_sess.id 确定性映射（sha256 后 14 字节 %62），
+// 没有会话 id 时退回固定种子。同一 g_sess.id 复用首次生成的 sid，
+// 跨请求稳定；会话换了才按当前时间重新生成。
+var g_oc_sid: [byte: 30] = [0: 30];
+var g_oc_sid_ready: bool = false;
+var g_oc_src_dig: [byte: 8] = [0: 8];
+
+// 整份搬 30 字节 sid（含 `ses_` 前缀，无 NUL 结尾）；dst/src 都是 [byte: 30]。
+fn opencode_sid_copy(dst: &byte, src: &const byte) void {
+    var i: usize = 0;
+    while i < 30 {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+}
+
+// 会话源换没换：只比 sha256 摘要的**前 8 字节**（g_oc_src_dig 的宽度）。
+// 相同 ⇒ 复用 g_oc_sid（同一会话跨请求稳定）；不同 ⇒ 重新生成。
+fn opencode_src_same(dig: &const byte) bool {
+    var i: usize = 0;
+    while i < 8 {
+        if g_oc_src_dig[i] != dig[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// r = now_ms * 4096 + 1 的低 48 位取反 → 12 位小写 hex（大端 nibble 序）。
+fn opencode_sid_time_hex(sid: &byte, comp: u64) void {
+    const hexd: &[byte] = &"0123456789abcdef"[0: 16];
+    var x: u64 = comp;
+    var j: usize = 12;
+    while j > 0 {
+        j = j - 1;
+        const nib: u64 = x % (16 as u64);
+        sid[4 + j] = hexd[nib as usize];
+        x = x / (16 as u64);
+    }
+}
+
+// 写完整 30 字节 sid：前缀是时间编码，后缀由 digest 后 14 字节映射 base62。
+fn opencode_sid_fill(sid: &byte, dig: &const byte) void {
+    const now: u64 = ua_now_ms();
+    const r: u64 = now *% (4096 as u64);
+    const r1: u64 = r +% (1 as u64);
+    const mask: u64 = 0xffffffffffff;
+    const lo: u64 = r1 & mask;
+    const comp: u64 = mask -% lo;
+    sid[0] = 115;   // s
+    sid[1] = 101;   // e
+    sid[2] = 115;   // s
+    sid[3] = 95;    // _
+    opencode_sid_time_hex(sid, comp);
+    // 行宽豁免：base62 字母表是单条不可断字面量。
+    const b62: &[byte] =
+        &"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[0: 62];
+    var i: usize = 0;
+    while i < 14 {
+        const v: usize = (dig[6 + i] as usize) % (62 as usize);
+        sid[16 + i] = b62[v];
+        i = i + 1;
+    }
+}
+
+// 产出本次请求的 30 字节会话 id（写进 sid，调用方传 [byte: 30] 的首址）：种子是
+// g_sess.id（没有会话 id 时用固定串），sha256 的前 8 字节认来源 —— 来源没换就
+// 复用首轮生成的那份（跨请求稳定），换了才按当前时间重算并回填缓存。
+// 唯一的 false 是 seed 缓冲分配失败；不写 NUL，长度恒 30。
+fn opencode_sid_into(sid: &byte) bool {
+    var seed: Buf = buf_new(96);
+    defer { buf_free(&seed); }
+    if !buf_valid(&seed) {
+        return false;
+    }
+    if g_sess.id.len > 0 {
+        if !buf_append(&seed, g_sess.id.ptr as &const byte, g_sess.id.len) {
+            return false;
+        }
+    } else {
+        if !buf_append_cstr(&seed, "uya-agent-opencode-free-fixed") {
+            return false;
+        }
+    }
+    var dig: [byte: 32] = [0: 32];
+    sha256_digest(seed.ptr[0: seed.len], dig[0: 32]);
+    if g_oc_sid_ready && opencode_src_same(&dig[0]) {
+        opencode_sid_copy(sid, &g_oc_sid[0]);
+        return true;
+    }
+    opencode_sid_fill(sid, &dig[0]);
+    opencode_sid_copy(&g_oc_sid[0], sid);
+    var i: usize = 0;
+    while i < 8 {
+        g_oc_src_dig[i] = dig[i];
+        i = i + 1;
+    }
+    g_oc_sid_ready = true;
+    return true;
+}
+
+// 追加一条 `name + value + CRLF` 头。供 OpenCode 官方头集复用。
+fn opencode_hdr_into(out: &Buf, name: &const byte,
+    val: &const byte, vlen: usize) bool {
+    if !buf_append_cstr(out, name) {
+        return false;
+    }
+    if !buf_append(out, val, vlen) {
+        return false;
+    }
+    return buf_append_cstr(out, "\r\n");
+}
+
+// OpenCode 免费门户的官方请求头集：四个同值会话头 + client/project
+// 标记 + Content-Type/Accept/Authorization；不发旧的 DSH / 子代理头。
+fn build_headers_opencode_free(cfg: &const Config, out: &Buf) bool {
+    var sid: [byte: 30] = [0: 30];
+    if !opencode_sid_into(&sid[0]) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-opencode-session-id: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-opencode-session: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-session-affinity: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "X-Session-Id: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !buf_append_cstr(out, "x-opencode-client: cli\r\n") {
+        return false;
+    }
+    if !buf_append_cstr(out, "x-opencode-project: global\r\n") {
+        return false;
+    }
+    if !buf_append_cstr(out, "Content-Type: application/json\r\n") {
+        return false;
+    }
+    if !buf_append_cstr(out, "Accept: text/event-stream\r\n") {
+        return false;
+    }
+    if cfg.api_key.len > 0 {
+        if !opencode_hdr_into(out,
+            "Authorization: Bearer " as &const byte,
+            cfg.api_key.ptr as &const byte, cfg.api_key.len) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================
+// Go 目录 → V2 端点的**反应式**改路（P189）
+//
+// P188 的教训：按「model id 以 -free 结尾」**预先**改路，把 Go 目录里唯一
+// 实测 200 的 `subq-savant-1.4-free`（docs/opencode-v2-free-tier.md §11 那条
+// 「零改动即时可用」通路）也一起搬去了 V2 —— 同一分钟里官方 CLI 用同一把 key
+// 在 Go 上 200 pong、uya 却 429。改路这个动作不该靠猜，改成由**网关告诉我们**：
+// 默认不动用户的 base；只有请求在 Go 前缀上真的收到 400 且错误体含
+// `isn't included in OpenCode Go`（`oc_has_cstr`）时，才把 path 前缀换成
+// /inference/openai **重发一次**。
+//
+// 只换 **path 前缀**：scheme / host / 端口 / 尾斜杠原样保留，协议后缀仍走
+// api_url_into 下面那条既有拼装（用户钉的 openai-completions / openai-responses
+// 都保留）。为什么不直接换成 `https://opencode.ai/…`：离线判据要在本地假网关上
+// 验请求字节（e2e 的 D/E 腿），硬换域名会让请求离开 mock ⇒ 整条腿变红。
+// ============================================================
+
+// 网关判定「这个模型不在 Go 目录」时的原文特征。判据与 `oc_err_hint` 的 400
+// 那一支共用一份字面量 —— 两处各写一遍迟早写岔。
+const OC_GO_MISS: &const byte =
+    "isn't included in OpenCode Go" as &const byte;
+
+// Go 前缀改路只印一次的标记（每个请求都会走 api_url_into，刷屏没人读）。
+var g_oc_route_noted: bool = false;
+// 反应式改路的账本：已经为哪个 (base, model) 改过路（键 = base + '\n' + model）。
+// 同键只改一次 —— 没有它，「V2 也回那条 400」时会原地抖动。
+var g_oc_rr_on: bool = false;
+var g_oc_rr_key: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// 在 Buf 里逐字节找一段字面量，返回下标（找不到 -1）。非 C 串语义。
+fn oc_base_index(b: &const Buf, lit: &const byte) isize {
+    const n: usize = bufx_cstr_len(lit);
+    if n == 0 || b.len < n {
+        return -1;
+    }
+    var i: usize = 0;
+    while i + n <= b.len {
+        if bufx_mem_eq(&b.ptr[i], lit, n) {
+            return i as isize;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// 布尔型环境变量：非空且不是 "0" 即开。判据与 `hc_bun_profile_now` 逐条一致
+//（同一族开关不该一个认 "false" 另一个不认）。
+fn oc_env_on(name: &const byte) bool {
+    const v: &byte = getenv(name as &const byte);
+    if (v as usize) == 0 || bufx_cstr_len(v) == 0 {
+        return false;
+    }
+    return !bufx_eq_cstr(v, bufx_cstr_len(v), "0" as &const byte);
+}
+
+// model id 是不是以 `-free` 结尾（Go 目录的免费档一律带这个后缀）。
+// P189 起它**只**剩两个用途：兼容层自动开启的正判据（官方 CLI 对免费档就是
+// 这套口径），与测试旁路 `UYA_AGENT_OPENCODE_FREE_ROUTE` 的预置条件 ——
+// **不再是**改路的触发条件，改路由网关的 400 说话。
+fn oc_model_is_free(cfg: &const Config) bool {
+    if cfg.model.len < 5 {
+        return false;
+    }
+    const at: usize = cfg.model.len - 5;
+    return bufx_mem_eq(&cfg.model.ptr[at], "-free" as &const byte, 5);
+}
+
+// base_url 的 path 里有没有 Go 前缀（改路只对它有意义，别的 base 不碰）。
+fn oc_base_has_go(cfg: &const Config) bool {
+    if oc_base_index(&cfg.base_url, "/zen/go" as &const byte) >= 0 {
+        return true;
+    }
+    return oc_base_index(&cfg.base_url, "/inference/go" as &const byte) >= 0;
+}
+
+// base_url 本身是不是已经在 V2 端点上（兼容层自动开启的判据之一）。
+fn oc_base_is_v2(cfg: &const Config) bool {
+    return oc_base_index(&cfg.base_url, "/inference/openai" as &const byte)
+        >= 0;
+}
+
+// (base, model) 拼成一把键：两段之间插一个换行（URL 与模型名都不该有换行）。
+fn oc_rr_key_into(cfg: &const Config, u: &Buf) bool {
+    buf_reset(u);
+    if !buf_append(u, cfg.base_url.ptr, cfg.base_url.len) {
+        return false;
+    }
+    if !buf_append_byte(u, 10) {
+        return false;
+    }
+    return buf_append(u, cfg.model.ptr, cfg.model.len);
+}
+
+// 当前这一发是不是已经改过路的那个 (base, model)。
+fn oc_rr_armed(cfg: &const Config) bool {
+    if !g_oc_rr_on {
+        return false;
+    }
+    const n: usize = cfg.base_url.len + 1 + cfg.model.len;
+    if g_oc_rr_key.len != n {
+        return false;
+    }
+    var k: Buf = buf_new(n + 2);
+    defer { buf_free(&k); }
+    if !buf_valid(&k) {
+        return false;
+    }
+    if !oc_rr_key_into(cfg, &k) {
+        return false;
+    }
+    return bufx_mem_eq(k.ptr as &const byte,
+                       g_oc_rr_key.ptr as &const byte, n);
+}
+
+// 记账：把当前 (base, model) 钉成「已改路」。分配失败也照样置位 —— 宁可少一层
+// 去重，也不因为记不上账就把用户的请求留在 400 上。
+fn oc_rr_mark(cfg: &const Config) void {
+    buf_free(&g_oc_rr_key);
+    g_oc_rr_key = buf_new(cfg.base_url.len + cfg.model.len + 4);
+    _ = oc_rr_key_into(cfg, &g_oc_rr_key);
+    g_oc_rr_on = true;
+}
+
+// 改路的**前置**条件（不含「网关回了那条 400」这一件事实）：
+//   ① `UYA_AGENT_OPENCODE_GO_KEEP` 没设（用户明确要留在 Go 端点）；
+//   ② base_url 的 path 里有 Go 前缀 `/zen/go` 或 `/inference/go`。
+// 刻意**不含** host 判定：真实现场的证据就是网关自己的那句话，host 判定只会
+// 让本地假网关（127.0.0.1）验不了这条判据。
+fn oc_rr_possible(cfg: &const Config) bool {
+    if oc_env_on("UYA_AGENT_OPENCODE_GO_KEEP" as &const byte) {
+        return false;
+    }
+    return oc_base_has_go(cfg);
+}
+
+// 把改路后的 base 追加进 u（`/zen/go` | `/inference/go` → `/inference/openai`）。
+// 返回 true = 已写入，调用方**不许**再追加原 base_url；false = 不改路。
+// 为什么只认第一个命中：Go 前缀只会出现在 path 里，而 host 段含 `/` 不可能。
+fn oc_rr_base_into(cfg: &const Config, u: &Buf) bool {
+    var at: isize = oc_base_index(&cfg.base_url, "/zen/go" as &const byte);
+    var cut: usize = 7;
+    if at < 0 {
+        at = oc_base_index(&cfg.base_url, "/inference/go" as &const byte);
+        cut = 13;
+        if at < 0 {
+            return false;
+        }
+    }
+    const head: usize = at as usize;
+    const b: &const byte = cfg.base_url.ptr as &const byte;
+    const tail: usize = cfg.base_url.len - head - cut;
+    if !buf_append(u, b, head) {
+        return false;
+    }
+    if !buf_append_cstr(u, "/inference/openai" as &const byte) {
+        return false;
+    }
+    if tail > 0 && !buf_append(u, b + head + cut, tail) {
+        return false;
+    }
+    return true;
+}
+
+// 一行说清：谁改的、从哪儿改到哪儿、怎么关掉。每进程每键一次。
+// `forced` = 这一次不是网关说的，是测试旁路 `UYA_AGENT_OPENCODE_FREE_ROUTE`
+// 预置的（本地判据没有 400 现场）—— 提示里如实点名，不装作网关说过话。
+fn oc_rr_note(cfg: &const Config, forced: bool) void {
+    var u: Buf = buf_new(cfg.base_url.len + 24);
+    defer { buf_free(&u); }
+    out_err("[opencode] 网关判定该模型不在 Go 目录：已把 ");
+    out_err_bytes(cfg.base_url.ptr as &const byte, cfg.base_url.len);
+    out_err(" 改路到 ");
+    if buf_valid(&u) && oc_rr_base_into(cfg, &u) {
+        out_err_bytes(u.ptr as &const byte, u.len);
+    } else {
+        out_err("（算不出目标 base）");
+    }
+    if forced {
+        out_err("（旁路 UYA_AGENT_OPENCODE_FREE_ROUTE=1 预置，");
+        out_err("非网关现场）\n");
+        return;
+    }
+    out_err("（重发一次；关掉：UYA_AGENT_OPENCODE_GO_KEEP=1）\n");
+}
+
+// 旁路（离线判据专用）：没有 400 现场时预置一次改路。它**只**顶替「网关回了
+// 那条 400」这一件事实 —— Go 前缀、-free、GO_KEEP 三条照旧必须成立（e2e 的
+// F 腿钉的就是这条收窄）。生产路径（无这个 env）永远不走这里。
+fn oc_rr_force_once(cfg: &const Config) bool {
+    if oc_rr_armed(cfg) {
+        return false;
+    }
+    if !oc_env_on("UYA_AGENT_OPENCODE_FREE_ROUTE" as &const byte) {
+        return false;
+    }
+    if !oc_rr_possible(cfg) || !oc_model_is_free(cfg) {
+        return false;
+    }
+    oc_rr_mark(cfg);
+    if !g_oc_route_noted {
+        g_oc_route_noted = true;
+        oc_rr_note(cfg, true);
+    }
+    return true;
+}
+
+// 拼本次请求要用的 base：改路过（真实现场或旁路预置）→ 换前缀；否则原样。
+// 返回 true = 已写入 u，调用方**不许**再追加 base_url。
+fn oc_rr_url_into(cfg: &const Config, u: &Buf) bool {
+    if !oc_rr_armed(cfg) && !oc_rr_force_once(cfg) {
+        return false;
+    }
+    return oc_rr_base_into(cfg, u);
+}
+
+// 网关那条 400 的现场判据（**纯判定，不动状态**）：状态码 400 + 错误体含
+// 「不在 Go 目录」那句原话 + 前置条件都成立 + 这个 (base, model) 还没改过路。
+// 四条缺一不可 —— 尤其最后一条：V2 端点也可能回同一句话，没有去重就是原地
+// 抖动。命中时调用方回 `STEP_RETRY_REROUTE`，由 step 循环换条腿重发。
+export fn oc_rr_should_retry(cfg: &const Config, status: i32,
+    p: &const byte, n: usize) bool {
+    if status != 400 {
+        return false;
+    }
+    if !oc_has_cstr(p, n, OC_GO_MISS) {
+        return false;
+    }
+    if !oc_rr_possible(cfg) || oc_rr_armed(cfg) {
+        return false;
+    }
+    return true;
+}
+
+// 把「这次 400 是网关在说不在 Go 目录」落成状态：记账 + 印那行提示。
+// 返回 true 表示调用方应当**同一步**换条腿重发；false = 别当回事，按原样收口。
+// 只动本文件的全局，不动 cfg —— 兼容层的置位在 step 循环里做
+// （`oc_rr_free_on`），那一步需要可写的 Config。
+export fn oc_rr_arm(cfg: &const Config, status: i32,
+    p: &const byte, n: usize) bool {
+    if !oc_rr_should_retry(cfg, status, p, n) {
+        return false;
+    }
+    oc_rr_mark(cfg);
+    if !g_oc_route_noted {
+        g_oc_route_noted = true;
+        oc_rr_note(cfg, false);
+    }
+    return true;
+}
+
+// 本次**实际会打到**的端点是不是 V2：base 自己在 V2 上，或反应式改路已生效
+//（含旁路预置 —— 它在第一个请求构出来之前就会生效）。
+fn oc_eff_is_v2(cfg: &const Config) bool {
+    if oc_base_is_v2(cfg) || oc_rr_armed(cfg) {
+        return true;
+    }
+    if !oc_env_on("UYA_AGENT_OPENCODE_FREE_ROUTE" as &const byte) {
+        return false;
+    }
+    return oc_rr_possible(cfg) && oc_model_is_free(cfg);
+}
+
+// 兼容层自动开启的判据（P189 收窄）：env 没说过话 + model 以 -free 结尾 +
+// **已经在 V2 端点上**。P188 那版按 host 判 opencode.ai，把「Go 目录里的
+// -free 模型」也一起套上官方头集 —— 而那条通路（§11）原本普通模式就 200。
+// 留在 Go 前缀的请求一律不自动开（`UYA_AGENT_OPENCODE_FREE=1` 显式开启与
+// `"0"` 显式关闭的原语义不变）。
+fn oc_free_auto_wanted(cfg: &const Config) bool {
+    if cfg.opencode_free_src != OCFS_DEFAULT {
+        return false;
+    }
+    if !oc_model_is_free(cfg) {
+        return false;
+    }
+    return oc_eff_is_v2(cfg);
+}
+
+// 兼容层开启后的**共同后果**：强制 stream、官方 UA、空 key 退匿名 `public`。
+// 从 agent.uya 的定稿那段原样搬来（P189）：自动开启（启动时 / 反应式改路生效后）
+// 与显式 env 两条路共用同一份口径，不许各写一份。
+// UA 要**立刻推给传输层**（`agent_setup_user_agent`）：发出去的那一串存在
+// net/httpc 里，不在 cfg —— 启动那一路后面本来就会推一次，而反应式改路是
+// 中途开的兼容层，不补这一下就会带着出厂身份打到 V2（真机与 e2e 的 H 腿都是
+// 这一处：官方头集齐了、UA 还是 uya-agent/…）。
+fn oc_free_apply(cfg: &Config) void {
+    cfg.stream = true;
+    buf_free(&cfg.user_agent);
+    cfg.user_agent = buf_from_cstr(
+        "opencode/latest/2.0.29/cli" as &const byte);
+    if cfg.api_key.len == 0 {
+        cfg.api_key = buf_from_cstr("public" as &const byte);
+    }
+    _ = agent_setup_user_agent(cfg);
+}
+
+// 自动开启的那一下：置位 + Bun 指纹 + 一行点名是谁开的。返回 true = 这次真开了。
+// 调用点两处：启动定稿（agent.uya）与反应式改路生效后（step 循环）。
+// 反应式那一路调用后**必须**跟着 `oc_free_apply`（改路重发的那一发要带官方
+// 头集 / UA / stream —— 启动时 compat 还没开，定稿那段不会跑）。
+export fn oc_free_autoopen(cfg: &Config) bool {
+    if !oc_free_auto_wanted(cfg) {
+        return false;
+    }
+    cfg.opencode_free = true;
+    cfg.opencode_free_src = OCFS_AUTO;
+    hc_bun_profile_force(true);
+    out_err("[opencode] 免费模型 ");
+    out_err_bytes(cfg.model.ptr as &const byte, cfg.model.len);
+    out_err(" 在 V2 端点：已自动开启 OpenCode 兼容");
+    out_err("（关掉：UYA_AGENT_OPENCODE_FREE=0）\n");
+    return true;
+}
+
+// 反应式改路生效后把兼容层补上（只在该开而没开时动手）。
+// 放在 step 循环里调：那里手上的 cfg 是可写的。补完还要 `oc_rr_resys`。
+export fn oc_rr_free_on(cfg: &Config) void {
+    if !oc_free_autoopen(cfg) {
+        return;
+    }
+    oc_free_apply(cfg);
+}
+
+// 兼容层是**改路之后**才补开的，而 system prompt 在建会话那一刻就落进了历史
+//（那一刻还在 Go 前缀上，没开兼容）→ 重发那一发的正文会缺 `<env>` 前置块。
+// P145 的 `hist_set_system` 是「模式变了就真改 system」的唯一入口（口头
+// supersede 不管用）；prompt 逐字节没变时它一个字节都不动。
+// 建不出 prompt（内存不足）或没有 system 条目时静默跳过：缺一段前置块不该把
+// 一次本来能成功的重发变成失败。
+export fn oc_rr_resys(cfg: &const Config, h: &History) void {
+    if !cfg.opencode_free {
+        return;
+    }
+    var sp: Buf = buf_new(32768);
+    defer { buf_free(&sp); }
+    if !buf_valid(&sp) || !agent_system_prompt(cfg, &sp) {
+        return;
+    }
+    if sp.len == 0 {
+        return;
+    }
+    _ = hist_set_system(h, sp.ptr as &const byte, sp.len);
+}
+
+// 在 (p, n) 这段字节里逐字节找一段字面量。不用 `bufx_contains` 是因为调用方
+// 手上常常只有「指针 + 长度」（流式那侧的体只留了前 LLM_ERR_HEAD 字节）。
+fn oc_has_cstr(p: &const byte, n: usize, lit: &const byte) bool {
+    const m: usize = bufx_cstr_len(lit);
+    if m == 0 || n < m || (p as usize) == 0 {
+        return false;
+    }
+    var i: usize = 0;
+    while i + m <= n {
+        if bufx_mem_eq(p + i, lit, m) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 两位十进制（前导补零），只给下面那个钟用。
+fn oc_err_2d(v: usize) void {
+    if v < 10 {
+        out_err("0");
+    }
+    out_err_dec(v);
+}
+
+// 把 Retry-After 的秒数换算成**绝对时刻**（UTC），自己收尾那一行；返回 false =
+// 一个时刻都不印（调用方退回只说秒数）。只用两个拿得到的事实：本地墙钟
+// （`ua_now_ms`）与响应头给的秒数。
+// 为什么不印「本机几点」：本仓这套栈算不出本机时区 —— uya 标准库的
+// `localtime` 是 `gmtime` 的桩（libc/time.uya 里明写「简化实现」），内核
+// `sys_tz` 又不认夏令时；任选一个都会印出一个**假时刻**，而这条文案要修的
+// 正是「印假时刻」。秒数异常大（> 2 天，实测配额窗是 1 h 量级）或取不到钟
+// 时一律不印时刻，宁少说一句。
+fn oc_err_retry_utc(ra: i64) bool {
+    const hmax: i64 = 172800;
+    const day: i64 = 86400;
+    if ra <= 0 || ra > hmax {
+        return false;
+    }
+    const now_ms: u64 = ua_now_ms();
+    if now_ms == 0 {
+        return false;
+    }
+    const sec: i64 = (now_ms / (1000 as u64)) as i64;
+    if sec <= 0 {
+        return false;
+    }
+    const tgt: i64 = sec +% ra;
+    const tday: i64 = tgt / day;
+    const secs_d: i64 = tday *% day;
+    const rem: i64 = tgt -% secs_d;
+    const sday: i64 = sec / day;
+    const span: i64 = tday -% sday;
+    out_err("约");
+    if span > 0 {
+        out_err("次日");
+    }
+    out_err(" UTC ");
+    oc_err_2d((rem / 3600) as usize);
+    out_err(":");
+    oc_err_2d(((rem / 60) % 60) as usize);
+    out_err(" 后可重试\n");
+    return true;
+}
+
+// 命中 opencode 网关错误体时的**可行动**提示（在 `model endpoint returned
+// HTTP NNN` 之外补的）。三种现场各说一件事，判据全按官方回包的原文特征：
+//   400 `isn't included in OpenCode Go` → 该模型不在 Go 目录（改路没生效）；
+//   400 `MissingSessionID`              → 缺 `x-opencode-session` 头；
+//   429 `FreeUsageLimitError`           → 出口 IP 的配额窗，不是请求构造问题。
+// P189：400 那一支的「自动改路」指向要跟着新判据走 —— 改路默认就在（网关
+// 一句话就换前缀重发），`UYA_AGENT_OPENCODE_GO_KEEP=1` 才是「留在 Go」。
+// 429 那一支的**重置时刻一律由 `Retry-After` 现算**（见 `oc_err_retry_utc`）：
+// 旧文案把重置时刻写死成「UTC 午夜」，实测连续三次与响应头的 3740 / 4104 /
+// 3939 s 矛盾，让用户白等到半夜 —— 文案里不许出现任何没被实测数据支撑的时刻。
+// 那 8 个模型名是**写死**的：从 `{base}/models` 现取要多打一发请求，而这里是
+// 错误路径（网关刚拒绝过我们，且 429 时再打只会再烧一次配额），且这份目录
+// 逐字节稳定（实测两个前缀同一份）。代价是目录换版会说话不准 —— 所以文案里
+// 同时给出「自己去查」的那条 URL，并把日期钉在句子里，不装作它是永恒事实。
+fn oc_err_hint(status: i32, p: &const byte, n: usize) void {
+    if status == 400 && oc_has_cstr(p, n, OC_GO_MISS) {
+        out_err("  （opencode Go 目录里没有这个免费模型：Go 目录只有 8 个 ——\n");
+        out_err("    deepseek-v4.1-flash / deepseek-v4.1-flash-fast /\n");
+        out_err("    gemini-decision-2 / glm-5.3-fast / jev-1.16 /\n");
+        out_err("    kimi-k3.1-pro-fast / muse-ember-1.1 /\n");
+        out_err("    subq-savant-1.4-free\n");
+        out_err("    免费档走 V2 端点，可直接粘：\n");
+        // 行宽豁免：这是一条要让用户整行复制的 URL，不能折断。
+        out_err("    UYA_AGENT_BASE_URL=\"https://opencode.ai/inference/openai/v1\"\n");
+        out_err("    当前 Go 目录：GET https://opencode.ai/zen/go/v1/models；");
+        out_err("留在 Go 用 UYA_AGENT_OPENCODE_GO_KEEP=1）\n");
+        return;
+    }
+    if status == 400 && oc_has_cstr(p, n,
+        "MissingSessionID" as &const byte) {
+        out_err("  （opencode Go 端点要求请求头带 x-opencode-session，");
+        out_err("值形如 ses_…；\n");
+        out_err("    uya 在 OpenCode 兼容模式（UYA_AGENT_OPENCODE_FREE=1）下");
+        out_err("会带上）\n");
+        return;
+    }
+    if status == 429 && oc_has_cstr(p, n,
+        "FreeUsageLimitError" as &const byte) {
+        out_err("  （免费档的限流按**出口 IP 的配额窗**算，不是 uya 的请求");
+        out_err("构造问题；\n");
+        const ra: i64 = hc_last_retry_after();
+        if ra <= 0 {
+            out_err("    这次没拿到可读的 Retry-After：按响应头的窗口等\n");
+            return;
+        }
+        out_err("    Retry-After=");
+        out_err_dec(ra as usize);
+        out_err(" s，");
+        if !oc_err_retry_utc(ra) {
+            out_err("等窗口过去再试\n");
+        }
+        return;
+    }
+}
