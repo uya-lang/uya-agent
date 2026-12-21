@@ -6,8 +6,8 @@
 
 判据落在假网关落盘的**原始请求字节**（请求行 / 头顺序 / 头值 / 请求体），
 不是 `--print-config` 的自述。全程离线：假网关只听 127.0.0.1，不联网、
-不要真 key；每条场景还把 `Host` 头钉回 127.0.0.1 —— 「改路」改的是
-path 前缀，不许把请求发到真域。
+不要真 key；除 I 腿（靠明文代理伪装 host，见下表）之外每条还把 `Host` 头
+钉回 127.0.0.1 —— 「改路」改的是 path 前缀，不许把请求发到真域。
 
 场景表（每条：base + api + model → 期望请求路径，body 形状写在括号里）：
 
@@ -17,9 +17,29 @@ path 前缀，不许把请求发到真域。
   C  /inference/openai/v1 + openai-responses
      → …/responses（responses：input[] + 扁平 tools[].name）
   D  /zen/go/v1 + openai-completions + -free model → 改路到 …/chat/completions
-  E  /zen/go/v1 + openai-responses + -free model → 改路到 …/responses
+     （旁路 UYA_AGENT_OPENCODE_FREE_ROUTE=1 预置「不在 Go 目录」这一现场：
+      没有 400 也能走一次反应式改路 ⇒ 改路**形状**离线可验）
+  E  同 D 但 openai-responses
   F  /zen/go/v1 + openai-completions + model 不带 -free → 不许改路（对照组）
   G  默认模式回归：旧 Session-Id 仍在、UA 不被覆盖、无 opencode 头
+  H  反应式改路（P189 判据本体）：/zen/go/v1 先回 400 `isn't included in
+     OpenCode Go`，随后 /inference/openai/v1 回 200 → 第一发必须留在 Go 前缀
+     且不带兼容头，第二发自动改路 + 自动开兼容层，全程只改路这一次
+  I  回归钉子（P188 的误伤现场）：Go 目录内的 -free 模型 subq-savant-1.4-free
+     在 /zen/go/v1 上**正常 200** → 必须只发一发、路径留在 /zen/go/v1、
+     不印改路提示、不带兼容头集。base_url 里必须真有 opencode.ai 才复现得
+     出来（真判据看的是 host），本地假网关解析不了这个名字 —— 于是走
+     「明文代理 + 绝对形式」伪装：base_url 写 http://opencode.ai/…，
+     UYA_AGENT_PROXY 指到 127.0.0.1，请求行是绝对形式、Host 是 opencode.ai，
+     一个字节都不出本机（见 run_agent 的 proxied 分支）。
+  J  UYA_AGENT_OPENCODE_GO_KEEP=1：连反应式改路都不许发生，那条 400 原样
+     给用户，并带可行动报错
+  K  兼容层自动开启的正腿：/inference/openai/v1 + -free + 一个 env 都不设
+     → 自动开（Go 前缀那一侧的反腿是 I）
+  L  改路每进程一次：Go 与 V2 两个前缀都回那条 400 → 只许两发，第二发之后
+     不许再抖第三发（提示行也只印一次）
+  M  同 H，但第一发走**非流式**那条腿（--no-stream）：改路后兼容层强制 stream
+     —— 钉的是 agent_step_plain 上那个 arm 点（流式那侧由 H 钉）
 
 每条 free 场景（A-E；F 是对照组，只钉路径）钉四件事：官方头集与 ses_ 会话
 id、头排序、`<env>` 系统提示、正文会话身份；其中两条是 P188 新加的硬断言：
@@ -30,11 +50,15 @@ id、头排序、`<env>` 系统提示、正文会话身份；其中两条是 P18
   ② free 模式下 responses 的 system 条目 role 必须是 `"system"`，
      不是 `"developer"`。
 
-D/E 的改路条件按 host 判 opencode.ai + base 前缀 /zen/go 或 /inference/go
-+ model 以 -free 结尾（见 docs/opencode-v2-free-tier.md §10）。本地假网关
-是 127.0.0.1，host 判定触发不了，所以这两条带一个**测试旁路**
-`UYA_AGENT_OPENCODE_FREE_ROUTE=1` 去请求改路：实现接受该旁路之前报 SKIP
-（既不谎绿也不假红），接受之后自动转 PASS。脚本不为此放宽任何生产判定。
+P189 判据（改路不再按「-free 后缀」预判，改由网关告诉我们）：改路是
+**反应式**的 —— 默认不动用户的 base，只有请求在 Go 前缀上真的收到 400 且
+错误体含 `isn't included in OpenCode Go` 时，才把 path 前缀换成
+/inference/openai 重发一次（每进程对同一 (base, model) 只此一次；这一发
+重发**不占** `--api-retry-max` 的失败预算，与协议协商同形状）。假网关给得
+出那条 400，所以 H 不需要任何旁路；D/E 用旁路只钉「换前缀」这个形状。
+兼容层自动开启同理收窄成「已在 V2 端点上」（base 路径含 /inference/openai）
++ model 以 -free 结尾才自动开 —— I 是它的反腿，K 是正腿。
+`UYA_AGENT_OPENCODE_FREE=1` 显式开启与 `"0"` 显式关闭的原语义不变。
 
 退出码：任一场景 FAIL → 1；SKIP 不计失败，末尾汇总逐条给原因。
 
@@ -69,6 +93,21 @@ OC_HDRS = {"Accept", "Authorization", "Content-Type", "User-Agent",
            "X-Session-Id", "x-opencode-client", "x-opencode-project",
            "x-opencode-session", "x-opencode-session-id",
            "x-session-affinity"}
+# 只有兼容层才会发的头（`x-opencode-session` 不在里面：普通模式对 opencode.ai
+# 也会发这一份防御头，值是旧口径的 session-…，所以它的判据单独写）。
+COMPAT_ONLY = {"x-opencode-session-id", "x-session-affinity", "X-Session-Id",
+               "x-opencode-client", "x-opencode-project"}
+# Go 目录内的 -free 模型（docs/opencode-v2-free-tier.md §11 那条实测 200
+# 的通路）：P188 的误伤现场，I 腿钉的就是它不许被搬走、不许被套兼容层。
+GO_CATALOG_FREE = "subq-savant-1.4-free"
+GO_CHAT_PATH = "POST %s/chat/completions HTTP/1.1" % GO_BASE
+GO_RESP_PATH = "POST %s/responses HTTP/1.1" % GO_BASE
+# 网关在 Go 前缀上判定「这个模型不在目录」时回的那一发 400（原文特征串
+# `isn't included in OpenCode Go` 是 P189 反应式改路的唯一触发条件）。
+NOTGO_BODY = json.dumps({"error": {"code": "model_not_in_go", "message":
+    "Model %s isn't included in OpenCode Go. Use the OpenCode AI Gateway "
+    "V2 endpoint instead." % FREE_MODEL}}).encode()
+NOTGO_MARK = "isn't included in OpenCode Go"
 
 # 场景表：label / base / api / shape / want（期望请求行）/ route（是否
 # 依赖 Go 前缀改路）/ unwant（没改路时落在哪儿，用来判 SKIP 而不是 FAIL）
@@ -101,14 +140,56 @@ SCENARIOS = [
         "unwant": "POST %s/responses HTTP/1.1" % GO_BASE,
     },
     {
-        # 对照组：改路的第三个条件是 model 以 -free 结尾。不带 -free 时
-        # 即使给了旁路 env 也**不许**改路（旁路只顶替 host 那一个条件）。
-        # 这一条只钉路径这一个信号，红了就等于「改路条件放得太宽」。
+        # 对照组：预置改路现场的旁路只顶替「网关回了那条 400」这一件事实，
+        # model 以 -free 结尾这一个条件照旧必须成立 —— 不带 -free 时即使给了
+        # 旁路也**不许**改路。这一条只钉路径这一个信号，红了就等于「预置放得
+        # 太宽」。反应式那一条腿（H）没有后缀判据：网关说不在目录才改路。
         "label": "F go-prefix 非 -free 不改路",
         "base": GO_BASE, "api": "openai-completions", "shape": "chat",
         "extra": [], "route": True, "minimal": True,
         "model": "deepseek-v4.1-flash",
-        "want": "POST %s/chat/completions HTTP/1.1" % GO_BASE,
+        "want": GO_CHAT_PATH,
+    },
+    {
+        # P189 判据本体：不设任何 env，靠网关那条 400 触发反应式改路。
+        "label": "H 反应式改路（400 现场，无旁路）",
+        "base": GO_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "react", "want": CHAT_PATH,
+    },
+    {
+        # 同 H，但第一发走**非流式**那条腿（agent_step_plain 的 arm 点）。
+        # 改路后兼容层强制 stream —— 第二发必须是流式的（H 验的是流式路径，
+        # 这条验 plain 路径也能改路，且兼容层的定稿口径两处同源）。
+        "label": "M 反应式改路（--no-stream 起路）",
+        "base": GO_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": ["--no-stream"], "kind": "react", "want": CHAT_PATH,
+    },
+    {
+        # 回归钉子：P188 按后缀预改路时这条腿是红的（真机实测 subq-savant-1.4-free
+        # 昨天在 Go 上 200 pong，被 P188 搬去 V2 之后一起 429）。
+        "label": "I 回归钉子：目录内 -free 留在 Go",
+        "base": GO_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "stay", "proxied": True,
+        "model": GO_CATALOG_FREE, "want": GO_CHAT_PATH,
+    },
+    {
+        # UYA_AGENT_OPENCODE_GO_KEEP=1 = 用户明确要留在 Go 端点：一个字都不改，
+        # 那条 400 原样报出来，并带「去哪儿自己配」的可行动提示。
+        "label": "J GO_KEEP 不许反应式改路",
+        "base": GO_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "keep", "want": GO_CHAT_PATH,
+    },
+    {
+        # 兼容层自动开启的正腿（反腿是 I）：已经在 V2 端点上 + -free ⇒ 自动开。
+        "label": "K compat 自动开（V2 端点 + -free）",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "want": CHAT_PATH, "auto": True,
+    },
+    {
+        # 改路只许一次：两条腿都回那条 400 时，第二发之后不再抖第三发。
+        "label": "L 改路每进程一次（V2 也 400）",
+        "base": GO_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "once",
     },
 ]
 
@@ -233,10 +314,35 @@ def path_of(req):
     return req["head"].decode("latin-1").split("\r\n")[0]
 
 
+def norm_line(req):
+    """请求行折成相对形式：明文代理（I 腿）送的是绝对形式目标。
+
+    为什么这样折：改路的判据是「只换 path 前缀」，而绝对形式里 path 前面多了
+    `http://host`。折回来之后所有腿都能用同一张 want 表比字节，不必为 I 单开
+    一套期望串（那等于把断言写松）。
+    """
+    parts = path_of(req).split(" ", 2)
+    if len(parts) < 2:
+        return path_of(req)
+    method, target = parts[0], parts[1]
+    for scheme in ("http://", "https://"):
+        if target.startswith(scheme):
+            rest = target[len(scheme):]
+            slash = rest.find("/")
+            target = rest[slash:] if slash >= 0 else "/"
+            break
+    return "%s %s HTTP/1.1" % (method, target)
+
+
+def norm_path(req):
+    """只要 path 部分（规则表按它匹配）。"""
+    parts = norm_line(req).split(" ", 2)
+    return parts[1] if len(parts) > 1 else ""
+
+
 def is_responses(req):
     """按请求路径认形状：任何 `…/responses` 都按 responses 事件回话。"""
-    target = path_of(req).split(" ")[1:2]
-    return bool(target) and target[0].endswith("/responses")
+    return norm_path(req).endswith("/responses")
 
 
 def get_exact(headers, name):
@@ -257,6 +363,7 @@ def get_ci(headers, name):
 class MockServer:
     def __init__(self):
         self.reqs = []
+        self.rules = []
         self.lock = threading.Lock()
         self.srv = socket.socket()
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -266,6 +373,37 @@ class MockServer:
         self._stop = threading.Event()
         self._th = threading.Thread(target=self._accept, daemon=True)
         self._th.start()
+
+    def reset(self, rules=None):
+        """清落盘请求 + 换回话表；每条腿开跑前必须调一次。
+
+        `rules` 是 [(path 前缀, 状态码, 响应体)]：按序取第一个命中的；一条都不
+        命中就回默认的 200 pong。回话表**只决定网关怎么答**，不参与判据 ——
+        判据全在落盘的请求字节里。
+        """
+        with self.lock:
+            self.reqs = []
+            self.rules = list(rules or [])
+
+    def _reply_for(self, req, body):
+        """按回话表决定这一发怎么回（默认按请求形状回 200 pong）。"""
+        for prefix, status, payload in list(self.rules):
+            if norm_path(req).startswith(prefix):
+                return status, payload, "application/json"
+        stream = False
+        try:
+            data = json.loads(body.decode("utf-8"))
+            stream = bool(data.get("stream"))
+        except Exception:
+            pass
+        # 回话形状跟着**请求路径**走：/responses 就按 responses 事件回。
+        if is_responses(req):
+            payload = responses_sse_body("pong") if stream else \
+                responses_json_body("pong")
+        else:
+            payload = sse_body("pong") if stream else json_body("pong")
+        return 200, payload, ("text/event-stream" if stream
+                              else "application/json")
 
     def _accept(self):
         self.srv.settimeout(0.2)
@@ -289,22 +427,11 @@ class MockServer:
                    "headers": parse_headers(head)}
             with self.lock:
                 self.reqs.append(req)
-            stream = False
-            try:
-                data = json.loads(body.decode("utf-8"))
-                stream = bool(data.get("stream"))
-            except Exception:
-                pass
-            # 回话形状跟着**请求路径**走：/responses 就按 responses 事件回。
-            if is_responses(req):
-                payload = responses_sse_body("pong") if stream else \
-                    responses_json_body("pong")
-            else:
-                payload = sse_body("pong") if stream else json_body("pong")
-            ctype = "text/event-stream" if stream else "application/json"
-            resp = ("HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
+                status, payload, ctype = self._reply_for(req, body)
+            resp = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
                     "Content-Length: %d\r\nConnection: close\r\n\r\n"
-                    % (ctype, len(payload)))
+                    % (status, "OK" if status == 200 else "Bad Request",
+                       ctype, len(payload)))
             conn.sendall(resp.encode() + payload)
         except OSError:
             pass
@@ -347,15 +474,24 @@ def base_env(tmp):
 
 def run_agent(env, port, ws, sc, model=None):
     env = dict(env)
-    env["UYA_AGENT_BASE_URL"] = "http://127.0.0.1:%d%s" % (port, sc["base"])
+    if sc.get("proxied"):
+        # I 腿：判据看的是 base_url 里有没有 opencode.ai 这个 host，本地
+        # 127.0.0.1 造不出来。走**明文代理 + 绝对形式** —— uya 把整条 URL 写
+        # 进请求行发给代理（见 net/httpc::hc_append_target），代理就是我们这个
+        # 假网关，于是「host 看起来是 opencode.ai」而字节一个都不出本机。
+        env["UYA_AGENT_BASE_URL"] = "http://opencode.ai%s" % sc["base"]
+        env["UYA_AGENT_PROXY"] = "http://127.0.0.1:%d" % port
+    else:
+        env["UYA_AGENT_BASE_URL"] = "http://127.0.0.1:%d%s" % (port,
+                                                               sc["base"])
     env["UYA_AGENT_MODEL"] = model or sc.get("model") or FREE_MODEL
     env["UYA_AGENT_API"] = sc["api"]
     env["UYA_AGENT_CONTEXT_WINDOW"] = "200000"
     env["UYA_AGENT_MAX_TOKENS"] = "32000"
     env["UYA_AGENT_REASONING_EFFORT"] = "max"
     if sc.get("route"):
-        # 测试旁路：本地 host 不是 opencode.ai，改路规则按 host 判定触发不了
-        # （见文件头）。实现接受它之前这条腿是 SKIP，不是绿。
+        # 测试旁路：在没有 400 现场的情况下预置一次反应式改路（D/E 钉形状用）。
+        # 它只顶替「网关回了那条 400」这一个事实，Go 前缀与 -free 两条照旧。
         env["UYA_AGENT_OPENCODE_FREE_ROUTE"] = "1"
     cmd = [BIN, "--no-dsh-config", "--no-save", "--no-worktree",
            "--api-retry-max", "0", "--max-steps", "1",
@@ -538,8 +674,10 @@ def assert_env_body(data, req, ws, shape, model=FREE_MODEL):
 
 def run_free_leg(mock, env, ws, sc):
     e = dict(env)
-    e["UYA_AGENT_OPENCODE_FREE"] = "1"
+    if not sc.get("auto"):
+        e["UYA_AGENT_OPENCODE_FREE"] = "1"
     e["UYA_AGENT_API_KEY"] = "public"
+    mock.reset(sc.get("rules"))
     proc = run_agent(e, mock.port, ws, sc)
     reqs = mock.take()
     if proc.returncode != 0 or "pong" not in proc.stdout:
@@ -547,11 +685,10 @@ def run_free_leg(mock, env, ws, sc):
     if not reqs:
         fail("%s: mock 没收到请求" % sc["label"], proc)
     req = reqs[0]
-    got = path_of(req)
+    got = norm_line(req)
     if got != sc["want"]:
         if sc.get("route") and got == sc.get("unwant"):
-            raise LegSkip("Go 前缀改路按 host 判 opencode.ai，本地假网关是 "
-                          "127.0.0.1 触发不了；旁路 "
+            raise LegSkip("没有 400 现场时的预置改路旁路 "
                           "UYA_AGENT_OPENCODE_FREE_ROUTE=1 未被实现接受")
         fail("%s: 请求路径不对: %r（期望 %r）"
              % (sc["label"], got, sc["want"]), reqs=[req])
@@ -559,6 +696,12 @@ def run_free_leg(mock, env, ws, sc):
     if host != "127.0.0.1:%d" % mock.port:
         fail("%s: Host 不是本地假网关（改路改的是 path，不是域名）: %r"
              % (sc["label"], host), reqs=[req])
+    if sc.get("auto"):
+        if "[opencode]" not in proc.stderr:
+            fail("K: 没印自动开启兼容层的提示行", proc, reqs)
+        if "已自动开启" not in proc.stderr:
+            fail("K: 提示行没点名是自动开的: %r" % proc.stderr[-300:],
+                 proc, reqs)
     if sc.get("minimal"):
         return ["reqs=%d path=%s（对照组只钉路径）" % (len(reqs), got)]
     sid = assert_oc_headers(req["headers"], req)
@@ -573,6 +716,7 @@ def run_legacy_leg(mock, env, ws):
     e = dict(env)
     e["UYA_AGENT_API_KEY"] = "k"
     e["UYA_AGENT_USER_AGENT"] = "legacy/9 (regression)"
+    mock.reset([])
     proc = run_agent(e, mock.port, ws, LEGACY, model="legacy-model")
     reqs = mock.take()
     if proc.returncode != 0 or "pong" not in proc.stdout:
@@ -612,6 +756,148 @@ def run_legacy_leg(mock, env, ws):
     return ["reqs=%d path=%s" % (len(reqs), path_of(req))]
 
 
+def assert_no_compat(req, tag):
+    """这一发**不许**是兼容层口径：无兼容层专属头、UA 不是官方口径。
+
+    `x-opencode-session` 单独判：普通模式对 opencode.ai 的 host 也会发这一份
+    防御头（值是旧口径 `session-…`），兼容层发的才是 `ses_…`。
+    """
+    hdrs = req["headers"]
+    hit = [k for k, _ in hdrs if k in COMPAT_ONLY]
+    if hit:
+        fail("%s: 不该出现兼容层专属头: %s" % (tag, hit), reqs=[req])
+    ua = get_exact(hdrs, "User-Agent")
+    if ua is not None and ua.startswith("opencode/"):
+        fail("%s: UA 被换成官方口径: %r" % (tag, ua), reqs=[req])
+    sid = get_exact(hdrs, "x-opencode-session")
+    if sid is not None and sid.startswith("ses_"):
+        fail("%s: x-opencode-session 是兼容层的 ses_ 形状: %r"
+             % (tag, sid), reqs=[req])
+
+
+def run_react_leg(mock, env, ws, sc):
+    """H：网关在 Go 前缀上回 400「不在目录」→ 自动改路重发，最终成功。"""
+    e = dict(env)
+    e["UYA_AGENT_API_KEY"] = "public"
+    mock.reset([(GO_BASE, 400, NOTGO_BODY)])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode != 0 or "pong" not in proc.stdout:
+        fail("H: 改路后没拿到 pong（进程未成功收口）", proc, reqs)
+    if len(reqs) != 2:
+        fail("H: 期望恰好两发（Go 一发 + 改路一发），实发 %d" % len(reqs),
+             proc, reqs)
+    first, second = reqs
+    if norm_line(first) != GO_CHAT_PATH:
+        fail("H: 第一发必须留在 Go 前缀: %r" % norm_line(first),
+             proc, reqs)
+    if norm_line(second) != CHAT_PATH:
+        fail("H: 第二发没改路到 V2: %r" % norm_line(second), proc,
+             reqs)
+    assert_no_compat(first, "H 第一发")
+    for i, req in enumerate(reqs):
+        host = get_exact(req["headers"], "Host")
+        if host != "127.0.0.1:%d" % mock.port:
+            fail("H: 第 %d 发改的不是 path 前缀（Host 跑偏）: %r"
+                 % (i + 1, host), proc, reqs)
+    if "[opencode]" not in proc.stderr or "不在 Go 目录" not in proc.stderr:
+        fail("H: 没印「网关判定该模型不在 Go 目录，已改路…」那一行",
+             proc, reqs)
+    if proc.stderr.count("已把") != 1:
+        fail("H: 改路提示每进程只许一次", proc, reqs)
+    sid = assert_oc_headers(second["headers"], second)
+    assert_header_order(second["head"], second)
+    data = json.loads(second["body"].decode("utf-8"))
+    assert_env_body(data, second, ws, sc["shape"], FREE_MODEL)
+    assert_body_sid(data, sc["shape"], sid, second)
+    return ["reqs=2 %s → %s sid=%s"
+            % (norm_path(first), norm_path(second), sid)]
+
+
+def run_stay_leg(mock, env, ws, sc):
+    """I（回归钉子）：Go 目录内的 -free 模型必须留在 /zen/go/v1，不被套兼容层。
+
+    host 现场靠明文代理伪装成 opencode.ai（见 run_agent）；这条腿在 P188 的
+    「按 -free 后缀预先改路」下是红的 —— 红就红在路径被搬走 + 兼容头出现。
+    """
+    e = dict(env)
+    e["UYA_AGENT_API_KEY"] = "k"
+    mock.reset(sc.get("rules"))
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode != 0 or "pong" not in proc.stdout:
+        fail("I: 进程未成功返回 pong", proc, reqs)
+    if len(reqs) != 1:
+        fail("I: 目录内模型只许发一发，实发 %d" % len(reqs), proc, reqs)
+    req = reqs[0]
+    if norm_line(req) != sc["want"]:
+        fail("I: 请求被搬离 Go 前缀: %r（期望 %r）"
+             % (norm_line(req), sc["want"]), proc, reqs)
+    if get_exact(req["headers"], "Host") != "opencode.ai":
+        fail("I: 伪装的 host 没生效（Host 头不对）: %r"
+             % get_exact(req["headers"], "Host"), proc, reqs)
+    if "[opencode]" in proc.stderr:
+        fail("I: 不许印改路/兼容提示行", proc, reqs)
+    assert_no_compat(req, "I")
+    data = json.loads(req["body"].decode("utf-8"))
+    if data.get("model") != GO_CATALOG_FREE:
+        fail("I: body.model 不对: %r" % data.get("model"), reqs=[req])
+    return ["reqs=1 path=%s host=opencode.ai（留在 Go · 无兼容层）"
+            % norm_path(req)]
+
+
+def run_keep_leg(mock, env, ws, sc):
+    """J：UYA_AGENT_OPENCODE_GO_KEEP=1 ⇒ 完全不反应式改路，吃那条 400。"""
+    e = dict(env)
+    e["UYA_AGENT_OPENCODE_GO_KEEP"] = "1"
+    e["UYA_AGENT_API_KEY"] = "k"
+    mock.reset([(GO_BASE, 400, NOTGO_BODY)])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("J: GO_KEEP 下这一发本该以 400 收口", proc, reqs)
+    if len(reqs) != 1:
+        fail("J: GO_KEEP 下只许发一发，实发 %d" % len(reqs), proc, reqs)
+    if norm_line(reqs[0]) != GO_CHAT_PATH:
+        fail("J: GO_KEEP 下路径被搬走: %r" % norm_line(reqs[0]), proc, reqs)
+    if "[opencode]" in proc.stderr:
+        fail("J: GO_KEEP 下不许印改路提示", proc, reqs)
+    if "Go 目录里没有这个免费模型" not in proc.stderr:
+        fail("J: 缺那句可行动报错（400 现场要说清去哪儿）", proc, reqs)
+    return ["reqs=1 path=%s（GO_KEEP 留在 Go · 报 400）"
+            % norm_path(reqs[0])]
+
+
+def run_once_leg(mock, env, ws, sc):
+    """L：改路每进程只此一次 —— V2 也回 400 时不再改、不再发第三发。"""
+    e = dict(env)
+    e["UYA_AGENT_API_KEY"] = "k"
+    mock.reset([(GO_BASE, 400, NOTGO_BODY), (OPENAI_BASE, 400, NOTGO_BODY)])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("L: 两条腿都 400 时本该失败收口", proc, reqs)
+    if len(reqs) != 2:
+        fail("L: 只许改路一次（两发），实发 %d" % len(reqs), proc, reqs)
+    if norm_line(reqs[0]) != GO_CHAT_PATH:
+        fail("L: 第一发必须留在 Go 前缀: %r" % norm_line(reqs[0]),
+             proc, reqs)
+    if norm_line(reqs[1]) != CHAT_PATH:
+        fail("L: 第二发没改到 V2: %r" % norm_line(reqs[1]), proc, reqs)
+    if proc.stderr.count("已把") != 1:
+        fail("L: 改路提示只许印一次", proc, reqs)
+    return ["reqs=2 %s → %s（不再抖动）"
+            % (norm_path(reqs[0]), norm_path(reqs[1]))]
+
+
+KIND_RUNNERS = {
+    "react": run_react_leg,
+    "stay": run_stay_leg,
+    "keep": run_keep_leg,
+    "once": run_once_leg,
+}
+
+
 def record(results, status, label, reason="", lines=None):
     tail = (" —— " + reason) if reason else ""
     print("%-4s %s%s" % (status, label, tail))
@@ -623,7 +909,10 @@ def record(results, status, label, reason="", lines=None):
 def run_leg(mock, env, ws, sc, results):
     label = sc["label"]
     try:
-        if sc.get("free") is False:
+        runner = KIND_RUNNERS.get(sc.get("kind"))
+        if runner is not None:
+            details = runner(mock, env, ws, sc)
+        elif sc.get("free") is False:
             details = run_legacy_leg(mock, env, ws)
         else:
             details = run_free_leg(mock, env, ws, sc)

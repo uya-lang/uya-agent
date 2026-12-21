@@ -171,7 +171,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
        src/plugin/mcpcfg.uya src/plugin/mcprun.uya src/plugin/mcp.uya src/plugin/mcptool.uya \
        src/session/dshcfg.uya src/session/dshcred.uya src/session/dshdoc.uya src/session/dshfile.uya src/session/dshsave.uya src/session/dshsess.uya src/session/inbox.uya src/session/provcfg.uya src/session/modelx.uya src/session/procx.uya src/session/sessred.uya src/session/session.uya src/session/sessidx.uya src/session/sigx.uya src/session/stats.uya src/session/resprobe.uya \
-       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
+       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
        src/pm/pm_repo.uya src/pm/pm_store.uya src/pm/pm_ingest.uya src/pm/pm_seed.uya src/pm/pm_digest.uya \
        src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtworker.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya src/vcs/tmpsweep.uya \
        src/web/dshauth.uya src/web/dshget.uya src/web/webui.uya src/web/wsess.uya src/web/dwhchild.uya src/web/dwhmodel.uya src/web/dwhschema.uya src/web/dwhset.uya src/web/whost.uya src/web/websrv.uya src/web/webhttp.uya src/web/webpump.uya \
@@ -2075,20 +2075,27 @@ e2e-user-agent: build
 		&& { echo "FAIL: --user-agent=（空串）没压过继承来的 env"; exit 1; }; \
 	echo "e2e-user-agent: 通过（CLI/env 逐字节进请求头 · CLI 压过 env · 空串回到出厂身份 · 默认出厂身份）"
 
-# P188：OpenCode 免费门户兼容的**场景化**离线判据（假网关落盘请求原文：不联网、
-# 不要真 key、不读宿主设置 —— `env -i` 把继承来的 UYA_AGENT_* 一并隔掉）。七条腿见
-# testdata/opencode_native_selftest.py 文件头的场景表：
+# P188/P189：OpenCode 免费门户兼容的**场景化**离线判据（假网关落盘请求原文：
+# 不联网、不要真 key、不读宿主设置 —— `env -i` 把继承来的 UYA_AGENT_* 一并隔掉）。
+# 十二条腿见 testdata/opencode_native_selftest.py 文件头的场景表：
 #   A/B chat（`--no-stream` 也必须发 stream=true）· C responses（input[] + 扁平
-#   tools[].name）· D/E Go 前缀改路（改路条件按 host 判 opencode.ai，本地假网关是
-#   127.0.0.1 触发不了 → 实现接受测试旁路 UYA_AGENT_OPENCODE_FREE_ROUTE=1 之前报
-#   SKIP，既不谎绿也不假红；接受之后自动转 PASS）·
-#   F 非 -free model 不许改路（对照组，只钉路径）· G 默认模式回归。
-# 两条新断言钉在**线上字节**上，不是 `--print-config` 的自述：
+#   tools[].name）· D/E Go 前缀改路**形状**（P189 起改路是反应式的，这两条用测试
+#   旁路 UYA_AGENT_OPENCODE_FREE_ROUTE=1 预置那条 400 的现场）·
+#   F 非 -free model 不许预置改路（对照组，只钉路径）· G 默认模式回归 ·
+#   H 反应式改路本体（假网关回 400 `isn't included in OpenCode Go` → 自动换
+#   path 前缀重发，第一发留在 Go 且不带兼容头，最终 pong）·
+#   I **回归钉子**（Go 目录内的 subq-savant-1.4-free 正常 200 时必须留在
+#   /zen/go/v1，不被搬走、不被套兼容层；host 现场靠明文代理绝对形式伪装）·
+#   J UYA_AGENT_OPENCODE_GO_KEEP=1 完全不改路，吃那条 400 + 可行动报错 ·
+#   K 兼容层自动开启的正腿（base 已在 V2 端点 + -free）·
+#   L 改路每进程一次（V2 也回那条 400 时不许抖第三发）。
+# 两条断言钉在**线上字节**上，不是 `--print-config` 的自述：
 #   ① body 的 session_id（chat 的 metadata / responses 的 client_metadata）与头
 #      `x-opencode-session` 逐字节相同，且形状是 ses_ + 12 位小写 hex + 14 位 base62；
 #   ② free 模式 responses 的系统条目 role 必须是 `system`，不是 `developer`。
-# 本机实测 7 条腿 0.12 s。不挂进 selftest-fast：那里的 FAST_ROUNDS 是 `--selftest`
-# 的 .uya 轮次清单（按 UYA_SELFTEST_<轮>_ONLY 分发），本条是一条独立的 e2e 目标。
+# 不挂进 selftest-fast：那里的 FAST_ROUNDS 是 `--selftest` 的 .uya 轮次清单
+# （按 UYA_SELFTEST_<轮>_ONLY 分发），本条是一条独立的 e2e 目标。
+# 行宽豁免：Makefile 的注释行带 target/变量语义，折行会改 recipe 结构。
 e2e-opencode-free: build
 	@set -e; \
 	home=$$(mktemp -d); \
@@ -2097,7 +2104,7 @@ e2e-opencode-free: build
 	env -i PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
 		PYTHONUTF8=1 PYTHONIOENCODING=utf-8 \
 		python3 $(CURDIR)/testdata/opencode_native_selftest.py; \
-	echo "e2e-opencode-free: 通过（chat/responses 两形状 · 正文 sid 同源 · 默认回归）"
+	echo "e2e-opencode-free: 通过（两形状 · sid 同源 · 反应式改路 · 回归钉子）"
 
 # CLI flag 回归：--dsh-home / --no-dsh-config / --strict-dsh-config 决定「去哪儿读设置」，
 # 必须在下一次加载之前生效（曾经因为完整 CLI 解析排在加载之后而三个 flag 全部静默失效，
