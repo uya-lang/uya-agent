@@ -413,8 +413,8 @@ build/uya-agent --api-retry-max 0 "ping"
   且 sid 前缀是当前时间的官方式编码（§4.6），再按 §10 剩余差异继续查
   （gzip inflate / CH 内容级校验 / ML-KEM、TLS 支持面）。
 
-**Go conf 不用改也能用**（本轮改动，规格见 §5.5 第 1 条；**线上 200
-尚待配额窗复测**，且这条改路的离线判据 D/E 现在还是 SKIP，见 §9.1）：
+**Go conf 不用改也能用**（本轮改动已落地，规格见 §5.5 第 1 条；
+离线 D/E 两条腿已 PASS，见 §9.1；**线上 200 仍待配额窗复测**）：
 
 ```bash
 source /home/winger/opencode.deepseek-v4.1-flash-free.conf
@@ -435,12 +435,11 @@ Go 侧 weekly 名义重置 `2026-12-21T00:00Z`、rolling
 
 ### 5.5 本轮改动：Go→V2 自动路由与 compat 自动开启
 
-> 本节是**本轮代码改动**的规格，与 §4.7 的实测事实分开写。离线判据
-> 已落地为 `testdata/opencode_native_selftest.py` 的 7 条腿（§9.1）：
-> **A/B/C FAIL**（断言已写好、src 还没落地）、**D/E SKIP**、
-> **F/G PASS** —— 也就是说下面三条**还没全部实现**，**线上 200 也
-> 尚待配额窗复测**（阻塞点是出口 IP 配额窗，见 §9.3），都不能写成
-> 已验证完成。
+> 本节是**本轮代码改动**的规格，与 §4.7 的实测事实分开写。三条**已
+> 落地**：离线判据 `testdata/opencode_native_selftest.py` 的 7 条腿
+> （§9.1）合并后 **PASS 7 / SKIP 0 / FAIL 0**。**线上 200 仍待配额窗
+> 复测**（阻塞点是出口 IP 配额窗，见 §9.3），所以本节不能写成
+> 「已线上验证」。
 
 1. **Go→V2 自动路由**：同时满足「host 含 `opencode.ai`」+「base
    路径含 `/zen/go` 或 `/inference/go`」+「model id 以 `-free` 结尾」
@@ -452,9 +451,11 @@ Go 侧 weekly 名义重置 `2026-12-21T00:00Z`、rolling
    `UYA_AGENT_OPENCODE_GO_KEEP=1`。**效果：用户那份 Go conf 不改
    就能用** —— §4.7 的 uya 侧第 3 条已证明补头救不了 Go 路由，只有
    改路能救。只换前缀（而非重写整段 URL）的另一半理由是**可测**：
-   离线假网关只能按 path 分派，host 判据留在线上才成立，所以 §9.1
-   的 D/E 两条腿现在 SKIP，待实现接受
-   `UYA_AGENT_OPENCODE_FREE_ROUTE=1` 旁路后转 PASS。
+   离线假网关只能按 path 分派，host 判据留在线上才成立，所以判据
+   用 `UYA_AGENT_OPENCODE_FREE_ROUTE=1` **只**顶替「host 含
+   `opencode.ai`」这一条（Go 前缀与 `-free` 后缀照旧必须成立），
+   §9.1 的 D/E 两条腿由此在本地即可验；实测落盘 `Host:` 仍是
+   `127.0.0.1:<port>`，证明改路确实没换 host。
 2. **compat 自动开启**：host 含 `opencode.ai` 且 model 以 `-free`
    结尾且 `UYA_AGENT_OPENCODE_FREE` **未设置** → 自动开 §5.2 的全套
    门槛；env = `"0"` 是**显式关闭**语义（此时也不自动开）；其它非空
@@ -602,8 +603,8 @@ Go 侧 weekly 名义重置 `2026-12-21T00:00Z`、rolling
 `g_sess.id` 复用首次生成的 sid（跨请求稳定），换会话才按当前时间重新
 生成。开启 compat 后**不发**旧头 `x-deepseek-harness-session-id` /
 `Session-Id` / `x-uya-subagent`。
-本轮改动（§5.5 第 3 条）——**离线判据 A/B/C 现在 FAIL，即下列三点
-尚未落地**：body 的 `metadata.session_id` /
+本轮改动（§5.5 第 3 条）——**已落地，离线判据 A/B/C 三条 PASS**：
+body 的 `metadata.session_id` /
 `client_metadata.session_id` 与头 `x-opencode-session` 取**同一个**
 时间编码 sid；`free` 模式下 responses 的 system role 强制
 `"system"`（不再 `developer`）；普通模式在 opencode host 下也补发
@@ -636,33 +637,41 @@ Go 侧 weekly 名义重置 `2026-12-21T00:00Z`、rolling
 
 ## 9. 验证状态
 
-### 9.1 离线验收（7 条腿：F/G PASS、A/B/C FAIL、D/E SKIP）
+### 9.1 离线验收（7 条腿全绿）
 
 - `testdata/opencode_native_selftest.py` 已从 3 场景扩成 **7 条腿**，
-  并接为 `make e2e-opencode-free`（先 `make build`）。今天
-  （2026-12-21）的真实结果，**不美化**：
+  并接为 `make e2e-opencode-free`（先 `make build`）。合并后的树
+  （判据 + 实现 + 本文档三笔齐）上复跑：
 
   | 腿 | 判据 | 结果 |
   |---|---|---|
-  | A | sid 头/body 同源（`metadata.session_id` 侧） | FAIL |
-  | B | sid 头/body 同源（`client_metadata` 侧） | FAIL |
-  | C | responses 系统条目 role = `system` | FAIL |
-  | D | Go 前缀自动改路（completions） | SKIP |
-  | E | Go 前缀自动改路（responses） | SKIP |
+  | A | sid 头/body 同源（`metadata.session_id` 侧） | PASS |
+  | B | sid 头/body 同源（`client_metadata` 侧）+ `--no-stream` 仍被强制 | PASS |
+  | C | responses 系统条目 role = `system` | PASS |
+  | D | Go 前缀自动改路（completions） | PASS |
+  | E | Go 前缀自动改路（responses） | PASS |
   | F | 非 `-free` 模型不许改路（对照） | PASS |
-  | G | 默认模式回归 | PASS |
+  | G | 默认模式回归（含 body sid 仍等旧头值） | PASS |
 
-- **A/B/C 为什么 FAIL**：断言已写好、**src 还没落地**。A/B 打在
-  「body 的 `metadata.session_id` / `client_metadata.session_id` 与
-  头 `x-opencode-session` 不同源」，C 打在「responses 的系统条目
-  role 发成了 `developer`」—— 即 §5.5 第 3 条这三处仍是待办。
-- **D/E 为什么 SKIP**：Go 前缀改路按 **host 含 `opencode.ai`** 判定
-  （§5.5 第 1 条），本地假网关的 host 触发不了这条判据；待实现接受
-  `UYA_AGENT_OPENCODE_FREE_ROUTE=1` 旁路后这两条转 PASS。
-- **F/G 是过了的部分**：F 证明非 `-free` 模型不会被误改路（对照
-  腿）；G 是默认模式回归 —— 旧 `Session-Id` /
+- **写就的当天早上曾是 FAIL 3 / SKIP 2 / PASS 2**（src 未落地）：
+  A/B 打在「body 的 `metadata.session_id` /
+  `client_metadata.session_id` 与头 `x-opencode-session` 不同源」，
+  C 打在「responses 的系统条目 role 发成了 `developer`」，D/E 因
+  改路按 **host 含 `opencode.ai`** 判定、本地假网关触发不了而
+  SKIP。三处随 §5.5 落地转绿；D/E 的旁路是
+  `UYA_AGENT_OPENCODE_FREE_ROUTE=1`，它**只**顶替 host 那一条，
+  Go 前缀与 `-free` 后缀两个条件仍必须成立（F 腿就是钉这条）。
+- **改路只换 path 前缀**：合并后的行为核显示落盘请求是
+  `POST /inference/openai/v1/chat/completions` 而 `Host:` 仍是
+  `127.0.0.1:<port>` —— 即 scheme/host 不动，所以这条判据**离线
+  可验**（线上等效于打到 `https://opencode.ai/inference/openai/v1`，
+  见 §2.2）。加 `UYA_AGENT_OPENCODE_GO_KEEP=1` 则停在
+  `/zen/go/v1/chat/completions`。
+- **F/G 是护栏**：F 证明非 `-free` 模型不会被误改路（将来谁放宽
+  就是它先红）；G 是默认模式回归 —— 旧 `Session-Id` /
   `x-deepseek-harness-session-id` 不变、UA 不被覆盖、
-  `stream=false` 保持。
+  `stream=false` 保持、非 free 路径的 body sid 不许被改动带进
+  官方 sid 形状。
 - **断言形状已收紧**（A/B 用到）：sid 正则
   `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$` + 12hex **末三位必须是 `ffe`**
   + 解出的毫秒时间戳与当前差 <60s，**头与 body 双侧都校验**。旧
@@ -716,9 +725,9 @@ Go 侧 weekly 名义重置 `2026-12-21T00:00Z`、rolling
 | V2 免费腿打通到 429 JSON | 实测 | §4.7 uya 侧第 4 条 |
 | `subq-savant-1.4-free` 端到端 200 | 实测 `pong` | §4.7 uya 侧第 5 条 |
 | uya 端 V2 免费模型**线上 200** | **仍未达成** | 出口 IP 配额窗 |
-| Go→V2 自动改路 | 离线 D/E **SKIP**，未线上验证 | §5.5、§9.1 |
-| compat 自动开启 | **无离线判据**，未验证 | §5.5 |
-| sid 头/body 同源、role=`system` | 离线 A/B/C **FAIL**（src 未落地） | §9.1 |
+| Go→V2 自动改路 | 离线 D/E **PASS**（`Host` 仍是 127.0.0.1，证明只换前缀）；未线上 200 | §5.5、§9.1 |
+| compat 自动开启 | **无离线判据**，仅 `--print-config` 三态手工核 | §5.5 |
+| sid 头/body 同源、role=`system` | 离线 A/B/C **PASS** | §9.1 |
 | 非 `-free` 不改路 / 默认模式回归 | 离线 F/G **PASS** | §9.1 |
 | `make e2e-opencode-free` | 已挂进 `make selftest`（不进 fast） | §9.1 |
 
@@ -729,11 +738,11 @@ Go 侧 weekly 名义重置 `2026-12-21T00:00Z`），**不是客户端门槛**：
 同一时刻、同一台机器上 `subq-savant-1.4-free` 经 uya 是 200
 `pong`，V2 免费腿拿到的是配额类 429 原文（§4.7）。
 
-**另一层债要说在前面**：§5.5 的三条改动今天**离线判据 A/B/C FAIL、
-D/E SKIP**（F/G 只是对照与回归），所以「客户端门槛已全部补齐」这句
-话在今天的树上也不成立 —— 真过了的只有 §9.2 记的那些（原生 TLS1.3 /
-Bun JA4 / 官方头集 / 时间编码 sid 的单侧形状）。配额窗打开之前，
-这条链上还压着「src 未落地」这一层。
+**还压着的那一层要说在前面**：§5.5 的三条改动已随离线判据全绿落地
+（7 腿 PASS 7 / SKIP 0 / FAIL 0，F/G 是对照与回归），但「客户端门槛
+已全部补齐」这句**不等于线上 200 已达成** —— 真过了的仍只有 §9.2 记
+的那些（原生 TLS1.3 / Bun JA4 / 官方头集 / 时间编码 sid 的双侧形状）。
+配额窗打开之前，这条链上唯一未合上的环仍是**线上 200**。
 
 ## 10. 已知缺口与后续
 
