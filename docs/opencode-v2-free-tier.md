@@ -14,6 +14,22 @@
 > 离线判据从 7 条腿跟到现状 **20 条腿（A–T）**（§9.1）。同日
 > 11:14–11:58Z 两组实验（CH 的 `0x11ec` 变体探针 + node 零代码
 > 判据）记在新增的 **§4.10**，§10 的成本排序据此重排。
+> **2026-12-21 第三轮（下午定界）**：14:42:49Z–15:17:45Z 固定 TLS、
+> 只改 `body.tools` 的四组共 **11 发**记在新增的 **§4.11**，官方 17 行
+> 请求头的逐行对齐度记在 **§4.12**；换桶项已找到 = tools 内容原文。
+> **2026-12-21 第四轮（15:22Z 决定性一发）**：uya **自研栈** + 官方 12
+> 项 tools 原文（临时 env 开关，另一棵 worker 树、未提交）= **HTTP 200
+> `pong`**，记在新增的 **§4.13**。它推翻了第三轮里「还差 TLS 栈差分」
+> 那一半：换桶项与**放行项是同一个东西**，TLS 层与 ML-KEM 不必做。
+> §4.11 结论三、§4.12 末、§9.2 / §9.3 / §10 据此补正；线上 200 的口径
+> 改成「诊断通路已实证、未进 main、缺同分钟对照」。
+> **2026-12-21 第五轮（15:45Z 最后一发，sub-63）**：A′（官方 12 逐字
+> 在前 + 追加 uya 非同名 25 项 = 37 项）在 uya 栈上 **429 free 桶**
+> （新增 **§4.14**）⇒ **能力保全校不存在**，门槛收敛成**一层**：
+> `body.tools` 必须**整份**等于官方那 12 项清单。§10 第一顺位改为
+> P208（正式实现，进行中），「TLS 逐字节差分 / `0x11ec` ML-KEM」整条
+> 降级为**不必做**。本轮仍**只改文档**：不动任何 `.uya`、不打线上、
+> 不 commit。
 > 范围：现象、根因、V2 免费门户客户端门槛、uya-agent 单文件原生方案
 > （TLS1.3 + Bun ClientHello/HTTP1 profile + compat env）、用法、验证
 > 状态、已知缺口与 Go 路由替代。
@@ -53,8 +69,9 @@ TLS1.3 与 Bun ClientHello/HTTP1 profile，并内置 compat 头集/`<env>`/
 **2026-12-21 翻案**：本段原先写的「当前剩余阻塞是出口 IP 免费配额窗
 口反复耗尽，不是客户端门槛或代码失败」**已知不成立** —— 同一分钟、
 同一出口 IP、同一把 key 下 CLI 200 而 uya 429（§4.8）。阻塞点改判为
-**请求指纹 / 构造差异，待修**（排序见 §10）；uya 端线上 200 至今
-**未达成**。
+**请求构造差异**，并已由 §4.13 定案在 `body.tools`：uya 自研栈 +
+官方 12 项 tools 原文（临时开关）实测 **200 `pong`** —— 属**诊断通路**
+（未进 main、缺同分钟对照），正式实现是进行中的 P208（§10 第 1 条）。
 
 | 路线 | 端点 | 结果（2026-12-20 实测/核对） |
 |---|---|---|
@@ -169,9 +186,12 @@ V2 实际协议路径：
    ```
 
 2. **`stream: true`**：非流式不满足门槛。
-3. **`tools` 数组至少含 2 个官方白名单工具名**：`bash`、`shell`、`read`、
-   `glob`、`grep`、`edit`、`write`、`task` 等；自定义名或不足 2 个都拒。
-   uya-agent 自带 `read`/`glob`/`grep`/`bash`，数量上满足。
+3. **`tools` 数组必须含官方 12 项白名单的逐字原文**（2026-12-21
+   §4.11 / §4.13 实测定案）：起作用的既不是条数、也不是名字集合或
+   schema 形状，而是每一项的**内容原文**（描述文本 + parameters）。
+   本条旧的「至少含 2 个白名单名、uya 自带 `read`/`glob`/`grep`/`bash`
+   数量上满足」**作废** —— uya 自己那 32 项清单实测落
+   `FreeUsageLimitError`，换成官方 12 项原文落 200（§4.13）。
 4. **传输层需要 Bun 的 TLS ClientHello+HTTP/1 栈指纹**（2026-12-21
    降级，见 §4.9）：原记「同一份官方请求逐字节重放在 curl /
    Node(undici) / Python(OpenSSL) 全部 429，官方 CLI 跑 Bun 所以
@@ -180,6 +200,9 @@ V2 实际协议路径：
    `429 FreeLimitGoActiveError`，不是被 CF 挡在门外），但错误桶变了
    ⇒ 「必须 Bun」至多说明**换传输层会换判定**，并未被干净证明；
    来源论文的「全部 429」也从未按 `error.type` 分桶复核（**未证**）。
+   **2026-12-21 15:22Z 终判**：本条作为**门槛**已被证伪 —— uya 自研
+   TLS 栈（非 Bun、CH 无 `0x11ec`）+ 官方 tools 原文 = **200**
+   （§4.13）。传输栈只解释了 node 那条腿自己的 `go_active`。
 5. **官方请求头（opencode v2.0.29 二进制核对）**：
    - UA：`opencode/latest/2.0.29/cli`（格式
      `opencode/<channel>/<version>/<name>`，qK 默认 `name/open`；
@@ -713,7 +736,8 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   **（14:33Z / 14:34Z 订正）**这一支 P206 已照做完：头序与大小写
   逐字节对齐、身份头取本机真值——**桶没换**，uya 仍独吃
   `FreeUsageLimitError`（§4.8 末）。故这句作为**当时的推论**成立，
-  作为**后续方向**已出局；剩下未定的分桶项在 TLS 栈与 body 之间。
+  作为**后续方向**已出局；分桶项随后由 §4.11 钉在 `body.tools`，
+  放行项由 §4.13 钉在同一处 —— **TLS 栈那一层不构成门槛**。
 - 这条腿**同时**排除两个假设：既不是「有 `11ec` 就能换桶」（它与
   无 `11ec` 的 MITM 腿同桶），也不是「JA4 不等才是因」（它 JA4 就
   与官方不等，却仍不进 `FreeUsageLimitError` 那一桶）。
@@ -730,7 +754,7 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
 - 于是「列进 `supported_groups` 但不带合法键」这个半吊子改法
   **会直接把通路打死**（网关必发 HRR，见 A），不是降级。要补
   `0x11ec` 就必须连 ML-KEM-768 keygen/decaps、混合密钥调度、
-  HRR 重试**一起**补（成本见 §10 末档）。
+  HRR 重试**一起**补（成本与「与 200 无关」的改判见 §10 第 2 档）。
 - **订正一条流传的说法**：`T13_HRR_RANDOM`（`tls13.uya:47-53`）
   钉的**就是** RFC 8446 的 32 字节哨兵 —— 本机把代码常量与现场
   HRR 的 legacy_random 逐字节比过：两边都是
@@ -738,6 +762,331 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   ，**不是**「只有前 4 字节像」的非 RFC 值 ⇒ HRR 的**识别**不是
   「按这台网关钉死」、换 CDN 也不会因此失效；真正的风险是上面
   两条写明的「**识别得出来但不会重试**」。本轮不改代码。
+
+### 4.11 2026-12-21 15:0x–15:1xZ 五发：桶由 `body.tools` 决定（node 栈）
+
+**范围提醒**：本节 11 发**全部跑在 node / OpenSSL 栈上**，「两桶皆
+429」只在这个栈上成立。uya 自研栈上「整份换成官方 12 项」是 **200
+`pong`**（§4.13），而「官方 12 逐字 + 追加 25 项（37 项）」在两种栈
+上都是 429（本节 15:06:19 与 §4.14）⇒ 本节的正确结论是**换桶项与放行
+项都是 `body.tools` 整份清单**，旧那句「通往 200 还差 TLS 栈」**已作
+废**。
+
+四组定界实验、共 **11 发线上**（14:42:49Z–15:17:45Z，时刻均 UTC），
+台账：`/tmp/bisect133/online.json` 3 发、`/tmp/toolsbisect/online.json`
+3 发、`/tmp/fingerprint/online.json` 3 发、`/tmp/bound133/online.json`
+2 发 —— 四个 `send.js` 各自带预算闸门，没打过。**其中 15:0x–15:1xZ
+那五发**（fingerprint 3 + bound133 2）就是本节标题所指的「五发」。
+
+固定量（四组同一个 TLS 栈、同一份基线报文、同一账号；身份值只在内存
+回填，本文一律不记）：
+
+- TLS = node `v24.13.1` / OpenSSL `3.5.5` 裸 `tls`，CH 含**真**
+  `0x11ec`（即 §4.10B 那条 node 腿的栈）、ALPN `http/1.1`、peer
+  `104.18.10.66` / `104.18.11.66`。
+- HTTP 层 = uya 现成二进制打到**离线假网关**落盘的真实报文
+  （`/tmp/toolsbisect/uya_req.redacted.bin`：头 671 + CRLFCRLF 4 +
+  body 21370 B；顶层键序 `[model, messages, stream, stream_options,
+  tools, max_completion_tokens]`、tools 32 项、messages 3 条）。
+  秘密在盘上是 `__APIKEY__` / `__ORG__` / `__PROJ__`，发送时回填。
+- 每发只换 4 处会话字段（重签官方时间编码 sid）、`Host: opencode.ai`、
+  `Content-Length`。bisect133 那份同结构落盘 body 是 21362 B。
+- **唯一变量 = `body.tools` 的组成。**
+
+| 时刻(Z) | `tools` 组成 | 项 | body B | `error.type` | RA |
+|---|---|---|---|---|---|
+| 14:42:49 | uya 32 项原样（基线） | 32 | 21370 | `free` | 3743 |
+| 14:44:37 | 同上，另插一行 `Accept-Encoding` | 32 | 同 | `free` | 3616 |
+| 14:44:44 | 换成官方 12 项**逐字原文** | 12 | 20435† | `go` | 3675 |
+| 14:50:10 | uya 截断到前 12（名字/形状仍 uya） | 12 | 12296 | `free` | 3819 |
+| 14:50:49 | uya 前 12 **改名**成官方 12 个名 | 12 | 12290 | `free` | 3800 |
+| 14:51:26 | 官方 12 − `additionalProperties` | 12 | 20109 | `go` | 3914 |
+| 15:06:19 | 官方 12 逐字为前缀 + 其余 25 项 | 37 | 31917† | `free` | 3727 |
+| 15:06:53 | 官方 12 + 追加 `bash` | 13 | 21090† | `go` | 4270 |
+| 15:07:18 | 官方 12 + 3 项 uya（明细见下） | 15 | 22679† | `go` | 4279 |
+| 15:16:50 | 官方 12 + 相似度榜前 12 项 | 24 | 25579 | `free` | 3912 |
+| 15:17:45 | 官方 12 + 该榜前 12 里最大的 7 项 | 19 | 24061 | `free` | 3982 |
+
+表例：`free` = `FreeUsageLimitError`；`go` = `FreeLimitGoActiveError`
+且 `metadata.reason=go_active`；`RA` = `Retry-After`（秒）；† = 阶梯
+口径（`/tmp/bound133/byte_ladder.tsv`，同一基线离线算，非 tools 开销
+6901 B），未标 † 的是发送端记录的实发字节（`/tmp/bound133/online.json`
+`body_bytes`、`/tmp/toolsbisect/SUMMARY.md`）——两种口径差 20–40 B，
+**只在同口径内**比大小。14:44:44 那发是「uya 基线换 tools」，所以它
+的 body 不是官方 CLI 自己那发的 22232 B（后者是抓包 body 长，§4.9）。
+
+追加集明细（`/tmp/bound133/SUMMARY.md`、`closest_order.json`）：13 项
+那发 = `bash`；15 项那发 = `bash` / `todo_write` / `worktree`；19 项
+那发 = 该榜前 12 里体积最大的 7 项（`ask_user_question subagent_fork
+ralph send_message set_title switch_model subagent_output`）；24 项那发
+= 该榜前 12（再加 `workspace web_search job_kill interrupt_agent
+exit_plan_mode`）。榜本身是静态可疑度打分（`/tmp/bound133/rank.js` →
+`rank_table.tsv`），**不是**白名单：打分最高的 `ask_user_question`
+（0.746）与打分偏低的 `switch_model`（0.411）在同一发里，一起失败。
+
+**结论一：挪桶条件 = 含官方 12 项逐字原文 + 有界容忍。**
+
+- **不是「条数对上就行」**：14:50:10（32→12，内容仍 uya）没挪。
+- **不是「名字集合对上就行」**：14:50:49 把前 12 项的名字**按官方顺序
+  改成官方那 12 个名**（`edit glob grep question read shell skill
+  subagent webfetch websearch write execute`），描述与 parameters 仍
+  uya，桶不动。⇒ 起作用的是每一项的**内容原文**（描述文本 + schema
+  本身）。
+- **也不是 `additionalProperties` 这个键**：14:51:26 从官方项上删掉
+  它，仍是 `go`。两侧本来就同形的维度（外层键序 `type,function`、
+  function 内 `name,description,parameters,strict`、`strict:false`、
+  `parameters.type:object`）不是变量。
+- **不是「前缀对齐就行」**：15:06:19 前缀是官方数组 13534 B 的**原始
+  字节前缀**（bound133 的离线闸门按字节核过：13533 B + 下一字节 `,`），
+  后面挂 uya 其余 25 项 → 退回 `free`。
+- **尾巴的容忍度只在「挪桶」这一维成立**：13 项（15:06:53）与 15 项
+  （15:07:18）照样挪到 `go`，但 `go` 仍是 429；而 37 项尾巴在 uya 栈
+  上是 429 `free` 桶（§4.14）⇒ **放行维度上至今没有任何带尾巴的构造
+  拿到过 200**，「恰好 12 项整份」是唯一实证过的形状。
+
+**结论二：界已被夹窄，但未定案 —— 这一条必须写成「未证」。**
+同一基线的阶梯把三个界同时夹住（`/tmp/bound133/byte_ladder.tsv`）：
+
+| 解释 | 本轮后的界区间 | 状态 |
+|---|---|---|
+| 按 extras 字节 | 容忍预算 ∈ (2244, 3602] B；整 body ∈ (22679, 24037] | 未证伪 |
+| 按条数 | 项数界 ∈ (15, 19]（即 16–18 之间） | 未证伪 |
+| 按具体项（H_comp） | 单毒项假设下毒项 ⊆ 15:17 那 7 项 | 未证伪 |
+
+H_size 与 H_comp **用掉 2 发预算也没分开**：19 项那发既比 15 项锚点多
+4 项、又多 1358 B，两个变量同向。判据还差一发 `n19tiny`（官方 12 逐字
++ 7 个未试过的最小项，extras 1541 B → 19 项 / tools 15075 B / body
+21976 B，比**已通过**的 22679 还**低 703 B**）：拿 `go` ⇒ 条数界与字节
+界同时被证伪、H_comp 成立、白名单可 +7；仍 `free` ⇒ 条数界 ∈ (15,18]
+或「看着最无害的小项」里也有毒。**`n19tiny` 本轮没打**，界的位置至今
+**未证**。15:16 独有的 5 项（`workspace web_search job_kill
+interrupt_agent exit_plan_mode`）在 H_comp 下**未被指认为毒**；
+`off_uyaorder`（官方 12 不放在前缀）这条 variant 在 `send.js` 里有、
+**从未打过**，所以「必须占前缀」也没证。
+**（15:45Z 补，见 §4.14）**上面这三行的界只描述**挪桶**。放行那一维
+的界已经收到 **0** —— 带任何 uya 尾巴的构造都没拿到过 200 ⇒ H_size
+与 H_comp 谁对**不再是 P208 的前置问题**（它只决定「将来若要捎带几项
+能力，界在哪」），`n19tiny` 因此不必再花线上预算。
+
+**结论三（写作时的口径，已被 §4.13 推翻一半）：在 node 栈上挪桶 ≠
+放行。** 这 11 发**全是 429**，两桶 `Retry-After` 同量级（`free`
+3616/3727/3743/3800/3819/3912/3982，`go` 3675/3914/4270/4279），这一
+组里没有一发拿到 200。**当时**据此推断「tools 对齐只把 uya 从像陌生
+客户端挪成像有 Go 订阅但被限，通往 200 的那一层在 TLS 栈」——这个
+推论**错了**：§4.13 用 uya 自研栈（非 Bun、CH 无 `0x11ec`）发同一份
+官方 12 项原文拿到 **200 `pong`**。成立的部分只剩「换桶条件是
+`body.tools` 内容」与「node 栈上两桶皆 429」；被推翻的部分是「200 还
+差 TLS 差分」——node 的 `go_active` 是 node 自己的栈指纹（§4.12 末）。
+
+**结论四（方法论，把配额论的最后一颗钉子钉死）**：15:06:19 拿 `free`、
+34 s 后的 15:06:53 拿 `go`（**同一分钟内**的两发）；15:07:18 拿 `go`、
+9 分半后的 15:16:50 拿回 `free` —— **同账号、同基线报文、同 TLS 栈**，
+只差 `tools` 尾巴。⇒ **分桶是请求态，不是时间态/配额态**。§4.8 已证伪
+「按出口 IP 计」、§4.7 末已证伪「换 key」，本条把「等配额窗」这个解释
+彻底关死：以后任何「再等一会儿就有了」的读法都不许写进本报告或文案。
+
+**顺带**：14:44:37 那发（同栈、同 body，只在 `Host` 之后插
+`Accept-Encoding: gzip, deflate, br, zstd` 一行）与 14:42:49 落**同一
+个** `free` 桶 ⇒ **Accept-Encoding 与分桶无关**（§10 第 5 条据此改判；
+它剩下的理由只有「本仓没有解压器」，不再可能换来 200）。网关的 `go`
+桶响应体**自己回显真实 org id**（message 里的 console URL +
+`metadata.workspace`），任何落盘与贴报告都必须打码。
+
+### 4.12 官方主 POST 的 17 行请求头现场 vs uya 现状（逐行）
+
+来源：`/tmp/cap133/caps/p2704632-003_opencode.ai_443/10_plain_req.bin`
+= 23041 B（头块 805 + CRLFCRLF 4 + body 22232），是官方 CLI
+v2.0.29 经 MITM 腿解出的**明文主 POST** 原文。请求行是
+`POST /inference/openai/v1/chat/completions HTTP/1.1`（**不是** Go 路由
+前缀）。body：model `deepseek-v4.1-flash-free`、tools 12 项、
+messages 2 条、`stream` + `stream_options{include_usage:true}`、
+`max_completion_tokens` 32000。
+
+**秘密一律占位**：key 实长 51、org id 实长 30、project hash 实长 40、
+sid 实长 30（`ses_` + 12hex（末三位 `ffe`）+ 14 base62），b3 四段长
+32-16-1-16。
+
+| # | 官方现场（值占位，原顺序） | uya 现状 |
+|---|---|---|
+| 1 | `Authorization: Bearer <redacted:key:51>` | 同位、同格式（P206） |
+| 2 | `Content-Type: application/json` | 同 |
+| 3 | `User-Agent: opencode/latest/2.0.29/cli` | 同（compat 钉死） |
+| 4 | `b3: <32hex:TRACE>-<16hex:SPAN>-1-<16hex:…>` | 同位同形，会话级 TRACE |
+| 5 | `traceparent: 00-<TRACE>-<SPAN>-01` | 同（SPAN 每发新，与 `b3` 同发共用） |
+| 6 | `x-opencode-client: cli` | 同 |
+| 7 | `x-opencode-org-id: <redacted:org30>` | **仅配 env 才发**；配真值那发也没换桶 |
+| 8 | `x-opencode-project: <redacted:proj40>` | 配 env 用真 hash，否则发 `global` |
+| 9 | `x-opencode-session: ses_…` | 同 |
+| 10 | `x-opencode-session-id: ses_…` | 同 |
+| 11 | `x-session-affinity: ses_…` | 同 |
+| 12 | `x-session-id: ses_…`（全小写） | 同（旧的 `X-Session-Id` 已删） |
+| 13 | `Connection: keep-alive` | 同 |
+| 14 | `Accept: */*` | 同（落运行时尾段，不是 `text/event-stream`） |
+| 15 | `Host: opencode.ai` | 同 |
+| 16 | `Accept-Encoding: gzip, deflate, br, zstd` | **不发**：本仓无解压器 |
+| 17 | `Content-Length: 22232` | 同位，值随 body |
+
+即 **14 行已逐字同形**、2 行（第 7、8 行）取决于身份 env、只有第 16
+行确定不发。离线假网关落盘的 uya 头块共 16 行（源文件
+`/tmp/bisect133/uya_req.redacted.bin`），恰好等于上表**去掉第 16 行**
+—— 身份 env 配了才有的那份。⇒ 头这一层 uya 与官方只剩这两处差，而
+§4.11 与 §4.8 末已实测：**它们都不是换桶项**，换桶项是 `body.tools`
+的内容原文。
+
+**边界说明（别把 node 腿外推）**：§4.11 那 11 发与 §4.10B 的 node 腿
+落 `go_active`，**不能**读成「网关对所有非 Bun 栈的统一判词」——
+uya 是另一种非 Bun 栈，带同一份官方 12 项 tools 原文拿到的是 **200**
+（§4.13）。栈指纹是**逐客户端**的，不是「Bun / 非 Bun」二分。
+
+### 4.13 2026-12-21 15:22Z：uya 自研栈 + 官方 12 项 tools 原文 = HTTP 200
+
+**决定性一发（sub-61）**：15:22:33.579Z → 15:22:38.985Z，被测是
+**uya 自研 TLS1.3 栈**（无 Bun；本仓 CH 的 `supported_groups` 只有
+`0x001d`、**不含** `0x11ec`，§4.9 实测），HTTP 层是本仓 free 报文，
+唯一改动 = 临时 env 开关 `UYA_AGENT_OC_TOOLS_OFFICIAL=1`，它把
+`body.tools` 换成官方 12 项**抓包原文**（`@embed` 内嵌资产）。结果
+**HTTP 200、stdout 逐字 `pong`（4 B）、rc=0**（`/tmp/ot2/online/`）。
+
+线上发数 **1/2**：`/tmp/ot2/online.sh` 的守卫是「实验发只要不是 429
+就立刻停」，所以**同分钟的 gate-off 对照发没有打**（见下「残留」）。
+命令与本仓其它单发同参（`--api-retry-max 0 --max-steps 1 --no-save
+--no-tui --no-dsh-config`，任务词 `reply with exactly: pong`），conf
+= `/home/winger/opencode.deepseek-v4.1-flash-free.active2.conf`，两发
+只差那个 env。**注意这发用的是 V2 直连 conf**（
+`UYA_AGENT_BASE_URL=https://opencode.ai/inference/openai/v1`）⇒ 它
+**没有**经过 Go→V2 反应式**改路**那条腿（§5.5 第 1 项、判据 H/M），
+但**线上首次实证**了同一轮的 compat 自动开启：stderr 第一行就是
+「免费模型 … 在 V2 端点：已自动开启 OpenCode 兼容」（判据 K 的线上版）。
+**`--max-steps 1` 不是随手加的**：官方 12 个名字里
+`execute` 本仓无实现，模型若回 tool_call 会**再发一发**、击穿「每轮
+≤1 发线上」的预算 ⇒ 用它把一进程钉成一发（`--no-save` /
+`--no-worktree` 是配套的隔离：不落会话、不动 worktree）。**通路状态**：开关与资产只存在于另一棵 worker 树
+（`session-8afd8cff-146f-47de-aaf8-d40032bd`，**未提交**）；本树与
+main **都没有**（本树 `grep -rn OC_TOOLS_OFFICIAL src/` 为空）⇒ 这是
+**诊断通路**，不是可用功能。正式实现 **P208 进行中**（另一棵 worker
+树 `session-0d1a1ded-4a94-4abf-8d1e-5ebae043`，同一 base `844843a`，
+未提交）：`@embed("assets/opencode_free_tools.json")` +
+`OC_FREE_TOOLS_BYTES = 13534` 常量钉漂移 + 逃生门
+`UYA_AGENT_OPENCODE_MANIFEST=0`（空/`0` = 退回本仓 32 项表；其它非空
+值强制开；未设 = 默认开）。
+线上那发用的原二进制已封存（`/tmp/ot2/uya-agent.online-shot`，sha
+`7363b38f`）：拿它在假网关重放 gate-on ⇒ body `d2ac692c`、tools
+`3d58a37a` 与下表一致 ⇒ **线上那发确实带着官方 12 项原文**（行为级
+证明，不是推断）。
+
+**离线逐字节判据**（打线上之前全过，`/tmp/ot2/verify.py` +
+`cap2.py` 假网关；sha 一律只记 sha256 的**前 8 位**）：
+
+| 项 | gate-off | gate-on | 判据 |
+|---|---|---|---|
+| body B | 21332 `f7e1ac04` | 20419 `d2ac692c` | 差 913 = 14447−13534 |
+| tools 区 | 14447（本仓 32 项） | 13534 `3d58a37a` | == 抓包切出的官方数组**原文** |
+| tools 之外的 body | 前段/后段逐字节相同 | 同 | 只动了 tools 一维 |
+| 顶层键序 | 六键同 §4.11 基线 | 同 | `strict:false` 每项 |
+| 头块 | 16 行 | 16 行同形 | 只差每发必变的 sid/`b3`/span/CL |
+
+本轮我独立复算过两条：`/tmp/ot2/on.tools.bin`、`official_tools_array.bin`、
+`shot_gate.tools.bin` 与**直接从** `/tmp/cap133/…/10_plain_req.bin`
+切出的 tools 数组**逐字节相等**（13534 B，sha `3d58a37a`，SUMMARY.md
+里记的 16 位前缀 `3d58a37a5d172be2` 一致）；gate-off body 与两份
+main 产物（`m1/m2`）同 sha `f7e1ac04`。另注：本发的非 tools 开销是
+6885 B，与 §4.11 基线那份（21370−14447=6923）差 38 B —— 两次离线
+捕获的运行上下文不同，差异项**未核对**，本文不猜原因；两侧各自的
+tools 都是 14447 B，比较只在**同一次捕获内**有效。
+
+**为什么这发 200 不能读成「配额窗自己开了」**（网关自报窗口反证）：
+把 §4.11 之前所有 429 的「时刻 + `Retry-After`」列出来，最早结束的
+窗口是 **15:53:49Z**（toolsbisect #1：14:50:10.116 + 3819 s），15:06
+那两桶的窗口更晚（16:08:26 / 16:18:03 / 16:18:37）。而 200 落在
+**15:22:38Z**，比最早窗口**早 31 分钟**、比 15:06 那批早 46–56 分钟
+⇒ 若这一发仍被判进 free 或 go_active 桶，按网关自己的话它必然还是
+429。分类确实变了，而唯一被改的维度是 `body.tools`。
+
+**改判（覆盖 §4.11 结论三那半张图）**：
+
+1. 对 uya 自研栈而言，**`body.tools` 就是最后一道门**：换桶项与
+   **放行项是同一个东西**（官方 12 项逐字原文）。
+2. **TLS 栈不构成门槛**：旧的「Bun → 200 / 非 Bun → 429」两层图**作废**。
+   node 那条 `go_active`（§4.10B、§4.11）是 **node 自己的栈指纹**，
+   不是网关对「非 Bun」的统一判词 —— uya 是另一种非 Bun 栈，同一份
+   tools 原文它是 200。
+3. 于是 `0x11ec` / ML-KEM 也**不是**通往 200 的必经项：本发用的正是
+   **不含** `0x11ec` 的本仓 CH（§4.9）。§4.10 记的「`11ec` 在这台网关
+   上是强制项」仍然成立，但它只关乎**握手能不能成**，与放行无关；
+   §4.10C 那两条脆弱点（HRR 不重试、只认 x25519 的 SH）降级为普通
+   站点兼容性缺口（§6.4）。
+
+**残留不确定（照实写，不许省）**：
+
+- **缺同分钟 gate-off 对照**（预算 1/2 用尽）⇒ 严格说这轮是「强推断 +
+  网关自报窗口反证」，**不是闭环 A/B**。第 2 发随时可补：同命令去掉
+  那个 env。
+- ~~A′ 在 uya 栈上是否仍 200~~ —— **已测，答案是不行**：15:45:01Z
+  那一发 429 `FreeUsageLimitError`（§4.14）。⇒ 想既过门槛又保住那 25
+  个工具的折中**不存在**，P208 只能整段发那 12 项。（顺带对齐旧口径：
+  `/tmp/toolsbisect/SUMMARY.md` 把 A′ 写成「32 项」不对 —— 按名字并集
+  它是 **37 项**（交集 7 + 官方独有 5 + uya 独有 25）；node 栈那发的
+  tools 阶梯是 25016 B / body 31917 B（`/tmp/bound133/byte_ladder.tsv`
+  的 `A_prefix` 行），uya 栈这发的资产是 25028 B，两处差 12 B 来自
+  各自的序列化，不是构造不同。）
+- 线上那发的**响应头未取**（本仓 200 通路不打印响应头）⇒ 没有
+  log-id / 日期头可比对，时刻取自本机 `timeline.txt` 的起止戳。
+- 本发**没有验证过多步工具闭环**（靠 `--max-steps 1` 硬闸止住）：
+  官方那 12 个名字回来时，本仓既有的分派链接不住。入站映射是 P208 的
+  活，口径按那棵树的实现记（**订正** `/tmp/toolsbisect/SUMMARY.md`
+  「`webfetch` 无实现」那句）：只碰 12 个官方名，其余（uya 原生名、
+  `mcp__…`）原样透传；7 个与 uya 重名的不改名、只在官方键在场时重建
+  参数；换名的 5 个是 `shell`→`bash`、`question`→`ask_user_question`、
+  `websearch`/`webfetch`→`web_search`（`webfetch.url` 塞进
+  `queries`，是**有意的降级**）；只有 `execute` 本仓无对应实现 ⇒ 回
+  一句可读 error，不崩、不静默。参数名口径 `path`↔`file_path`、
+  `oldString`↔`old_string`、`cwd`↔`workdir`。
+
+### 4.14 2026-12-21 15:45Z：A′（37 项）在 uya 栈上 429 —— 能力保全校不存在
+
+**P208 的最后一发线上预算（sub-63，1/1 用尽）**：15:45:01.457Z →
+15:45:03.018Z，`rc=3`，**stdout 全空**，stderr 三行要点 ——
+`model endpoint returned HTTP 429`、`网关 error.type=FreeUsageLimitError`、
+`Retry-After=3996 s，约 UTC 16:51 后可重试`（`/tmp/ot3/log/`）。
+
+构造 = **A′**：官方 12 项**逐字原文在前** + 追加 uya 非同名 25 项 ⇒
+**37 项、tools 资产 25028 B**（P208 原型树的
+`assets/opencode_free_tools_aplus.json`）。我本轮核过：该资产**首
+13533 字节 == 官方数组原文**（官方那份的收尾 `]` 在这里是 `,`），
+共 37 项，前 12 项的名字与顺序 == 官方
+（`edit glob grep question read shell skill subagent webfetch
+websearch write execute`），第 13 项起是 uya 自己的（`bash job_list …`）。
+其余一切与 §4.13 那发**完全相同**：同一棵原型树、同一个
+`UYA_AGENT_OC_TOOLS_OFFICIAL=1`、同一份 `….active2.conf`、同一套
+argv、同一台机器同一出口。**唯一变量 = 数组尾巴。**
+发送前 `shot.sh` 还做了一道静态预检：把资产 offset 13533 前后各 48 B
+的「接缝」拿去查**将要发出去的那个产物**，命中才开打 ⇒ 证明内嵌的
+确实是 A′ 那份，而不是默认 12 项。
+
+**这一发把结论收紧成这样**：
+
+1. **能力保全校（A′）不存在**。想「既过免费门槛、又让模型看见那 25
+   个 uya 工具」的折中**被实测否掉**：带尾巴就回到 429 `free` 桶。
+   ⇒ P208 只能整段发那 12 项（§10 第 1 档），尾巴白名单**不做**。
+2. **两种栈在这件事上判词一致**：node 栈同构造（§4.11 15:06:19，37 项）
+   是 `FreeUsageLimitError`，uya 栈同构造（本发）也是
+   `FreeUsageLimitError` ⇒ 网关看的是**整份数组的内容指纹**，不是
+   「前缀里有没有官方那 12 项」。
+3. **门槛由此只剩一层**：对 uya 自研栈而言，V2 免费门户的门槛 =
+   `body.tools` **整份等于官方那 12 项清单本身**。不是门槛的东西
+   （各有实证）：TLS 栈 Bun vs 非 Bun（§4.13）、`0x11ec`/ML-KEM
+   （§4.13 用的就是无 `11ec` 的本仓 CH）、头序与身份头（§4.8 末）、
+   `Accept-Encoding`（§4.11 顺带条）、body 其余键集（§4.11 结论一）。
+4. **又是请求态的一枚旁证**：与 15:22Z 那发相隔 22 分 28 秒、同栈同
+   账号，只换数组尾巴就从 200 变回 429；本发网关给的窗口（16:51Z）
+   比 §4.13 归因用的最早窗口（15:53:49Z）**更晚**，而 200 恰恰发生在
+   这两个窗口之前 —— 「配额窗自己开了」在这里没有立足点。
+
+**未测的两处（如实标注）**：13 项 / 15 项这类**小尾巴**在 uya 栈上
+没打过（node 栈上它们能挪到 `go`，§4.11），但 P208 不再为此花线上
+预算 —— 已定的形状是「恰好 12 项」；同分钟 gate-off 对照仍欠
+（§4.13 残留条）。**线上预算已尽**，下一次线上确认要等 P208 合入
+main 之后另择时。
 
 ## 5. 方案与单文件边界
 
@@ -800,17 +1149,19 @@ build/uya-agent --api-retry-max 0 "ping"
   余额），并留一发**同分钟**的官方 CLI 对照（§4.8 的流程）。
 - 12-21 走的就是这一支：CLI 同刻 200、uya 429 `FreeUsageLimitError`
   ⇒ 按 §10 的新排序查**请求构造**（P205 已把 body 键集对齐官方抓包
-  ⇒ 现在的第一梯队是**HTTP 层的身份与报文形状**：头序 / 头集 /
-  `Accept-Encoding`，CH 的 `0x11ec` 已降到最后一档，见 §4.10 与
-  §10），不要再写「等配额窗」。
+  ⇒ 第一梯队已**定案**在 `body.tools` 的逐字原文：uya 自研栈实测
+  200，§4.13。头序 / 头集 / `Accept-Encoding` / CH 的 `0x11ec` 全部
+  被实测排除，见 §4.11 顺带条与 §10 第 2–5 档），不要再写
+  「等配额窗」。
   key 已排除（active 那把 `9231ef13` 也 429，§4.8）；sid 时间编码
   已排除（§4.9 双侧同族）。
 
 **Go conf 不用改也能用**（本轮改动已落地，规格见 §5.5 第 1 条：
 P189 起改路是**反应式**的 —— 网关真回 400 `isn't included in
 OpenCode Go` 才换 path 前缀；离线判据 H/M 钉反应式本体、D/E 只钉
-换前缀的形状，见 §9.1；**线上 200 至今未达成**，且阻塞点已改判为
-请求构造差异而非配额窗（§4.8/§10）：
+换前缀的形状，见 §9.1；**线上 200 已有一发实证**（§4.13，15:22Z，
+uya 自研栈 + 官方 tools 原文；诊断通路，未进 main），阻塞点已定案在
+`body.tools` 而非配额窗（§4.8/§4.13）：
 
 ```bash
 source /home/winger/opencode.deepseek-v4.1-flash-free.conf
@@ -838,10 +1189,11 @@ IP 同分钟 CLI 是 200、uya 仍 429（§4.8）。所以「到点再单发」*
 > 落地**（P187/P188 → P189 `e5f3921`/`a3c6d12` 起改为反应式判据）；
 > 离线判据 `testdata/opencode_native_selftest.py` 现为 **20 条腿
 > （A–T）**，本树实跑 `make e2e-opencode-free` rc=0、**PASS 20 /
-> SKIP 0 / FAIL 0**（脚本 0.37 s，§9.1）。**线上 200 至今未达成**；
-> 2026-12-21 改判：阻塞点**不是**出口 IP 配额窗，而是请求构造差异
-> （§4.8/§4.9，排序见 §10）。所以本节既不能写成「已线上验证」，
-> 也不能写成「只差配额窗」。
+> SKIP 0 / FAIL 0**（脚本 0.37 s，§9.1）。**线上 200：15:22Z 有
+> 一发 uya 自研栈实测 `pong`（§4.13）—— 诊断通路，未进 main**；阻塞
+> 点定案在 `body.tools`，**不是**出口 IP 配额窗（§4.8/§4.13，正式
+> 实现见 §10 第 1 档）。所以本节既不能写成「已发布可用」，也不能写成
+> 「只差配额窗」。
 
 1. **Go→V2 自动路由（反应式，P189 现行口径；落点
    `src/agent/ag_oc_route.uya`）**：默认**不动**用户的 base；只有
@@ -998,7 +1350,7 @@ IP 同分钟 CLI 是 200、uya 仍 429（§4.8）。所以「到点再单发」*
 - CertificateVerify 只支持 `0403` ECDSA P-256（leaf 必须是 ECDSA
   P-256）；不支持 RSA / RSA-PSS 站点，也不支持 P-256/P-384 密钥
   交换组（supported_groups 仅 x25519）。
-- 不支持 ML-KEM / SHA3 / SHAKE（见 §10 末档与 §4.10A：本机实测这台
+- 不支持 ML-KEM / SHA3 / SHAKE（见 §10 第 2 档与 §4.10A：本机实测这台
   网关**确实**在解析校验 ML-KEM 封装键）；**不做 HRR 重试**
   （§4.10C）；不做会话恢复（每次随机 session_id，不走 TLS1.2 会话
   缓存）。
@@ -1217,7 +1569,7 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   本轮接为 `make e2e-opencode-free` 并挂进 `make selftest` 的依赖串
   （未进 `selftest-fast`），见 §9.3 表末行。
 
-### 9.2 真机验证（TLS1.3 通路已过；线上 200 至今未达成）
+### 9.2 真机验证（TLS1.3 通路已过；线上 200 有一发诊断通路实证）
 
 - 同步 probe/one-shot 与异步交互路径均完成 TLS1.3 握手（选
   1301+x25519），收到 opencode.ai HTTP 429 `FreeUsageLimitError`
@@ -1246,11 +1598,33 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   + 原生 TLS1.3 + JA4 相等的 HTTP1 profile」能打到网关业务层。但
   原句里的「官方头/体」**过头了**：抓包显示本仓与官方在 body 字段名、
   头集、头序、CH 的 `0x11ec` 上都有实测差（§4.9）。
-- **不可写「线上 200 已由 uya-agent 达成」**：至今未达成，P206 之后
-  仍未达成（14:33Z / 14:34Z 三腿见 §4.8 末）；也不能再写成「等配额窗
-  后按 §5.4 复测」—— 同分钟对照已把那条解释证伪（§4.8）。§10 的构造
-  对齐里 **HTTP 身份与头序这一档 P206 已做完且没换桶**，下一步不是
-  再补头，而是二分 TLS 栈与 body 之间那一段。
+- **2026-12-21 15:0x–15:1xZ 分桶定界五发（§4.11，node 栈）**：桶由
+  `body.tools` 的**内容原文**决定 —— 发官方 12 项逐字原文（或它作
+  前缀 + ≤3 项 uya 尾巴）能从 `FreeUsageLimitError` 挪进
+  `FreeLimitGoActiveError`（`go_active`），只裁条数、只改名字、删
+  `additionalProperties` 都挪不动；**在 node/OpenSSL 栈上两桶皆 429**
+  （`Retry-After` 同量级：free 3616–3982、go 3675–4279）。又因
+  15:06:19 与 15:06:53 是同账号、同基线、同栈的两发，**分桶是请求态**，
+  不是时间态/配额态。**换到 uya 自研栈上的两句修正**：整份换成官方
+  12 项 = **200**（§4.13），官方 12 逐字 + 25 项尾巴 = **429 free**
+  （§4.14）⇒ 「两桶皆 429」是 node 栈的性质，不是网关的通则。
+- **线上 200 的准确口径（照这句写，别自行加工）**：**2026-12-21
+  15:22:38Z，uya 自研栈经诊断通路（未合入 main）拿到一发 200
+  `pong`；缺同分钟 gate-off 对照 ⇒ 强推断而非闭环 A/B；正式实现
+  P208 进行中，落地后需再一发线上确认**（§4.13、§4.14）。展开：
+  - 「线上 200 至今未由 uya-agent 达成」**已不真，不许再写**；但也
+    **不许**写「已发布 / 已可用 / 已解决」——开关与资产只在原型树
+    （本树 `grep -rn OC_TOOLS_OFFICIAL src/` 为空），同分钟 gate-off
+    对照未打（预算 1/2，守卫「非 429 即停」），归因靠「强推断 + 网关
+    自报窗口反证（最早窗口 15:53:49Z，200 早 31 分钟）」。
+  - 归因的旁证又多一发：15:45:01Z 同栈同账号只把数组换成「官方 12
+    逐字 + 25 项尾巴」，立刻回到 429 `free` 桶（`Retry-After=3996`，
+    §4.14）⇒ 200 与 429 之间变的只有 `body.tools`。
+- 构造对齐的账已清：body 键集（P205）与 HTTP 身份/头序（P206）都做完
+  且没换桶；§4.11 把换桶项钉在 `body.tools` 内容，§4.13 证明**它同时
+  就是放行项**，§4.14 钉明放行要的是**整份 12 项、不许带尾巴** ⇒
+  门槛只剩一层，旧图里「还差 TLS 栈差分 / ML-KEM」那一层**不存在、
+  不必做**（§10 第 2 档）。
 
 ### 9.3 2026-12-21 复测后的状态
 
@@ -1260,8 +1634,17 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
 | Go 缺会话头 400 `MissingSessionID` | 实测 | §4.7 Go 侧新门槛 |
 | V2 免费腿打通到 429 JSON | 实测 | §4.7 uya 侧第 4 条 |
 | `subq-savant-1.4-free` 端到端 200 | 实测 `pong` | §4.7 uya 侧第 5 条 |
-| uya 端 V2 免费模型**线上 200** | **仍未达成** | 改判见 §4.8 |
+| uya 端 V2 免费模型**线上 200** | **一发实证**（诊断通路，未进 main） | §4.13 |
+| 同上，合入 main 之后的确认发 | **待打**（本轮线上预算已尽） | §4.14 |
+| 同分钟 gate-off 对照 | **未打**（200 那发是强推断，非闭环 A/B） | §4.13 |
 | 「配额按出口 IP 计」 | **已证伪** | §4.8 同分钟同 IP 对照 |
+| 分桶项 = `body.tools` 内容原文 | **实测**（uya 栈上同替换即 200） | §4.11、§4.13 |
+| 「再等一会儿就有 200」 | **已证伪**（分桶是请求态） | §4.11 结论四 |
+| TLS 栈（Bun vs 非 Bun）是 200 的门槛 | **已证伪**（自研栈 200） | §4.13 |
+| `0x11ec`/ML-KEM 是 200 的必经项 | **已证伪**（本仓 CH 无 `11ec`） | §4.9、§4.13 |
+| `Accept-Encoding` 是换桶项 | **已证伪**（同 body 加头同桶） | §4.11 顺带 |
+| A′（官方 12 逐字 + 25 项尾巴）保能力过门槛 | **已证伪**（uya 栈 429） | §4.14 |
+| 门槛只剩一层 = `body.tools` 整份 12 项 | **实测收敛** | §4.13、§4.14 |
 | 本仓 CH == 官方 CH | **不成立**（`0x11ec` 两处差） | §4.9/§6.2 |
 | 本仓头序 = Bun 真发序 | **不符**（官方非 ASCII 序） | §4.9/§7.1 |
 | Go→V2 改路 | **反应式**（网关 400 现场才换 path）：离线 H/M **PASS**；未线上 200 | §5.5、§9.1 |
@@ -1283,65 +1666,99 @@ uya 429 `FreeUsageLimitError`。同一分钟里换 active key 也仍是 429
 经 uya 200」也**不能**当旁证 —— 那是 Go 目录另一条路由，与 V2 免费
 门户的判定不是同一件事（§4.7/§11）。
 
-**还压着的那一层**：§5.5 与 P206 的改动已随离线判据全绿落地（本树
-20 腿 PASS 20 / SKIP 0 / FAIL 0，0.37 s，见 §9.1），但「客户端门槛已全部
-补齐」这句现在**已知过头**：真过了的只有原生 TLS1.3 握手、时间编码
-sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
-`Accept-Encoding` 与 CH 的 `0x11ec` 都有实测差（§4.9、§4.10）。这条
-链上未合上的环**不是**「等配额窗」，而是 §10 的缺口表；线上 200
-至今仍未由 uya-agent 达成。
+**还压着的那一层（15:22Z 之后改写）**：§5.5 与 P206 的改动已随离线判据
+全绿落地（本树 20 腿 PASS 20 / SKIP 0 / FAIL 0，0.37 s，见 §9.1）。
+但本段原先写的「链上未合上的环是 §10 的缺口表、线上 200 **至今仍未由
+uya-agent 达成**」**已不真**：§4.11 找出换桶项 = `body.tools` 的内容
+原文，§4.13 在 **uya 自研栈**上用同一替换拿到 200 `pong` —— 上面列的
+那些实测差（头序、头集、`Accept-Encoding`、CH 的 `0x11ec`）**都不是**
+门槛。现在压着的只剩工程活，不再是判据：**P208 的正式实现（整段发
+官方 12 项 + 入站映射 + 逃生门，§10 第 1 档）、合入 main 之后那一发
+线上确认、以及补打同分钟 gate-off 对照**。A′（带尾巴保能力）已由
+§4.14 证伪，**不再等它**。
 
 ## 10. 已知缺口与后续
 
 05:0xZ 那批「实测非必需」（§4.6）**只在官方 Bun 栈内成立，不可外推**；
-2026-12-21 的逐字节抓包（§4.9）把本文原先判为「非必需 / 已一致」的
-几处全部降级：头序不是 Bun 真序、`Accept-Encoding` 与 org-id /
-`b3`/`traceparent` 官方都发、CH 少一个 `0x11ec`。body 那一档
-**P205 已经对齐**（见下第 1 条）。**当前没有任何一条被证明是 429
-的因**；下面的排序按 **可能性 × 实现成本**估，是开工顺序，不是结论
-（11:14–11:58Z 那两组实验的判读见 §4.10，它把 `0x11ec` 从第一梯队
-整档挪走；P206 之后第 2 条那档（HTTP 身份与头序）也已做完并出局，
-见下）：
+2026-12-21 的逐字节抓包（§4.9）把本文原先判为「非必需 / 已一致」的几处
+全部降级：头序不是 Bun 真序、`Accept-Encoding` 与 org-id /
+`b3`/`traceparent` 官方都发、CH 少一个 `0x11ec`。
+2026-12-21 下午：§4.11（node 栈 11 发）钉死**换桶项 = `body.tools`
+的内容原文**；§4.13（uya 自研栈那发 **200**）证明**放行项也是它**；
+§4.14（A′ 那发 429）把形状收紧到**整份恰好 12 项**。⇒ 门槛只剩一层，
+TLS 栈差分与 ML-KEM 那一层**不存在、不必做**。下面按**离 200 的距离**
+重排（不是结论），每条标「实测状态 + 行数量级」：
 
-1. **body 字段（已落地，不再是待办）**：P205（`1c17247` /
-   `3527085`）把 free chat 的顶层键集**逐键对齐**官方抓包 ——
+1. **P208：free 模式整段发官方 12 项 tools 原文 —— 唯一剩下的工作**
+   （**另一工人正在实现**，诊断通路已实测 200，§4.13；未进 main）。
+   形状只有一种可行：**A = 整份数组恰好是那 12 项**；**A′（官方 12
+   逐字在前 + 追加 uya 非同名 25 项）已被 §4.14 证伪**（uya 栈 429
+   `free` 桶），尾巴白名单因此**不做**。**落点**（P208 树现状）：
+   资产 `src/agent/assets/opencode_free_tools.json`（13534 B，走
+   `@embed`，照 `src/agent/prompt.uya:66`，别塞单行字面量）+ 常量
+   `OC_FREE_TOOLS_BYTES = 13534` 钉静默漂移；`ag_tools_schema.uya:149`
+   一带的 `tools_json()` 分叉与 `:747` 旁那个一进一出的开关（照
+   P205）；`tools_budget_bytes()` 跟着分叉（低估 = 构请求静默失败，
+   P203 的现场）；入站映射 `ag_request_stream.uya:278` 起的分派链
+   前加一层（`shell`→`bash`、`question`→`ask_user_question`、
+   `websearch`/`webfetch`→`web_search`、7 个同名只翻参数、
+   `execute` 回可读 error、原生名与 `mcp__…` 原样透传）；逃生门
+   **`UYA_AGENT_OPENCODE_MANIFEST=0`** 退回本仓 32 项表（非空其它值
+   强制开、未设默认开）。**回归代价**：`tools_json_max_bytes`
+   （`:508`）与 `src/selftest/st_prompt_budget.uya:8` 那条「条数 32 +
+   32 个工具名」断言必须分叉，否则自测红；计划中的两条新腿（原生入站
+   字节不变、`execute` 的 error 文案在场）**尚未写进 selftest**。
+   **量级**：bound133 当初估 A+B+D+F ≈**56–125 行**，P208 树实际已到
+   **+470 行**（非注释 337 / 注释 105 / 空 28）+ 13534 B 资产 ——
+   估算没算入站映射的参数重建与容量分叉。**能力代价（必须写进
+   用户可见提示）**：free 档模型看不见 25 个 uya 工具 —— `job_*`
+   后台任务、`worktree` / `list_agents` / `subagent_*` /
+   `send_message` / `interrupt_agent` 编排、`create_goal` /
+   `get_goal` / `update_goal`、`todo_write` / `compact` /
+   `exit_plan_mode` / `exit_chat_mode`、`workflow` / `switch_model` /
+   `set_title` / `uya_notes` / `web_search`（`web_search` 只在模型
+   主动调 `websearch`/`webfetch` 时才被触达）；内部仍可执行，只是
+   不在清单里。判据仍是「无 `error.type` + stdout 有正文」，**合入后
+   要再补一发线上确认**（外加欠着的同分钟 gate-off 对照）才许写
+   「free 档可用」。
+2. **TLS 逐字节差分 / ML-KEM —— 已降级为「不必做」**（原第一档，被
+   sub-61 那发证伪，§4.13）：uya 自研 TLS1.3 栈（非 Bun，CH 的 groups 仅
+   `0x001d`、无 `0x11ec`，§4.9）带官方 12 项 tools 原文拿到 **200**
+   ⇒ TLS 栈**不构成门槛**；node 的 `go_active` 只是 node 自己的栈
+   指纹（§4.12 末的边界说明），不是「非 Bun 统一判词」。⇒ ML-KEM-768
+   keygen/decaps + SHA3/SHAKE 全套 + 混合密钥调度 + HRR 重试那几千行
+   **不立项**；旧图「Bun 200 / 非 Bun 429」的两层分解**作废**。
+   仍然成立的两条事实（别顺手删）：`0x11ec` 在这台网关上是**强制项**
+   （列组不带合法键必发 HRR、假键 `decode_error(50)`，§4.10A），而本仓
+   **识别 HRR 却不重试**（`tls13.uya:295-297`）、**只接受 x25519 的
+   ServerHello**（`:250-262`）⇒ 它们是**站点兼容性**缺口（遇到真发
+   HRR/混合键 SH 的站点会握手失败，§6.4），与「通往 200」无关。
+3. **body 字段集（P205：已落地，且已排除）**：P205（`1c17247` /
+   `3527085`）把 free chat 顶层键集**逐键对齐**官方抓包 ——
    `max_completion_tokens`（不再是 `max_tokens`）、**不发**
    `reasoning_effort`、**不发** `metadata`（官方 sid 只走头）、
-   `tools[].function` 补 `strict:false`。离线由 **N 腿**钉
-   （逐键等于 `OFFICIAL_CHAT_KEYS`，证据
-   `/tmp/cap133/caps/p2704632-003/10_plain_req.bin`）。
-   ⇒ **但线上 uya 仍是 429 `FreeUsageLimitError`**（11:58Z，
-   `/tmp/mlkemprobe/uya_err.txt`，`Retry-After=4167`）：body 对齐
-   **没有**把 uya 送出这个桶，所以它降级成「已排除的一条」。
-2. **HTTP 层的身份与报文形状 = 已做完并排除的一档**（不再是待办，
-   与第 1 条同批出局）：P206（`a31e6fc`/`3d2eb77`）已按 §4.9 的实测
-   序**逐字节**对齐 —— 插入序（`Authorization` 最前、`Accept` 落在
-   `Connection` 之后、`Content-Length` 收尾）、小写 `x-session-id`、
-   `Accept: */*` 落运行时尾段、`b3`（zipkin 单头四段形）+
-   `traceparent`（同发共用 trace 与 span、trace 会话级复用），身份头
-   只走 `UYA_AGENT_OPENCODE_ORG_ID` / `UYA_AGENT_OPENCODE_PROJECT`
-   （取本机值，不抄进文档）。**但 14:33Z / 14:34Z 两轮同分钟实测：
-   配了真 org-id 与真 project hash 的 uya 仍 429
-   `FreeUsageLimitError`，不配身份 env 的同一发同桶，同分钟官方 CLI
-   仍是 200**（§4.8 末，`/tmp/p207/`）⇒ 头序与身份头**没换桶**。于是
-   未定的分桶项只剩 **TLS 栈与 body 之间那一段**，正在按 §4.10 的
-   口径二分；判据仍是**同分钟对照官方 CLI 并比 `error.type`**。
-3. **`Accept-Encoding: gzip,deflate,br,zstd` + 解压器**（等价项里
-   最贵的一档，数百行）：发同名头就会拿到压缩响应，本仓没有
-   gzip/br/zstd inflate ⇒ 必须先补解压器，否则只能继续不发。
-   注意 node 那条零代码腿（§4.10）是**删掉**该头才发的，所以它
-   不构成「该头无关」的证据。
-4. **CH 的 `0x11ec` X25519MLKEM768 —— 降到最后一档**（成本数千行：
-   ML-KEM-768 keygen/decaps + SHA3/SHAKE 全套 + 混合密钥调度 +
-   HRR 重试，见 §6.4 与 §4.10C）。**立项条件改为：第 2–3 档全部
-   对齐之后 uya 仍独吃 `FreeUsageLimitError`**（而同分钟 CLI 是
-   200）。理由（§4.10）：`0x11ec` 在本网关上是**强制项**——列进
-   groups 而不带合法键就**必发 HRR**、塞假键直接
-   `decode_error(50)`、给真键立刻被选中 —— 但它**决定不了错误
-   桶**：带**真** `11ec` 的 node 腿与**无** `11ec` 的 MITM 腿落的是
-   **同一个** `go_active` 桶，而 uya 落 `FreeUsageLimitError`。
-   ⇒ 先补 ML-KEM 既救不了 200，又会把「列组不带键」这条半吊子改法
-   变成握手直接失败（§4.10C）。
+   `tools[].function` 补 `strict:false`，离线由 **N 腿**钉。**但线上
+   uya 仍 429 `FreeUsageLimitError`**（11:58Z，`/tmp/mlkemprobe/`
+   `uya_err.txt`，`Retry-After=4167`），而 §4.11/§4.13 进一步显示：键集
+   对齐之后真正决定桶与放行的是 tools 的**内容原文**，不是键集。
+   ⇒ 已排除的一条。
+4. **HTTP 层的身份与报文形状（P206：已落地，且已排除）**：P206
+   （`a31e6fc` / `3d2eb77`）按 §4.9 的实测序逐字节对齐 —— 插入序
+   （`Authorization` 最前、`Accept` 落在 `Connection` 之后、
+   `Content-Length` 收尾）、小写 `x-session-id`、`Accept: */*`、
+   `b3` + `traceparent`、身份头只走 `UYA_AGENT_OPENCODE_ORG_ID` /
+   `UYA_AGENT_OPENCODE_PROJECT`（取本机值，**不抄进文档**）。逐行对齐
+   度见 §4.12：17 行里 14 行已同形、2 行看 env、1 行确定不发。**但
+   14:33Z / 14:34Z 同分钟对照：配真 org-id 与真 project hash 的 uya
+   仍 `FreeUsageLimitError`，不配的同一发同桶，同分钟 CLI 仍 200**
+   （§4.8 末，`/tmp/p207/`）⇒ 头序与身份头**没换桶**，这一档出局。
+5. **`Accept-Encoding` + 解压器（数百行）—— 本轮实测「不是换桶项」**：
+   14:44:37Z 与 14:42:49Z 同栈同 body，只在前者多插这一行头，两发落
+   **同一个** `free` 桶（§4.11 顺带条）⇒ 它不换桶，也就谈不上放行；
+   §4.13 那发 200 同样**没有**发这个头，所以它也不是放行的前置。
+   剩下的理由只有「本仓没有 gzip/br/zstd inflate，发了拿不回明文」；
+   它是 uya 与官方头现场**唯一确定不发**的一行（§4.12 第 16 行），
+   作为指纹补齐项仍值得做，但**不许**再写成「可能换来 200」。
 
 其余既有缺口（与 200 无关但要知道）：
 
@@ -1356,7 +1773,9 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
   本网关上是**已知会被触发**的（§4.10A/B、§4.10C），不是理论缺口；
   无会话恢复。遇到 RSA/P-256/ChaCha 站点会握手失败，需按站点扩展。
 - **线上 200 验证**：**不要**再写成「等配额窗后单发」；按 §4.8 的
-  同分钟对照流程做，判据是 `error.type`。uya 端线上 200 至今未达成。
+  同分钟对照流程做，判据是 `error.type`。uya 端线上 200 已有**一发
+  诊断通路实证**（§4.13），**闭环 A/B 仍缺**（同分钟 gate-off 对照
+  未打）——别把它写成已发布可用。
 - **`-free` 后缀预判的误伤**：见 §11 与 §5.5 第 1/4 项（P189 已落
   main，改路是**反应式**：网关真回 `400 … isn't included in
   OpenCode Go` 才换 path 前缀，每进程每 `(base, model)` 一次，
@@ -1456,7 +1875,7 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
   `/home/winger/opencode.deepseek-v4.1-flash-free.active2.conf`
   （权限 600，钉 credential 表里 `active=1` 那把 Console key；本文
   只记 sha256 前缀，**不抄明文**）。
-- 2026-12-21 两份证据（本机临时目录，非仓库产物）：
+- 2026-12-21 证据目录（本机临时目录，非仓库产物）：
   - `/tmp/ab132/`：同分钟同 key 对照，含 `cli.txt` / `cli2.txt`
     （CLI 200 `pong`）与 `uya_native.txt` / `uya_c2.txt` /
     `uya_go.txt` / `uya_ctrl.txt` / `uya_dbg.txt`（§4.8）。
@@ -1474,6 +1893,46 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
     `probe.mjs`、`relay.out`、同分钟 uya 基线腿的
     `uya_err.txt` / `uya_out.txt`。**该目录里没有任何明文 key**
     （`req.bin` 只写占位符 `__KEY__`，发送时才注入）。
-  三处证据里所有 key 一律以 `<KEY>` / `__KEY__` 占位符或 sha256
-  前 8 位出现，含明文的原始产物权限 600，均未进仓库；org id 与
-  project hash 同理**只记字段名、不记取值**。
+  - `/tmp/bisect133/`：§4.11 前三发（uya 基线 / 加 `Accept-Encoding` /
+    换官方 12 项）—— `cap_uya.py` 离线假网关、
+    `uya_req.redacted.bin`（头 671 + CRLFCRLF 4 + body 21362）、
+    `send.js`（`online.json` 台账限 6 发，实打 3）、`resp_uya*.txt`、
+    `official_body.json`（22232B，官方主 POST body 副本）。
+  - `/tmp/toolsbisect/`：§4.11 中间三发（截断到 12 / 改名成官方 12 名 /
+    删 `additionalProperties`）+ 本轮基线 `uya_req.redacted.bin`
+    （body 21370）、`uya_tools_only.json`（32 项）、
+    `official_tools_only.json`（官方 12 项原样数组，13534B）、
+    `official_tools.json`、`send.js`、`SUMMARY.md`（形状对照表与
+    「换桶维 = 内容原文」的定案）。
+  - `/tmp/fingerprint/`：§4.11 那三发「官方 12 逐字为前缀 + 追加」
+    （37 / 13 / 15 项）：`send.js`（还定义了 `off_uyaorder`、
+    `C_mutate`、`n13`、`ref_official` 四条**从未打过**的 variant）、
+    `online.json`、`resp_A_prefix.txt` / `resp_D_one.txt` /
+    `resp_E_three.txt`。
+  - `/tmp/bound133/`：§4.11 最后两发（24 / 19 项）——
+    `byte_ladder.tsv`（字节阶梯与非 tools 开销 6901B）、`measure.js`、
+    `rank.js` / `rank_table.tsv` / `closest_order.json`（相似度榜，
+    **不是**白名单）、`req_n24.redacted.bin` / `req_n19.redacted.bin`、
+    `resp_n24.txt` / `resp_n19.txt`、`check_leak.js`、`SUMMARY.md`
+    （含 P208 的 A–F 落点与 56–125 / 91–195 行量级、`n19tiny` 方案）。
+  - `/tmp/ot2/`：§4.13 的决定性一发 —— `online/timeline.txt`（1 发，
+    15:22:33.579Z→15:22:38.985Z，`rc=0`）与 `online/exp.out.txt`
+    （4 B，逐字 `pong`）、`online.sh`（预算 2 发 + 「非 429 即停」
+    守卫、BIN 指向另一棵 worker 树）、`cap2.py` / `verify.py`（离线
+    逐字节判据：gate-off body == main、gate-on tools 区 == 抓包原文
+    13534 B）、`{off,on}*.body.bin` / `.tools.bin`、
+    `uya-agent.online-shot`（那发原二进制封存）、`e2e_free.log`
+    （PASS 20 / FAIL 0）、`SUMMARY.md`（含窗口反证表与事故记录）。
+  - `/tmp/ot3/`：§4.14 的 A′ 一发（P208 的最后一发预算，1/1）——
+    `shot.sh`（**先做静态预检**：把资产 offset 13533 前后各 48 B 的
+    「接缝」在将要发出去的产物里查一次，命中才开打）、
+    `scrub_aplus.py`、`log/timeline.txt`（`rc=3`
+    15:45:01.457Z→15:45:03.018Z）、`log/shot.out.txt`（**空**）、
+    `log/shot.err.txt`（429 / `FreeUsageLimitError` /
+    `Retry-After=3996`）、`home/tls_pins`（叶子证书 SHA256 前缀
+    `728e5650…`，与 §4.7 同值）；A′ 资产本身在 P208 原型树
+    `…/assets/opencode_free_tools_aplus.json`（25028 B、37 项，首
+    13533 字节 == 官方数组）。
+  以上证据里所有 key 一律以 `<KEY>` / `__KEY__` / `__APIKEY__` 占位符
+  或 sha256 前 8 位出现，含明文的原始产物权限 600，均未进仓库；org id
+  与 project hash 同理**只记字段名与长度、不记取值**。
