@@ -1,6 +1,7 @@
 # OpenCode V2 免费模型：门槛、原生单文件兼容与验证状态
 
-> 记录日期：2026-12-20（UTC；本机时区 +0800）。
+> 记录日期：2026-12-20（UTC；本机时区 +0800）；2026-12-21 复测见
+> §4.7，本轮行为变更见 §5.5，最新验证状态见 §9.3。
 > 范围：现象、根因、V2 免费门户客户端门槛、uya-agent 单文件原生方案
 > （TLS1.3 + Bun ClientHello/HTTP1 profile + compat env）、用法、验证
 > 状态、已知缺口与 Go 路由替代。
@@ -43,6 +44,13 @@ TLS1.3 与 Bun ClientHello/HTTP1 profile，并内置 compat 头集/`<env>`/
 | 原生 uya-agent 直连 V2 | `/inference/openai/v1` | TLS1.3 握手成功并收到 429 JSON（配额耗尽） |
 | 官方 CLI（Bun） | V2 主目录 | 平时 200；02:24:17Z 起配额耗尽时同样 429 |
 
+**2026-12-21 复测补充**（完整数据见 §4.7）：Go 端点今天起对缺
+`x-opencode-session` 的请求一律 400 `MissingSessionID`，补上该头后
+`subq-savant-1.4-free` 仍是 200；而 `deepseek-v4.1-flash-free` 在
+Go 路由上**补不补官方客户端头都是同一个 400** —— 目录判定发生在
+客户端门槛之前，补头救不了 Go 路由。本轮据此加了 Go→V2 自动改路
+（§5.5）。
+
 ## 2. 根因一：conf 路由到了 OpenCode Go 目录
 
 ### 2.1 现场配置
@@ -66,6 +74,9 @@ export UYA_AGENT_USER_AGENT="opencode/1.15.0"
   `deepseek-v4.1-flash`、`subq-savant-1.4-free`、`muse-ember-1.1`、
   `deepseek-v4.1-flash-fast`、`gemini-decision-2`、`jev-1.16`。
   其中**没有任何 `*-free` 的 `deepseek-v4.1-flash-free`**。
+- **2026-12-21 复测**：Go 目录变成 8 项，仍**不含**
+  `deepseek-v4.1-flash-free`；且 `/zen/go/v1/models` 与
+  `/inference/go/v1/models` 逐字节同一份（11521B）。清单见 §4.7。
 - 所以请求返回 HTTP 400：
 
   ```
@@ -85,6 +96,14 @@ V2 主目录（2026-12-20 核对）：
 - `limit.context` = `200000`，`limit.output` = `32000`
 - `reasoning.efforts` = `low` / `high` / `max`
 - `tools.supported` = `true`
+
+**2026-12-21 修订本节**：同一模型今天的 V2 元数据里 `reasoning` 与
+`tools` 两个字段**都是 `null`** —— 上面两条（`reasoning.efforts` 清单、
+`tools.supported = true`）**不再成立**，`api` 下也**没有** responses
+的 base_url 条目。今天仍与上面一致的只有：`recommended_api` =
+`chat-completions`、`api.chat-completions.base_url` =
+`https://opencode.ai/inference/openai/v1`、`limit.context` =
+`200000`、`limit.output` = `32000`。原始数据见 §4.7。
 
 V2 实际协议路径：
 
@@ -162,7 +181,7 @@ V2 实际协议路径：
 在代码上补齐 1–5（见 §6–§8），离线验收通过；但 6–7 的配额仍按出口
 IP 计，耗尽时官方 CLI 一样 429（见 §4）。
 
-## 4. 本机时间线证据（2026-12-20）
+## 4. 本机时间线证据（2026-12-20 / 2026-12-21）
 
 时间统一按 UTC 写（后缀 Z），本机 +0800 时间另注。证据来自 opencode
 本机 DB（`session_message` / credential 表）、uya-agent 终端输出、
@@ -270,6 +289,75 @@ flash-free.conf` 同一把；官方头 + 最小 `<env>` 体 + `stream: true` +
   `Retry-After` 为 4078）；05:46Z native conf 单发 429、05:54Z 仍 429。
   说明是账号/出口的免费配额窗口反复耗尽，不是代码失败。
 
+### 4.7 2026-12-21 复测（`2026-12-20T23:17Z` / 本机 07:17）
+
+被测二进制 `/home/winger/.local/bin/uya-agent`，version `1.2.0`。
+两个出口都测，**结论一致**：直连 `120.229.202.205`、hiddify 代理
+`172.236.141.70`。curl 侧一律 Console key + UA `opencode/1.15.0`。
+
+**目录**：`GET /zen/go/v1/models` 与 `GET /inference/go/v1/models`
+返回逐字节同一份（11521B），只有 8 个模型：`deepseek-v4.1-flash`、
+`deepseek-v4.1-flash-fast`、`gemini-decision-2`、`glm-5.3-fast`、
+`jev-1.16`、`kimi-k3.1-pro-fast`、`muse-ember-1.1`、
+`subq-savant-1.4-free`。**不含** `deepseek-v4.1-flash-free`；该模型
+仍在 `/zen/v1/models` 与 `/inference/v1/models` 里。V2 元数据今天的
+取值（`reasoning` / `tools` 均为 `null`）见 §2.2 的修订块。
+
+**状态矩阵**（curl 直发）。注：`400→200` = 缺会话头回 400、带
+`x-opencode-session` 后回 200；`RA` = `Retry-After`（秒）；
+`400 未收录` = `Model … isn't included in OpenCode Go.`。
+
+| 路径 | 协议 | `subq-savant-1.4-free` | `deepseek-v4.1-flash-free` |
+|---|---|---|---|
+| `/zen/go/v1/chat/completions` | completions | 400→200 pong | 400 未收录 |
+| `/zen/go/v1/responses` | responses | 400→200 | 400 未收录 |
+| `/inference/go/v1/responses` | responses | 400→200 | 400 未收录 |
+| `/inference/go/v1/chat/completions` | completions | 带头 200 pong | 同目录，未单测 |
+| `/inference/openai/v1/chat/completions` | completions | — | 429 RA 3637 |
+| `/inference/openai/v1/responses` | responses | — | 429 RA 3607 |
+
+Go 的 responses 成功回体是标准 Responses 对象（`resp_01a2…`、
+`status: completed`）；V2 免费腿的 429 原文是 `FreeUsageLimitError`。
+
+**Go 侧新门槛（与 §3 的 V2 客户端门槛无关）**：Go 端点对缺
+`x-opencode-session` 的请求一律 400，原文：
+
+```
+Request is missing x-opencode-session and cannot be routed efficiently
+```
+
+头的**值不校验形状**：`x-opencode-session: not-a-sid-at-all` 也 200。
+对照事实：uya-agent 普通模式发的是 `Session-Id`
+（`src/agent/ag_tools_schema.uya:1651` 一带，**没有**
+`x-opencode-session`），今天仍拿到 `pong`（下面 uya 侧第 5 条）。
+这两件事并存的原因**未实测** —— 本仓没有查网关究竟认哪些会话头，
+只在 §5.5 第 3 条让普通模式也补发 `x-opencode-session`，把这条路
+对齐到已验证的写法。
+
+**配额**：`GET /zen/go/v1/usage`（Console key）：rolling `0%` ok
+（resets `2026-12-21T04:16Z`）、weekly `100%` rate-limited
+（resets `2026-12-21T00:00Z`）、monthly `100%`
+（resets `2027-01-01`）。V2 免费腿在 07:17（本机）仍在 429 窗口，
+`Retry-After` 约 3600–3637s。
+
+**uya 侧复测**（每轮都带 `--api-retry-max 0`，任务词走位置参数）：
+
+1. Go conf（`/home/winger/opencode.deepseek-v4.1-flash-free.conf`，
+   未改）直发 → 400 `Model … isn't included in OpenCode Go.`
+2. 同一 conf 改 `UYA_AGENT_API=openai-responses` → **同一个 400，
+   逐字相同**：换协议不改变目录判定。
+3. 再加 `UYA_AGENT_OPENCODE_FREE=1` + UA
+   `opencode/latest/2.0.29/cli` → **还是同一个 400**。结论：
+   **目录判定在客户端门槛之前，补官方头救不了 Go 路由**，只能
+   改路（§5.5 第 1 条）。
+4. native conf（V2）+ `UYA_AGENT_OPENCODE_FREE=1` → 429
+   `FreeUsageLimitError`，直连与代理都是。
+5. 对照 `subq-savant-1.4-free` → 输出 `pong`。
+6. probe：TLS 到应用层正常，leaf SHA256 = `728e5650…fbb70`。
+
+**CLI 用法核对**：任务词是**位置参数**，没有 `-p` 选项（实测
+`error: unknown option: -p`）。
+
 ## 5. 方案与单文件边界
 
 ### 5.1 单文件边界
@@ -301,11 +389,18 @@ Bun 侧车、外部进程或本机转发的桥接方案，都违背单文件部�
   `--no-stream` 会被强制覆盖成 `true`，但仍建议不要传它。
 - 免费配额按公网出口 IP 计；换会话 id 不改变额度（任意假 hex 会被
   网关直接拒，见 §4.6）。
+- **任务词是位置参数**：`build/uya-agent --api-retry-max 0 "ping"`；
+  没有 `-p` 选项（实测 `error: unknown option: -p`，见 §4.7）。
+- **`--api-retry-max 0` 在 429 窗口里的用途**：默认 `api_retry_max`
+  不限，撞上配额窗会无限退避；带 `0` 单发一条，立刻拿到 429 原文与
+  `Retry-After`，才分得清是配额还是请求本身有问题（§4.7 今天仍在
+  这个窗口）。
 
 ### 5.4 配额恢复后单发验证
 
-配额恢复（05:44Z 起又耗尽，`Retry-After` 约 4078s，即约 06:5xZ 之后，
-以实际 `Retry-After` 为准）后做一次单发验证：
+配额恢复后做一次单发验证。下面第一组针对 **native conf（V2）**；
+12-20 那次的旧窗口估算（05:44Z 起耗尽、`Retry-After` 约 4078s）
+已过时，最新窗口见本节末与 §4.7：
 
 ```bash
 source /home/winger/opencode.deepseek-v4.1-flash-free.native.conf
@@ -317,6 +412,63 @@ build/uya-agent --api-retry-max 0 "ping"
 - 若官方 CLI 200 而本仓 429：先确认 native conf 的 key 是 Console 那把
   且 sid 前缀是当前时间的官方式编码（§4.6），再按 §10 剩余差异继续查
   （gzip inflate / CH 内容级校验 / ML-KEM、TLS 支持面）。
+
+**Go conf 不用改也能用**（本轮改动已落地，规格见 §5.5 第 1 条；
+离线 D/E 两条腿已 PASS，见 §9.1；**线上 200 仍待配额窗复测**）：
+
+```bash
+source /home/winger/opencode.deepseek-v4.1-flash-free.conf
+build/uya-agent --api-retry-max 0 "ping"   # 前缀自动改到 V2
+```
+
+想显式钉住 Go 路由（宁可吃 400 也不改路）：
+
+```bash
+export UYA_AGENT_OPENCODE_GO_KEEP=1
+build/uya-agent --api-retry-max 0 "ping"   # 仍打 /zen/go/v1
+```
+
+**最新窗口**（§4.7，测试时刻 `2026-12-20T23:17Z`）：V2 免费腿仍在
+429，`Retry-After` 约 3637s，即约 `2026-12-21T00:17Z` 之后可复测；
+Go 侧 weekly 名义重置 `2026-12-21T00:00Z`、rolling
+`2026-12-21T04:16Z`。
+
+### 5.5 本轮改动：Go→V2 自动路由与 compat 自动开启
+
+> 本节是**本轮代码改动**的规格，与 §4.7 的实测事实分开写。三条**已
+> 落地**：离线判据 `testdata/opencode_native_selftest.py` 的 7 条腿
+> （§9.1）合并后 **PASS 7 / SKIP 0 / FAIL 0**。**线上 200 仍待配额窗
+> 复测**（阻塞点是出口 IP 配额窗，见 §9.3），所以本节不能写成
+> 「已线上验证」。
+
+1. **Go→V2 自动路由**：同时满足「host 含 `opencode.ai`」+「base
+   路径含 `/zen/go` 或 `/inference/go`」+「model id 以 `-free` 结尾」
+   时，**只换 path 前缀**：`/zen/go` 与 `/inference/go` →
+   `/inference/openai`，**不改 scheme、不改 host**（线上因此等效于
+   打到 `https://opencode.ai/inference/openai/v1`，见 §2.2）。协议
+   后缀仍由 `api_url_into` 决定，用户选的 `openai-completions` /
+   `openai-responses` 都保留。改路时 stderr 印一行说明。关掉：
+   `UYA_AGENT_OPENCODE_GO_KEEP=1`。**效果：用户那份 Go conf 不改
+   就能用** —— §4.7 的 uya 侧第 3 条已证明补头救不了 Go 路由，只有
+   改路能救。只换前缀（而非重写整段 URL）的另一半理由是**可测**：
+   离线假网关只能按 path 分派，host 判据留在线上才成立，所以判据
+   用 `UYA_AGENT_OPENCODE_FREE_ROUTE=1` **只**顶替「host 含
+   `opencode.ai`」这一条（Go 前缀与 `-free` 后缀照旧必须成立），
+   §9.1 的 D/E 两条腿由此在本地即可验；实测落盘 `Host:` 仍是
+   `127.0.0.1:<port>`，证明改路确实没换 host。
+2. **compat 自动开启**：host 含 `opencode.ai` 且 model 以 `-free`
+   结尾且 `UYA_AGENT_OPENCODE_FREE` **未设置** → 自动开 §5.2 的全套
+   门槛；env = `"0"` 是**显式关闭**语义（此时也不自动开）；其它非空
+   值 = 原语义。`--print-config` 的 `opencode_free` 行要能区分
+   `source: env` / `source: auto`。
+3. **附带修的三处**：
+   - body 的 `metadata.session_id` / `client_metadata.session_id`
+     与头 `x-opencode-session` 用**同一个**官方时间编码 sid
+     （编码见 §4.6 / §8.2）；
+   - `free` 模式下 responses 的 system role 强制 `"system"`，不再
+     用 `developer`；
+   - 普通模式（未开 compat）在 opencode host 下也补发
+     `x-opencode-session`，对齐 §4.7 的 Go 新门槛。
 
 ## 6. 原生 TLS1.3 实现（提交 5567802）
 
@@ -333,6 +485,8 @@ build/uya-agent --api-retry-max 0 "ping"
   的 HTTP/1 Bun profile。
 - 开关判据只有一处口径：`UYA_AGENT_OPENCODE_FREE` 非空且不为 `"0"`
   即开；`net/httpc::hc_bun_profile_now` 与 `agent` 读取逐条一致。
+  2026-12-21 起：opencode host + `-free` 模型且该 env **未设置**时
+  自动开启（`"0"` 仍是显式关闭），见 §5.5 第 2 条。
 
 ### 6.2 ClientHello 变体 B 与 JA4
 
@@ -419,7 +573,10 @@ build/uya-agent --api-retry-max 0 "ping"
 ### 8.1 开关与定稿覆盖
 
 - `UYA_AGENT_OPENCODE_FREE`（非空且 ≠ `"0"`）开启；写进 cfg
-  `opencode_free`，子代理 `deleg` 继承同一开关。
+  `opencode_free`，子代理 `deleg` 继承同一开关。本轮改动（§5.5 第
+  2 条）在此之上加了自动开启：opencode host + `-free` 模型且该 env
+  未设置即自动开，`"0"` 保持显式关闭；`--print-config` 的
+  `opencode_free` 行区分 `source: env` / `source: auto`。
 - 定稿排在所有 CLI 解析之后、UA 定稿之前：强制 `stream = true`
   （`--no-stream` 不生效）、UA 覆盖成 `opencode/latest/2.0.29/cli`、
   `api_key` 为空时填 `public`（真 key 保留，供显式路由）。
@@ -446,6 +603,12 @@ build/uya-agent --api-retry-max 0 "ping"
 `g_sess.id` 复用首次生成的 sid（跨请求稳定），换会话才按当前时间重新
 生成。开启 compat 后**不发**旧头 `x-deepseek-harness-session-id` /
 `Session-Id` / `x-uya-subagent`。
+本轮改动（§5.5 第 3 条）——**已落地，离线判据 A/B/C 三条 PASS**：
+body 的 `metadata.session_id` /
+`client_metadata.session_id` 与头 `x-opencode-session` 取**同一个**
+时间编码 sid；`free` 模式下 responses 的 system role 强制
+`"system"`（不再 `developer`）；普通模式在 opencode host 下也补发
+`x-opencode-session`。
 
 ### 8.3 system prompt 的 `<env>` 块
 
@@ -474,18 +637,60 @@ build/uya-agent --api-retry-max 0 "ping"
 
 ## 9. 验证状态
 
-### 9.1 离线验收（已 PASS）
+### 9.1 离线验收（7 条腿全绿）
 
-- `testdata/opencode_native_selftest.py`（先 `make build`）3 场景 PASS：
-  1) opencode_free：mock 落盘原始请求字节验头集/头序/UA/sid 形状与
-     **时间编码**（正则 `^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$`、解出
-     时间差 <60s）/Authorization/stream/tools（≥2 白名单名）/<env>
-     开闭与原文保留/无旧头；
-  2) opencode_free + `--no-stream`：stream 被强制为 `true`；
-  3) 默认模式回归：旧会话头仍在、UA 不被覆盖、无 opencode 头。
+- `testdata/opencode_native_selftest.py` 已从 3 场景扩成 **7 条腿**，
+  并接为 `make e2e-opencode-free`（先 `make build`）。合并后的树
+  （判据 + 实现 + 本文档三笔齐）上复跑：
+
+  | 腿 | 判据 | 结果 |
+  |---|---|---|
+  | A | sid 头/body 同源（`metadata.session_id` 侧） | PASS |
+  | B | sid 头/body 同源（`client_metadata` 侧）+ `--no-stream` 仍被强制 | PASS |
+  | C | responses 系统条目 role = `system` | PASS |
+  | D | Go 前缀自动改路（completions） | PASS |
+  | E | Go 前缀自动改路（responses） | PASS |
+  | F | 非 `-free` 模型不许改路（对照） | PASS |
+  | G | 默认模式回归（含 body sid 仍等旧头值） | PASS |
+
+- **写就的当天早上曾是 FAIL 3 / SKIP 2 / PASS 2**（src 未落地）：
+  A/B 打在「body 的 `metadata.session_id` /
+  `client_metadata.session_id` 与头 `x-opencode-session` 不同源」，
+  C 打在「responses 的系统条目 role 发成了 `developer`」，D/E 因
+  改路按 **host 含 `opencode.ai`** 判定、本地假网关触发不了而
+  SKIP。三处随 §5.5 落地转绿；D/E 的旁路是
+  `UYA_AGENT_OPENCODE_FREE_ROUTE=1`，它**只**顶替 host 那一条，
+  Go 前缀与 `-free` 后缀两个条件仍必须成立（F 腿就是钉这条）。
+- **改路只换 path 前缀**：合并后的行为核显示落盘请求是
+  `POST /inference/openai/v1/chat/completions` 而 `Host:` 仍是
+  `127.0.0.1:<port>` —— 即 scheme/host 不动，所以这条判据**离线
+  可验**（线上等效于打到 `https://opencode.ai/inference/openai/v1`，
+  见 §2.2）。加 `UYA_AGENT_OPENCODE_GO_KEEP=1` 则停在
+  `/zen/go/v1/chat/completions`。
+- **F/G 是护栏**：F 证明非 `-free` 模型不会被误改路（将来谁放宽
+  就是它先红）；G 是默认模式回归 —— 旧 `Session-Id` /
+  `x-deepseek-harness-session-id` 不变、UA 不被覆盖、
+  `stream=false` 保持、非 free 路径的 body sid 不许被改动带进
+  官方 sid 形状。
+- **断言形状已收紧**（A/B 用到）：sid 正则
+  `^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$` + 12hex **末三位必须是 `ffe`**
+  + 解出的毫秒时间戳与当前差 <60s，**头与 body 双侧都校验**。旧
+  「3 场景」版只有 `^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$` 且单侧查
+  头；原先那 3 场景的判据（头集/头序/UA/stream/tools/`<env>`/无旧头、
+  `--no-stream` 被强制成 `true`、默认模式回归）仍在这 7 条腿里，
+  只是拆得更细。
+- **为什么没进快档（耗时）**：脚本自身 **0.12s**，但
+  `make e2e-opencode-free` 总耗时 **39.2s** —— 其中 `make build`
+  ≈39s。这就是它挂进 `make selftest` 依赖串、却**不进
+  `selftest-fast` 的 `FAST_ROUNDS`** 的理由。
 - 已有 selftest（TLS/VERSION/TITLE/PROXY/ASYNC/MODEL/SESS/EMPTY/
   PROMBUDGET 等）PASS；`make build` 与 `make lint-size` 通过；
   sub-15 在 `25a9cf9` 上复跑 `./build/uya-agent --selftest` 307 ok PASS。
+- **审计发现的硬缺陷（本轮已修）**：这份脚本**此前没有接进任何 make
+  目标**（改动前 `grep -n opencode Makefile` 为空）—— 旧 §9.1 写的
+  那些 PASS 不在任何 make 判据里，只有人手动跑才成立，等于没有回归。
+  本轮接为 `make e2e-opencode-free` 并挂进 `make selftest` 的依赖串
+  （未进 `selftest-fast`），见 §9.3 表末行。
 
 ### 9.2 真机验证（TLS1.3 通路已过，200 待配额）
 
@@ -511,6 +716,34 @@ build/uya-agent --api-retry-max 0 "ping"
   **不可写“线上 200 已由 uya-agent 达成”**：uya 端 200 尚待配额窗口
   可用后按 §5.4 单发复测。
 
+### 9.3 2026-12-21 复测后的状态
+
+| 判据 | 状态 | 依据 |
+|---|---|---|
+| Go 目录对免费模型 400 | 实测复现 | §4.7 状态矩阵 |
+| Go 缺会话头 400 `MissingSessionID` | 实测 | §4.7 Go 侧新门槛 |
+| V2 免费腿打通到 429 JSON | 实测 | §4.7 uya 侧第 4 条 |
+| `subq-savant-1.4-free` 端到端 200 | 实测 `pong` | §4.7 uya 侧第 5 条 |
+| uya 端 V2 免费模型**线上 200** | **仍未达成** | 出口 IP 配额窗 |
+| Go→V2 自动改路 | 离线 D/E **PASS**（`Host` 仍是 127.0.0.1，证明只换前缀）；未线上 200 | §5.5、§9.1 |
+| compat 自动开启 | **无离线判据**，仅 `--print-config` 三态手工核 | §5.5 |
+| sid 头/body 同源、role=`system` | 离线 A/B/C **PASS** | §9.1 |
+| 非 `-free` 不改路 / 默认模式回归 | 离线 F/G **PASS** | §9.1 |
+| `make e2e-opencode-free` | 已挂进 `make selftest`（不进 fast） | §9.1 |
+
+**明确写清**：截至 `2026-12-20T23:17Z`，**线上 200 仍未由
+uya-agent 达成**。阻塞点是**出口 IP 的免费配额窗**（V2 免费腿
+`Retry-After` 约 3600–3637s，约 `2026-12-21T00:17Z` 之后可复测；
+Go 侧 weekly 名义重置 `2026-12-21T00:00Z`），**不是客户端门槛**：
+同一时刻、同一台机器上 `subq-savant-1.4-free` 经 uya 是 200
+`pong`，V2 免费腿拿到的是配额类 429 原文（§4.7）。
+
+**还压着的那一层要说在前面**：§5.5 的三条改动已随离线判据全绿落地
+（7 腿 PASS 7 / SKIP 0 / FAIL 0，F/G 是对照与回归），但「客户端门槛
+已全部补齐」这句**不等于线上 200 已达成** —— 真过了的仍只有 §9.2 记
+的那些（原生 TLS1.3 / Bun JA4 / 官方头集 / 时间编码 sid 的双侧形状）。
+配额窗打开之前，这条链上唯一未合上的环仍是**线上 200**。
+
 ## 10. 已知缺口与后续
 
 05:0xZ 实测已把原先怀疑的差异降级（见 §4.6）：`Accept-Encoding`、
@@ -531,6 +764,10 @@ build/uya-agent --api-retry-max 0 "ping"
 - **线上 200 验证**：05:44Z 起配额窗口又耗尽（约 06:5xZ 后，以实际
   `Retry-After` 为准），等窗口可用后按 §5.4 单发验证；若官方 CLI 200
   而本仓 429，再按上面差异继续排查。
+- **Go 路由的会话头门槛（2026-12-21 起）**：缺 `x-opencode-session`
+  即 400 `MissingSessionID`，值不校验形状（§4.7）。本轮在普通模式
+  补发该头（§5.5 第 3 条）；但网关除该头外还认哪些会话头**未实测**
+  —— uya 只发 `Session-Id` 也通过了，原因待查。
 - 网关规则可能变化，且模拟官方传输指纹存在服务条款风险；只用于
   兼容性研究与个人路由，不绕过配额。
 
@@ -541,14 +778,33 @@ build/uya-agent --api-retry-max 0 "ping"
 - 现有 `/home/winger/opencode.subq-savant-1.4-free.conf` 无需改动即可
   使用：`BASE_URL=https://opencode.ai/zen/go/v1/`、
   `api=openai-completions`、context 4M、max_tokens 512K、Go 真 key。
-- uya-agent 实测输出 `pong`（HTTP 200）。
+- uya-agent 实测输出 `pong`（HTTP 200）；2026-12-21 复测仍是
+  `pong`，但**从这天起 Go 端点要求带 `x-opencode-session`**：缺该头
+  一律 400 `MissingSessionID`，头的值不校验形状（§4.7）。最小 curl
+  （key 写 `<KEY>`，勿把真值抄进文档）：
+
+  ```bash
+  curl -sS -X POST "https://opencode.ai/zen/go/v1/chat/completions" \
+    -H "Authorization: Bearer <KEY>" \
+    -H "content-type: application/json" \
+    -H "user-agent: opencode/1.15.0" \
+    -H "x-opencode-session: not-a-sid-at-all" \
+    -d '{"model":"subq-savant-1.4-free",
+         "messages":[{"role":"user","content":"ping"}]}'
+  ```
+
+  删掉 `x-opencode-session` 那一行 → 400；带上 → 200。
+- 今天 Go 目录里可用的免费模型**仍只有** `subq-savant-1.4-free`
+  （目录 8 项，见 §4.7）。
 - Go 目录另有等价前缀 `/inference/go/v1`
   （chat 为 `/inference/go/openai/v1/chat/completions`）。
 - 付费 `deepseek-v4.1-flash` 受 Go 配额限制：conf key 的
   weekly/monthly 100% → `GoUsageLimitError`；opencode CLI 存的 key
   monthly 100%。
-- `deepseek-v4.1-flash-free` **不在 Go 目录**；若必须用它，走 §5.2
-  原生方案（等配额恢复）。
+- `deepseek-v4.1-flash-free` **不在 Go 目录**；且 2026-12-21 复测
+  证明在 Go 路由上补齐官方客户端头也仍是同一个 400（§4.7 uya 侧
+  第 3 条）—— 若必须用它，走 §5.2 原生方案（等配额恢复），或用
+  §5.5 的自动改路让 uya 自己换到 V2 base。
 
 ## 12. 来源与相关文件
 
@@ -563,7 +819,8 @@ build/uya-agent --api-retry-max 0 "ping"
   `uya/stdlib/lib/tls/ssl/{bunhello,hkdf13,record13,tls13}.uya`；
   `uya/stdlib/lib/tls/ssl/context.uya`、
   `uya/stdlib/lib/tls/https.uya`；
-  `testdata/opencode_native_selftest.py`。
+  `testdata/opencode_native_selftest.py`；`Makefile` 的
+  `e2e-opencode-free`（本轮接入，见 §9.1 末条）。
 - 本机 conf：原生
   `/home/winger/opencode.deepseek-v4.1-flash-free.native.conf`；
   Go 替代 `/home/winger/opencode.subq-savant-1.4-free.conf`；

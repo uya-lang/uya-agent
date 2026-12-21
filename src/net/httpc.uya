@@ -1704,7 +1704,25 @@ export fn hc_connect(u: &const Url, timeout_ms: u32, route: &u8) !i32 {
 // ============================================================
 // 读环境变量 `UYA_AGENT_OPENCODE_FREE`：非空且不为 "0" 即开。
 // 默认关 —— profile=0 时 TLS 1.2 与 HTTP/1 请求字节全部走旧路径。
+// P188：除 env 之外，agent 也能**就地**把这档打开：兼容层现在会在
+// 「host 含 opencode.ai + model 以 -free 结尾」时自动开启（见 agent.uya 的
+// 那一段），那一刻环境里根本没有 `UYA_AGENT_OPENCODE_FREE`，只读 env 的这里
+// 就会漏掉指纹那一档（真机实测：免费门户门槛认的就是 Bun 的 ClientHello）。
+// 为什么不用 `setenv` 顶替：改环境会把这件事传染给所有子进程（shell 工具、
+// mcp、web 会话子进程），而「Bun 指纹只对 opencode.ai 有意义」是本进程的事。
+// 生命周期与 env 同档（进程级，不随会话复位）：关掉兼容层没有运行中入口。
+var g_hc_bun_force: bool = false;
+
+// agent 侧打开/关掉这一档的唯一入口（自动开启兼容层时调用；关掉没有运行中入口）。
+export fn hc_bun_profile_force(v: bool) void {
+    g_hc_bun_force = v;
+}
+
+// 本次进程要不要走 Bun 指纹/形状：agent 的强制位优先，其次读 env。
 export fn hc_bun_profile_now() bool {
+    if g_hc_bun_force {
+        return true;
+    }
     const v: &byte = getenv("UYA_AGENT_OPENCODE_FREE" as &const byte);
     if (v as usize) == 0 || v[0] == 0 as byte {
         return false;
@@ -1713,6 +1731,42 @@ export fn hc_bun_profile_now() bool {
         return false;
     }
     return true;
+}
+
+// host 是不是 opencode.ai（子串判：这样 www./区域前缀也算，而偏保守的代价
+// 只是「多给一台同类网关换了指纹」，不会把指纹发给别的站点）。
+fn hc_host_is_opencode(p: &const byte, n: usize) bool {
+    const m: usize = 11;   // "opencode.ai"
+    if n < m || (p as usize) == 0 {
+        return false;
+    }
+    var i: usize = 0;
+    while i + m <= n {
+        if bufx_mem_eq(p + i, "opencode.ai" as &const byte, m) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// **TLS 指纹**那一档按 host 收窄（P188）。
+// 为什么必须收窄：`hc_bun_profile_now` 是进程级开关，而兼容层现在会被
+// **自动**打开；不收窄的话同一进程里 web_search / 会话导入 / 代理探测这些
+// 毫不相干的 https 目标也会跟着换 ClientHello —— 那不是用户要的事，还可能把
+// 本来谈得拢的站点换成谈不拢的曲线组合。SNI/host 在这里一定拿得到：
+// `tls_conn_prepare` 的入参就是它（`ssl_set_hostname` 用的同一份字节）。
+// **没有**收窄的两处（见 `build_request` 与 `http_request` 的读循环）：那两档
+// 决定的是 HTTP/1.1 的**请求字节形状**（头排序 / 无 Accept-Encoding /
+// keep-alive 读完即停），离线判据 A–E 腿钉的正是 127.0.0.1 上落盘的那串
+// bun 形状字节，按 host 收窄会让五条腿一起变红；且两者必须同源，否则
+// 「bun 形状的请求 + 等 EOF 的读法」会挂死。副作用照实说：开了兼容层
+//（含自动开）时，发往**其它** host 的请求字节也是 bun 形状。
+fn hc_bun_tls_profile(host: &const byte, host_len: usize) bool {
+    if !hc_bun_profile_now() {
+        return false;
+    }
+    return hc_host_is_opencode(host, host_len);
 }
 
 // ============================================================
@@ -1894,7 +1948,7 @@ fn tls_conn_prepare(
     ssl_set_hostname(ctx, host, host_len);
     ssl_set_peer_identity(ctx, host, host_len, host, host_len);
     c.tls13 = null as &Tls13Ctx;
-    if hc_bun_profile_now() {
+    if hc_bun_tls_profile(host, host_len) {
         const t13: &Tls13Ctx = malloc(@size_of(Tls13Ctx)) as &Tls13Ctx;
         if (t13 as usize) == 0 {
             return error.HcOutOfMemory;
@@ -2504,6 +2558,8 @@ fn hc_append_target(u: &const Url, route: u8, out: &Buf) bool {
 // ============================================================
 const HC_BUN_HDR_MAX: usize = 64;
 
+// 头名长度：从行首扫到 `:`（没有冒号的畸形行就到 CR/LF 或行尾）为止的字节数。
+// 排序键**只是头名**，冒号后面的值不参与（docs/opencode-v2-free-tier.md §7.1）。
 fn hc_hdr_name_len(raw: &const byte, off: usize, len: usize) usize {
     var i: usize = 0;
     while i < len {
@@ -2516,6 +2572,8 @@ fn hc_hdr_name_len(raw: &const byte, off: usize, len: usize) usize {
     return len;
 }
 
+// 两个头名谁排前面（Bun 的序）：逐字节比原始 ASCII —— **区分大小写**，首个不等
+// 的字节定序；一方是另一方前缀时短名在前。不等价于相等时返回 false。
 fn hc_hdr_name_less(raw: &const byte, o1: usize, l1: usize,
     o2: usize, l2: usize) bool {
     const n1: usize = hc_hdr_name_len(raw, o1, l1);
@@ -2539,6 +2597,8 @@ fn hc_hdr_name_less(raw: &const byte, o1: usize, l1: usize,
     return false;
 }
 
+// 头名是否就是 name（大小写无关，name 传小写常量、nlen 是它的长度）。**只用来
+// 探存在性**：认 Host / Connection 用户带过没有，带过就不重复补（§7.1 的默认尾）。
 fn hc_hdr_is_ci(raw: &const byte, off: usize, len: usize,
     name: &const byte, nlen: usize) bool {
     if hc_hdr_name_len(raw, off, len) != nlen {
@@ -2554,6 +2614,9 @@ fn hc_hdr_is_ci(raw: &const byte, off: usize, len: usize,
     return true;
 }
 
+// 攒「没排序的用户头」原始块（每行自带 CRLF）：UA（显式配过逐字节照发，没配走
+// 出厂身份 + 契约后缀）、明文代理的 Proxy-Authorization（仅 HC_ROUTE_PROXY_ABS）、
+// 调用方的 extra_headers 原样。这里**只拼不排**，排序在 bun_parse_headers。
 fn bun_collect_headers(extra_headers: &[byte], route: u8,
     raw: &Buf) bool {
     if !buf_append_cstr(raw, "User-Agent: ") {
@@ -2587,6 +2650,10 @@ fn bun_collect_headers(extra_headers: &[byte], route: u8,
     return true;
 }
 
+// 切行 + 排序：按 LF 拆（剥掉行尾 CR），把每行的 (偏移, 长度) 记进 starts/lens，
+// 顺带认 Host / Connection 有没有被用户带上；**超过 HC_BUN_HDR_MAX 的行直接丢弃**
+// （不报错，与旧路径「头太多发不出去」的取舍不同）。排序用插入排序：条数是常数
+// 级、要稳定（同名头保持用户给的先后），且不必为一次请求再分配临时数组。
 fn bun_parse_headers(raw: &const byte, raw_len: usize, starts: &usize,
     lens: &usize, count_out: &usize, has_host_out: &i32,
     has_conn_out: &i32) void {
@@ -2636,6 +2703,10 @@ fn bun_parse_headers(raw: &const byte, raw_len: usize, starts: &usize,
     has_conn_out[0] = has_conn;
 }
 
+// 落最终请求字节（追加进 out，不清空）：请求行（method + 空格 + target + 版本）
+// → 排序后的每一行头 → 用户没带才补的默认尾 `Connection: keep-alive` 与 `Host`
+// → 只有 body_len>0 才发的 `Content-Length` → 空行。**不发 Accept-Encoding**
+//（仓内无 gzip/br/zstd 解压器，见 §7.1）；target 形态随 route，与旧路径同源。
 fn bun_emit_request(u: &const Url, method: &[byte], raw: &const byte,
     starts: &usize, lens: &usize, count: usize, route: u8, body_len: usize,
     has_host: i32, has_conn: i32, out: &Buf) bool {
@@ -2692,6 +2763,10 @@ fn bun_emit_request(u: &const Url, method: &[byte], raw: &const byte,
     return buf_append_cstr(out, "\r\n");
 }
 
+// Bun 形状 HTTP/1.1 请求的**总装**（build_request 在 hc_bun_profile_now() 为真时
+// 转到这里，profile=0 仍走旧路径）：collect（攒头）→ parse（切行 + 按名排序）→
+// emit。route 沿用 hc_connect 写回的那个值（与请求形态同源）；raw 是本函数的
+// 临时缓冲，defer 释放；out 只被追加、不清空。任一步分配失败返回 false。
 fn build_request_bun(u: &const Url, method: &[byte], extra_headers: &[byte],
     body_len: usize, route: u8, out: &Buf) bool {
     var raw: Buf = buf_new(extra_headers.len + 512);
@@ -2804,6 +2879,35 @@ fn parse_status(head: &[byte], head_len: usize) i32 {
         i = i + 1;
     }
     return v;
+}
+
+// 最近一次响应头的 `Retry-After`（秒）；-1 = 没给 / 读不出。
+// 做法与「最近一次 leaf 指纹」同族：报错文案打出来的那一刻，手上的 Resp /
+// TlsConn 早释放了，但只有一个数要留住（见 ag_request_stream 的 give_up）。
+var g_hc_retry_after: i64 = -1;
+
+// 读最近一次响应头的 Retry-After（-1 = 没给 / 不是秒数形式）。
+export fn hc_last_retry_after() i64 {
+    return g_hc_retry_after;
+}
+
+// 抄一次 Retry-After：**每次**解析响应头都先复位，绝不把上一发的秒数
+// 留给下一发的文案。只认秒数形式；HTTP-date 形式（免费门户不给）留 -1，
+// 让上层说「等配额窗」而不是编一个假数字。
+fn hc_note_retry_after(head: &[byte], head_len: usize) void {
+    g_hc_retry_after = -1;
+    var off: usize = 0;
+    var n: usize = 0;
+    if !head_value(head, head_len, &"retry-after"[0: 11], &off, &n) {
+        return;
+    }
+    if n == 0 || n > 12 {
+        return;
+    }
+    const v: i64 = parse_u64_at(head, off, n);
+    if v >= 0 {
+        g_hc_retry_after = v;
+    }
 }
 
 // 在响应头里找 header 值；返回是否存在
@@ -3111,6 +3215,7 @@ export fn http_request(
     if out.status == 0 {
         return error.HcBadResponse;
     }
+    hc_note_retry_after(view, head_end);
 
     var cl_off: usize = 0;
     var cl_len: usize = 0;
