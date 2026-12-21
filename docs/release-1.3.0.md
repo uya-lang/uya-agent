@@ -93,7 +93,7 @@
   含 `opencode.ai` 时才开口（判据是下面的 R / Q 两条腿，另见 §8）。
 * 判据：`make e2e-opencode-free` —— 假网关落盘**请求原文**（不联网、不要
   真 key、`env -i` 隔掉继承的 `UYA_AGENT_*`）；腿数已从 7 条（A–G）一路扩到
-  **18 条（A–R）**：H 反应式改路（流式）、M 反应式改路（非流式）、
+  **20 条（A–T）**：H 反应式改路（流式）、M 反应式改路（非流式）、
   I 回归钉子（目录内 `-free` 必须留在 Go：改前红、改后绿）、
   J `GO_KEEP` 不许改路、K compat 自动开（V2 + `-free`）、
   L 每进程只改一次、N **官方字段集**（free chat 正文的顶层键集逐键等于
@@ -106,7 +106,12 @@
   R **提示族的门（门外）**（非 free 且 host 不是 `opencode.ai` 时，第三方
   网关那发 429 一个字都不许多印 —— 钉的是 P205 遗留在三个调用点上的错，
   改前红）、Q **提示族的门（门内）**（只满足 host 时窗口与 `error.type`
-  照印，但那两行不许出现「免费档」三字）。
+  照印，但那两行不许出现「免费档」三字）、
+  S **`MissingSessionID` 门内正腿（P206）**（Go 端点那条 400 的原文只有
+  `message`、没有可认的错误名 ⇒ 旧触发面在门内也一个字不印，拿改前的
+  树跑这条是红的；改后必须点名 `x-opencode-session` 并给出去哪儿开）、
+  T **`MissingSessionID` 门外反腿（P206）**（同一发 400 落在非 free 且非
+  `opencode.ai` host 时，与改前逐字一致地沉默，一字不多印）。
 
 ### 2.2 TLS 1.3 RSA-PSS 验签
 
@@ -238,7 +243,7 @@
    `UYA_AGENT_*`。若 `/usr/bin` 缺依赖，按 `RELEASE.md` 原意记录现场，
    不因此改判据
 4. `make lint-size` rc=0
-5. `make e2e-opencode-free` —— 本轮新能力的判据，18 条腿（A–R）要 **全
+5. `make e2e-opencode-free` —— 本轮新能力的判据，20 条腿（A–T）要 **全
    PASS**。SKIP 不会让退出码变红，但 D/E 若仍 SKIP 就说明改路旁路
    `UYA_AGENT_OPENCODE_FREE_ROUTE=1` 没被实现接受 —— 那等于本轮的核心
    改动没落地，按不发处理；I 腿（目录内 `-free` 必须留在 Go）红 = P189
@@ -312,8 +317,9 @@ ws=$(mktemp -d); gh release download v1.3.0 -D "$ws"
 
 * 已核实：§1 的提交统计、§3 的活引用文件与处数、§4 每条命令对应的
   Makefile 目标 / `RELEASE.md` 小节，都是本轮对着仓库现跑现查出来的。
-* 离线判据：本文档所在树上**实跑过** `make e2e-opencode-free` —— 合计 18 条
-  PASS 18 / SKIP 0 / FAIL 0（脚本 0.32 s，二进制是同棵树现编的）。
+* 离线判据：本文档所在树上**实跑过** `make e2e-opencode-free` —— 合计 20 条
+  PASS 20 / SKIP 0 / FAIL 0（脚本 0.37 s，二进制是同棵树现编的；
+  2026-12-21 14:38Z 在含 P206 的树（tip `2bcd68c`）上复测过这个数）。
   **compat 自动开启不再是没有离线判据的那一档**：P189 起一正一反两条腿 ——
   K = base 已在 `/inference/openai` + `*-free` ⇒ 自动开；I = 模型就在 Go
   目录里 ⇒ 必须留在 Go，不自动开、也不许改路（改前红、改后绿）。反应式
@@ -344,6 +350,9 @@ ws=$(mktemp -d); gh release download v1.3.0 -D "$ws"
   （官方 CLI 200 pong / uya 429），§4.9 的逐字节抓包 + MITM 腿再给反向证据
   （网关的错误本来就分桶，一律读成配额是错的）⇒ **阻塞点已改判为请求指纹**：
   TLS ClientHello 的 `0x11ec` / key_share、HTTP 头集与头序、body 字段集。
+  后两档此后已落地并排除（body = P205，头集/头序/身份头 = P206，同分钟
+  复照仍 429，见 `docs/opencode-v2-free-tier.md` §4.8 末与 §10 第 2 条）；
+  线上 200 **至今未由 uya-agent 达成**。
   唯一可靠的判据是**同分钟对照官方 CLI 并比 `error.type`**（见
   `docs/opencode-v2-free-tier.md` §4.8 / §4.9 / §10）。当天实测的
   `Retry-After` 落在 3950 / 4016 / 4063 / 4276 / 4329 / 4387 / 4396 / 4442 s
