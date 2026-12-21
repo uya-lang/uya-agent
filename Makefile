@@ -2077,7 +2077,8 @@ e2e-user-agent: build
 
 # P188/P189：OpenCode 免费门户兼容的**场景化**离线判据（假网关落盘请求原文：
 # 不联网、不要真 key、不读宿主设置 —— `env -i` 把继承来的 UYA_AGENT_* 一并隔掉）。
-# 十二条腿见 testdata/opencode_native_selftest.py 文件头的场景表：
+# 二十六条场景（A–T + U/V/W/X/Y/Z/AA）加 G 回归共 27 条，见
+# testdata/opencode_native_selftest.py 文件头：
 #   A/B chat（`--no-stream` 也必须发 stream=true）· C responses（input[] + 扁平
 #   tools[].name）· D/E Go 前缀改路**形状**（P189 起改路是反应式的，这两条用测试
 #   旁路 UYA_AGENT_OPENCODE_FREE_ROUTE=1 预置那条 400 的现场）·
@@ -2089,8 +2090,19 @@ e2e-user-agent: build
 #   J UYA_AGENT_OPENCODE_GO_KEEP=1 完全不改路，吃那条 400 + 可行动报错 ·
 #   K 兼容层自动开启的正腿（base 已在 V2 端点 + -free）·
 #   L 改路每进程一次（V2 也回那条 400 时不许抖第三发）·
-#   N P205 官方字段集（free chat 的顶层键集逐键等于抓包那六个，且每一项
-#   tools[].function 带 strict:false）· O P205 文案（429 提示不再下「不是 uya 的
+#   N P205 官方字段集 + P209 **默认档**（free chat 的顶层键集逐键等于抓包那六个；
+#   tools 一段仍是 uya 自己那 32 项表 —— 名字与顺序 == PBM_TOOL_NAMES、段长 ==
+#   UYA_TOOLS_BYTES，即「没吃到 429 不许换表」，正文与 main 同形）·
+#   U P209 off 档（UYA_AGENT_OPENCODE_MANIFEST=0 ⇒ 429 后不降级不重试，只 1 发，
+#   既有 429 文案照旧、降级提示一字不印）· V 入站映射（websearch/shell/read{path}
+#   官方形态 → web_search/bash/file_path，证据在第二发的 role=tool 正文）·
+#   W 兜底（question 落「没有回答渠道」的可读文案、execute 无对应 ⇒ 点名它的
+#   error 且不崩）· X P209 降级主链（首试 32 项吃官方那发 429 ⇒ 自动换 tools 重试
+#   同一发：恰好 2 发，第二发 tools 段逐字节等于内嵌清单原文、段外逐字节相同、
+#   --api-retry-max 0 下仍拿到 200 正文）· Y 每进程一次（3 发里只有第 1 发是
+#   32 项、假网关只回 1 发 429、提示只印一次）· Z forced（=1 ⇒ 1 发直接官方
+#   清单，不试 32 项）· AA 门控（非 free + 非 opencode host 的 429 绝不降级）·
+#   O P205 文案（429 提示不再下「不是 uya 的
 #   请求构造问题」这种排除性结论，并把网关的 error.type 报出来）。
 # 断言钉在**线上字节**上，不是 `--print-config` 的自述：
 #   ① 会话身份（P205 按官方抓包改写）：chat 侧 body **不含 metadata** ——
@@ -2116,7 +2128,7 @@ e2e-opencode-free: build
 	env -i PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
 		PYTHONUTF8=1 PYTHONIOENCODING=utf-8 \
 		python3 $(CURDIR)/testdata/opencode_native_selftest.py; \
-	echo "e2e-opencode-free: 通过（头序逐字节 · 身份 env · 缺会话头门）"
+	echo "e2e-opencode-free: 通过（头序逐字节 · 身份 env · 缺会话头门 · 默认不切表 + 429 反应式降级 · 入站映射）"
 
 # CLI flag 回归：--dsh-home / --no-dsh-config / --strict-dsh-config 决定「去哪儿读设置」，
 # 必须在下一次加载之前生效（曾经因为完整 CLI 解析排在加载之后而三个 flag 全部静默失效，

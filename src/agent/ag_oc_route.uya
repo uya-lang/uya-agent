@@ -675,6 +675,136 @@ export fn oc_rr_arm(cfg: &const Config, status: i32,
     return true;
 }
 
+// ============================================================
+// P209：免费档工具清单的**反应式降级**状态机
+//
+// 为什么默认**不**切清单（P208 曾默认发官方 12 项）：换清单的代价是 uya 32 项
+// 里 22 项 + 全部 MCP 插件工具对模型不可见（todo / job_* / worktree / goal /
+// workflow / compact / switch_model…，逐项表见 P208 报告）。所以默认照旧发 uya
+// 自己那张表（free 正文与 main 逐字节相同），**只有真吃到免费档那一发 429**
+// 才换官方清单重试同一发 —— 用一发 429 换一次判定，换回全部能力。
+// 两轮线上实测是这条取舍的依据（15:22Z 严格 12 项 → 200 `pong`，
+// /tmp/ot2/SUMMARY.md；15:45:01.457Z 12 项 + 追加 uya 25 项 → 429
+// `FreeUsageLimitError`，/tmp/ot3/log/shot.err.txt）：清单必须整份换、不能追加，
+// 因此「先保住能力、429 才换」比「一上来就少一半工具」更值。
+//
+// 机制照抄 P189 的反应式改路（同一族写法，**各自一个键位**）：
+//   键 = `base + '\n' + model`（复用 `oc_rr_key_into`，两族同一把键的算法）；
+//   去重 = 每进程每 (base, model) 只降级一次，降级后本进程后续请求**直接**发
+//          官方清单（不再先吃一发 429，否则每次请求都白打一发）；
+//   出口 = 内部重试码 `STEP_RETRY_DOWNGRADE`（step 循环里 `attempt -= 1;
+//          continue`，**不占** `--api-retry-max` 的失败预算 —— 上一发不是失败，
+//          是问路，与改路 / 协议协商同一口径）。
+//
+// 为什么状态是进程级 `g_*` 而不是 cfg 字段：`agent.uya` 的回合入口每步都从
+// 会话副本拷 cfg（agent.uya:1113-1114），cfg 字段会在下一发被拷回覆盖；改路
+// 那一族当初就是因为这个才放全局的。
+// 跨进程语义（**有意为之，归 docs §10/§4.15**）：`--web` 的 worker 与
+// `deleg` fork+exec 出的工人各自持有空白状态、各吃自己那一发 429 起路。
+// 降级说的是「这条 (base, model) 的指纹在这台进程里的结论」，要跨进程持久化
+// 就得把它写进会话文件 —— 而写一个可能过期的判定，代价（下次会话白用官方清单、
+// 用户永远看不见那发 429）大于收益（省一发 429）。本轮不引入任何写盘状态。
+//
+// 复位时机：**没有进程内复位**。`oc_down_mark` 只覆盖键位（换了 provider /
+// model 之后新键重新首试一次，旧键的判定随之失效）；进程退出即消失。
+// 与 `g_oc_rr_*` 互不覆盖：改路换的是 path 前缀，降级换的是 tools 段，
+// 两个键位各自成立（H 腿那种「先改路再吃 429」的现场两个键会同时为真）。
+// ============================================================
+var g_oc_down_on: bool = false;
+var g_oc_down_key: Buf = Buf{ ptr: null, len: 0, cap: 0 };
+
+// 当前这一发是不是已经降级过的那个 (base, model)（与 `oc_rr_armed` 同一算法，
+// 读的是**自己**那份键位）。
+fn oc_down_armed(cfg: &const Config) bool {
+    if !g_oc_down_on {
+        return false;
+    }
+    const n: usize = cfg.base_url.len + 1 + cfg.model.len;
+    if g_oc_down_key.len != n {
+        return false;
+    }
+    var k: Buf = buf_new(n + 2);
+    defer { buf_free(&k); }
+    if !buf_valid(&k) {
+        return false;
+    }
+    if !oc_rr_key_into(cfg, &k) {
+        return false;
+    }
+    return bufx_mem_eq(k.ptr as &const byte,
+                       g_oc_down_key.ptr as &const byte, n);
+}
+
+// 记账：把当前 (base, model) 钉成「已降级」。分配失败也照样置位（与 `oc_rr_mark`
+// 同一条取舍：宁可少一层去重，也不把用户的请求留在 429 上）。
+fn oc_down_mark(cfg: &const Config) void {
+    buf_free(&g_oc_down_key);
+    g_oc_down_key = buf_new(cfg.base_url.len + cfg.model.len + 4);
+    _ = oc_rr_key_into(cfg, &g_oc_down_key);
+    g_oc_down_on = true;
+}
+
+// 允许进入降级判定的门（比提示族总门 `oc_hint_open` **更窄**）：
+//   ① `cfg.opencode_free` —— 兼容层开着才谈得上「免费档不认 uya 的工具表」；
+//   ② host 含 `opencode.ai` **或** 这一发实际落在 V2 端点上
+//     （`oc_eff_is_v2`：base 自己在 V2 / 已因那条 400 改路过 / D-E 的旁路预置）。
+// 为什么不直接复用 `oc_hint_open`：那条门的②只看 host，而本地判据（e2e 全部
+// 腿）的 host 是 127.0.0.1 —— 只按 host 判会让整条 free 通路离线不可测。
+// `oc_eff_is_v2` 正是兼容层自己「这条请求在 OpenCode 的 V2 端点上」的谓词
+// （`oc_free_auto_wanted` 用的就是它）。第三方网关两条都不成立（既不是
+// opencode 的 host，也不在 opencode 的 V2 path 上）⇒ 永不降级（G/R/Q/I 钉）。
+fn oc_down_gate_open(cfg: &const Config) bool {
+    if !cfg.opencode_free {
+        return false;
+    }
+    return oc_host_opencode(cfg) || oc_eff_is_v2(cfg);
+}
+
+// 纯判定（不动状态）：这一发 429 值不值得换 tools 重发。五条缺一不可：
+//   ① 状态码 429；② 只有 chat 有这份清单（responses 无官方样本，不动）；
+//   ③ 逃生门没关（`UYA_AGENT_OPENCODE_MANIFEST=0` ⇒ 完全不降级）；
+//   ④ 门内且这个 (base, model) 还没降过级；
+//   ⑤ 刚才那一发用的**不是**官方清单 —— 已经用了还 429，那是配额窗或别的原因，
+//      再换一次没有出路，交给既有的 429 文案（不许原地抖动）。
+fn oc_down_should_retry(cfg: &const Config, status: i32, style: u8) bool {
+    if status != 429 || style != LLM_STYLE_CHAT {
+        return false;
+    }
+    if !oc_manifest_downgradable() {
+        return false;
+    }
+    if !oc_down_gate_open(cfg) || oc_down_armed(cfg) {
+        return false;
+    }
+    return !oc_tools_use_manifest(cfg);
+}
+
+// 命中就记账 + 印那行人话；返回 true = 调用方**同一步**换 tools 重发。
+// 提示只在真降级时印（每进程每 (base, model) 一次），不会随重试刷屏。
+export fn oc_down_arm(cfg: &const Config, status: i32, style: u8) bool {
+    if !oc_down_should_retry(cfg, status, style) {
+        return false;
+    }
+    oc_down_mark(cfg);
+    oc_down_note(cfg);
+    return true;
+}
+
+// 降级事件的那一行（用户唯一能看到「工具为什么少了一半」的地方，所以两个取值
+// 都得点名）。选它而不是给 /status 加行：这是**一次性事件**，事发当下必须在
+// stderr 上说话；而「现在生效的是哪份表」这个可查状态，末了一句直接复用
+// `agent_oc_manifest_state_line`（与 --print-config 同一份措辞，两处不会写岔，
+// 也正好让第四档「已降级」在真发生的那条进程里有原文可指）。
+fn oc_down_note(cfg: &const Config) void {
+    out_err("[opencode] 免费档判定 uya 自带的工具表不被放行（HTTP 429）：");
+    out_err("已改用官方 12 项工具清单重试这一发，本进程后续请求均使用官方清单");
+    out_err("（todo / job_* / workspace / worktree / goal / workflow / mcp / ");
+    out_err("compact 等在官方清单下不可见）。");
+    out_err("UYA_AGENT_OPENCODE_MANIFEST=0 关闭此行为，=1 跳过首试直接");
+    out_err("用官方清单。");
+    agent_oc_manifest_state_line(cfg);
+}
+
 // 本次**实际会打到**的端点是不是 V2：base 自己在 V2 上，或反应式改路已生效
 //（含旁路预置 —— 它在第一个请求构出来之前就会生效）。
 fn oc_eff_is_v2(cfg: &const Config) bool {
