@@ -1704,7 +1704,25 @@ export fn hc_connect(u: &const Url, timeout_ms: u32, route: &u8) !i32 {
 // ============================================================
 // 读环境变量 `UYA_AGENT_OPENCODE_FREE`：非空且不为 "0" 即开。
 // 默认关 —— profile=0 时 TLS 1.2 与 HTTP/1 请求字节全部走旧路径。
+// P188：除 env 之外，agent 也能**就地**把这档打开：兼容层现在会在
+// 「host 含 opencode.ai + model 以 -free 结尾」时自动开启（见 agent.uya 的
+// 那一段），那一刻环境里根本没有 `UYA_AGENT_OPENCODE_FREE`，只读 env 的这里
+// 就会漏掉指纹那一档（真机实测：免费门户门槛认的就是 Bun 的 ClientHello）。
+// 为什么不用 `setenv` 顶替：改环境会把这件事传染给所有子进程（shell 工具、
+// mcp、web 会话子进程），而「Bun 指纹只对 opencode.ai 有意义」是本进程的事。
+// 生命周期与 env 同档（进程级，不随会话复位）：关掉兼容层没有运行中入口。
+var g_hc_bun_force: bool = false;
+
+// agent 侧打开/关掉这一档的唯一入口（自动开启兼容层时调用；关掉没有运行中入口）。
+export fn hc_bun_profile_force(v: bool) void {
+    g_hc_bun_force = v;
+}
+
+// 本次进程要不要走 Bun 指纹/形状：agent 的强制位优先，其次读 env。
 export fn hc_bun_profile_now() bool {
+    if g_hc_bun_force {
+        return true;
+    }
     const v: &byte = getenv("UYA_AGENT_OPENCODE_FREE" as &const byte);
     if (v as usize) == 0 || v[0] == 0 as byte {
         return false;
@@ -1713,6 +1731,42 @@ export fn hc_bun_profile_now() bool {
         return false;
     }
     return true;
+}
+
+// host 是不是 opencode.ai（子串判：这样 www./区域前缀也算，而偏保守的代价
+// 只是「多给一台同类网关换了指纹」，不会把指纹发给别的站点）。
+fn hc_host_is_opencode(p: &const byte, n: usize) bool {
+    const m: usize = 11;   // "opencode.ai"
+    if n < m || (p as usize) == 0 {
+        return false;
+    }
+    var i: usize = 0;
+    while i + m <= n {
+        if bufx_mem_eq(p + i, "opencode.ai" as &const byte, m) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// **TLS 指纹**那一档按 host 收窄（P188）。
+// 为什么必须收窄：`hc_bun_profile_now` 是进程级开关，而兼容层现在会被
+// **自动**打开；不收窄的话同一进程里 web_search / 会话导入 / 代理探测这些
+// 毫不相干的 https 目标也会跟着换 ClientHello —— 那不是用户要的事，还可能把
+// 本来谈得拢的站点换成谈不拢的曲线组合。SNI/host 在这里一定拿得到：
+// `tls_conn_prepare` 的入参就是它（`ssl_set_hostname` 用的同一份字节）。
+// **没有**收窄的两处（见 `build_request` 与 `http_request` 的读循环）：那两档
+// 决定的是 HTTP/1.1 的**请求字节形状**（头排序 / 无 Accept-Encoding /
+// keep-alive 读完即停），离线判据 A–E 腿钉的正是 127.0.0.1 上落盘的那串
+// bun 形状字节，按 host 收窄会让五条腿一起变红；且两者必须同源，否则
+// 「bun 形状的请求 + 等 EOF 的读法」会挂死。副作用照实说：开了兼容层
+//（含自动开）时，发往**其它** host 的请求字节也是 bun 形状。
+fn hc_bun_tls_profile(host: &const byte, host_len: usize) bool {
+    if !hc_bun_profile_now() {
+        return false;
+    }
+    return hc_host_is_opencode(host, host_len);
 }
 
 // ============================================================
@@ -1894,7 +1948,7 @@ fn tls_conn_prepare(
     ssl_set_hostname(ctx, host, host_len);
     ssl_set_peer_identity(ctx, host, host_len, host, host_len);
     c.tls13 = null as &Tls13Ctx;
-    if hc_bun_profile_now() {
+    if hc_bun_tls_profile(host, host_len) {
         const t13: &Tls13Ctx = malloc(@size_of(Tls13Ctx)) as &Tls13Ctx;
         if (t13 as usize) == 0 {
             return error.HcOutOfMemory;
@@ -2806,6 +2860,35 @@ fn parse_status(head: &[byte], head_len: usize) i32 {
     return v;
 }
 
+// 最近一次响应头的 `Retry-After`（秒）；-1 = 没给 / 读不出。
+// 做法与「最近一次 leaf 指纹」同族：报错文案打出来的那一刻，手上的 Resp /
+// TlsConn 早释放了，但只有一个数要留住（见 ag_request_stream 的 give_up）。
+var g_hc_retry_after: i64 = -1;
+
+// 读最近一次响应头的 Retry-After（-1 = 没给 / 不是秒数形式）。
+export fn hc_last_retry_after() i64 {
+    return g_hc_retry_after;
+}
+
+// 抄一次 Retry-After：**每次**解析响应头都先复位，绝不把上一发的秒数
+// 留给下一发的文案。只认秒数形式；HTTP-date 形式（免费门户不给）留 -1，
+// 让上层说「等配额窗」而不是编一个假数字。
+fn hc_note_retry_after(head: &[byte], head_len: usize) void {
+    g_hc_retry_after = -1;
+    var off: usize = 0;
+    var n: usize = 0;
+    if !head_value(head, head_len, &"retry-after"[0: 11], &off, &n) {
+        return;
+    }
+    if n == 0 || n > 12 {
+        return;
+    }
+    const v: i64 = parse_u64_at(head, off, n);
+    if v >= 0 {
+        g_hc_retry_after = v;
+    }
+}
+
 // 在响应头里找 header 值；返回是否存在
 fn head_value(head: &[byte], head_len: usize, name: &[byte], out_off: &usize, out_len: &usize) bool {
     var i: usize = 0;
@@ -3111,6 +3194,7 @@ export fn http_request(
     if out.status == 0 {
         return error.HcBadResponse;
     }
+    hc_note_retry_after(view, head_end);
 
     var cl_off: usize = 0;
     var cl_len: usize = 0;
