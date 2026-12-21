@@ -213,7 +213,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -568,7 +568,7 @@ lint-size-all:
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
 # 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -2074,6 +2074,30 @@ e2e-user-agent: build
 	tr -d '\r' < $$hd | grep -q "ua-env/8" \
 		&& { echo "FAIL: --user-agent=（空串）没压过继承来的 env"; exit 1; }; \
 	echo "e2e-user-agent: 通过（CLI/env 逐字节进请求头 · CLI 压过 env · 空串回到出厂身份 · 默认出厂身份）"
+
+# P188：OpenCode 免费门户兼容的**场景化**离线判据（假网关落盘请求原文：不联网、
+# 不要真 key、不读宿主设置 —— `env -i` 把继承来的 UYA_AGENT_* 一并隔掉）。七条腿见
+# testdata/opencode_native_selftest.py 文件头的场景表：
+#   A/B chat（`--no-stream` 也必须发 stream=true）· C responses（input[] + 扁平
+#   tools[].name）· D/E Go 前缀改路（改路条件按 host 判 opencode.ai，本地假网关是
+#   127.0.0.1 触发不了 → 实现接受测试旁路 UYA_AGENT_OPENCODE_FREE_ROUTE=1 之前报
+#   SKIP，既不谎绿也不假红；接受之后自动转 PASS）·
+#   F 非 -free model 不许改路（对照组，只钉路径）· G 默认模式回归。
+# 两条新断言钉在**线上字节**上，不是 `--print-config` 的自述：
+#   ① body 的 session_id（chat 的 metadata / responses 的 client_metadata）与头
+#      `x-opencode-session` 逐字节相同，且形状是 ses_ + 12 位小写 hex + 14 位 base62；
+#   ② free 模式 responses 的系统条目 role 必须是 `system`，不是 `developer`。
+# 本机实测 7 条腿 0.12 s。不挂进 selftest-fast：那里的 FAST_ROUNDS 是 `--selftest`
+# 的 .uya 轮次清单（按 UYA_SELFTEST_<轮>_ONLY 分发），本条是一条独立的 e2e 目标。
+e2e-opencode-free: build
+	@set -e; \
+	home=$$(mktemp -d); \
+	cleanup() { rm -rf $$home; }; \
+	trap cleanup EXIT; \
+	env -i PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
+		PYTHONUTF8=1 PYTHONIOENCODING=utf-8 \
+		python3 $(CURDIR)/testdata/opencode_native_selftest.py; \
+	echo "e2e-opencode-free: 通过（chat/responses 两形状 · 正文 sid 同源 · 默认回归）"
 
 # CLI flag 回归：--dsh-home / --no-dsh-config / --strict-dsh-config 决定「去哪儿读设置」，
 # 必须在下一次加载之前生效（曾经因为完整 CLI 解析排在加载之后而三个 flag 全部静默失效，
