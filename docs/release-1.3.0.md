@@ -60,7 +60,8 @@
   端点（`/inference/openai/v1`，context 200000 / output 32000），且网关按
   **客户端门槛**放行：Bun 的 TLS ClientHello（JA4）+ HTTP/1、官方头集、
   `<env>` 系统提示前缀、`stream: true`、官方时间编码的 `ses_` 会话 id；
-  不合格一律 429 + `Retry-After`，配额按**出口 IP**。
+  不合格一律 429 + `Retry-After`（当时读作「配额按**出口 IP**」—— 这一条
+  已被 §4.8 的同分钟对照改判，见 §8）。
 * 修法（P187）：原生 TLS 1.3 + Bun ClientHello/HTTP1 profile（总闸
   `UYA_AGENT_OPENCODE_FREE`，新模块 `uya/stdlib/lib/tls/ssl/{bunhello,
   hkdf13,record13,tls13}.uya`）、compat 头集与空 key 用 `Bearer public`、
@@ -87,13 +88,25 @@
   那一发补齐 compat（官方头集、官方 UA 立刻重推给传输层、`<env>` 真进
   system）。正文 sid 与头 `x-opencode-session` 同源逐字节相同；free 模式
   responses 的系统条目 role 强制 `system`；400/429 三类已知错误各补一句
-  可行动提示（含 429 的 `Retry-After` 等多久）。
+  可行动提示（含 429 的 `Retry-After` 等多久）；这三类提示从此都要先过
+  `oc_hint_open` 那道门 —— 只在 `cfg.opencode_free` 为真、或 base 的 host
+  含 `opencode.ai` 时才开口（判据是下面的 R / Q 两条腿，另见 §8）。
 * 判据：`make e2e-opencode-free` —— 假网关落盘**请求原文**（不联网、不要
-  真 key、`env -i` 隔掉继承的 `UYA_AGENT_*`）；腿数已从 7 条（A–G）扩到
-  **13 条（A–M）**：H 反应式改路（流式）、M 反应式改路（非流式）、
+  真 key、`env -i` 隔掉继承的 `UYA_AGENT_*`）；腿数已从 7 条（A–G）一路扩到
+  **18 条（A–R）**：H 反应式改路（流式）、M 反应式改路（非流式）、
   I 回归钉子（目录内 `-free` 必须留在 Go：改前红、改后绿）、
   J `GO_KEEP` 不许改路、K compat 自动开（V2 + `-free`）、
-  L 每进程只改一次。
+  L 每进程只改一次、N **官方字段集**（free chat 正文的顶层键集逐键等于
+  官方 CLI v2.0.29 的抓包：恰好六个键、没有 `metadata` /
+  `reasoning_effort`，`tools[].function.strict` 恒为 `false`）、
+  O **429 文案**（点名网关回的 `error.type`、两种可能并列、不再出现
+  排除性断言；另含「没有 Retry-After」与「非紧凑 JSON」两个子现场）、
+  P **429 第四态**（错误体里既没有可认的名字、也抠不出 `error.type`
+  ⇒ 不许编一个名字、不许谈原因，只报 `Retry-After` 给的窗口）、
+  R **提示族的门（门外）**（非 free 且 host 不是 `opencode.ai` 时，第三方
+  网关那发 429 一个字都不许多印 —— 钉的是 P205 遗留在三个调用点上的错，
+  改前红）、Q **提示族的门（门内）**（只满足 host 时窗口与 `error.type`
+  照印，但那两行不许出现「免费档」三字）。
 
 ### 2.2 TLS 1.3 RSA-PSS 验签
 
@@ -225,11 +238,13 @@
    `UYA_AGENT_*`。若 `/usr/bin` 缺依赖，按 `RELEASE.md` 原意记录现场，
    不因此改判据
 4. `make lint-size` rc=0
-5. `make e2e-opencode-free` —— 本轮新能力的判据，13 条腿（A–M）要 **全
+5. `make e2e-opencode-free` —— 本轮新能力的判据，18 条腿（A–R）要 **全
    PASS**。SKIP 不会让退出码变红，但 D/E 若仍 SKIP 就说明改路旁路
    `UYA_AGENT_OPENCODE_FREE_ROUTE=1` 没被实现接受 —— 那等于本轮的核心
    改动没落地，按不发处理；I 腿（目录内 `-free` 必须留在 Go）红 = P189
-   的反应式判据被退回成 P188 的后缀预判，同样按不发处理
+   的反应式判据被退回成 P188 的后缀预判，同样按不发处理；R 腿红 = 提示族的
+   门没关上（对第三方 OpenAI 兼容网关说「免费档」），Q 腿红 = 门内还在
+   非 free 模式下说「免费档」
 6. `./build/uya-agent --version` 逐字节 `uya-agent 1.3.0`；`-V` 同输出；
    `--strict-dsh-config --dsh-home /nonexistent --version` 也同一串；
    `grep -n 'VER_SEMVER' src/foundation/verx.uya` 印 `1.3.0`
@@ -297,19 +312,42 @@ ws=$(mktemp -d); gh release download v1.3.0 -D "$ws"
 
 * 已核实：§1 的提交统计、§3 的活引用文件与处数、§4 每条命令对应的
   Makefile 目标 / `RELEASE.md` 小节，都是本轮对着仓库现跑现查出来的。
-* 离线判据：本文档所在树上**实跑过** `make e2e-opencode-free` —— 合计 13 条
-  PASS 13 / SKIP 0 / FAIL 0（脚本 0.21 s，二进制是同棵树现编的）。
+* 离线判据：本文档所在树上**实跑过** `make e2e-opencode-free` —— 合计 18 条
+  PASS 18 / SKIP 0 / FAIL 0（脚本 0.32 s，二进制是同棵树现编的）。
   **compat 自动开启不再是没有离线判据的那一档**：P189 起一正一反两条腿 ——
   K = base 已在 `/inference/openai` + `*-free` ⇒ 自动开；I = 模型就在 Go
   目录里 ⇒ 必须留在 Go，不自动开、也不许改路（改前红、改后绿）。反应式
   改路本体由 H（流式）/ M（非流式 `--no-stream` 起路）钉，
   `UYA_AGENT_OPENCODE_GO_KEEP` 由 J 钉，「每进程每 `(base, model)` 只改
-  一次」由 L 钉。逐腿说明见 `docs/opencode-v2-free-tier.md` §9.1。
+  一次」由 L 钉。P205 再加两条：N = free chat 正文的**顶层键集逐键等于
+  官方 CLI v2.0.29 抓包**（六个键、无 `metadata` / `reasoning_effort`、
+  `tools[].function.strict=false`），O = **429 文案**（点名网关回的
+  `error.type`、两种可能并列、不再出现排除性断言，另含「没有 Retry-After」
+  与「非紧凑 JSON 走名字兜底」两个子现场）。本轮再补三条腿：
+  P = **429 第四态**（错误体里既无可认名字也锚不出 `error.type` ⇒ 不编名字、
+  不谈原因，只报 `Retry-After` 现算的窗口；改前那一发连窗口都不印，而诱饵体
+  会把无关的 `"type"` 印成 `error.type=WeirdThing` —— 改前红）；
+  R = **提示族的门（门外）**，钉的是 P205 遗留在 `oc_err_hint` 三个调用点上
+  的错（**不是**本轮引入）：那里原先一个门都没有，非 free 模式打第三方
+  OpenAI 兼容网关、回 `{"error":{"type":"rate_limit_exceeded"}}` 时也会印
+  「（免费档的 429 有两种可能…没被免费档放行」—— main 的 `45425bd` 实测
+  同样复现；改后门外只剩 `HTTP 429` 与「重试预算已用尽」两行；
+  Q = **门内但 free 为假**（host 伪成 `opencode.ai`）：窗口与 `error.type`
+  照印，可那两行改成「opencode 网关的 429 / 没被网关放行」——「免费档」三个
+  字从此只出现在 `cfg.opencode_free` 为真的措辞里。逐腿说明见
+  `docs/opencode-v2-free-tier.md` §9.1。
   `tls-ca` 腿 9/10、`sess-clamp-resume`、`maxtokens`、`req-build-bounds`、
   `tui-imgchip` 都在自测树里。
-* **未线上验证**：P188 / P189 的线上 200 复测仍待**出口 IP 的配额窗**（429 +
-  `Retry-After` 约 3600–4400 s；同稿 §9.3 记的就是这件事，最后一次复测后
-  仍是 429）。不影响发版门 —— §4 里没有一条依赖真网关，全是离线判据。
-  但 release notes 与推广文案**别写成「已线上验证」**。
+* **未线上验证**：线上 200 **至今未由 uya-agent 达成**，而且旧结论已经作废 ——
+  「P188 / P189 的复测仍待**出口 IP 的配额窗**」被 `11a5f5e` 记进
+  `docs/opencode-v2-free-tier.md` §4.8 的**同分钟、同 key、同出口**对照证伪
+  （官方 CLI 200 pong / uya 429），§4.9 的逐字节抓包 + MITM 腿再给反向证据
+  （网关的错误本来就分桶，一律读成配额是错的）⇒ **阻塞点已改判为请求指纹**：
+  TLS ClientHello 的 `0x11ec` / key_share、HTTP 头集与头序、body 字段集。
+  唯一可靠的判据是**同分钟对照官方 CLI 并比 `error.type`**（见
+  `docs/opencode-v2-free-tier.md` §4.8 / §4.9 / §10）。当天实测的
+  `Retry-After` 落在 3950 / 4016 / 4063 / 4276 / 4329 / 4387 / 4396 / 4442 s
+  —— 八发八个不同的值，没有固定周期可等。不影响发版门：§4 里没有一条依赖
+  真网关，全是离线判据。但 release notes 与推广文案**别写成「已线上验证」**。
 * §4 的门禁（含 §3 的 11 个文件升号）由并行工人落地后，由固定验收工人在
   生产者树跑完留回执；本文档写就时那一步还没跑，别引用本文档当回执。

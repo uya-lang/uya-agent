@@ -45,6 +45,14 @@
      仍是仓里那 32 个（名字与顺序没变，read/glob/grep/bash/write/edit 都在）
      —— 证据 /tmp/cap133/caps/p2704632-003_opencode.ai_443/10_plain_req.bin
      （键名与字节偏移写在 OFFICIAL_CHAT_KEYS 上方注释里）
+  O  P205 文案腿（free 的 429）：点名网关 error.type、两种可能并列、不再下
+     排除性断言；另含「无 Retry-After」与「非紧凑 JSON 走名字兜底」两个子现场
+  P  429 第四态（free）：错误体既无可认名字也锚不出 type ⇒ 不编名字、不谈
+     原因，只报 Retry-After 现算的窗口（无名体 + 「无关 type 排前面」诱饵体）
+  R  提示族的门（门外）：非 free + host 不是 opencode.ai ⇒ 第三方网关那发
+     429 一个字都不多印（改前的 main 同样红：三个调用点没有门）
+  Q  提示族的门（门内、free 为假）：host=opencode.ai ⇒ 窗口与 error.type
+     照印，但那两行不许出现「免费档」
 
 每条 free 场景（A-E；F 是对照组，只钉路径）钉四件事：官方头集与 ses_ 会话
 id、头排序、`<env>` 系统提示、正文**官方字段集**（P205）。
@@ -140,6 +148,42 @@ LIMIT429_BODY = json.dumps({
 }, separators=(",", ":")).encode()
 LIMIT429_TYPE = "FreeLimitGoActiveError"
 LIMIT429_RETRY_AFTER = 125
+
+# 429 的**第四态**（P 腿，P205 评审补的判据）：`oc_errtype_into` 与
+# `oc_errtype_name` 双双落空 ⇒ 关于原因一个字都不许说，但响应头给的窗口照说。
+# 这两发都在 free 模式下（过得了 `oc_hint_open` 那道门）；门外该不该印由 R 钉。
+# 两种现场：
+#   ① 纯无名体：网关换个说法，只有 message（`throttled`）—— 不许凭空点名一个
+#      error.type，也不许挑「配额窗 / 指纹」里的任何一种；
+#   ② 诱饵体：无关的 `"type"` 排在 error 对象**外面**（这次 `"error"` 是信封
+#      的**值**、真值是个字符串，`detail.type` 才是唯一的 `"type":"`）—— 旧
+#      启发式「`"error"` 之后第一处 `"type":"`」会把 DECOY429_NAME 抠成网关的
+#      错误名，这条钉的就是 `oc_errtype_into` 的锚点边界。
+DECOY429_NAME = "WeirdThing"
+QUIET429_BODY = json.dumps({"error": {"message": "throttled"}},
+                           separators=(",", ":")).encode()
+DECOY429_BODY = json.dumps({"type": "error",
+                            "detail": {"type": DECOY429_NAME},
+                            "error": "slow down"},
+                           separators=(",", ":")).encode()
+# 第四态里 stderr 不许出现的东西：编出来的类型行、这一发体里根本不存在的名字、
+# 以及任何关于「为什么是 429」的说法（谈原因的前提是网关自己给了名字）。
+TYPE_LINE_MARK = "error.type="
+CAUSE_MARKS = ("配额窗", "指纹", "两种可能", "判据只有一个")
+INVENTED_NAMES = (LIMIT429_TYPE, "FreeUsageLimitError", DECOY429_NAME)
+
+# 提示族的**门**（R / Q 腿，2026-12-21 复审补的判据）。旧代码 `oc_err_hint` 的
+# 三个调用点都没有门 ⇒ 非 free 模式打第三方 OpenAI 兼容网关（OpenRouter / DSH
+# 这类），回包 `{"error":{"type":"rate_limit_exceeded"}}` 也会印
+# 「（免费档的 429 有两种可能…②请求指纹没被免费档放行」—— 对不是 opencode 的
+# 提供方说「免费档」是指鹿为马（main 的 45425bd 实测同样复现，不是本轮引入）。
+# R 钉「门外一个字都不多印」（逐字节等于改前 main 的默认模式输出）；Q 钉
+# 「门内但 free 为假时不许出现『免费档』三字」。
+THIRD_PARTY_MODEL = "legacy-model"
+RL429_BODY = json.dumps({"error": {"type": "rate_limit_exceeded"}},
+                        separators=(",", ":")).encode()
+RL429_TYPE = "rate_limit_exceeded"
+FREE_ONLY_WORDS = ("免费档", "指纹", "两种可能", "判据只有一个", "配额窗")
 
 
 # P205 官方抓包实测（cap133，明文 MITM）：
@@ -270,6 +314,35 @@ SCENARIOS = [
         "label": "O 429 文案（不排除请求指纹）",
         "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
         "extra": [], "kind": "limit429", "want": CHAT_PATH,
+    },
+    {
+        # 429 的**第四态**：O 腿跑的是「抠得到类型」的三态，这条跑抠不到的
+        # 那一态 —— 不许出现任何 `error.type=` / 假名字 / 关于原因的说法，
+        # 但 Retry-After 与由它现算的 UTC 时刻照印（那是响应头给的事实）。
+        # 第二发是诱饵体：无关的 `"type"` 排在 error 对象外面。
+        "label": "P 429 第四态（抠不出类型 ⇒ 不编名字，只报窗口）",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "limit429_quiet", "want": CHAT_PATH,
+    },
+    {
+        # 提示族的门（门外）：不设 UYA_AGENT_OPENCODE_FREE、model 不带 -free
+        # （所以兼容层的 auto 判定也不开）、base 的 host 是 127.0.0.1 —— 这时
+        # 假网关回一发第三方形状的 429，`oc_err_hint` 必须**一个字都不多印**：
+        # 除了 `HTTP 429` 与「重试预算已用尽」那行，不许出现免费档 / 指纹 /
+        # error.type / Retry-After。改前（含 main 的 45425bd）这里是红的。
+        "label": "R 非 free 非 opencode host 的 429 一字不多印",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "gate429_off", "want": CHAT_PATH,
+        "model": THIRD_PARTY_MODEL,
+    },
+    {
+        # 提示族的门（门内、但 free 为假）：host 用明文代理伪成 opencode.ai
+        # （同 I 腿的手法）⇒ 门过，窗口与 error.type 照印；可那两行不许说
+        # 「免费档」—— 这条钉住「免费档」三个字只属于 free 模式。
+        "label": "Q 非 free + opencode host：报窗口但不提免费档",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "gate429_host", "want": CHAT_PATH,
+        "model": THIRD_PARTY_MODEL, "proxied": True,
     },
 ]
 
@@ -1221,6 +1294,145 @@ def run_429_leg(mock, env, ws, sc):
     return notes
 
 
+def quiet_note_text(stderr):
+    """只留 uya 自己写的提示行。
+
+    `out_diag` 会把假网关的**原文错误体**按 `body: …` 抄进 stderr（流式那条
+    收口路上），那是「网关说了什么」，不是「uya 编了什么」。第四态问的正是
+    后者，所以先把预览行摘掉再判「有没有编一个名字」。
+    """
+    keep = []
+    for ln in stderr.splitlines():
+        if ln.startswith("body: ") or ln.startswith("model/gateway error: "):
+            continue
+        keep.append(ln)
+    return "\n".join(keep)
+
+
+def run_429_quiet_leg(mock, env, ws, sc):
+    """P（429 第四态）：认不出 error.type ⇒ 不编名字、不谈原因，只报窗口。
+
+    `oc_429_note` 有一条 O 腿没盖到的路径：`oc_errtype_into` 与
+    `oc_errtype_name` 都落空。改动前它一个字都不印（连响应头明写的
+    Retry-After 也吞了）；现在要求「只报事实」——窗口那一截照印，原因一句不提。
+    第二发是诱饵体（无关 `"type"` 排在 error 对象外），钉的是锚点收紧之后
+    不会把 `WeirdThing` 当成网关的错误名印出去。
+    """
+    e = dict(env)
+    e["UYA_AGENT_OPENCODE_FREE"] = "1"
+    e["UYA_AGENT_API_KEY"] = "public"
+    notes = []
+    for tag, body in (("无名体", QUIET429_BODY),
+                      ("无关 type 排前面", DECOY429_BODY)):
+        mock.reset([(OPENAI_BASE, 429, body,
+                     {"Retry-After": str(LIMIT429_RETRY_AFTER)})])
+        proc = run_agent(e, mock.port, ws, sc)
+        reqs = mock.take()
+        if proc.returncode == 0:
+            fail("P: %s 的 429 必须以失败收口" % tag, proc, reqs)
+        if not reqs:
+            fail("P: %s：假网关一发都没收到" % tag, proc, reqs)
+        if "HTTP 429" not in proc.stderr:
+            fail("P: %s：没报状态码那一行: %r" % (tag, proc.stderr[-400:]),
+                 proc, reqs)
+        note = quiet_note_text(proc.stderr)
+        if TYPE_LINE_MARK in note:
+            fail("P: %s：抠不出类型却仍印了 %r（等于编一个名字）: %r"
+                 % (tag, TYPE_LINE_MARK, note[-400:]), proc, reqs)
+        for name in INVENTED_NAMES:
+            if name in note:
+                fail("P: %s：印了这一发体里根本不存在的错误名 %r: %r"
+                     % (tag, name, note[-400:]), proc, reqs)
+        for word in CAUSE_MARKS:
+            if word in note:
+                fail("P: %s：认不出 error.type 还在咬死原因（出现 %r）: %r"
+                     % (tag, word, note[-400:]), proc, reqs)
+        if FORBIDDEN_429_PHRASE in note:
+            fail("P: %s：又冒出那句排除性断言" % tag, proc, reqs)
+        want = "Retry-After=%d s" % LIMIT429_RETRY_AFTER
+        if want not in note:
+            fail("P: %s：窗口那一截没印出来（缺 %r）: %r"
+                 % (tag, want, note[-400:]), proc, reqs)
+        if " UTC " not in note:
+            fail("P: %s：没由 Retry-After 反推 UTC 时刻: %r"
+                 % (tag, note[-400:]), proc, reqs)
+        notes.append("%s：无 error.type、无原因，只报 %s + UTC 时刻"
+                     % (tag, want))
+    return notes
+
+
+def nonfree_env(env):
+    """非 free 现场：不碰 UYA_AGENT_OPENCODE_FREE（base_env 已摘掉），model
+    不带 -free ⇒ 兼容层的 auto 判定（V2 端点 + -free）也不开。UA 与验收工人
+    的探针同一份。"""
+    e = dict(env)
+    e["UYA_AGENT_API_KEY"] = "k"
+    e["UYA_AGENT_USER_AGENT"] = "legacy/9"
+    return e
+
+
+def run_gate_off_leg(mock, env, ws, sc):
+    """R（提示族的门 · 门外）：非 free 且 host 不是 opencode.ai ⇒ 一字不多印。
+
+    现场（2026-12-21 验收实测，main 的 45425bd 同样复现）：假网关回第三方
+    OpenAI 兼容形状的 429（`{"error":{"type":"rate_limit_exceeded"}}`，带
+    Retry-After），旧代码 `oc_err_hint` 没有门 ⇒ 对 OpenRouter / DSH 这类
+    提供方也印「（免费档的 429 有两种可能…没被免费档放行」。改后门外必须与
+    main 的默认模式输出逐字节一致：只有状态码与「重试预算已用尽」两行。
+    """
+    e = nonfree_env(env)
+    mock.reset([(OPENAI_BASE, 429, RL429_BODY,
+                 {"Retry-After": str(LIMIT429_RETRY_AFTER)})])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("R: 429 必须以失败收口", proc, reqs)
+    if len(reqs) < 1:
+        fail("R: 假网关一发都没收到", proc, reqs)
+    if "HTTP 429" not in proc.stderr:
+        fail("R: 没报状态码那一行: %r" % proc.stderr[-400:], proc, reqs)
+    note = quiet_note_text(proc.stderr)
+    for word in FREE_ONLY_WORDS + (TYPE_LINE_MARK, "Retry-After"):
+        if word in note:
+            fail("R: 门外还在说 opencode 的话（出现 %r）: %r"
+                 % (word, note[-400:]), proc, reqs)
+    for ln in note.splitlines():
+        if ln.startswith("  （") and "重试预算已用尽" not in ln:
+            fail("R: 门外多印了解释行: %r" % ln, proc, reqs)
+    return ["reqs=%d 门外无声：%s / error.type= / Retry-After 一个字不印"
+            % (len(reqs), FREE_ONLY_WORDS[0])]
+
+
+def run_gate_host_leg(mock, env, ws, sc):
+    """Q（提示族的门 · 门内但 free 为假）：host=opencode.ai ⇒ 报窗口不提免费档。
+
+    反证面：如果门被写成「只认 free 位」，这条现场会被整段沉默 —— 那等于把
+    P205 立的「把网关 error.type 交给用户」在 opencode Go 目录（非 free 也常
+    打它）上砍掉。所以门内断言「该说的都在」，门外才有 R。
+    """
+    e = nonfree_env(env)
+    mock.reset([(OPENAI_BASE, 429, RL429_BODY,
+                 {"Retry-After": str(LIMIT429_RETRY_AFTER)})])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("Q: 429 必须以失败收口", proc, reqs)
+    if len(reqs) != 1:
+        fail("Q: 只许发一发，实发 %d" % len(reqs), proc, reqs)
+    if get_exact(reqs[0]["headers"], "Host") != "opencode.ai":
+        fail("Q: 伪装的 host 没生效: %r" % norm_line(reqs[0]), proc, reqs)
+    assert_no_compat(reqs[0], "Q")     # free 必须是关的，否则这条钉不到门
+    note = quiet_note_text(proc.stderr)
+    if "免费档" in note:
+        fail("Q: 非 free 模式还在说「免费档」: %r" % note[-400:], proc, reqs)
+    for want in ("两种可能", "error.type=%s" % RL429_TYPE,
+                 "Retry-After=%d s" % LIMIT429_RETRY_AFTER, " UTC "):
+        if want not in note:
+            fail("Q: 门内该说的没印（缺 %r）: %r" % (want, note[-400:]),
+                 proc, reqs)
+    return ["reqs=1 host=opencode.ai free=off：报窗口与 error.type，不提免费档"]
+
+
 KIND_RUNNERS = {
     "react": run_react_leg,
     "stay": run_stay_leg,
@@ -1228,6 +1440,9 @@ KIND_RUNNERS = {
     "once": run_once_leg,
     "fields": run_fields_leg,
     "limit429": run_429_leg,
+    "limit429_quiet": run_429_quiet_leg,
+    "gate429_off": run_gate_off_leg,
+    "gate429_host": run_gate_host_leg,
 }
 
 
