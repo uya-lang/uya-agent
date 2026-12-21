@@ -13691,3 +13691,38 @@ JSON；leaf SHA256、JA4 一致。05:2xZ Console key+时间编码 sid 官方头/
 `/image clear` 同步清输入行 token，提交入队前 `tui_submit_push` 剥离 token。
 滚动模式不加 chip（只有 notice）；web 端靠帧 SGR 自动生效。详情见
 `docs/tui-image-chip-design.md`。
+
+### 19.64 P204：worker cfg 副本改写父进程的全局显示与会话索引
+
+症状：会话**中途**信息行的「模型 · 提供方 · 强度」自己变了，没人敲过 `/model`
+或 `/effort`，而且变完不回来；`/sessions` 里这一条的模型也跟着变成另一个。
+
+根因：派发带 `profile=` 的子代理时，worker 路线是在**父进程内**准备的 ——
+`deleg_profile_cfg`（`src/agent/deleg.uya`）先 `deleg_clone_cfg` 克隆出 dst，
+再对 dst 调 `agent_model_apply(..., "worker-profile", false)` 与
+`agent_effort_apply(...)`。而这两个 apply 的收口无条件做两件父进程才该做的事：
+
+- `agent_model_refresh_ui` 写 `tui_set_model` / `tui_set_effort` 的**全局**
+  状态（`src/term/tui/status.uya` 的 `g_tui_model` / `g_tui_provider` /
+  `g_tui_effort`）⇒ 父信息行被换成 worker 那条路线；
+- `agent_model_log` 往父 `g_sess` 追加 `session/model` 事件，并把索引里的
+  `g_sess.model` 改写成 worker 的模型 ⇒ `--resume` 与 `/sessions` 跟着错。
+
+修法（最小收口，只给「克隆出来的副本」打标）：`Config` 加 `worker_cfg: bool`
+（`cfg_default()` 为 false）；`deleg_clone_cfg` 设 `dst.worker_cfg = true`
+（这是父进程内所有 worker cfg 的唯一漏斗，apply 发生在克隆之后，标记已就位）；
+`agent_model_refresh_ui` 与 `agent_model_log` 入口判该标记直接 return。
+`agent_route_apply` / `agent_ctxwin_settle` / `agent_maxtokens_settle` /
+`agent_vision_settle` 照旧作用在 dst 上 —— worker 拿到的路线本来就该来自
+profile，坏的只是「写父进程的全局显示与会话记录」。
+副作用范围要说清：子代理是 **fork 不 exec**，子进程里那遍 `deleg_clone_cfg`
+同样带标记，所以 worker 进程内的运行期 apply 也不再刷它自己的信息行 / 不再往
+自己的会话记 `session/model`（worker 开机那一行由 `tui_state_init` 落，
+不受守卫影响，显示仍是对的）。
+
+自测：`selftest[worker-effort]` 新增 `ws_profile_ui_round` —— 父模型/父提供方/
+父档位先钉进 TUI 状态与会话索引（并把 `g_sess.save` 开成 true，否则日志那半边
+走不到、断言是假绿），再按 delta/a-two/off 这个三样都不同的 profile 走
+`deleg_profile_cfg`；断言 dst 三样**都变了**（apply 仍生效），而
+`tui_state_model()` / `tui_state_provider()` / `tui_state_effort()` 与
+`g_sess.model` **都没变**。详情见 `docs/fix-worker-profile-ui-pollution.md`。
