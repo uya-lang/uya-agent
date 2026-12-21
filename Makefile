@@ -2088,10 +2088,16 @@ e2e-user-agent: build
 #   /zen/go/v1，不被搬走、不被套兼容层；host 现场靠明文代理绝对形式伪装）·
 #   J UYA_AGENT_OPENCODE_GO_KEEP=1 完全不改路，吃那条 400 + 可行动报错 ·
 #   K 兼容层自动开启的正腿（base 已在 V2 端点 + -free）·
-#   L 改路每进程一次（V2 也回那条 400 时不许抖第三发）。
-# 两条断言钉在**线上字节**上，不是 `--print-config` 的自述：
-#   ① body 的 session_id（chat 的 metadata / responses 的 client_metadata）与头
-#      `x-opencode-session` 逐字节相同，且形状是 ses_ + 12 位小写 hex + 14 位 base62；
+#   L 改路每进程一次（V2 也回那条 400 时不许抖第三发）·
+#   N P205 官方字段集（free chat 的顶层键集逐键等于抓包那六个，且每一项
+#   tools[].function 带 strict:false）· O P205 文案（429 提示不再下「不是 uya 的
+#   请求构造问题」这种排除性结论，并把网关的 error.type 报出来）。
+# 断言钉在**线上字节**上，不是 `--print-config` 的自述：
+#   ① 会话身份（P205 按官方抓包改写）：chat 侧 body **不含 metadata** ——
+#      官方正文里没有这个键，会话身份只走头；responses 侧没有官方样本，
+#      继续钉现状（client_metadata.session_id 与头 `x-opencode-session` 逐字节
+#      相同）。`ses_` + 12 位小写 hex（时间编码）+ 14 位 base62 的形状与四个
+#      会话头同值，原样钉在**头**上；
 #   ② free 模式 responses 的系统条目 role 必须是 `system`，不是 `developer`。
 # 不挂进 selftest-fast：那里的 FAST_ROUNDS 是 `--selftest` 的 .uya 轮次清单
 # （按 UYA_SELFTEST_<轮>_ONLY 分发），本条是一条独立的 e2e 目标。
@@ -2104,7 +2110,7 @@ e2e-opencode-free: build
 	env -i PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
 		PYTHONUTF8=1 PYTHONIOENCODING=utf-8 \
 		python3 $(CURDIR)/testdata/opencode_native_selftest.py; \
-	echo "e2e-opencode-free: 通过（两形状 · sid 同源 · 反应式改路 · 回归钉子）"
+	echo "e2e-opencode-free: 通过（两形状 · 官方字段集 · 头侧 sid 同源 · 反应式改路 · 回归钉子 · 429 文案）"
 
 # CLI flag 回归：--dsh-home / --no-dsh-config / --strict-dsh-config 决定「去哪儿读设置」，
 # 必须在下一次加载之前生效（曾经因为完整 CLI 解析排在加载之后而三个 flag 全部静默失效，
