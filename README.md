@@ -62,10 +62,17 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 
 | | |
 |---|---|
-| **9 MB、静态链接** | 8.92 MB 单文件，无 `PT_INTERP`、无 `NEEDED`（`make link-audit` 每次构建都核）。拷到没有编译器的机器上就能跑 |
+| **9 MB、静态链接** | 一个文件，无 `PT_INTERP`、无 `NEEDED`（`make link-audit` 每次核） |
 | **自包含工具链** | `uya/` 里带编译器与标准库（2.4 MB），`make build` 不需要先装任何东西 |
 | **零外部运行时** | 不引 xterm.js、不走 CDN、不装 zlib —— 浏览器界面的终端解释器与 JPEG 编码器都是本仓自己写的 |
 | **离线可证** | 104 处断言、35 个 `make e2e-*`、内置 mock LLM：`make selftest` 全程不联网 |
+
+> **体积按发布产物说，别只报一个数**：Releases 上下载到的
+> `uya-agent-linux-x86_64` 实测 10,580,944 字节（10.58 MB，v1.3.0 没
+> strip）；`strip --strip-all` 后 8,050,560 字节（8.05 MB）——发布流水线
+> 已补上 strip，从下一版起挂的就是这份。未 strip 的本机构建是
+> 8,924,232 字节（8.92 MB），它拷到没有编译器的机器上照样能跑；
+> 发布产物大小随 runner 工具链浮动。
 
 **约束链**（这不是炫技，是三个约束一路推下来的结果）：
 
