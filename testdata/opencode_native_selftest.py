@@ -53,9 +53,28 @@
      429 一个字都不多印（改前的 main 同样红：三个调用点没有门）
   Q  提示族的门（门内、free 为假）：host=opencode.ai ⇒ 窗口与 error.type
      照印，但那两行不许出现「免费档」
+  S  P206 门内正腿：Go 端点那条 400 的原文只有 message（§4.7），旧触发面只认
+     错误名 MissingSessionID ⇒ 改前门内也一个字不印（拿 main 跑这条是红的）；
+     改后必须点名 x-opencode-session 并给出去哪儿开的下一步
+  T  P206 门内反腿：同一个 400 落在门外（非 free 且非 opencode host）⇒
+     与 main 逐字一致地沉默，一字不多印
 
 每条 free 场景（A-E；F 是对照组，只钉路径）钉四件事：官方头集与 ses_ 会话
 id、头排序、`<env>` 系统提示、正文**官方字段集**（P205）。
+
+P206 把「官方头集」升级成**逐字节头序对齐**：官方那一发是「应用头块按头名
+ASCII 升序（大写在前）+ 运行时尾段 Connection → Accept → Host →
+Content-Length」，所以判据从「尾部三条 + 应用块有序」改成**全头序逐条相等**
+（`OFFICIAL_HDR_ORDER`），并钉四件新事实：
+  ① 官方会话头是**全小写** `x-session-id`；大写 `X-Session-Id` 不许再发
+     （抓包里官方没有大写这份，两条同发等于让网关看到重复身份）；
+  ② 官方 `Accept: */*`，且落在**运行时尾段**（不是应用块里的
+     text/event-stream）—— 由 net/httpc 的 bun 分支补，agent 侧不发；
+  ③ 每发带 `b3`（zipkin 单头四段形）与 `traceparent`（W3C 形），同一发内
+     两条共用 trace 与 span，且值不许是常量（trace id 会话级复用）；
+  ④ 两个身份 env：`UYA_AGENT_OPENCODE_ORG_ID`（配了才有 x-opencode-org-id）
+     与 `UYA_AGENT_OPENCODE_PROJECT`（配了 project 才不再是 global）。A 腿带
+     identity 现场，B/C/D/E 不配 ⇒ 同一份判据钉住「未配置时与 main 逐字相同」。
 
 P205 把「正文会话身份」那条判据（P188 的①）**按官方抓包改写了**：
 官方 opencode CLI v2.0.29 主 POST 的正文顶层只有
@@ -115,14 +134,32 @@ WHITELIST = {"bash", "shell", "read", "glob", "grep", "edit", "write",
              "task"}
 OLD_HDRS = {"Session-Id", "x-deepseek-harness-session-id",
             "x-uya-subagent"}
+# P206 逐字节对齐官方抓包（/tmp/cap133/caps/p2704632-003_opencode.ai_443/
+# 10_plain_req.bin）：会话头是**全小写** `x-session-id`（旧的大写 `X-Session-Id`
+# 官方根本不发），外加每条都带的 `b3` / `traceparent`；`x-opencode-org-id`
+# 只在配了 UYA_AGENT_OPENCODE_ORG_ID 时出现（默认不配 ⇒ 缺席）。
 OC_HDRS = {"Accept", "Authorization", "Content-Type", "User-Agent",
-           "X-Session-Id", "x-opencode-client", "x-opencode-project",
+           "b3", "traceparent", "x-opencode-client", "x-opencode-project",
            "x-opencode-session", "x-opencode-session-id",
-           "x-session-affinity"}
+           "x-session-affinity", "x-session-id"}
+# 官方那一发的**线上头序**（未配置 org-id 时的形状；`Accept-Encoding` 本仓
+# 不发 —— 没有解压器，代价与工作量见 P206 报告的「已知缺口」）。
+# 前 11 条是应用头块（Bun 按头名 ASCII 升序排，大写在前），后面 4 条是
+# Bun 的 fetch 自己补的运行时尾段：Connection → Accept → Host → Content-Length。
+OFFICIAL_HDR_ORDER = ["Authorization", "Content-Type", "User-Agent", "b3",
+                      "traceparent", "x-opencode-client", "x-opencode-project",
+                      "x-opencode-session", "x-opencode-session-id",
+                      "x-session-affinity", "x-session-id",
+                      "Connection", "Accept", "Host", "Content-Length"]
+# zipkin 单头 + W3C traceparent 的形状（抓包实测：b3 = trace-span-1-parent，
+# traceparent = 00-trace-span-01，**同一发里两条共用 trace 与 span**）。
+B3_RE = re.compile(r"^([0-9a-f]{32})-([0-9a-f]{16})-1-([0-9a-f]{16})$")
+TP_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-01$")
 # 只有兼容层才会发的头（`x-opencode-session` 不在里面：普通模式对 opencode.ai
 # 也会发这一份防御头，值是旧口径的 session-…，所以它的判据单独写）。
-COMPAT_ONLY = {"x-opencode-session-id", "x-session-affinity", "X-Session-Id",
-               "x-opencode-client", "x-opencode-project"}
+COMPAT_ONLY = {"x-opencode-session-id", "x-session-affinity", "x-session-id",
+               "x-opencode-client", "x-opencode-project", "x-opencode-org-id",
+               "b3", "traceparent"}
 # Go 目录内的 -free 模型（docs/opencode-v2-free-tier.md §11 那条实测 200
 # 的通路）：P188 的误伤现场，I 腿钉的就是它不许被搬走、不许被套兼容层。
 GO_CATALOG_FREE = "subq-savant-1.4-free"
@@ -205,6 +242,18 @@ OFFICIAL_FORBIDDEN_KEYS = {"metadata", "reasoning_effort", "max_tokens",
 OFFICIAL_MAX_TOKENS = 32000
 # 官方 tools[].function 的键序（body+8605 起逐项解析；strict 恒为最后一个键）。
 OFFICIAL_FN_KEYS = ["name", "description", "parameters", "strict"]
+# P206：两个身份 env 的**占位**取值（不是任何真账号 —— 判据只问「配了才发、
+# 发的就是配置里那一串」，网关侧也不校验它们的形状）。
+IDENTITY = {"org": "org_P206FAKE000000000000000000",
+            "project": "0123456789abcdef0123456789abcdef01234567"}
+# P206 的 `MissingSessionID` 现场（docs/opencode-v2-free-tier.md §4.7 原文）：
+# Go 端点从 2026-12-21 起对缺会话头的请求一律 400，而回包里**只有 message 这一
+# 句**，没有 `MissingSessionID` 这个串 ⇒ 只认错误名的旧判据一个字都不印（S 腿
+# 在 main 上就是这么红的）。
+MISS_SID_BODY = json.dumps({"error": {
+    "message": "Request is missing x-opencode-session and cannot be routed "
+               "efficiently"}}, separators=(",", ":")).encode()
+MISS_SID_NAME_MARK = "x-opencode-session"
 # 免费门槛的白名单项（官方 tools 里有 read/glob/grep/shell…；uya 对应的是
 # read/glob/grep/bash/write/edit）。改名/删项都算回归。
 FREE_WHITELIST_TOOLS = ["read", "glob", "grep", "bash", "write", "edit"]
@@ -218,9 +267,9 @@ FORBIDDEN_429_PHRASE = "不是 uya 的请求构造问题"
 # 依赖 Go 前缀改路）/ unwant（没改路时落在哪儿，用来判 SKIP 而不是 FAIL）
 SCENARIOS = [
     {
-        "label": "A free chat stream",
+        "label": "A free chat stream（+ 身份头 env 已配）",
         "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
-        "extra": [], "want": CHAT_PATH,
+        "extra": [], "want": CHAT_PATH, "identity": IDENTITY,
     },
     {
         "label": "B free chat --no-stream",
@@ -343,6 +392,21 @@ SCENARIOS = [
         "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
         "extra": [], "kind": "gate429_host", "want": CHAT_PATH,
         "model": THIRD_PARTY_MODEL, "proxied": True,
+    },
+    {
+        # P206 的正腿：Go 端点那条 400 只带 message（§4.7 原文），而旧触发面认的是
+        # 错误名 `MissingSessionID` ⇒ 改前连门内都一个字不印（拿 main 跑这条红）。
+        "label": "S 门内 400 缺会话头 ⇒ 点名 x-opencode-session",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "missid_in", "want": CHAT_PATH,
+    },
+    {
+        # P206 的反腿：同一个 400 落在门外（非 free、host=127.0.0.1）必须沉默 ——
+        # 放宽触发面不许把话说到第三方网关脸上（与 R 腿同一条纪律）。
+        "label": "T 门外 400 缺会话头 一字不多印",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "missid_out", "want": CHAT_PATH,
+        "model": THIRD_PARTY_MODEL,
     },
 ]
 
@@ -627,6 +691,7 @@ def base_env(tmp):
                 "UYA_AGENT_REASONING_EFFORT", "UYA_AGENT_PROVIDER",
                 "UYA_AGENT_OPENCODE_GO_KEEP",
                 "UYA_AGENT_OPENCODE_FREE_ROUTE",
+                "UYA_AGENT_OPENCODE_ORG_ID", "UYA_AGENT_OPENCODE_PROJECT",
                 "DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
         env.pop(key, None)
     env["HOME"] = tmp
@@ -680,54 +745,117 @@ def assert_sid_shape(sid, req):
              % (n_ms, now_lo, diff), reqs=[req])
 
 
-def assert_oc_headers(hdrs, req):
+def hdr_names(req):
+    """落盘请求的**线上头序**（头名原样大小写）。"""
+    lines = req["head"].decode("latin-1").split("\r\n")[1:]
+    return [ln.split(":", 1)[0] for ln in lines if ln]
+
+
+def assert_oc_headers(hdrs, req, identity=None):
+    """free 那一发的**头集**：逐条等于官方抓包那 11/12 条（配了 org-id 才 12）。
+
+    `identity` = {"org": …, "project": …}：给了就必须带上，且值逐字相等；
+    没给 ⇒ `x-opencode-org-id` 不许出现、`x-opencode-project` 仍是 `global`
+    —— 这一支钉的就是「两个新 env 未设置时报文与 main 逐字节相同」那条红线。
+    """
     old = [k for k, _ in hdrs if k in OLD_HDRS]
     if old:
         fail("仍发了旧头: %s" % old, reqs=[req])
+    if "X-Session-Id" in [k for k, _ in hdrs]:
+        fail("大写 X-Session-Id 不许再发（官方只有小写 x-session-id，"
+             "两条同发会让网关看到重复身份）", reqs=[req])
+    want = set(OC_HDRS)
+    if identity:
+        want.add("x-opencode-org-id")
     names = [k for k, _ in hdrs
              if k not in ("Connection", "Host", "Content-Length")]
-    if set(names) != OC_HDRS:
+    if set(names) != want:
         fail("OpenCode 头集合不对: %s" % sorted(names), reqs=[req])
     if get_exact(hdrs, "User-Agent") != "opencode/latest/2.0.29/cli":
         fail("User-Agent 不对: %r" % get_exact(hdrs, "User-Agent"),
              reqs=[req])
     if get_exact(hdrs, "x-opencode-client") != "cli":
         fail("x-opencode-client 不对", reqs=[req])
-    if get_exact(hdrs, "x-opencode-project") != "global":
-        fail("x-opencode-project 不对", reqs=[req])
+    if identity:
+        if get_exact(hdrs, "x-opencode-org-id") != identity["org"]:
+            fail("x-opencode-org-id 没带上配置值: %r"
+                 % get_exact(hdrs, "x-opencode-org-id"), reqs=[req])
+        if get_exact(hdrs, "x-opencode-project") != identity["project"]:
+            fail("x-opencode-project 没换成真 hash: %r"
+                 % get_exact(hdrs, "x-opencode-project"), reqs=[req])
+    else:
+        if get_exact(hdrs, "x-opencode-project") != "global":
+            fail("未配置时 project 必须仍是 global", reqs=[req])
     if get_exact(hdrs, "Content-Type") != "application/json":
         fail("Content-Type 不对", reqs=[req])
-    if get_exact(hdrs, "Accept") != "text/event-stream":
-        fail("Accept 不对", reqs=[req])
+    # P206：官方是 `Accept: */*`（不是 text/event-stream），而且它落在 **Bun 的
+    # 运行时尾段**（Connection 之后、Host 之前）—— 顺序由 assert_header_order 钉。
+    if get_exact(hdrs, "Accept") != "*/*":
+        fail("Accept 不对（官方实测 */*）: %r" % get_exact(hdrs, "Accept"),
+             reqs=[req])
     if get_exact(hdrs, "Authorization") != "Bearer public":
         fail("Authorization 不对", reqs=[req])
     sids = {
-        "x-opencode-session-id": get_exact(hdrs,
-                                           "x-opencode-session-id"),
+        "x-opencode-session-id": get_exact(hdrs, "x-opencode-session-id"),
         "x-opencode-session": get_exact(hdrs, "x-opencode-session"),
         "x-session-affinity": get_exact(hdrs, "x-session-affinity"),
-        "X-Session-Id": get_exact(hdrs, "X-Session-Id"),
+        "x-session-id": get_exact(hdrs, "x-session-id"),
     }
     vals = set(sids.values())
     if len(vals) != 1 or None in vals:
         fail("四个会话头不等或缺失: %s" % sids, reqs=[req])
     sid = vals.pop()
     assert_sid_shape(sid, req)
+    assert_trace_hdrs(hdrs, req)
     return sid
 
 
-def assert_header_order(head, req):
+def assert_trace_hdrs(hdrs, req):
+    """b3 / traceparent：形状 + 同一发内两条必须共用 trace 与 span。
+
+    抓包实测（cap133 002/003）：b3 = `<trace>-<span>-1-<parent>`、
+    traceparent = `00-<trace>-<span>-01`，两发的 trace 相同（会话级）而
+    span/parent 各不相同（每发新摇）。值写死成常量就等于伪造指纹，
+    所以「不许是 0/全 f 这类一眼假的常量」也在这里钉。
+    """
+    b3 = get_exact(hdrs, "b3")
+    tp = get_exact(hdrs, "traceparent")
+    mb = B3_RE.match(b3 or "")
+    mt = TP_RE.match(tp or "")
+    if not mb:
+        fail("b3 不是 zipkin 单头形 <32hex>-<16hex>-1-<16hex>: %r" % b3,
+             reqs=[req])
+    if not mt:
+        fail("traceparent 不是 W3C 形 00-<32hex>-<16hex>-01: %r" % tp,
+             reqs=[req])
+    if mb.group(1) != mt.group(1) or mb.group(2) != mt.group(2):
+        fail("b3 与 traceparent 的 trace/span 不同源（官方同一发里是同一对）:"
+             " b3=%r traceparent=%r" % (b3, tp), reqs=[req])
+    for v in (mb.group(1), mb.group(2), mb.group(3)):
+        if len(set(v)) < 4:
+            fail("追踪 id 看着像写死的常量: %r" % v, reqs=[req])
+
+
+def assert_header_order(head, req, identity=None):
+    """**逐字节比头序**：必须等于官方那一发（含小写 x-session-id 与尾段的 Accept）。
+
+    这一条是 P206 的落点：官方 Bun 把应用头按头名 ASCII 升序排（大写在前），
+    再把运行时尾段按 Connection → Accept → Host → (Accept-Encoding) →
+    Content-Length 补上。少一条、错一处大小写、把 Accept 排进应用块，都会红。
+    """
     lines = [ln for ln in head.decode("latin-1").split("\r\n")[1:] if ln]
     names = [ln.split(":", 1)[0] for ln in lines]
     if "Accept-Encoding" in names:
-        fail("不该发 Accept-Encoding", reqs=[req])
-    if names[-3:] != ["Connection", "Host", "Content-Length"]:
-        fail("尾部头顺序不对: %s" % names[-5:], reqs=[req])
+        fail("不该发 Accept-Encoding（仓内无解压器，发了就拿到解不开的 body）",
+             reqs=[req])
+    want = list(OFFICIAL_HDR_ORDER)
+    if identity:
+        want.insert(want.index("x-opencode-project"), "x-opencode-org-id")
+    if names != want:
+        fail("头序/大小写不是官方那一份:\n       got =%s\n       want=%s"
+             % (names, want), reqs=[req])
     if get_exact(parse_headers(head), "Connection") != "keep-alive":
         fail("Connection 不是 keep-alive", reqs=[req])
-    user = names[:-3]
-    if user != sorted(user):
-        fail("用户头未按 ASCII 排序: %s" % user, reqs=[req])
 
 
 def tool_names(tools, shape):
@@ -950,6 +1078,12 @@ def run_free_leg(mock, env, ws, sc):
     if not sc.get("auto"):
         e["UYA_AGENT_OPENCODE_FREE"] = "1"
     e["UYA_AGENT_API_KEY"] = "public"
+    ident = sc.get("identity")
+    if ident:
+        # P206 的两个身份 env：只有这条腿设，其余 free 腿（B/C/D/E）保持不配
+        # ⇒ 同一份判据里「配了才发、未配置逐字节等于 main」两面都有现场。
+        e["UYA_AGENT_OPENCODE_ORG_ID"] = ident["org"]
+        e["UYA_AGENT_OPENCODE_PROJECT"] = ident["project"]
     mock.reset(sc.get("rules"))
     proc = run_agent(e, mock.port, ws, sc)
     reqs = mock.take()
@@ -977,11 +1111,14 @@ def run_free_leg(mock, env, ws, sc):
                  proc, reqs)
     if sc.get("minimal"):
         return ["reqs=%d path=%s（对照组只钉路径）" % (len(reqs), got)]
-    sid = assert_oc_headers(req["headers"], req)
-    assert_header_order(req["head"], req)
+    sid = assert_oc_headers(req["headers"], req, ident)
+    assert_header_order(req["head"], req, ident)
     data = json.loads(req["body"].decode("utf-8"))
     assert_env_body(data, req, ws, sc["shape"], sc.get("model", FREE_MODEL))
     assert_body_sid(data, sc["shape"], sid, req)
+    if ident:
+        return ["reqs=%d sid=%s org=%s… path=%s"
+                % (len(reqs), sid, ident["org"][:12], got)]
     return ["reqs=%d sid=%s path=%s" % (len(reqs), sid, got)]
 
 
@@ -1013,8 +1150,9 @@ def run_legacy_leg(mock, env, ws):
     if get_exact(hdrs, "Authorization") != "Bearer k":
         fail("G: Authorization 不对", reqs=[req])
     for name in ("x-opencode-client", "x-opencode-project",
-                 "x-session-affinity", "X-Session-Id",
-                 "x-opencode-session", "x-opencode-session-id"):
+                 "x-opencode-org-id", "x-session-affinity", "x-session-id",
+                 "x-opencode-session", "x-opencode-session-id",
+                 "b3", "traceparent"):
         if name in names:
             fail("G: 不该有 opencode 头 %s" % name, reqs=[req])
     data = json.loads(req["body"].decode("utf-8"))
@@ -1217,9 +1355,36 @@ def run_fields_leg(mock, env, ws, sc):
     n_strict = sum(1 for t in tools
                    if isinstance(t.get("function"), dict)
                    and t["function"].get("strict") is False)
+    # P206 的子现场：**同一进程两发** compat 请求必须复用同一个 trace id
+    # （官方抓包 002/003 两发的 trace 相同、span 与 parent 各发不同）。
+    # 现场用「显式 free + Go 前缀 + 网关回那条 400」凑出两发 compat 请求 ——
+    # 反应式改路重发那一发也是兼容层口径，于是同一进程里就有两条 b3。
+    e2 = dict(e)
+    sc2 = dict(sc)
+    sc2["base"] = GO_BASE
+    mock.reset([(GO_BASE, 400, NOTGO_BODY)])
+    proc2 = run_agent(e2, mock.port, ws, sc2)
+    reqs2 = mock.take()
+    if len(reqs2) != 2:
+        fail("N: trace 复用现场凑不出两发（实发 %d）" % len(reqs2),
+             proc2, reqs2)
+    traces = []
+    for i, req in enumerate(reqs2):
+        b3 = get_exact(req["headers"], "b3")
+        if b3 is None:
+            fail("N: 第 %d 发没有 b3（两发都该是 compat 口径）: %s"
+                 % (i + 1, hdr_names(req)), reqs=reqs2)
+        traces.append(b3.split("-"))
+    if traces[0][0] != traces[1][0]:
+        fail("N: 同一会话两发的 trace id 不同（官方是复用的）: %s vs %s"
+             % (traces[0][0], traces[1][0]), reqs=reqs2)
+    if traces[0][1] == traces[1][1]:
+        fail("N: 两发的 span id 相同 ⇒ span 没做到每发新摇", reqs=reqs2)
     return ["reqs=1 sid=%s keys=%s" % (sid, sorted(data.keys())),
             "tools n=%d strict=false %d 个（含 %s…）"
-            % (len(names), n_strict, ",".join(names[:6]))]
+            % (len(names), n_strict, ",".join(names[:6])),
+            "两发复用 trace=%s…，span %s≠%s"
+            % (traces[0][0][:12], traces[0][1], traces[1][1])]
 
 
 def run_429_leg(mock, env, ws, sc):
@@ -1361,6 +1526,73 @@ def run_429_quiet_leg(mock, env, ws, sc):
     return notes
 
 
+def run_missid_in_leg(mock, env, ws, sc):
+    """S（P206 的正腿）：门内遇到 §4.7 那条 400 ⇒ 必须点名 x-opencode-session。
+
+    现场（docs/opencode-v2-free-tier.md §4.7，2026-12-21 复测）：Go 端点对缺
+    `x-opencode-session` 的请求一律 400，回体**只有 message 这一句**
+    （`Request is missing x-opencode-session and cannot be routed efficiently`），
+    里面并没有 `MissingSessionID` 这个串。改动前 `oc_err_hint` 只认那个串
+    ⇒ free 模式下这一发**一个字都不提示**（拿 main 的产物跑这条就是红的）。
+    改后：门内必须印出点名那个头名、并且给出「去哪儿开」的可行动下一步。
+    """
+    e = dict(env)
+    e["UYA_AGENT_OPENCODE_FREE"] = "1"
+    e["UYA_AGENT_API_KEY"] = "public"
+    mock.reset([(OPENAI_BASE, 400, MISS_SID_BODY, {})])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("S: 400 必须以失败收口", proc, reqs)
+    if len(reqs) != 1:
+        fail("S: 只许发一发，实发 %d" % len(reqs), proc, reqs)
+    if "HTTP 400" not in proc.stderr:
+        fail("S: 没报状态码那一行: %r" % proc.stderr[-400:], proc, reqs)
+    note = quiet_note_text(proc.stderr)
+    if MISS_SID_NAME_MARK not in note:
+        fail("S: 门内没点名 x-opencode-session（网关说的就是那个头）: %r"
+             % note[-400:], proc, reqs)
+    if "UYA_AGENT_OPENCODE_FREE=1" not in note:
+        fail("S: 提示没给「去哪儿开」这一步 ⇒ 不可行动: %r" % note[-400:],
+             proc, reqs)
+    hint = [ln for ln in note.splitlines() if ln.startswith("  （")]
+    if not hint:
+        fail("S: 没有解释行（提示族被门挡掉了？）: %r" % note[-400:],
+             proc, reqs)
+    return ["reqs=1 门内点名 %s + 给出开关" % MISS_SID_NAME_MARK]
+
+
+def run_missid_out_leg(mock, env, ws, sc):
+    """T（P206 的反腿）：门外（非 free 且非 opencode host）同一发 400 ⇒ 沉默。
+
+    钉的是「放宽触发面」的副作用：新判据认的是 message 正文那句
+    `Request is missing x-opencode-session`，而第三方 OpenAI 兼容网关完全可能
+    回一句带同样字样的话。那时对非 opencode 的提供方讲 opencode 的会话头就是
+    指鹿为马 ⇒ 门外必须与 main 的默认模式输出逐字一致：只有状态码那一行。
+    """
+    e = nonfree_env(env)
+    mock.reset([(OPENAI_BASE, 400, MISS_SID_BODY, {})])
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("T: 400 必须以失败收口", proc, reqs)
+    if len(reqs) != 1:
+        fail("T: 只许发一发，实发 %d" % len(reqs), proc, reqs)
+    assert_no_compat(reqs[0], "T")
+    if "HTTP 400" not in proc.stderr:
+        fail("T: 没报状态码那一行: %r" % proc.stderr[-400:], proc, reqs)
+    note = quiet_note_text(proc.stderr)
+    for word in (MISS_SID_NAME_MARK, "ses_", "兼容模式"):
+        if word in note:
+            fail("T: 门外还在说 opencode 会话头的话（出现 %r）: %r"
+                 % (word, note[-400:]), proc, reqs)
+    for ln in note.splitlines():
+        if ln.startswith("  （") and "重试预算已用尽" not in ln:
+            fail("T: 门外多印了解释行: %r" % ln, proc, reqs)
+    return ["reqs=1 门外无声：%s / ses_ / 兼容模式 一个字不印"
+            % MISS_SID_NAME_MARK]
+
+
 def nonfree_env(env):
     """非 free 现场：不碰 UYA_AGENT_OPENCODE_FREE（base_env 已摘掉），model
     不带 -free ⇒ 兼容层的 auto 判定（V2 端点 + -free）也不开。UA 与验收工人
@@ -1443,6 +1675,8 @@ KIND_RUNNERS = {
     "limit429_quiet": run_429_quiet_leg,
     "gate429_off": run_gate_off_leg,
     "gate429_host": run_gate_host_leg,
+    "missid_in": run_missid_in_leg,
+    "missid_out": run_missid_out_leg,
 }
 
 

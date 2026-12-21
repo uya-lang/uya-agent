@@ -2099,6 +2099,12 @@ e2e-user-agent: build
 #      相同）。`ses_` + 12 位小写 hex（时间编码）+ 14 位 base62 的形状与四个
 #      会话头同值，原样钉在**头**上；
 #   ② free 模式 responses 的系统条目 role 必须是 `system`，不是 `developer`。
+#   ③ P206：free 那一发的**头序逐条等于官方抓包**（`OFFICIAL_HDR_ORDER`：会话头
+#      是全小写 `x-session-id`、`Accept: */*` 落在运行时尾段、每发带 b3 +
+#      traceparent 且两 header 同源）；两个身份头只走配置
+#      （`UYA_AGENT_OPENCODE_ORG_ID` / `UYA_AGENT_OPENCODE_PROJECT`，未设置时报文
+#      与改前逐字相同 —— A 腿配、B/C/D/E 不配，正反同判据）；§4.7 那条只带
+#      message 的 400 在门内必须点名 `x-opencode-session`、门外一字不印（S/T）。
 # 不挂进 selftest-fast：那里的 FAST_ROUNDS 是 `--selftest` 的 .uya 轮次清单
 # （按 UYA_SELFTEST_<轮>_ONLY 分发），本条是一条独立的 e2e 目标。
 # 行宽豁免：Makefile 的注释行带 target/变量语义，折行会改 recipe 结构。
@@ -2110,7 +2116,7 @@ e2e-opencode-free: build
 	env -i PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
 		PYTHONUTF8=1 PYTHONIOENCODING=utf-8 \
 		python3 $(CURDIR)/testdata/opencode_native_selftest.py; \
-	echo "e2e-opencode-free: 通过（两形状 · 官方字段集 · 头侧 sid 同源 · 反应式改路 · 回归钉子 · 429 文案）"
+	echo "e2e-opencode-free: 通过（头序逐字节 · 身份 env · 缺会话头门）"
 
 # CLI flag 回归：--dsh-home / --no-dsh-config / --strict-dsh-config 决定「去哪儿读设置」，
 # 必须在下一次加载之前生效（曾经因为完整 CLI 解析排在加载之后而三个 flag 全部静默失效，
