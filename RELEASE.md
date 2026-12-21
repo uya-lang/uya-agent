@@ -101,6 +101,9 @@ make build STATIC=1 && make link-audit
 cp build/uya-agent uya-agent-linux-x86_64
 chmod 755 uya-agent-linux-x86_64
 strip --strip-all uya-agent-linux-x86_64   # 8.92 MB→8.05 MB（实测 2026-12-21，能跑）
+# ↑ release.yml 的流水线从下一版起也做这一步（v1.3.0 资产 10,580,944
+#   字节就是漏了它）；对外写体积一律按 strip 后的数说，并带上未 strip
+#   的那份 —— 发布产物大小随 runner 工具链浮动，只报一个小数会被打脸。
 sha256sum uya-agent-linux-x86_64 > SHA256SUMS
 gh release create v1.3.0 uya-agent-linux-x86_64 SHA256SUMS \
    --title "uya-agent v1.3.0" --generate-notes
