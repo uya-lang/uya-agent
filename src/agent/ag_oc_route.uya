@@ -1,6 +1,7 @@
 // src/agent/ag_oc_route.uya — OpenCode 网关适配：V2 免费档兼容层 + Go 目录反应式改路
 //
-// 本文件：ses_ 会话 id 生成、兼容层官方头集、Go→V2 反应式改路的判据与状态、
+// 本文件：ses_ 会话 id 生成、兼容层官方头集（含 b3 / traceparent 追踪头）、
+// Go→V2 反应式改路的判据与状态、
 // 兼容层自动开启与它的共同后果、opencode 网关错误的人话提示。
 // 不变量：改路只换 **path 前缀**（scheme/host/端口/协议后缀原样保留）；同一进程
 // 对同一 (base, model) 最多改路一次；`UYA_AGENT_OPENCODE_GO_KEEP=1` 时一个字节
@@ -111,6 +112,9 @@ fn opencode_sid_into(sid: &byte) bool {
     }
     opencode_sid_fill(sid, &dig[0]);
     opencode_sid_copy(&g_oc_sid[0], sid);
+    // P206：会话换了 ⇒ trace id 跟着换（官方的 trace id 是会话级的，见上面
+    // 抓包读法）。span id 不受影响 —— 它本来就每发现摇。
+    g_oc_trace_ready = false;
     var i: usize = 0;
     while i < 8 {
         g_oc_src_dig[i] = dig[i];
@@ -132,39 +136,179 @@ fn opencode_hdr_into(out: &Buf, name: &const byte,
     return buf_append_cstr(out, "\r\n");
 }
 
-// OpenCode 免费门户的官方请求头集：四个同值会话头 + client/project
-// 标记 + Content-Type/Accept/Authorization；不发旧的 DSH / 子代理头。
+// ============================================================
+// P206：W3C traceparent + zipkin b3 —— 官方每条请求都带这两个追踪头
+//
+// 抓包现场（/tmp/cap133/caps/p2704632-002_…/10_plain_req.bin 的 title POST 与
+// -003_…/10_plain_req.bin 的主 POST，两份**同一个** trace id）：
+//   b3:          53d689d57df2d28f3f3bba5ef7d983d9-ca9e56a8098ec076-1-ed4651d6ac6257bc
+//   traceparent: 00-53d689d57df2d28f3f3bba5ef7d983d9-ca9e56a8098ec076-01
+//   b3:          53d689d57df2d28f3f3bba5ef7d983d9-b64e1a401e6e3cee-1-05efb7285d7caabd
+//   traceparent: 00-53d689d57df2d28f3f3bba5ef7d983d9-b64e1a401e6e3cee-01
+// ⇒ 读法：b3 是 zipkin 单头的四段形 `<traceId>-<spanId>-<sampled>-<parentSpanId>`
+//   （两发的 spanId 与 parentSpanId 都不同，traceId 相同）；traceparent 是 W3C
+//   标准形 `00-<traceId>-<spanId>-01`，且**与同一发的 b3 共用 spanId**。
+//   所以本仓的口径：trace id 会话级复用一份、span id 与 parent id 每发现摇。
+// 值一律来自 /dev/urandom（写死常量等于自证是伪造的指纹；读不到才退化成
+//   时钟 + pid + 请求计数过 sha256，见 `oc_rand_hex` 的兜底分支）。
+// ============================================================
+
+// 会话级 trace id（32 位小写 hex）：与 g_oc_sid 同一份生命周期 —— 会话源换了
+// 才重摇（`opencode_sid_into` 的重摇分支里一起作废）。
+var g_oc_trace: [byte: 33] = [0: 33];
+var g_oc_trace_ready: bool = false;
+// 每发的 span / parent id（各 16 位小写 hex）。
+var g_oc_span: [byte: 17] = [0: 17];
+var g_oc_parent: [byte: 17] = [0: 17];
+// urandom 读不到时的兜底计数器（保证同一毫秒内的两发也不同）。
+var g_oc_rng_ctr: u64 = 0;
+
+// n 字节内核熵 → 小写 hex（写 2n 个字符）。成功返回 true。
+fn oc_urandom_hex(dst: &byte, n: usize) bool {
+    var raw: [byte: 16] = [0: 16];
+    if n > 16 {
+        return false;
+    }
+    var dev: [byte: 13] = "/dev/urandom";
+    const fd: i32 = sys_open(&dev[0] as *const byte, O_RDONLY as i32, 0) catch {
+        -1;
+    };
+    if fd < 0 {
+        return false;
+    }
+    var off: usize = 0;
+    var ok: bool = true;
+    while off < n {
+        // 行宽豁免：catch 的兜底值不能断行
+        const got: isize = sys_read(fd, &raw[off], n - off) catch { 0 as isize; };
+        if got <= 0 {
+            ok = false;
+            break;
+        }
+        off = off + (got as usize);
+    }
+    _ = sys_close(fd) catch {};
+    if !ok {
+        return false;
+    }
+    _ = hex_of(&raw[0], n, dst);
+    return true;
+}
+
+// 摇 n 字节随机并写成小写 hex。`/dev/urandom` 优先；读不到（容器 / 裸环境）
+// 退化成 sha256(墙钟 ‖ pid ‖ 自增计数) 的前 n 字节 —— 弱，但仍然每发不同，
+// 且不会退回到「写死一个常量」那个更糟的档位。与 `sess_new_id` 同一取舍。
+fn oc_rand_hex(dst: &byte, n: usize) void {
+    if oc_urandom_hex(dst, n) {
+        return;
+    }
+    g_oc_rng_ctr = g_oc_rng_ctr +% (1 as u64);
+    var mix: [byte: 24] = [0: 24];
+    const t: u64 = ua_now_ms();
+    const pid: i64 = sys_getpid() catch { 0 as i64; };
+    var i: usize = 0;
+    while i < 8 {
+        const sh: i32 = (i as i32) * 8;
+        mix[i] = (((t >> sh) & (255 as u64)) as byte);
+        mix[8 + i] = ((((pid as u64) >> sh) & (255 as u64)) as byte);
+        mix[16 + i] = (((g_oc_rng_ctr >> sh) & (255 as u64)) as byte);
+        i = i + 1;
+    }
+    var dig: [byte: 32] = [0: 32];
+    sha256_digest(mix[0: 24], dig[0: 32]);
+    var j: usize = 0;
+    while j < n {
+        const hi: byte = ((dig[j] as i32) >> 4) as byte;
+        const lo: byte = ((dig[j] as i32) & 15) as byte;
+        dst[j * 2] = oc_hex_digit(hi);
+        dst[j * 2 + 1] = oc_hex_digit(lo);
+        j = j + 1;
+    }
+}
+
+// 单个 nibble → 小写 hex 字符（兜底分支自己转，不复用 hex_of 的切片形参）。
+fn oc_hex_digit(v: byte) byte {
+    if v < 10 {
+        return ((48 as i32) + (v as i32)) as byte;
+    }
+    return ((97 as i32) + (v as i32) - 10) as byte;
+}
+
+// trace id：会话级复用。第一次用到（或会话源换过、被 `opencode_sid_into` 的
+// 重摇分支作废之后）现摇 16 字节 → 32 位小写 hex，之后整进程复用同一份。
+fn oc_trace_ready() void {
+    if g_oc_trace_ready {
+        return;
+    }
+    oc_rand_hex(&g_oc_trace[0], 16);
+    g_oc_trace[32] = 0;
+    g_oc_trace_ready = true;
+}
+
+// 每发一对新 span / parent（16 位小写 hex，见上面抓包读法）。
+fn oc_span_hex(dst: &byte) void {
+    oc_rand_hex(dst, 8);
+    dst[16] = 0;
+}
+
+// 追加 b3 + traceparent 两条（顺序无妨：net/httpc 的 bun 形状段按头名 ASCII 重排，
+// 官方那两份里 b3 恰好在 traceparent 之前，排序结果一致）。
+fn oc_trace_hdrs_into(out: &Buf) bool {
+    oc_trace_ready();
+    oc_span_hex(&g_oc_span[0]);
+    oc_span_hex(&g_oc_parent[0]);
+    if !buf_append_cstr(out, "b3: " as &const byte) {
+        return false;
+    }
+    if !buf_append(out, &g_oc_trace[0], 32) {
+        return false;
+    }
+    if !buf_append_cstr(out, "-" as &const byte) {
+        return false;
+    }
+    if !buf_append(out, &g_oc_span[0], 16) {
+        return false;
+    }
+    if !buf_append_cstr(out, "-1-" as &const byte) {
+        return false;
+    }
+    if !buf_append(out, &g_oc_parent[0], 16) {
+        return false;
+    }
+    if !buf_append_cstr(out, "\r\ntraceparent: 00-" as &const byte) {
+        return false;
+    }
+    if !buf_append(out, &g_oc_trace[0], 32) {
+        return false;
+    }
+    if !buf_append_cstr(out, "-" as &const byte) {
+        return false;
+    }
+    if !buf_append(out, &g_oc_span[0], 16) {
+        return false;
+    }
+    return buf_append_cstr(out, "-01\r\n" as &const byte);
+}
+
+// OpenCode 免费门户的官方请求头集（P206 逐字节对齐官方 CLI v2.0.29 抓包）：
+//
+// 证据：/tmp/cap133/caps/p2704632-003_opencode.ai_443/10_plain_req.bin（主 POST）
+// 的应用头块**逐字节按头名 ASCII 升序**（大写段 Authorization < Content-Type <
+// User-Agent 在前，b3 < traceparent < x-… 在后），net/httpc 的 bun 形状段正是
+// 按 ASCII 排序 + 固定尾段（Connection / Accept / Host / Content-Length），而
+// 官方的尾段顺序恰好也是这个。所以这里只负责**头名大小写与取值**：
+//   * `x-session-id` 官方是**全小写**这份（uya 旧的大写 `X-Session-Id` 会被
+//     ASCII 排序插到 User-Agent 后面 —— 官方没有大写这份，两者只许发一个）；
+//   * `Accept` 官方在**尾段**且值是 `*/*`（不是应用头块里的 text/event-stream）
+//     —— 由 `bun_emit_request` 的尾段补，这里不发；
+//   * `b3` / `traceparent` 每条都带（会话级 trace id + 每发新 span）；
+//   * `x-opencode-org-id` 只在 `UYA_AGENT_OPENCODE_ORG_ID` 配了才发；
+//   * `x-opencode-project` 配了 `UYA_AGENT_OPENCODE_PROJECT` 才用真 hash，
+//     否则保持改前的 `global`（未配置时与 main 逐字节相同）；
+//   * 不发旧的 DSH / 子代理头，也不发 `Accept-Encoding`（仓里没有解压器）。
 fn build_headers_opencode_free(cfg: &const Config, out: &Buf) bool {
     var sid: [byte: 30] = [0: 30];
     if !opencode_sid_into(&sid[0]) {
-        return false;
-    }
-    if !opencode_hdr_into(out,
-        "x-opencode-session-id: " as &const byte, &sid[0], 30) {
-        return false;
-    }
-    if !opencode_hdr_into(out,
-        "x-opencode-session: " as &const byte, &sid[0], 30) {
-        return false;
-    }
-    if !opencode_hdr_into(out,
-        "x-session-affinity: " as &const byte, &sid[0], 30) {
-        return false;
-    }
-    if !opencode_hdr_into(out,
-        "X-Session-Id: " as &const byte, &sid[0], 30) {
-        return false;
-    }
-    if !buf_append_cstr(out, "x-opencode-client: cli\r\n") {
-        return false;
-    }
-    if !buf_append_cstr(out, "x-opencode-project: global\r\n") {
-        return false;
-    }
-    if !buf_append_cstr(out, "Content-Type: application/json\r\n") {
-        return false;
-    }
-    if !buf_append_cstr(out, "Accept: text/event-stream\r\n") {
         return false;
     }
     if cfg.api_key.len > 0 {
@@ -173,6 +317,47 @@ fn build_headers_opencode_free(cfg: &const Config, out: &Buf) bool {
             cfg.api_key.ptr as &const byte, cfg.api_key.len) {
             return false;
         }
+    }
+    if !buf_append_cstr(out, "Content-Type: application/json\r\n") {
+        return false;
+    }
+    if !oc_trace_hdrs_into(out) {
+        return false;
+    }
+    if !buf_append_cstr(out, "x-opencode-client: cli\r\n") {
+        return false;
+    }
+    if cfg.oc_org_id.len > 0 {
+        if !opencode_hdr_into(out,
+            "x-opencode-org-id: " as &const byte,
+            cfg.oc_org_id.ptr as &const byte, cfg.oc_org_id.len) {
+            return false;
+        }
+    }
+    if cfg.oc_project.len > 0 {
+        if !opencode_hdr_into(out,
+            "x-opencode-project: " as &const byte,
+            cfg.oc_project.ptr as &const byte, cfg.oc_project.len) {
+            return false;
+        }
+    } else if !buf_append_cstr(out, "x-opencode-project: global\r\n") {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-opencode-session: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-opencode-session-id: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-session-affinity: " as &const byte, &sid[0], 30) {
+        return false;
+    }
+    if !opencode_hdr_into(out,
+        "x-session-id: " as &const byte, &sid[0], 30) {
+        return false;
     }
     return true;
 }
@@ -250,6 +435,15 @@ fn tools_put_strict(out: &Buf, tool: &const byte) bool {
 // 那一支共用一份字面量 —— 两处各写一遍迟早写岔。
 const OC_GO_MISS: &const byte =
     "isn't included in OpenCode Go" as &const byte;
+
+// P206：网关说「这一发没有会话头，路由不了」时的**两种**原文形态（§4.7 实测）：
+// 错误名 `MissingSessionID` 与 message 正文 `Request is missing x-opencode-session
+// and cannot be routed efficiently`。旧代码只认前者 ⇒ 对只带 message 的那份回包
+// **一个字都不印**（e2e 的 S 腿钉的就是这个现场，改前红）。判据按「两个名字任一
+// 命中」，仍然只在 `oc_hint_open` 那道门内开口。
+const OC_SID_TYPE: &const byte = "MissingSessionID" as &const byte;
+const OC_SID_MSG: &const byte =
+    "Request is missing x-opencode-session" as &const byte;
 
 // Go 前缀改路只印一次的标记（每个请求都会走 api_url_into，刷屏没人读）。
 var g_oc_route_noted: bool = false;
@@ -973,8 +1167,12 @@ fn oc_err_hint(cfg: &const Config, status: i32, p: &const byte,
         return;
     }
     const open: bool = oc_hint_open(cfg);
-    if status == 400 && oc_has_cstr(p, n,
-        "MissingSessionID" as &const byte) {
+    // P206：触发面从「只认错误名」放宽到「错误名 **或** §4.7 那句 message 原文」
+    // —— 网关对 Go 端点缺会话头回的那一发里根本没有 `MissingSessionID` 这个串
+    // （e2e 的 S 腿拿 §4.7 原文复现，改前的 main 在这里一个字都不印）。
+    // **门照旧**：门外（非 free 且 host 不是 opencode.ai）依旧一个字不多。
+    if status == 400 && (oc_has_cstr(p, n, OC_SID_TYPE)
+        || oc_has_cstr(p, n, OC_SID_MSG)) {
         if !open {
             return;
         }
