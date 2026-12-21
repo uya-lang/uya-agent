@@ -40,15 +40,33 @@
      不许再抖第三发（提示行也只印一次）
   M  同 H，但第一发走**非流式**那条腿（--no-stream）：改路后兼容层强制 stream
      —— 钉的是 agent_step_plain 上那个 arm 点（流式那侧由 H 钉）
+  N  P205 官方字段集腿（free chat）：body 顶层键集**逐键等于**抓包那六个、
+     tools[] 每项 function.strict=false 且是 function 的最后一个键、工具表
+     仍是仓里那 32 个（名字与顺序没变，read/glob/grep/bash/write/edit 都在）
+     —— 证据 /tmp/cap133/caps/p2704632-003_opencode.ai_443/10_plain_req.bin
+     （键名与字节偏移写在 OFFICIAL_CHAT_KEYS 上方注释里）
 
 每条 free 场景（A-E；F 是对照组，只钉路径）钉四件事：官方头集与 ses_ 会话
-id、头排序、`<env>` 系统提示、正文会话身份；其中两条是 P188 新加的硬断言：
+id、头排序、`<env>` 系统提示、正文**官方字段集**（P205）。
 
-  ① body 的 session_id（chat 的 `metadata.session_id` / responses 的
-     `client_metadata.session_id`）与头 `x-opencode-session` **逐字节相同**，
-     且形状是 `ses_` + 12 位小写 hex（时间编码）+ 14 位 base62；
-  ② free 模式下 responses 的 system 条目 role 必须是 `"system"`，
-     不是 `"developer"`。
+P205 把「正文会话身份」那条判据（P188 的①）**按官方抓包改写了**：
+官方 opencode CLI v2.0.29 主 POST 的正文顶层只有
+`model / messages / tools / stream / stream_options / max_completion_tokens`
+六个键，**没有** `metadata`、也没有 `reasoning_effort`、也没有 `max_tokens`
+（键名是 `max_completion_tokens`）。会话身份只走请求头。于是：
+
+  ① chat 侧：body **不许含 `metadata` 键**（`assert_no_body_metadata`）。
+     P188 的「body 与头逐字节同源」在 chat 侧被推翻 —— 官方 body 里根本没有
+     这个字段，保留一个官方没有的字段本身就是差异。`ses_` 形状与「四个会话头
+     同值」的同源要求**原样保留在头上**（`assert_oc_headers` +
+     `assert_sid_shape`，一个字节没松）。
+     responses 侧（无官方抓包）继续钉它**现状**：`client_metadata.session_id`
+     与头 `x-opencode-session` 逐字节相同（`assert_body_sid_meta`）—— 这是
+     钉形状不回归，不是「官方这么发」的证据，已知缺口见文件末「未对齐」。
+  ② free 模式下 responses 的 system 条目 role 必须是 `"system"`（原样保留）。
+
+新增的字段集判据全部指向抓包的具体键/字节（`OFFICIAL_CHAT_KEYS` 上方注释），
+不是「对本实现成立」的自证。
 
 P189 判据（改路不再按「-free 后缀」预判，改由网关告诉我们）：改路是
 **反应式**的 —— 默认不动用户的 base，只有请求在 Go 前缀上真的收到 400 且
@@ -108,6 +126,49 @@ NOTGO_BODY = json.dumps({"error": {"code": "model_not_in_go", "message":
     "Model %s isn't included in OpenCode Go. Use the OpenCode AI Gateway "
     "V2 endpoint instead." % FREE_MODEL}}).encode()
 NOTGO_MARK = "isn't included in OpenCode Go"
+
+# 官方 429 的原文（cap133 caps/p2704632-003_opencode.ai_443/11_plain_resp.bin，
+# Content-Length 378；响应头带 `Retry-After: 4442`）。这里照抄它的**结构与键**，
+# 只把 org id / 链接换成占位值 —— 判据要指向网关真实会回的那份形状。
+LIMIT429_BODY = json.dumps({
+    "type": "error",
+    "error": {"type": "FreeLimitGoActiveError",
+              "message": "Free usage limit reached. This workspace has "
+                         "OpenCode Go: switch to an OpenCode Go model.",
+              },
+    "metadata": {"workspace": "org_PLACEHOLDER", "reason": "go_active"},
+}, separators=(",", ":")).encode()
+LIMIT429_TYPE = "FreeLimitGoActiveError"
+LIMIT429_RETRY_AFTER = 125
+
+
+# P205 官方抓包实测（cap133，明文 MITM）：
+#   /tmp/cap133/caps/p2704632-003_opencode.ai_443/10_plain_req.bin
+#   body 自绝对偏移 809 起、共 22232 字节，逐键解析结果：
+#     顶层键恰好六个：model / messages / tools / stream / stream_options /
+#       max_completion_tokens（最后一个在 body+22202，值 32000）
+#     顶层**没有** metadata / reasoning_effort / max_tokens / temperature / store
+#     tools[] 每项 = {"type":"function","function":{name,description,parameters,
+#       strict}}，`"strict":false` 是 function 的最后一个键（body+10148 起
+#       连续三处 `"strict":false}},{"type":"function"...`；末项是
+#       `..."additionalProperties":false},"strict":false}}]`）
+# 本套件的 env（UYA_AGENT_MAX_TOKENS=32000 / CONTEXT_WINDOW=200000）与抓包同值，
+# 所以「值 == 32000」这条判据有官方字节可指（body+22202），不是拍脑袋。
+OFFICIAL_CHAT_KEYS = {"model", "messages", "tools", "stream",
+                      "stream_options", "max_completion_tokens"}
+OFFICIAL_FORBIDDEN_KEYS = {"metadata", "reasoning_effort", "max_tokens",
+                           "temperature", "store"}
+OFFICIAL_MAX_TOKENS = 32000
+# 官方 tools[].function 的键序（body+8605 起逐项解析；strict 恒为最后一个键）。
+OFFICIAL_FN_KEYS = ["name", "description", "parameters", "strict"]
+# 免费门槛的白名单项（官方 tools 里有 read/glob/grep/shell…；uya 对应的是
+# read/glob/grep/bash/write/edit）。改名/删项都算回归。
+FREE_WHITELIST_TOOLS = ["read", "glob", "grep", "bash", "write", "edit"]
+# 429 文案（P205）：这句已被 2026-12-21 的同分钟对照实测证伪 —— 官方 CLI 200、
+# uya 429（同 key / 同出口 / 同分钟），且 MITM 腿里官方自己也拿到
+# FreeLimitGoActiveError(go_active)。文案不许再出现下面这句排除性断言。
+FORBIDDEN_429_PHRASE = "不是 uya 的请求构造问题"
+
 
 # 场景表：label / base / api / shape / want（期望请求行）/ route（是否
 # 依赖 Go 前缀改路）/ unwant（没改路时落在哪儿，用来判 SKIP 而不是 FAIL）
@@ -190,6 +251,25 @@ SCENARIOS = [
         "label": "L 改路每进程一次（V2 也 400）",
         "base": GO_BASE, "api": "openai-completions", "shape": "chat",
         "extra": [], "kind": "once",
+    },
+    {
+        # P205 判据本体：free chat 的正文**顶层键集逐键等于官方抓包**（见
+        # OFFICIAL_CHAT_KEYS 上方），tools[] 每项带 function.strict=false。
+        # 与 A/B 的分工：A/B 逐条给诊断信息，这条钉「整个键集不多不少」。
+        "label": "N 官方字段集（free chat 逐键 + strict）",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "fields", "want": CHAT_PATH,
+    },
+    {
+        # P205 文案腿：假网关回官方那发 429（错误体逐字节照抄
+        # caps/p2704632-003/11_plain_resp.bin 的 error.type/metadata.reason），
+        # 提示行必须①点名 error.type ②两种可能并列 ③不再出现排除性断言；
+        # 第二发不带 Retry-After ⇒ 必须老实说「没拿到可读的 Retry-After」；
+        # 第三发把错误体换成**非紧凑** JSON ⇒ 结构抠不出值时必须有名字兜底
+        # （旧文案的触发面是「名字出现在体里」，钉覆盖面不变窄）。
+        "label": "O 429 文案（不排除请求指纹）",
+        "base": OPENAI_BASE, "api": "openai-completions", "shape": "chat",
+        "extra": [], "kind": "limit429", "want": CHAT_PATH,
     },
 ]
 
@@ -377,9 +457,10 @@ class MockServer:
     def reset(self, rules=None):
         """清落盘请求 + 换回话表；每条腿开跑前必须调一次。
 
-        `rules` 是 [(path 前缀, 状态码, 响应体)]：按序取第一个命中的；一条都不
-        命中就回默认的 200 pong。回话表**只决定网关怎么答**，不参与判据 ——
-        判据全在落盘的请求字节里。
+        `rules` 是 [(path 前缀, 状态码, 响应体[, 额外响应头 dict])]：按序取第一个
+        命中的；一条都不命中就回默认的 200 pong。回话表**只决定网关怎么答**，
+        不参与判据 —— 判据全在落盘的请求字节里。第 4 项（P205 的 O 腿用）给
+        429 那种必须带 `Retry-After` 的现场补响应头；不写就没有。
         """
         with self.lock:
             self.reqs = []
@@ -387,9 +468,13 @@ class MockServer:
 
     def _reply_for(self, req, body):
         """按回话表决定这一发怎么回（默认按请求形状回 200 pong）。"""
-        for prefix, status, payload in list(self.rules):
+        extra = {}
+        for rule in list(self.rules):
+            prefix, status, payload = rule[0], rule[1], rule[2]
+            extra = rule[3] if len(rule) > 3 and isinstance(rule[3], dict) \
+                else {}
             if norm_path(req).startswith(prefix):
-                return status, payload, "application/json"
+                return status, payload, "application/json", extra
         stream = False
         try:
             data = json.loads(body.decode("utf-8"))
@@ -403,7 +488,7 @@ class MockServer:
         else:
             payload = sse_body("pong") if stream else json_body("pong")
         return 200, payload, ("text/event-stream" if stream
-                              else "application/json")
+                              else "application/json"), {}
 
     def _accept(self):
         self.srv.settimeout(0.2)
@@ -427,11 +512,16 @@ class MockServer:
                    "headers": parse_headers(head)}
             with self.lock:
                 self.reqs.append(req)
-                status, payload, ctype = self._reply_for(req, body)
+                got4 = self._reply_for(req, body)
+                status, payload, ctype, extra = got4
+            reason = "OK" if status == 200 else "Too Many Requests" \
+                if status == 429 else "Bad Request"
             resp = ("HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
-                    "Content-Length: %d\r\nConnection: close\r\n\r\n"
-                    % (status, "OK" if status == 200 else "Bad Request",
-                       ctype, len(payload)))
+                    "Content-Length: %d\r\nConnection: close\r\n"
+                    % (status, reason, ctype, len(payload)))
+            for k, v in (extra or {}).items():
+                resp += "%s: %s\r\n" % (k, v)
+            resp += "\r\n"
             conn.sendall(resp.encode() + payload)
         except OSError:
             pass
@@ -581,7 +671,7 @@ def tool_names(tools, shape):
     return names
 
 
-def assert_tools(tools, shape, req):
+def assert_tools(tools, shape, req, strict=False):
     if not isinstance(tools, list) or not tools:
         fail("tools 不是非空数组: %r" % (tools,), reqs=[req])
     if shape == "chat":
@@ -590,6 +680,26 @@ def assert_tools(tools, shape, req):
                    t.get("function"), dict)]
         if bad:
             fail("chat 工具不是 {type,function:{name}} 嵌套形状", reqs=[req])
+        if strict:
+            # P205：官方抓包每一项都在 **function 对象的最后一个键**发
+            # `"strict":false`（cap133 body+10148 起三处
+            # `"strict":false}},{"type":"function","function":{`；末项
+            # `..."additionalProperties":false},"strict":false}}]`）。
+            # 位置也要对：加在 tools[] 顶层不算对齐。
+            for t in tools:
+                fn = t["function"]
+                if "strict" not in fn:
+                    fail("P205：tools[%r] 的 function 缺 strict 键"
+                         % fn.get("name"), reqs=[req])
+                if fn["strict"] is not False:
+                    fail("P205：strict 必须是 false（官方实测值），实为 %r"
+                         % (fn["strict"],), reqs=[req])
+                if list(fn.keys())[-1] != "strict":
+                    fail("P205：strict 不是 function 的最后一个键: %s"
+                         % list(fn.keys()), reqs=[req])
+                if "strict" in t:
+                    fail("P205：strict 跑到了 tools[] 顶层（官方在 function "
+                         "里）: %s" % list(t.keys()), reqs=[req])
     else:
         # responses 是扁平形状：name 在条目顶层，不能再套 function。
         bad = [t for t in tools
@@ -597,6 +707,13 @@ def assert_tools(tools, shape, req):
                or "function" in t]
         if bad:
             fail("responses 工具不是扁平形状（应为 tools[].name）", reqs=[req])
+        if strict:
+            # P205 边界：responses 一侧**没有**官方抓包（cap133 只解出 chat
+            # 那条腿）⇒ 扁平形状一个字都不许跟着改，包括不许补 strict。
+            hit = [t.get("name") for t in tools if "strict" in t]
+            if hit:
+                fail("P205：responses 腿无官方样本，tools 不该被补 strict: %s"
+                     % hit[:5], reqs=[req])
     names = tool_names(tools, shape)
     hits = WHITELIST.intersection(names)
     if len(hits) < 2:
@@ -618,21 +735,102 @@ def assert_env_text(content, req, ws):
              % content[:160], reqs=[req])
 
 
-def assert_body_sid(data, shape, sid, req):
-    """新断言①：正文会话身份与头 x-opencode-session 逐字节相同。"""
-    key = "metadata" if shape == "chat" else "client_metadata"
-    md = data.get(key)
+def assert_no_body_metadata(data, req):
+    """P205 改写 P188 的断言①（chat 侧）：官方正文里**没有** metadata 键。
+
+    证据：cap133 caps/p2704632-003/10_plain_req.bin 的 body（22232 字节）顶层
+    逐键解析只有 model/messages/tools/stream/stream_options/
+    max_completion_tokens；会话身份只走四个同值的 ses_ 请求头。
+    「ses_ 形状 + 四个头同值」的同源要求由 assert_oc_headers /
+    assert_sid_shape 继续钉在**头**上，一个字节没放松。
+    """
+    if "metadata" in data:
+        fail("P205：free chat 的 body 不该含 metadata（官方正文没这个键，"
+             "sid 只走头）: metadata=%r keys=%s"
+             % (data.get("metadata"), sorted(data.keys())), reqs=[req])
+    if "reasoning_effort" in data:
+        fail("P205：free chat 的 body 不该含 reasoning_effort（官方实测无此"
+             "键；--effort 只在非 free 模式与 responses 腿生效）: keys=%s"
+             % sorted(data.keys()), reqs=[req])
+
+
+def assert_body_sid_meta(data, shape, sid, req):
+    """responses 侧：继续钉**现状**（client_metadata.session_id 与头同源）。
+
+    口径写清楚：这一条不是「官方这么发」的证据 —— cap133 没抓到官方的
+    /responses 请求。它是 P205 的边界条款「缺官方样本就不许凭猜改形状」的
+    回归钉：谁哪天动了 responses 的正文，这条必须响。
+    """
+    if shape != "responses":
+        fail("assert_body_sid_meta 只该给 responses 腿调（chat 侧见 "
+             "assert_no_body_metadata）", reqs=[req])
+    md = data.get("client_metadata")
     if not isinstance(md, dict):
-        fail("断言①：body 缺 %s（会话身份没有正文副本）: keys=%s"
-             % (key, sorted(data.keys())), reqs=[req])
+        fail("responses 腿现状：body 缺 client_metadata: keys=%s"
+             % sorted(data.keys()), reqs=[req])
     got = md.get("session_id")
     if not isinstance(got, str):
-        fail("断言①：%s.session_id 不是字符串: %r" % (key, got),
-             reqs=[req])
+        fail("responses 腿现状：client_metadata.session_id 不是字符串: %r"
+             % (got,), reqs=[req])
     if got.encode("utf-8") != sid.encode("utf-8"):
-        fail("断言①：body %s.session_id 与头 x-opencode-session 不同源："
-             "body=%r header=%r" % (key, got, sid), reqs=[req])
+        fail("responses 腿现状：client_metadata.session_id 与头 "
+             "x-opencode-session 不同源: body=%r header=%r" % (got, sid),
+             reqs=[req])
     assert_sid_shape(got, req)
+
+
+def assert_body_sid(data, shape, sid, req):
+    """按形状分流：chat 走 P205 的新事实，responses 钉现状（无官方样本）。"""
+    if shape == "chat":
+        assert_no_body_metadata(data, req)
+    else:
+        assert_body_sid_meta(data, shape, sid, req)
+
+
+def assert_official_chat_fields(data, raw, req):
+    """P205 主判据：free chat 正文的顶层键集**逐键等于**官方抓包那六个。
+
+    每条都指回 cap133 的字节（见 OFFICIAL_CHAT_KEYS 上方注释）；不做任何
+    「对本实现成立」的自证 —— 键集、键值、tools[].function 的键序全部来自
+    官方明文请求。
+    """
+    got = set(data.keys())
+    if got != OFFICIAL_CHAT_KEYS:
+        fail("P205：顶层键集与官方抓包不等 缺=%s 多=%s"
+             % (sorted(OFFICIAL_CHAT_KEYS - got), sorted(got - OFFICIAL_CHAT_KEYS)),
+             reqs=[req])
+    for k in OFFICIAL_FORBIDDEN_KEYS:
+        if k in data:
+            fail("P205：官方正文没有键 %r，uya 仍在发: keys=%s"
+                 % (k, sorted(data.keys())), reqs=[req])
+    mt = data.get("max_completion_tokens")
+    if mt != OFFICIAL_MAX_TOKENS:
+        fail("P205：max_completion_tokens=%r（官方 body+22202 与本 env 都是 %d）"
+             % (mt, OFFICIAL_MAX_TOKENS), reqs=[req])
+    if data.get("stream_options") != {"include_usage": True}:
+        fail("P205：stream_options 不是官方的 {include_usage:true}: %r"
+             % (data.get("stream_options"),), reqs=[req])
+    tools = data.get("tools") or []
+    if len(tools) < 30:
+        fail("P205：工具表缩了（应仍是仓里那 32 个）: n=%d" % len(tools),
+             reqs=[req])
+    names = tool_names(tools, "chat")
+    miss = [w for w in FREE_WHITELIST_TOOLS if w not in names]
+    if miss:
+        fail("P205：免费门槛白名单项被改名/删掉了: %s（实发 %s）"
+             % (miss, names), reqs=[req])
+    if len(set(names)) != len(names):
+        fail("P205：工具名有重复（表被拼坏了）: %s" % names, reqs=[req])
+    assert_tools(tools, "chat", req, strict=True)
+    # 字节级复核：raw body 里 `"strict":false}` 的出现次数 == 工具条数，
+    # 且 `,"strict":false}}` 紧跟 parameters 的收尾（官方位置）。
+    if raw.count(b'"strict":false}') != len(tools):
+        fail("P205：原文里 `\"strict\":false}` 的条数与工具数不符: %d vs %d"
+             % (raw.count(b'"strict":false}'), len(tools)), reqs=[req])
+    if b'"max_tokens"' in raw or b'"reasoning_effort"' in raw \
+            or b'"metadata"' in raw:
+        fail("P205：原文里还留着官方不发的键（字节级复核）", reqs=[req])
+
 
 
 def assert_env_body(data, req, ws, shape, model=FREE_MODEL):
@@ -642,7 +840,9 @@ def assert_env_body(data, req, ws, shape, model=FREE_MODEL):
     if data.get("model") != model:
         fail("body.model 不对: %r（期望 %r）"
              % (data.get("model"), model), reqs=[req])
-    assert_tools(data.get("tools"), shape, req)
+    # P205：free 腿的工具表一律按官方抓包查 strict（chat 查有没有、responses
+    # 查有没有被误补；两条都是「按证据办事」的那一侧）。
+    assert_tools(data.get("tools"), shape, req, strict=True)
     if shape == "chat":
         if "messages" not in data:
             fail("chat 场景 body 没有 messages: keys=%s"
@@ -753,6 +953,13 @@ def run_legacy_leg(mock, env, ws):
     md = data.get("metadata") or {}
     if md.get("session_id") != old_sid:
         fail("G: 正文 metadata.session_id 与旧会话头不等", reqs=[req])
+    # P205：字段集对齐只许发生在 free 模式 —— 默认模式的输出上限键还是
+    # max_tokens，不许被换成 max_completion_tokens，也不许丢 metadata。
+    if "max_tokens" not in data or "max_completion_tokens" in data \
+            or "metadata" not in data:
+        fail("G: P205 只许改 free 模式（默认模式 body 键集被动了）: keys=%s"
+             % sorted(data.keys()), reqs=[req])
+
     return ["reqs=%d path=%s" % (len(reqs), path_of(req))]
 
 
@@ -842,6 +1049,21 @@ def run_stay_leg(mock, env, ws, sc):
     data = json.loads(req["body"].decode("utf-8"))
     if data.get("model") != GO_CATALOG_FREE:
         fail("I: body.model 不对: %r" % data.get("model"), reqs=[req])
+    # P205 的边界钉子：这条腿没套兼容层 ⇒ 正文必须还是**旧键集**（max_tokens、
+    # 带 metadata、tools 里没有 strict）。免费模式的字段集一旦漏出 free 这个
+    # 门（比如判据写成「模型名带 -free」），这里就会红。
+    if "max_tokens" not in data or "max_completion_tokens" in data:
+        fail("I: 非 free 腿的输出上限键被改了: keys=%s"
+             % sorted(data.keys()), reqs=[req])
+    if "metadata" not in data:
+        fail("I: 非 free 腿不该丢掉 metadata.session_id: keys=%s"
+             % sorted(data.keys()), reqs=[req])
+    leaked = [t["function"].get("name") for t in (data.get("tools") or [])
+              if isinstance(t.get("function"), dict)
+              and "strict" in t["function"]]
+    if leaked:
+        fail("I: strict 漏到了非 free 模式: %s" % leaked[:5], reqs=[req])
+
     return ["reqs=1 path=%s host=opencode.ai（留在 Go · 无兼容层）"
             % norm_path(req)]
 
@@ -890,11 +1112,122 @@ def run_once_leg(mock, env, ws, sc):
             % (norm_path(reqs[0]), norm_path(reqs[1]))]
 
 
+def run_fields_leg(mock, env, ws, sc):
+    """N（P205 主判据）：free chat 正文的顶层键集逐键等于官方抓包。
+
+    A/B 那两条腿给的是逐项诊断；这条钉「整个键集不多不少」，外加字节级复核
+    （原文里 `\"strict\":false}` 的条数必须等于工具条数）。证据指回
+    /tmp/cap133/caps/p2704632-003_opencode.ai_443/10_plain_req.bin。
+    """
+    e = dict(env)
+    e["UYA_AGENT_OPENCODE_FREE"] = "1"
+    e["UYA_AGENT_API_KEY"] = "public"
+    mock.reset(sc.get("rules"))
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode != 0 or "pong" not in proc.stdout:
+        fail("N: 进程未成功返回 pong", proc, reqs)
+    if len(reqs) != 1:
+        fail("N: 只许发一发，实发 %d" % len(reqs), proc, reqs)
+    req = reqs[0]
+    if norm_line(req) != sc["want"]:
+        fail("N: 请求路径不对: %r（期望 %r）" % (norm_line(req), sc["want"]),
+             reqs=[req])
+    sid = assert_oc_headers(req["headers"], req)
+    assert_header_order(req["head"], req)
+    data = json.loads(req["body"].decode("utf-8"))
+    assert_env_body(data, req, ws, "chat", FREE_MODEL)
+    assert_no_body_metadata(data, req)
+    assert_official_chat_fields(data, req["body"], req)
+    tools = data.get("tools") or []
+    names = tool_names(tools, "chat")
+    n_strict = sum(1 for t in tools
+                   if isinstance(t.get("function"), dict)
+                   and t["function"].get("strict") is False)
+    return ["reqs=1 sid=%s keys=%s" % (sid, sorted(data.keys())),
+            "tools n=%d strict=false %d 个（含 %s…）"
+            % (len(names), n_strict, ",".join(names[:6]))]
+
+
+def run_429_leg(mock, env, ws, sc):
+    """O（P205 文案）：429 提示不再下排除性结论，并点名网关的 error.type。
+
+    背景（2026-12-21 cap133 现场）：同 key / 同出口 IPv4 / 同一分钟，官方 CLI
+    200 pong、uya 429 ⇒「按出口 IP 配额、不是请求构造问题」这句已被证伪；
+    MITM 腿里官方自己也拿到 FreeLimitGoActiveError(go_active)。判据只剩
+    「与官方 CLI 同分钟对照」，所以文案必须把 error.type 报给用户。
+    """
+    e = dict(env)
+    e["UYA_AGENT_OPENCODE_FREE"] = "1"
+    e["UYA_AGENT_API_KEY"] = "public"
+    notes = []
+    rules = [(OPENAI_BASE, 429, LIMIT429_BODY,
+              {"Retry-After": str(LIMIT429_RETRY_AFTER)})]
+    mock.reset(rules)
+    proc = run_agent(e, mock.port, ws, sc)
+    reqs = mock.take()
+    if proc.returncode == 0:
+        fail("O: 429 必须以失败收口", proc, reqs)
+    if "HTTP 429" not in proc.stderr:
+        fail("O: 没报状态码那一行: %r" % proc.stderr[-400:], proc, reqs)
+    if FORBIDDEN_429_PHRASE in proc.stderr:
+        fail("O: 429 文案仍在下排除性结论（同分钟对照已证伪它）: %r"
+             % FORBIDDEN_429_PHRASE, proc, reqs)
+    if LIMIT429_TYPE not in proc.stderr:
+        fail("O: 没把网关的 error.type 报给用户（区分两件事就靠它）: %r"
+             % proc.stderr[-500:], proc, reqs)
+    for word in ("配额窗", "指纹"):
+        if word not in proc.stderr:
+            fail("O: 文案缺「%s」这一种可能（两种必须并列）: %r"
+                 % (word, proc.stderr[-500:]), proc, reqs)
+    if "官方" not in proc.stderr:
+        fail("O: 文案没给「与官方 CLI 同分钟对照」这个判据", proc, reqs)
+    if "Retry-After=%d s" % LIMIT429_RETRY_AFTER not in proc.stderr:
+        fail("O: 没带上响应头的 Retry-After 秒数: %r" % proc.stderr[-500:],
+             proc, reqs)
+    if " UTC " not in proc.stderr:
+        fail("O: 没由 Retry-After 反推 UTC 时刻（sub-30 的实现必须保住）",
+             proc, reqs)
+    notes.append("带 Retry-After：error.type=%s 已点名、两可能并列"
+                 % LIMIT429_TYPE)
+    mock.reset([(OPENAI_BASE, 429, LIMIT429_BODY, {})])
+    proc2 = run_agent(e, mock.port, ws, sc)
+    reqs2 = mock.take()
+    if proc2.returncode == 0:
+        fail("O: 无 Retry-After 的 429 也该失败收口", proc2, reqs2)
+    if FORBIDDEN_429_PHRASE in proc2.stderr:
+        fail("O: 第二发又出现排除性断言", proc2, reqs2)
+    if "没拿到可读的 Retry-After" not in proc2.stderr:
+        fail("O: 缺 Retry-After 时没老实说拿不到（不许编时刻）: %r"
+             % proc2.stderr[-500:], proc2, reqs2)
+    notes.append("无 Retry-After：说「拿不到」而非编时刻")
+    # 子现场 c：错误体不是紧凑 JSON（键与冒号之间有空格）⇒ 结构抠不出值，
+    # 必须走「认得的名字」兜底。旧文案的触发面就是「名字出现在体里」，这条
+    # 钉的是覆盖面不因为 P205 的重写而变窄。
+    loose = json.dumps(json.loads(LIMIT429_BODY.decode()),
+                       indent=1).encode()
+    mock.reset([(OPENAI_BASE, 429, loose,
+                 {"Retry-After": str(LIMIT429_RETRY_AFTER)})])
+    proc3 = run_agent(e, mock.port, ws, sc)
+    reqs3 = mock.take()
+    if proc3.returncode == 0:
+        fail("O: 非紧凑错误体的 429 也该失败收口", proc3, reqs3)
+    if LIMIT429_TYPE not in proc3.stderr:
+        fail("O: 非紧凑 JSON 下没走名字兜底（提示覆盖面变窄了）: %r"
+             % proc3.stderr[-500:], proc3, reqs3)
+    if FORBIDDEN_429_PHRASE in proc3.stderr:
+        fail("O: 兜底那一支又冒出排除性断言", proc3, reqs3)
+    notes.append("非紧凑 JSON：名字兜底仍点名 %s" % LIMIT429_TYPE)
+    return notes
+
+
 KIND_RUNNERS = {
     "react": run_react_leg,
     "stay": run_stay_leg,
     "keep": run_keep_leg,
     "once": run_once_leg,
+    "fields": run_fields_leg,
+    "limit429": run_429_leg,
 }
 
 
