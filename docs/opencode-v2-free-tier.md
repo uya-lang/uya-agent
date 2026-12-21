@@ -632,16 +632,20 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   ke=1120` ⇒ 「网关选中混合键」是这台网关的常态，不是本轮探针
   造成的偶发。
 
-**B. node 零代码判据（11:58Z 同分钟两发）**
+**B. node 零代码判据（11:57Z 与 11:58Z 两发，相隔 60 s）**
 
 | 时刻（Z） | 腿 | 结果 |
 |---|---|---|
-| 11:58 | node，CH 含**真** `11ec` | 429 `FreeLimitGoActiveError` |
+| 11:57 | node，CH 含**真** `11ec` | 429 `FreeLimitGoActiveError` |
 | 11:58 | uya 基线（本仓 CH + 本仓报文） | 429 `FreeUsageLimitError` |
 
-两发的分钟级时刻由落盘时间佐证：`/tmp/mlkemprobe/uya_err.txt` 与
-`req.bin` 都是本机 19:58（= 11:58Z），中继 chonly 腿抓到 node CH 的
-`caps/p2997719-001` 是 19:57；秒级先后只记在探针会话里，本文不引。
+两发的时刻由落盘时间佐证（本机 +0800）：node 那发的 CH 落在
+`caps/p2997719-001/01_client_flight.bin` = 19:57:34（= 11:57:34Z；
+它的输入 `req.bin` 早 23 s 写在 19:57:11），uya 那发落在
+19:58:34 → 19:58:36（= 11:58:34Z 起；`uya_out.txt` 19:58:34、
+`uya_err.txt` 19:58:36）。⇒ **两发相隔 60 秒、跨了一分钟**，这组
+不是 §4.8 那种严格同分钟对照：它只支撑「两者落进不同的
+`error.type` 桶」，不支撑分钟级配额的排除。
 
 两发的现场细节：
 
@@ -655,7 +659,7 @@ ALPN 仅 `http/1.1`、`psk_kex_modes=[01]`、`signature_algorithms`、
   `/tmp/mlkemprobe/req.bin`（22955B = 头 719 + body 22232），只
   重签官方时间编码 sid、并**删掉 `Accept-Encoding`**（声明的偏离）。
   该腿 stdout 未落盘，所以本文**不记**它的 `Retry-After`。
-- uya 腿（同分钟，11:58:34Z）：`/tmp/mlkemprobe/uya_err.txt`
+- uya 腿（11:58:34Z 起，盘据见上）：`/tmp/mlkemprobe/uya_err.txt`
   —— `网关 error.type=FreeUsageLimitError`、`Retry-After=4167`。
   这一发的产物**已含 P189 + P205**：同一份 stderr 里先印了 P189
   的自动开行「免费模型 … **在 V2 端点**：已自动开启 OpenCode 兼容」
@@ -1261,7 +1265,7 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
    `tools[].function` 补 `strict:false`。离线由 **N 腿**钉
    （逐键等于 `OFFICIAL_CHAT_KEYS`，证据
    `/tmp/cap133/caps/p2704632-003/10_plain_req.bin`）。
-   ⇒ **但线上 uya 仍是 429 `FreeUsageLimitError`**（11:58:34Z，
+   ⇒ **但线上 uya 仍是 429 `FreeUsageLimitError`**（11:58Z，
    `/tmp/mlkemprobe/uya_err.txt`，`Retry-After=4167`）：body 对齐
    **没有**把 uya 送出这个桶，所以它降级成「已排除的一条」。
 2. **第一梯队 = HTTP 层的身份与报文形状**（§4.10 的实测推论；
@@ -1310,12 +1314,17 @@ sid 的双侧形状与（P205 后的）body 键集；官方头序、头集、
   即 400，值不校验形状（§4.7）。普通模式已补发该头（§5.5 第 3 条）；
   但网关除该头外还认哪些会话头**未实测** —— uya 只发 `Session-Id`
   也曾通过，原因待查。
-- ~~**用户可见文案仍在说错话**~~ **P205 已改**：429 提示现在
+- ~~**用户可见文案仍在说错话**~~ **两轮分头改完**：429 提示现在
   落在 `src/agent/ag_oc_route.uya` 的 `oc_429_note`（`:868-880`
-  一带），措辞改成「两种可能并列 + 唯一判据是同分钟 CLI 对照 +
-  照抄网关的 `error.type`」，抠不出类型时只报窗口（`:860-866`）；
-  门外（非 free 且 host 不是 opencode.ai）一个字都不多印。
-  离线由 **O/P/Q/R** 四条腿钉，脚本里
+  一带）。**P205（`1c17247` / `3527085`）改的是前三态的措辞**：
+  「两种可能并列 + 唯一判据是同分钟 CLI 对照 + 照抄网关的
+  `error.type`」，离线由 **N/O** 两条腿钉（N 是同一轮的 body
+  键集）。**「抠不出类型时只报窗口」（`:860-866`）与「门外
+  （非 free 且 host 不是 opencode.ai）一个字都不多印」不是
+  P205**：那是发版那轮的提示族总门（`165c081` / `3432892`）——
+  该轮把 `oc_429_note` 的签名从 `(p, n)` 改成 `(free, p, n)`
+  才立起这道门，并新增 **P/Q/R** 三条腿（与 §9.1「P205 加
+  N/O，发版那轮加 P、Q、R」同口径）。脚本里
   `FORBIDDEN_429_PHRASE = "不是 uya 的请求构造问题"` 是硬禁词。
 - 网关规则可能变化，且模拟官方传输指纹存在服务条款风险；只用于
   兼容性研究与个人路由，不绕过配额。
