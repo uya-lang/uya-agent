@@ -17,15 +17,15 @@ git tag -l           # 打标之前：版本号对不对
 ```
 
 **版本号只有一处**：`src/foundation/verx.uya` 的 `VER_SEMVER`（另有一个开发阶段串
-`AGENT_VERSION` 并列，P114 起是空串，**不随发版动**）。打 `v1.2.0` 之前先确认两件事
+`AGENT_VERSION` 并列，P114 起是空串，**不随发版动**）。打 `v1.3.0` 之前先确认两件事
 逐字节相符：
 
 ```bash
-grep -n 'VER_SEMVER' src/foundation/verx.uya     # 印出 1.2.0
-./build/uya-agent --version                      # 印出 uya-agent 1.2.0
+grep -n 'VER_SEMVER' src/foundation/verx.uya     # 印出 1.3.0
+./build/uya-agent --version                      # 印出 uya-agent 1.3.0
 ```
 
-`--version` 里那个语义版本同时是 `User-Agent: uya-agent/1.2.0 (...)` 的身份段与
+`--version` 里那个语义版本同时是 `User-Agent: uya-agent/1.3.0 (...)` 的身份段与
 `--dsh-web` 的 `host.describe.version`。**改了 `VER_SEMVER` 却忘了发版**的代价不是
 好看与否：用户按 UA 里的版本去找对应的 release，会找到一个不存在的号。
 
@@ -82,8 +82,9 @@ terminal-ui  sandbox  openai  anthropic-alternative  uya
 工作流已经写好了（`.github/workflows/release.yml`）：推一个 `v*` 标签即可。
 
 ```bash
-git tag -a v1.2.0 -m "uya-agent v1.2.0：监工固定验收工人、模型自切换、标签条 v3、乱码修复"
-git push origin v1.2.0
+git tag -a v1.3.0 -m "uya-agent v1.3.0：OpenCode V2 免费模型原生兼容、
+  Go→V2 自动改路、resume/max_tokens 三修、输入行图片 chip、TLS1.3 RSA-PSS 验签"
+git push origin v1.3.0
 ```
 
 它做四件事：构建 Linux 静态二进制 → `make link-audit` → 跑 `selftest-fast`
@@ -101,8 +102,8 @@ cp build/uya-agent uya-agent-linux-x86_64
 chmod 755 uya-agent-linux-x86_64
 strip --strip-all uya-agent-linux-x86_64      # 8.98 MB → 8.27 MB（实测，能跑）
 sha256sum uya-agent-linux-x86_64 > SHA256SUMS
-gh release create v1.2.0 uya-agent-linux-x86_64 SHA256SUMS \
-   --title "uya-agent v1.2.0" --generate-notes
+gh release create v1.3.0 uya-agent-linux-x86_64 SHA256SUMS \
+   --title "uya-agent v1.3.0" --generate-notes
 ```
 
 产物名**必须是** `uya-agent-linux-x86_64`：`install.sh` 按 `uya-agent-${ARCH}` 拼 URL，
