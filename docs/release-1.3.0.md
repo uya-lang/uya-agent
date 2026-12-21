@@ -35,9 +35,11 @@
      对 `%s%n%b` 印 0、无 revert；`git diff v1.2.0..HEAD -- src/` 删掉的行里
      没有任何 `"--<flag>"` 字面量 —— 老开关一个没摘。
   3. **默认路径不变**：新行为要么按 env 开（`UYA_AGENT_OPENCODE_FREE`），
-     要么只在「原来必吃 400」的组合上触发（host 含 `opencode.ai` + Go 前缀
-     + `*-free`）；离线判据的 G 腿专门钉默认模式回归（旧 Session-Id 仍在、
-     UA 不被覆盖、不发 opencode 头）。
+     要么只在「原来必吃 400」的组合上触发 —— P189 起是**反应式**的：base
+     含 Go 前缀 + 网关真的回了那句 `isn't included in OpenCode Go`；
+     compat 自动开只在 base 已含 `/inference/openai` + `*-free` 时发生
+     （留在 Go 前缀不自动开）；离线判据的 G 腿专门钉默认模式回归（旧
+     Session-Id 仍在、UA 不被覆盖、不发 opencode 头）。
 * 断言：升号后 `./build/uya-agent --version` 必须逐字节印 `uya-agent 1.3.0`。
 
 ## 2. 本轮内容归纳（按域；标题取自 git log）
@@ -45,8 +47,13 @@
 > 编号口径：本轮源码把 **P188** 用在「Go→V2 改路 + 兼容层自动开启」那批
 > （`src/agent/ag_tools_schema.uya` 的改路段、`Makefile` 的 e2e 注释）。
 > `switch_model` 也标 P188，那是 1.2.0 已发的另一件事，两者别混。
+>
+> **重号说明**：提交 `e5f3921` 与 `a3c6d12` 都用了 **P189** 这个标号，本文
+> 里说的 P189 指「OpenCode 反应式改路」（§2.1），与更早那轮「goal 浮层」
+> 用的 P189 **重号** —— 历史提交号不改，查号时请按提交号认。下一轮
+> （body 字段对齐）用 **P205**。
 
-### 2.1 OpenCode V2 免费模型（P187 / P188）
+### 2.1 OpenCode V2 免费模型（P187 / P188 / P189）
 
 * 现场：官方 CLI 能用 `deepseek-v4.1-flash-free`，本仓那份 Go conf 打
   `/zen/go/v1` 必吃 400 `isn't included in OpenCode Go`。免费档只在 V2
@@ -59,17 +66,34 @@
   hkdf13,record13,tls13}.uya`）、compat 头集与空 key 用 `Bearer public`、
   会话 id 改官方时间编码（`ses_` + 12 位小写 hex + 14 位 base62，同会话
   稳定、换会话重生成）。**单文件边界**：不依赖 Bun、不做外部桥接。
-* 修法（P188）：**Go 目录 → V2 自动改路**，只换 path 前缀（`/zen/go` 或
-  `/inference/go` → `/inference/openai`，host / 端口 / 其余路径一字不动），
-  三条同时成立才改：host 含 `opencode.ai` + base 含 Go 前缀 + model 以
-  `-free` 结尾；`UYA_AGENT_OPENCODE_GO_KEEP=1` 一个字都不改（宁可吃 400 +
-  一句人话）。兼容层**自动开启**，`--print-config` 的 `opencode_free` 行
-  区分 `env` 与 `auto: opencode.ai + *-free`；正文 sid 与头
-  `x-opencode-session` 同源逐字节相同；free 模式 responses 的系统条目 role
-  强制 `system`；400/429 三类已知错误各补一句可行动提示（含 429 的
-  `Retry-After` 等多久）。
+* 修法（P188 落地、P189 收窄）：**Go 目录 → V2 自动改路**只换 path 前缀
+  （`/zen/go` 或 `/inference/go` → `/inference/openai`；host / 端口 /
+  协议后缀一字不动）。P188 那版按「model 以 `-free` 结尾」**预先**改路，
+  误伤了 Go 目录里唯一实测 200 pong 的 `subq-savant-1.4-free`（§11 那条
+  零改动通路）：搬到 V2 又套上 compat，同一天它也 429。P189 改成
+  **反应式** —— 只有请求在 Go 前缀上真收到 400、且错误体含 `isn't
+  included in OpenCode Go` 时才换前缀重发，目录内的模型必须留在 Go。
+  重发那一发走内部码 `STEP_RETRY_REROUTE`，`attempt -= 1` ⇒ **不占**
+  `--api-retry-max` 的预算；每进程每 `(base, model)` 只改一次。
+  `UYA_AGENT_OPENCODE_GO_KEEP=1` 一个字都不改（宁可吃 400 + 一句人话）；
+  `UYA_AGENT_OPENCODE_FREE_ROUTE=1` 是离线判据的旁路（没有 400 现场时
+  预置一次改路，Go 前缀与 `-free` 两条照旧必须成立）。落点：
+  `src/agent/ag_oc_route.uya` 与 `src/agent/ag_request_stream.uya`
+  的两个 arm 点（流式 / 非流式）。
+* 修法（compat **自动开启**，P189 同步收窄）：只在「base 路径含
+  `/inference/openai` + model 以 `-free` 结尾 + `UYA_AGENT_OPENCODE_FREE`
+  没说过话」时开，留在 Go 前缀的请求不自动开。`--print-config` 的
+  `opencode_free` 行区分 `env` 与 `auto: 已在 V2 端点 + *-free`；改路后
+  那一发补齐 compat（官方头集、官方 UA 立刻重推给传输层、`<env>` 真进
+  system）。正文 sid 与头 `x-opencode-session` 同源逐字节相同；free 模式
+  responses 的系统条目 role 强制 `system`；400/429 三类已知错误各补一句
+  可行动提示（含 429 的 `Retry-After` 等多久）。
 * 判据：`make e2e-opencode-free` —— 假网关落盘**请求原文**（不联网、不要
-  真 key、`env -i` 隔掉继承的 `UYA_AGENT_*`），7 条腿 A–G。
+  真 key、`env -i` 隔掉继承的 `UYA_AGENT_*`）；腿数已从 7 条（A–G）扩到
+  **13 条（A–M）**：H 反应式改路（流式）、M 反应式改路（非流式）、
+  I 回归钉子（目录内 `-free` 必须留在 Go：改前红、改后绿）、
+  J `GO_KEEP` 不许改路、K compat 自动开（V2 + `-free`）、
+  L 每进程只改一次。
 
 ### 2.2 TLS 1.3 RSA-PSS 验签
 
@@ -201,10 +225,11 @@
    `UYA_AGENT_*`。若 `/usr/bin` 缺依赖，按 `RELEASE.md` 原意记录现场，
    不因此改判据
 4. `make lint-size` rc=0
-5. `make e2e-opencode-free` —— 本轮新能力的判据，7 条腿（A–G）要 **全
+5. `make e2e-opencode-free` —— 本轮新能力的判据，13 条腿（A–M）要 **全
    PASS**。SKIP 不会让退出码变红，但 D/E 若仍 SKIP 就说明改路旁路
    `UYA_AGENT_OPENCODE_FREE_ROUTE=1` 没被实现接受 —— 那等于本轮的核心
-   改动没落地，按不发处理
+   改动没落地，按不发处理；I 腿（目录内 `-free` 必须留在 Go）红 = P189
+   的反应式判据被退回成 P188 的后缀预判，同样按不发处理
 6. `./build/uya-agent --version` 逐字节 `uya-agent 1.3.0`；`-V` 同输出；
    `--strict-dsh-config --dsh-home /nonexistent --version` 也同一串；
    `grep -n 'VER_SEMVER' src/foundation/verx.uya` 印 `1.3.0`
@@ -272,12 +297,17 @@ ws=$(mktemp -d); gh release download v1.3.0 -D "$ws"
 
 * 已核实：§1 的提交统计、§3 的活引用文件与处数、§4 每条命令对应的
   Makefile 目标 / `RELEASE.md` 小节，都是本轮对着仓库现跑现查出来的。
-* 离线判据：本文档所在树上**实跑过** `make e2e-opencode-free` —— 合计 7 条
-  PASS 7 / SKIP 0 / FAIL 0（0.11 s，二进制是同棵树现编的）；
-  `docs/opencode-v2-free-tier.md` §9.1 那份 2026-12-21 的复测矩阵同样 A–G
-  全 PASS。`tls-ca` 腿 9/10、`sess-clamp-resume`、`maxtokens`、
-  `req-build-bounds`、`tui-imgchip` 都在自测树里。
-* **未线上验证**：P188 的线上 200 复测仍待**出口 IP 的配额窗**（429 +
+* 离线判据：本文档所在树上**实跑过** `make e2e-opencode-free` —— 合计 13 条
+  PASS 13 / SKIP 0 / FAIL 0（脚本 0.21 s，二进制是同棵树现编的）。
+  **compat 自动开启不再是没有离线判据的那一档**：P189 起一正一反两条腿 ——
+  K = base 已在 `/inference/openai` + `*-free` ⇒ 自动开；I = 模型就在 Go
+  目录里 ⇒ 必须留在 Go，不自动开、也不许改路（改前红、改后绿）。反应式
+  改路本体由 H（流式）/ M（非流式 `--no-stream` 起路）钉，
+  `UYA_AGENT_OPENCODE_GO_KEEP` 由 J 钉，「每进程每 `(base, model)` 只改
+  一次」由 L 钉。逐腿说明见 `docs/opencode-v2-free-tier.md` §9.1。
+  `tls-ca` 腿 9/10、`sess-clamp-resume`、`maxtokens`、`req-build-bounds`、
+  `tui-imgchip` 都在自测树里。
+* **未线上验证**：P188 / P189 的线上 200 复测仍待**出口 IP 的配额窗**（429 +
   `Retry-After` 约 3600–4400 s；同稿 §9.3 记的就是这件事，最后一次复测后
   仍是 429）。不影响发版门 —— §4 里没有一条依赖真网关，全是离线判据。
   但 release notes 与推广文案**别写成「已线上验证」**。
