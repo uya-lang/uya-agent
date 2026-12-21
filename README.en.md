@@ -35,7 +35,7 @@ GCC 15. **The Linux build contains no C logic written by this project.**
 
 | | |
 |---|---|
-| **9 MB, statically linked** | 8.98 MB in one file, no `PT_INTERP`, no `NEEDED` — checked by `make link-audit` on every build |
+| **9 MB, statically linked** | 8.92 MB in one file, no `PT_INTERP`, no `NEEDED` — checked by `make link-audit` on every build |
 | **Self-contained toolchain** | `uya/` ships the compiler and its stdlib (2.4 MB); `make build` needs nothing pre-installed |
 | **Zero external runtime** | No xterm.js, no CDN, no zlib — the browser terminal emulator and the JPEG encoder are both written here |
 | **Provably offline** | 104 assertions, 35 `make e2e-*` targets, a built-in mock LLM: `make selftest` never touches the network |
