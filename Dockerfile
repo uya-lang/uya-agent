@@ -30,7 +30,7 @@ COPY . .
 # 静态链接是本仓的默认（Makefile 里 `STATIC ?= 1`），这里显式写出来，免得
 # 将来默认值改了之后镜像悄悄依赖 glibc。
 # `make link-audit` 放在 strip **之前**：它是这一步唯一关心的事，红就要当场红。
-# strip 只去符号表（8.98 MB → 8.27 MB），产物照样能跑（实测）。
+# strip 只去符号表（8.92 MB → 8.05 MB），产物照样能跑（实测 2026-12-21）。
 RUN make build STATIC=1 \
     && make link-audit \
     && strip --strip-all build/uya-agent

@@ -100,7 +100,7 @@ git push origin v1.3.0
 make build STATIC=1 && make link-audit
 cp build/uya-agent uya-agent-linux-x86_64
 chmod 755 uya-agent-linux-x86_64
-strip --strip-all uya-agent-linux-x86_64      # 8.98 MB → 8.27 MB（实测，能跑）
+strip --strip-all uya-agent-linux-x86_64   # 8.92 MB→8.05 MB（实测 2026-12-21，能跑）
 sha256sum uya-agent-linux-x86_64 > SHA256SUMS
 gh release create v1.3.0 uya-agent-linux-x86_64 SHA256SUMS \
    --title "uya-agent v1.3.0" --generate-notes

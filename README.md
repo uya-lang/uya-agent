@@ -62,7 +62,7 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 
 | | |
 |---|---|
-| **9 MB、静态链接** | 8.98 MB 单文件，无 `PT_INTERP`、无 `NEEDED`（`make link-audit` 每次构建都核）。拷到没有编译器的机器上就能跑 |
+| **9 MB、静态链接** | 8.92 MB 单文件，无 `PT_INTERP`、无 `NEEDED`（`make link-audit` 每次构建都核）。拷到没有编译器的机器上就能跑 |
 | **自包含工具链** | `uya/` 里带编译器与标准库（2.4 MB），`make build` 不需要先装任何东西 |
 | **零外部运行时** | 不引 xterm.js、不走 CDN、不装 zlib —— 浏览器界面的终端解释器与 JPEG 编码器都是本仓自己写的 |
 | **离线可证** | 104 处断言、35 个 `make e2e-*`、内置 mock LLM：`make selftest` 全程不联网 |

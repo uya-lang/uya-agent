@@ -1,7 +1,7 @@
 # 9 MB，一个文件，一个编程 Agent：连 TUI、沙箱和 TLS 都塞进去了
 
 > 给它一句话，它自己读文件、改文件、跑命令，循环到给出结论。
-> 而它本身只有一个 9.3 MB 的静态二进制：拷到任何 x86-64 Linux 上就能跑，
+> 而它本身只有一个 8.9 MB 的静态二进制：拷到任何 x86-64 Linux 上就能跑，
 > **不要 node、不要 python、不要 glibc、不要容器**。
 
 官网：https://uya-lang.github.io/uya-agent/
@@ -41,7 +41,7 @@ uya-agent "把 hello.uya 的问候语改成 Hello, uya!"
 
 | | 常见做法 | uya-agent |
 |---|---|---|
-| 交付物 | 依赖树 + 入口脚本 | 9,291,192 字节的单个 ELF |
+| 交付物 | 依赖树 + 入口脚本 | 8,924,232 字节的单个 ELF |
 | 动态依赖 | 一堆 `.so` | `PT_INTERP` 0 条、`NEEDED` 0 条 |
 | 安装 | `npm i` / `pip install` / `docker pull` | `curl \| sh`，或手工 `curl -LO` + `chmod` |
 | 运行时 | 用户自己装 node / python | 编译器与标准库就在仓库的 `uya/` 里 |
@@ -188,7 +188,7 @@ Discussions 已经打开——我们更缺的是**提问的地方**，issue 门�
 ## 附：备选标题（发布时可挑）
 
 1. 9 MB、单文件、无 glibc：我们把整个编程 Agent 塞进了一个二进制
-2. 15 万行冷门语言、0 个 `@c_import`，最后交付物是 9.3 MB
+2. 15 万行冷门语言、0 个 `@c_import`，最后交付物是 8.9 MB
 3. 装 Agent 要半小时？这个项目的安装脚本只做三件事
 4. 把跑分表里对自己不利的那半也贴出来：一个 9 MB 编程 Agent 的实话
 
