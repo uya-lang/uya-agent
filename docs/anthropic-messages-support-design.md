@@ -1,6 +1,8 @@
 # docs/anthropic-messages-support-design.md — 接入 Anthropic Messages 线协议（claude）
 
 状态：设计中（2026-02）。负责人：monitor 会话 ca226187。
+**§1 已按 [anthropic-messages-spec.md](anthropic-messages-spec.md) 的核查修订**
+（该文档 §12 与其「设计文档 §1 需要修正」逐条）。
 
 ## 0. 目标与非目标
 
@@ -15,7 +17,8 @@
   union 完全一致，见 src/web/dwhschema.uya 的 api 节点 153/155/157）
 
 **非目标**（本轮不做，留口子）：prompt caching 的 `cache_control` 主动标注；thinking 的
-`budget_tokens` 发送（只**收** thinking_delta）；MCP 之外的 server tools；`count_tokens`。
+发送（只**收** thinking_delta / signature 并留存）；MCP 之外的 server tools；
+`count_tokens`；fine-grained-tool-streaming beta 头。
 
 **存量不动**：默认协议仍是 responses + 一次性协商；没写 anthropic 的请求与解析逐字节不变。
 
@@ -23,67 +26,88 @@
 
 ### 1.1 端点与头
 * 端点 `POST {base_url}/messages`：`llm_endpoint_path(LLM_STYLE_ANTHROPIC)` 返回
-  `"messages"`；base_url 惯例以 `/v1` 结尾（`https://api.anthropic.com/v1`）。
+  `"messages"`；base_url 惯例以 `/v1` 结尾（Anthropic 是 `api.anthropic.com/v1`、
+  OpenRouter 是 `/api/v1`、DeepSeek 是 `/anthropic/v1`）。
   **防呆**：base_url 已以 `/messages` 结尾时不再追加（避免 `/v1/messages/messages`）。
-* 头：`x-api-key: <key>` + `anthropic-version: 2023-06-01`，**不发** `Authorization: Bearer`
-  （兼容口子：`UYA_AGENT_ANTHROPIC_AUTH=bearer` 时改发 Bearer 并保留 x-api-key）。
-  Content-Type / Accept / 会话身份头（x-deepseek-harness-session-id、Session-Id、
-  x-uya-subagent）照旧发。
+* 头：**`Authorization: Bearer` 是一等公民**（OpenRouter 只认 Bearer、阿里云百炼走
+  `ANTHROPIC_AUTH_TOKEN`），`x-api-key` 是 legacy 回退；默认发 Bearer，
+  `UYA_AGENT_ANTHROPIC_AUTH=x-api-key` 切旧口径。`anthropic-version` 默认 **`2023-06-01`**
+  （最新稳定值 `2026-10-21` 会禁用 sampling 字段，旧网关只认旧值），可用
+  `UYA_AGENT_ANTHROPIC_VERSION` 覆盖。Content-Type / Accept / 会话身份头
+  （x-deepseek-harness-session-id、Session-Id、x-uya-subagent）照旧发。
 * 凭据来源链：`ANTHROPIC_API_KEY` → `ANTHROPIC_AUTH_TOKEN` → settings.yaml 的
-  `apiKeyEnv` → cfg.api_key。base_url 默认：用户显式给过就不动；没给且选了 anthropic
-  风格 → `https://api.anthropic.com/v1`（显式优先纪律不变）。
+  `apiKeyEnv` → cfg.api_key。base_url：用户显式给过就不动；没给且选了 anthropic
+  → `https://api.anthropic.com/v1`（显式优先纪律不变）。
 
 ### 1.2 请求体（流式与非流式同形）
 ```
 {"model":…,"max_tokens":…,"system":[{type:text,text:…}],"messages":[…],
  "tools":[{"name","description","input_schema"}],"stream":true}
 ```
-* `system`：History 的 ROLE_SYSTEM 收进顶层 `system`（一个 text block 的数组）。
+* `system`：History 的 ROLE_SYSTEM 收进顶层 `system`（块数组）。
 * ROLE_USER → `{"role":"user","content":[{type:text,…},图片块…]}`；
-  图片 = `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`。
+  图片 = `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`
+  （media_type 仅 jpeg/png/gif/webp）。
 * ROLE_ASSISTANT_CALLS 的 extra（OpenAI tool_calls JSON）→ 同一条 assistant 消息里的
   `{"type":"tool_use","id":…,"name":…,"input":<arguments parse 后的 JSON>}`；
   arguments 为空/解析失败 → `input: {}`。
 * ROLE_TOOL → **user** 消息里的
   `{"type":"tool_result","tool_use_id":<extra>,"content":[{type:text,text:…}]}`；
-  **连续 ROLE_TOOL 合并成一条 user 消息**（多个 tool_result 块）。
-* 相邻同 role 合并成一个 content 数组；第一条 message 必须是 user；
-  **思考文本不回传**（Anthropic 回传裸 thinking 会 400，需要签名块）。
-* `max_tokens` 必填：显式配置原样发；未配置时 `min(有效值, 64000)`（Anthropic 输出上限
-  远小于 256000 的通用默认帽），仍走 `clamp_output_to_window`。
-* `temperature` 仅 cfg.temperature >= 0 才发（Claude 新模型拒绝该字段，默认 -1 不发）。
+  **连续 ROLE_TOOL 合并成一条 user 消息**，且 tool_result 块排在同条 content **最前**。
+* 不要求「首条必须是 user」（那是 prefill 语义）；守两条即可：**末条不能是空的
+  assistant prefill**、tool_result 不被拆散。
+* **思考**：默认一个 thinking 块都不回传（整条丢干净；「改一部分/只删
+  `redacted_thinking`」才是 400 的那条路）。要回传必须连 `signature` 一起原样带回。
+* `max_tokens` 必填：显式配置原样发；未配置时按模型能力夹（现售代 **128K**，
+  Opus 4.5 / Haiku 4.5 才 64K；`64000` 只当**保守常量**，真帽走目录的 `maxTokens`），
+  仍过 `clamp_output_to_window`。
+* `temperature` / `top_p` / `top_k`：**Anthropic 腿一个都不发**（新版本+新模型上是纯 400
+  触发器，top_p 与 top_k 还从不同时接受）；cfg.temperature 只作用于 OpenAI 两腿。
 * 不发 reasoning_effort / store / stream_options / metadata.session_id。
+* 工具表：`name` 匹配 `^[a-zA-Z0-9_-]{1,128}$`，`input_schema` 顶层必须
+  `{"type":"object",…}`；**DeepSeek 腿 `tools[]` 不许带 `type` 字段**（给了 422）。
 
-### 1.3 SSE 解析（**只看 data 的 "type"，不看 event: 行** —— SseReader 不用改）
+### 1.3 SSE 解析（只看 data 的 "type"，不看 event: 行 —— SseReader 不用改）
 | data.type | 处理 |
 |---|---|
-| message_start | usage.input_tokens / cache_read_input_tokens 记账 |
-| content_block_start | content_block.type = text / tool_use{id,name} / thinking；按 index 开槽（llm_slot 同语义） |
-| content_block_delta | delta.type：text_delta→正文；input_json_delta→工具参数分片拼接（partial_json 原文）；thinking_delta→思考；signature_delta 忽略 |
-| content_block_stop / ping | 忽略 |
-| message_delta | delta.stop_reason + usage.output_tokens（与 message_start 的合并，不是覆盖） |
+| message_start | usage.input_tokens / cache_read_input_tokens / cache_creation_input_tokens 记账 |
+| content_block_start | content_block.type = text / tool_use{id,name}（`input:{}` 占位**忽略**）/ thinking；按 index 开槽（llm_slot 同语义） |
+| content_block_delta | text_delta→正文；input_json_delta→参数分片拼接（partial_json 原文）；thinking_delta→思考；signature_delta→**存下**；未知类型（含 citations_delta）忽略 |
+| content_block_stop / ping | 忽略（此处可 parse 参数，**容忍半截 JSON**） |
+| message_delta | delta.stop_reason + 累计 usage（**可出现多次**） |
 | message_stop | 终局：置 saw_done |
 | error | 终局错误：finish=LLM_FINISH_ERROR，message 进 err_text |
+| 顶层无 `type` 但带 `error` | 同样按错误处理 —— DeepSeek 超时就发这种裸帧，漏了会静默吞错 |
 
-stop_reason 映射：`end_turn|stop_sequence|pause_turn|refusal`→STOP、`tool_use`→TOOL_CALLS、
-`max_tokens`→MAX_TOKENS。
+* stop_reason 映射：`end_turn|stop_sequence`→STOP；`tool_use`→TOOL_CALLS（**只有**
+  stop_reason 真是 tool_use 才按工具调用收口）；`max_tokens|
+  model_context_window_exceeded`→MAX_TOKENS（截断）；`refusal|pause_turn`→STOP（refusal 记日志）；
+  `schema_enforcement_failed`→错误。
+* **usage 是累计值**：字段级合并、后到者**覆盖**，**绝不相加**。
+* 没见 `message_stop` 就断开 = 截断：`saw_done=false` ⇒ `error.LlmStreamClosed`（可重试）。
 
 ### 1.4 非流式与错误体
-* `{"content":[blocks],"stop_reason":…,"usage":{input_tokens,output_tokens,cache_read_input_tokens}}`
+* `{"content":[blocks],"stop_reason":…,"usage":{input_tokens,output_tokens,
+  cache_read_input_tokens,cache_creation_input_tokens,iterations?}}`
   → `anthropic_out_from_nonstream`（对齐 chat_out_from_nonstream 的语义）。
-* 错误体 `{"type":"error","error":{"type":"overloaded_error","message":…}}`：
-  瞬时判据认 `error.type`（overloaded_error / rate_limit_error / api_error / timeout 已在
-  retryx 表内；提取器要补「anthropic 形状」这条腿）。
+* 错误体 `{"type":"error","error":{"type":…,"message":…}}`，type 取值含
+  `invalid_request_error` / `authentication_error` / `permission_error` /
+  `not_found_error` / `request_too_large` / `rate_limit_error` / `api_error` /
+  `overloaded_error`；诊断里带上 `request-id` 头。
+* 重试判据优先级：响应头 **`x-should-retry`** → `retry-after` → 状态码
+  {408,409,429,500,504,529}；其余 4xx（含 **422**/400/401）不重试。体内错误帧认
+  `error.type`：overloaded_error / rate_limit_error / api_error / timeout 瞬时，
+  invalid_request_error 不瞬时。
 
 ## 2. 代码落点与文件所有权
 
 | 阶段 | 工人 | 拥有的文件 |
 |---|---|---|
-| P1 | W1 net 核心 | src/net/llm.uya（改：`LLM_STYLE_ANTHROPIC=2`、name/endpoint 映射、stream 分派、导出 llm_anth 需要的私有助手）；**新** src/net/llm_anth.uya（SSE + 非流式解析）；**新** src/selftest/st_anthropic.uya（纯解析用例）；Makefile（SRC 两行） |
-| P1 | W0 协议备忘 | docs/anthropic-messages-spec.md（带来源的事实核查，供后续工人引用） |
-| P2 | W2 请求构建 | **新** src/agent/ag_anth_req.uya（build_anthropic_request + anthropic 头 + 工具表转换）；src/agent/ag_tools_schema.uya（build_model_request 分派、build_headers 的 anthropic 分支）；st_anthropic.uya 追加构建用例；selftest.uya 接线 |
+| P1 | W0 协议备忘 | **新** docs/anthropic-messages-spec.md（带出处的核查，§12 是结论） |
+| P1 | W1 net 核心 | src/net/llm.uya（`LLM_STYLE_ANTHROPIC=2`、name/endpoint 映射、stream 分派、按需导出私有助手；逼近 2000 行就把 responses 一族**纯搬移**到 src/net/llm_resp.uya）；**新** src/net/llm_anth.uya（SSE + 非流式解析）；src/net/allm.uya（异步腿分派，同一处理函数）；**新** src/selftest/st_anthropic.uya（纯解析用例，导出 `anth_round()`）；src/selftest/selftest.uya（接一行调用）；Makefile（SRC 两行） |
+| P2 | W2 请求构建 | **新** src/agent/ag_anth_req.uya（build_anthropic_request + 头 + 工具表转换 + 思考/签名回传口子）；src/agent/ag_tools_schema.uya（build_model_request 分派、build_headers 的 anthropic 分支）；st_anthropic.uya 追加构建用例（在 anth_round 内部串）；Makefile 若新增文件才动 SRC |
 | P2 | W3 配置与文档 | src/agent/ag_config.uya、src/agent/agent.uya、src/agent/ag_interactive_tasks.uya、src/agent/ag_worktree.uya(帮助文本)、src/session/dshcfg.uya、src/selftest/st_responses.uya(:1344 改期望)、DESIGN.md §4.8、README.md/README.en.md |
-| P3 | W4 端到端 | src/selftest/selftest.uya（anth 回合接线）、src/selftest/st_mock_server.uya（LLM 腿 /messages：**判据 = 请求体含 web_search_20250305 才走 web_search 腿**，否则按 anthropic LLM 响应）；src/agent/ag_request_stream.uya（agent_parse_nonstream 分派 + 体内错误提取 + allm 异步腿核对）；Makefile（e2e-anthropic 目标并挂进 selftest） |
+| P3 | W4 端到端 | src/selftest/st_mock_server.uya（LLM 腿 /messages：请求体含 `web_search_20250305` 才走 web_search 腿，否则按 anthropic LLM 响应）、src/selftest/selftest.uya（anth 回合接线）、src/agent/ag_request_stream.uya（agent_parse_nonstream 分派 + 体内错误提取 + x-should-retry）、src/net/retryx.uya（error.type 这条腿）、Makefile（`e2e-anthropic` 目标并挂进 selftest） |
 
 ## 3. 验收命令（每阶段）
 
@@ -92,13 +116,14 @@ make check          # 类型检查
 make build          # 清缓存编译
 make selftest-fast  # 快速回归
 make lint-size      # AGENTS.md 三条硬指标
+make doc-cover      # 文件头四行 + 每函数注释
 # P3 结束后全量：
 make selftest
 ```
 
-编码纪律：AGENTS.md 三条（文件 ≤2000 行、函数 ≤100 行、行宽 ≤80 码点，豁免写
-`// 行宽豁免：…`）；新文件头四行（本文件 / 不变量 / 依赖 / 命名）+ 第 1 行路径 +
-每个 fn 上方一行注释（doc-cover 会查）。
+编码纪律：AGENTS.md 三条（文件 ≤2000 行、函数 ≤100 行、行宽 ≤80 Unicode 码点，
+不可断字面量上方写 `// 行宽豁免：理由`）；新文件第 1 行是路径注释 + 头四段
+（本文件 / 不变量 / 依赖 / 命名）。
 
 ## 4. 风险与已知坑
 * st_mock_server.uya:220 的 `/messages` 分支现在是 web_search 的 provider 请求；
@@ -109,3 +134,7 @@ make selftest
 * 每处 `if style == LLM_STYLE_RESPONSES … else chat` 的二元分支都要过一遍
   （grep `LLM_STYLE_` 全仓）：落进 else 的 anthropic 会被当 chat 发错形状。
 * allm.uya（异步腿）与 llm.uya（同步腿）必须走**同一个** payload 处理函数。
+* 网关差异比 Anthropic 官方更多（DeepSeek 忽略 anthropic-version/budget_tokens/is_error，
+  还会发裸 error 帧）：解析层要「宽松收、严格判」，请求层要「少发字段」。
+* 压缩/剪枝路径（compact.uya）与标题侧路（ag_title_prompt.uya）复用
+  build_model_request，anthropic 分支必须同样可用，否则压缩在 claude 路线上必炸。
