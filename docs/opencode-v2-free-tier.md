@@ -11,7 +11,8 @@
 > 与 P205（`1c17247` / `3527085`）落地后，本文把「预先按 `-free`
 > 后缀改路」「compat 按 host + 后缀自动开」这类**已被砍掉的旧判据**
 > 描述一律改成**反应式**口径（§5.5 / §6.1 / §8.1 / §9.1 / §11）；
-> 离线判据从 7 条腿跟到现状 **20 条腿（A–T）**（§9.1）。同日
+> 离线判据从 7 条腿跟到那一轮的 **20 腿（A–T）**；P209 之后现状是
+> **27 条腿（A–Z + AA）**（§9.1）。同日
 > 11:14–11:58Z 两组实验（CH 的 `0x11ec` 变体探针 + node 零代码
 > 判据）记在新增的 **§4.10**，§10 的成本排序据此重排。
 > **2026-12-21 第三轮（下午定界）**：14:42:49Z–15:17:45Z 固定 TLS、
@@ -1190,6 +1191,13 @@ OK`、stdout 逐字 `pong`（4 B）、rc=0**。取证目录 `/tmp/p209live/`：
 ⇒ 这一发带的是 uya 自己那 **32 项**表（与 §4.11 基线同一份内容：
 tools 区 14447 B，§4.13 gate-off 那栏）。
 
+**同一事实在离线侧的判据**（现状 27 条腿，§9.1）：**N** 腿钉「默认档
+不切表」（free chat 的 tools 段仍是 uya 那 32 项，名字与顺序 ==
+`PBM_TOOL_NAMES`），**U/X/Y/Z/AA** 五条钉降级族本身；X 腿离线落盘的
+tools 区也是 32 项 / **14447 B**（重试后 12 项 / 13534 B），与本节
+那栏同一份内容。**但离线判据不代替线上**：这发的 200 只说明那一刻
+`free` 桶有额度。
+
 **这发证伪什么、证成什么**：
 
 - **证伪**：「`body.tools` 必须是官方 12 项清单」作为**放行门**不成立。
@@ -1320,9 +1328,10 @@ IP 同分钟 CLI 是 200、uya 仍 429（§4.8）。所以「到点再单发」*
 
 > 本节是**本轮代码改动**的规格，与 §4.7 的实测事实分开写。三条**已
 > 落地**（P187/P188 → P189 `e5f3921`/`a3c6d12` 起改为反应式判据）；
-> 离线判据 `testdata/opencode_native_selftest.py` 现为 **20 条腿
-> （A–T）**，本树实跑 `make e2e-opencode-free` rc=0、**PASS 20 /
-> SKIP 0 / FAIL 0**（脚本 0.37 s，§9.1）。**线上 200 两发**：15:22Z
+> 离线判据现为 **27 条腿（A–Z + AA）**（`testdata/oc_selftest_legs.py`
+> 的 27 个 `run_*_leg`，入口文件见 §12）；本树实跑
+> `make e2e-opencode-free` rc=0、**PASS 27 / SKIP 0 / FAIL 0**（脚本
+> 0.53 s，§9.1）。**线上 200 两发**：15:22Z
 > 诊断通路（官方 12 项 tools 原文，未进 main，§4.13）；**23:42Z main
 > 默认档（完整 32 项表，P209 已落 main，§4.15）**。归桶项定案在
 > `body.tools` 的内容、**不是**出口 IP 配额窗（§4.8/§4.11），但
@@ -1390,9 +1399,10 @@ IP 同分钟 CLI 是 200、uya 仍 429（§4.8）。所以「到点再单发」*
      「这一发实际打到的端点已在 V2」+ `-free` 后缀（第 2 项）。
    - 离线判据随之从 7 条腿扩到 13 条，P205（`1c17247`/`3527085`）
      与发版那轮（`3432892`）再加 N/O/P/Q/R 五条成 18 腿（到 R），
-     P206（`a31e6fc`/`3d2eb77`）再加 S/T 两条 ⇒ **现状 20 条腿
-     （A–T）**；本树（tip `2bcd68c`）实跑 rc=0、PASS 20 /
-     SKIP 0 / FAIL 0（0.37 s，§9.1）。
+     P206（`a31e6fc`/`3d2eb77`）加 S/T 成 20 腿（到 T），P209
+     （`1c405db`/`f92c857`，含 P208 入站映射）再加 U/V/W/X/Y/Z/AA
+     ⇒ **现状 27 条腿（A–Z + AA）**；本树（tip `05693ae`）实跑
+     rc=0、PASS 27 / SKIP 0 / FAIL 0（0.53 s，§9.1）。
 
 ## 6. 原生 TLS1.3 实现（提交 5567802）
 
@@ -1613,16 +1623,22 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
 
 ## 9. 验证状态
 
-### 9.1 离线验收（现状：20 条腿 A–T 全绿）
+### 9.1 离线验收（现状：27 条腿 A–Z + AA 全绿）
 
 - `testdata/opencode_native_selftest.py` 从「3 场景」→ 7 条腿（P187
   / P188 那轮）→ 13 条腿（P189 反应式）→ 18 腿（P205 加 N/O，发版
-  那轮加 P、Q、R）→ **现状 20 条腿（A–T）**：P206 加 S、T 两条。
-  接为 `make e2e-opencode-free`（依赖 `build`）。**本树（tip
-  `2bcd68c`，含 P206 `a31e6fc`/`3d2eb77`）实跑**：`make
-  e2e-opencode-free` rc=0，合计 20 条 **PASS 20 / SKIP 0 / FAIL 0**，
-  脚本自身耗时 **0.37 s**（2026-12-21 14:38Z 本轮测得；整条 target
-  连 `make build` 实测量 38.6 s）。
+  那轮加 P、Q、R）→ 20 腿（P206 加 S、T）→ **现状 27 条腿
+  （A–Z + AA）**：P209（`1c405db`/`f92c857`）加 U、V、W、X、Y、Z、
+  AA 七条（V/W 钉 P208 的入站映射与兜底，随 P209 一起进 main）。接为
+  `make e2e-opencode-free`（依赖 `build`）。P209 后原脚本 2315 行
+  越线，`aba70f0` 按「只搬移」拆成三份（调用方式与 `Makefile` 未变）：
+  入口 459 行；`testdata/oc_selftest_harness.py` 980 行（假网关、
+  报文组装、通用 `assert_*`）；`testdata/oc_selftest_legs.py` 964 行
+  （27 个 `run_*_leg()` 与单族断言）。
+  **本树（tip `05693ae`，含 P209 `f92c857`）实跑**：`make
+  e2e-opencode-free` rc=0，合计 27 条 **PASS 27 / SKIP 0 / FAIL 0**，
+  脚本自身耗时 **0.53 s**（2026-12-22 本轮测得；整条 target 连
+  `make build` 实测 40.1 s）。
 
   | 腿 | 判据 | 结果 |
   |---|---|---|
@@ -1639,13 +1655,20 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   | K | compat 自动开启**正腿**：base 已在 `/inference/openai` + `-free` | PASS |
   | L | 改路**每进程每 `(base, model)` 一次**：Go 与 V2 都回 400 时只许两发 | PASS |
   | M | 同 H 但从 `--no-stream` 起路（钉非流式那个 arm 点） | PASS |
-  | N | free chat 正文**顶层键集逐键等于官方抓包**（六键、无 `metadata`、`strict=false`） | PASS |
+  | N | 顶层键集逐键等于官方抓包（六键、无 `metadata`、`strict=false`）；默认档不切表 | PASS |
   | O | 429 文案：点名网关 `error.type`、两种可能并列、不下排除性断言 | PASS |
   | P | 429 第四态：抠不出类型 ⇒ 不编名字，只报 `Retry-After` 窗口 | PASS |
   | Q | 提示族门**内**但 free 为假（host=`opencode.ai`）：报窗口但不提「免费档」 | PASS |
   | R | 提示族门**外**（非 free + 非 opencode host）：429 一个字都不多印 | PASS |
   | S | P206 门**内**：400 只有 message 原文 ⇒ 点名 `x-opencode-session` | PASS |
   | T | P206 门**外**：同一发 400 落在非 free 非 opencode host ⇒ 沉默 | PASS |
+  | U | off 档 `MANIFEST=0`：429 ⇒ 不降级，只 1 发、仍 32 项表、429 文案照旧、不印提示行 | PASS |
+  | V | 入站映射：官方 websearch/shell/read{path} → uya web_search/bash/read | PASS |
+  | W | 兜底：`question` → 「无回答渠道」可读文案；`execute` → 点名无实现的 error，不执行、不崩 | PASS |
+  | X | 降级主链：32 项首试 429 ⇒ 换官方 12 项重试（恰 2 发、只动 tools 段、不占失败预算） | PASS |
+  | Y | 每进程一次：降级后第 3 发直接官方清单，429 只吃一发、提示只印一次 | PASS |
+  | Z | forced 档 `MANIFEST=1`：只 1 发、tools 直接官方 12 项原文（跳过 429 首试） | PASS |
+  | AA | 门控：非 free + 非 opencode host 的 429 ⇒ 绝不降级（只 1 发、仍 32 项表） | PASS |
 
 - **写就的当天早上曾是 FAIL 3 / SKIP 2 / PASS 2**（src 未落地）：
   A/B 打在「body 的 `metadata.session_id` /
@@ -1682,7 +1705,7 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   + 解出的毫秒时间戳与当前差 <60s，**头侧逐个会话头都校验**。旧
   「3 场景」版只有 `^ses_[0-9a-f]{9}ffe[0-9A-Za-z]{14}$` 且单侧查
   头；原先那 3 场景的判据（头集/头序/UA/stream/tools/`<env>`/无旧头、
-  `--no-stream` 被强制成 `true`、默认模式回归）仍在这 20 条腿里，
+  `--no-stream` 被强制成 `true`、默认模式回归）仍在这 27 条腿里，
   只是拆得更细。
 - **P206 的逐字节头序没有单独一条腿**：它加在既有 free 腿
   （A–E）的断言里 —— 全头序逐条等于 `OFFICIAL_HDR_ORDER`、小写
@@ -1690,10 +1713,10 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
   （同发共用 trace 与 span、trace 会话级复用、值不许是常量）、两
   个身份 env 配了才发。S/T 两条钉的是同期放宽的 `MissingSessionID`
   触发面（认 message 原文）：门内必须点名、门外必须沉默。
-- **为什么没进快档（耗时）**：脚本自身 **0.37 s**（20 条腿），但
-  `make e2e-opencode-free` 总耗时里 `make build` 占 ≈39s（本树实测
-  合计 rc=0）。这就是它挂进 `make selftest` 依赖串、却**不进
-  `selftest-fast` 的 `FAST_ROUNDS`** 的理由。
+- **为什么没进快档（耗时）**：脚本自身 **0.53 s**（27 条腿），但
+  `make e2e-opencode-free` 总耗时里 `make build` 占 ≈40 s（2026-12-22
+  本轮实测合计 40.1 s，rc=0）。这就是它挂进 `make selftest` 依赖串、
+  却**不进 `selftest-fast` 的 `FAST_ROUNDS`** 的理由。
 - 已有 selftest（TLS/VERSION/TITLE/PROXY/ASYNC/MODEL/SESS/EMPTY/
   PROMBUDGET 等）PASS；`make build` 与 `make lint-size` 通过；
   sub-15 在 `25a9cf9` 上复跑 `./build/uya-agent --selftest` 307 ok PASS。
@@ -1795,7 +1818,8 @@ free 分支改名为 `max_completion_tokens`（值不变）——离线由 **N �
 | sid 头侧同源、role=`system`、chat 正文无 `metadata` | 离线 A/B/C/N **PASS** | §9.1 |
 | 非 `-free` 不改路 / `GO_KEEP` / 每进程一次 / 默认模式回归 | 离线 F/J/L/G **PASS** | §9.1 |
 | 429 文案（不排除请求指纹、抠不出类型不编名字） | 离线 O/P **PASS**；门外/门内 R/Q **PASS** | §9.1 |
-| `make e2e-opencode-free` | 本树 rc=0、PASS 20 / FAIL 0（0.37 s） | §9.1 |
+| P209 清单降级族（U/X/Y/Z/AA）+ P208 入站映射（V/W） | 离线 7 条全 **PASS** | §9.1 |
+| `make e2e-opencode-free` | 本树 rc=0、PASS 27 / FAIL 0（0.53 s） | §9.1 |
 
 **明确写清（12-20 23:17Z 当时的读法，数据保留）**：线上 200 未由
 uya-agent 达成；当时记的 `Retry-After` 约 3600–3637s、Go 侧 weekly
@@ -1809,8 +1833,9 @@ uya 429 `FreeUsageLimitError`。同一分钟里换 active key 也仍是 429
 经 uya 200」也**不能**当旁证 —— 那是 Go 目录另一条路由，与 V2 免费
 门户的判定不是同一件事（§4.7/§11）。
 
-**还压着的那一层（23:42Z 之后改写）**：§5.5 与 P206 的改动已随离线判据
-全绿落地（本树 20 腿 PASS 20 / SKIP 0 / FAIL 0，0.37 s，见 §9.1）。
+**还压着的那一层（23:42Z 之后改写）**：§5.5、P206 与 P209 的改动已随
+离线判据全绿落地（本树 27 腿 PASS 27 / SKIP 0 / FAIL 0，0.53 s，见
+§9.1）。
 本段原先写的「线上 200 **至今仍未由 uya-agent 达成**」**已不真**，
 而现在共有**两发**：15:22Z 诊断通路（官方 12 项）与 **23:42Z main
 默认档（完整 32 项表）**（§4.15）。⇒ 判据收敛为 **tools 决定归桶、
@@ -2017,7 +2042,9 @@ P209 已落 main（`f92c857`：默认保住 32 项，真遇 `FreeUsageLimitError
   预判）；`1c17247` / `3527085`（**P205**：free chat 正文对齐官方
   字段集 + 429 文案重写）；`a31e6fc` / `3d2eb77`（**P206**：free 报文
   头序与大小写逐字节对齐官方抓包、`MissingSessionID` 改认 message
-  原文，离线判据随之加 S/T 两腿）；设计索引 `DESIGN.md` §19.59。
+  原文，离线判据随之加 S/T 两腿）；`1c405db` / `f92c857`（**P209**：
+  默认保住 uya 32 项表、429 时反应式降级换官方 12 项清单重试同一发，
+  离线判据随之加 U/V/W/X/Y/Z/AA 七条）；设计索引 `DESIGN.md` §19.59。
 - 本仓文件：`src/agent/{ag_config,agent,ag_tools_schema,`
   `ag_title_prompt,ag_interactive_tasks,deleg}.uya`；
   **P189 起改路 / 自动开启 / 429 文案 / 官方头集这几段搬到了**
@@ -2026,7 +2053,9 @@ P209 已落 main（`f92c857`：默认保住 32 项，真遇 `FreeUsageLimitError
   `uya/stdlib/lib/tls/ssl/{bunhello,hkdf13,record13,tls13}.uya`；
   `uya/stdlib/lib/tls/ssl/context.uya`、
   `uya/stdlib/lib/tls/https.uya`；
-  `testdata/opencode_native_selftest.py`（现状 20 条腿 A–T）；
+  `testdata/opencode_native_selftest.py`（入口 459 行）+ 判据本体
+  `oc_selftest_harness.py`（980 行）与 `oc_selftest_legs.py`（964 行，
+  **现状 27 条腿 A–Z + AA**；`aba70f0` 只搬移拆三份）；
   `Makefile` 的 `e2e-opencode-free`（§9.1 末条）。
 - 本机 conf：原生
   `/home/winger/opencode.deepseek-v4.1-flash-free.native.conf`；
