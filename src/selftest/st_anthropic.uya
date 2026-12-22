@@ -1,0 +1,787 @@
+// src/selftest/st_anthropic.uya — Anthropic Messages 解析轮的纯函数用例（不联网）
+//
+// 本文件：`anth_round` 总入口 + 逐事件的解析用例 —— 协议名/端点名映射、纯文本流、
+//   工具调用流、thinking+signature、max_tokens、error 事件、缺 message_stop 的截断流、
+//   非流式体、非流式错误体/坏体、ping 与未知事件；另有按事实核查备忘
+//   （docs/anthropic-messages-spec.md）补的五条腿：**裸 error 帧**（顶层无 type）、
+//   usage **累计覆盖不相加**、stop_reason 的 model_context_window_exceeded /
+//   schema_enforcement_failed / pause_turn / refusal、「有 tool_use 块**不**升级成
+//   TOOL_CALLS」、citations_delta 与未知 delta.type 忽略。
+//   全部把 payload 直接喂给 llm_anth_handle_payload，不起 mock 端点、不 fork。
+// 不变量：① 只测解析：不碰网络、不碰线程、不碰终端 —— 任何 target（含 Windows）都跑；
+//   ② 每帧 payload 都是 **SseReader 剥掉 `data: ` 之后**的形状，夹具里不写 `event:` 行
+//   （解析器只看 data：正常事件都带顶层 "type"，而 DeepSeek 的超时错误帧**连 type
+//   都没有** —— 那条腿由 anth_case_bareerror 钉住）；
+//   ③ 每个用例自己 malloc 事件 arena、自己 chat_out_new/chat_out_free，严格配对
+//   （llm.uya 不变量③）；④ 断言只盯协议语义（usage 累计、index 分片、终局位、
+//   err_code/err_text、reasoning_sig），不比指针、不比内存布局。
+// 依赖：见锚点 selftest.uya 的文件头（本片与它同处合并命名空间，无本地 use）；
+//   实际用 net/llm_anth（llm_anth_handle_payload / anthropic_out_from_nonstream）、
+//   net/llm（ChatOut / LLM_* 常量 / llm_style_from_name / llm_style_name /
+//   llm_endpoint_path）、foundation（bufx / jsonx）与本目录的 out_err / ty_fail /
+//   sse_buf_eq / contains。
+// 命名：`anth_*`（用例、夹具与断言辅助）、`anth_round`（对外唯一入口）。
+
+// 起一个用例的事件 arena（与 llm_stream_style 同尺寸 LLM_EVENT_ARENA）。
+// 返回堆块指针，malloc 失败返回 null；arena 由本函数初始化好。
+// 用完必须 free（与 anth_end 配对，见各用例尾部）。
+fn anth_begin(arena: &Arena) &void {
+    const raw: &void = malloc(LLM_EVENT_ARENA);
+    if ((raw as &byte) as usize) == 0 {
+        return null;
+    }
+    arena_init(arena, raw as &byte, LLM_EVENT_ARENA);
+    return raw;
+}
+
+// 收一个用例：释放 ChatOut 的全部堆缓冲（含每个 call 的 id/name/args）与 arena。
+fn anth_end(raw: &void, o: &ChatOut) void {
+    chat_out_free(o);
+    free(raw);
+}
+
+// 喂一帧 payload 给 Anthropic 解析器。返回 1 = 继续读流，0 = 解析器判定终局，
+// -1 = 报错（坏 payload / 内存不够）。print_* 一律关：自测不许往屏幕上写。
+fn anth_feed(arena: &Arena, o: &ChatOut, payload: &const byte) i32 {
+    var b: Buf = buf_new(bufx_cstr_len(payload) + 8);
+    if !buf_valid(&b) {
+        buf_free(&b);
+        return -1 as i32;
+    }
+    if !buf_append_cstr(&b, payload) {
+        buf_free(&b);
+        return -1 as i32;
+    }
+    const rr: !bool = llm_anth_handle_payload(arena, b.ptr[0: b.len], o,
+        false, false);
+    var bad: bool = false;
+    const cont: bool = rr catch {
+        bad = true;
+        true;
+    };
+    buf_free(&b);
+    if bad {
+        return -1 as i32;
+    }
+    if cont {
+        return 1 as i32;
+    }
+    return 0 as i32;
+}
+
+// 中间帧：必须「继续」。提前终局或报错都判红。
+fn anth_step(arena: &Arena, o: &ChatOut, tag: &const byte,
+    payload: &const byte, ok: &bool) void {
+    if anth_feed(arena, o, payload) != 1 {
+        ty_fail(tag, "这一帧应当被当普通事件（不终局、不报错）", ok);
+    }
+}
+
+// 终局帧（message_stop / error）：必须让解析器说「流该结束了」。
+fn anth_last(arena: &Arena, o: &ChatOut, tag: &const byte,
+    payload: &const byte, ok: &bool) void {
+    if anth_feed(arena, o, payload) != 0 {
+        ty_fail(tag, "这一帧应当是终局事件", ok);
+    }
+}
+
+// 两份 C 字符串是否等长等字节（比较 llm_style_name / llm_endpoint_path 的返回值）。
+fn anth_lit_eq(a: &const byte, b: &const byte) bool {
+    const na: usize = bufx_cstr_len(a);
+    if na != bufx_cstr_len(b) {
+        return false;
+    }
+    return bufx_mem_eq(a, b, na);
+}
+
+// 协议名 → style 的封装（bufx 那套要求调用方给长度，这里由字面量自己算）。
+fn anth_style_of(lit: &const byte) i32 {
+    return llm_style_from_name(lit, bufx_cstr_len(lit));
+}
+
+// ① 协议名与端点名：四个 anthropic 取值都要认，且**先于** chat/responses 判；
+// 反向映射与端点路径按设计文档 §1.1。老取值必须原样不变（存量不动）。
+fn anth_case_names() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-names] ");
+    if anth_style_of("anthropic-messages") != (LLM_STYLE_ANTHROPIC as i32) {
+        ty_fail("anth-names", "正式名 anthropic-messages 没被认出来", &ok);
+    }
+    if anth_style_of("anthropic") != (LLM_STYLE_ANTHROPIC as i32) {
+        ty_fail("anth-names", "简写 anthropic 没被认出来", &ok);
+    }
+    if anth_style_of("claude") != (LLM_STYLE_ANTHROPIC as i32) {
+        ty_fail("anth-names", "简写 claude 没被认出来", &ok);
+    }
+    if anth_style_of("claude-messages") != (LLM_STYLE_ANTHROPIC as i32) {
+        ty_fail("anth-names", "简写 claude-messages 没被认出来", &ok);
+    }
+    if anth_style_of("openai-responses") != (LLM_STYLE_RESPONSES as i32)
+        || anth_style_of("responses") != (LLM_STYLE_RESPONSES as i32) {
+        ty_fail("anth-names", "responses 的取值被 anthropic 分支吃掉了", &ok);
+    }
+    if anth_style_of("openai-completions") != (LLM_STYLE_CHAT as i32)
+        || anth_style_of("completions") != (LLM_STYLE_CHAT as i32)
+        || anth_style_of("chat") != (LLM_STYLE_CHAT as i32) {
+        ty_fail("anth-names", "chat 的取值被改动了（存量不动）", &ok);
+    }
+    if anth_style_of("bogus") != (-1 as i32)
+        || anth_style_of("") != (-1 as i32) {
+        ty_fail("anth-names", "认不出来应当是 -1", &ok);
+    }
+    if !anth_lit_eq(llm_style_name(LLM_STYLE_ANTHROPIC), "anthropic-messages") {
+        ty_fail("anth-names", "llm_style_name(ANTHROPIC) 不是正式名", &ok);
+    }
+    if !anth_lit_eq(llm_endpoint_path(LLM_STYLE_ANTHROPIC), "messages") {
+        ty_fail("anth-names", "llm_endpoint_path(ANTHROPIC) 应为 messages", &ok);
+    }
+    if !anth_lit_eq(llm_endpoint_path(LLM_STYLE_CHAT), "chat/completions")
+        || !anth_lit_eq(llm_endpoint_path(LLM_STYLE_RESPONSES), "responses") {
+        ty_fail("anth-names", "另两个端点名被改动了（存量不动）", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// ② 纯文本流：message_start 的 usage + 两段 text_delta + message_delta 的
+// output_tokens —— 两次 usage 必须**合并**（input/cache 读数不许被覆盖成 0），
+// stop_reason=end_turn → STOP，message_stop 置 saw_done，正文算首 token。
+fn anth_case_text() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-text] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-text", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-text", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":6,"output_tokens":1}}}`, &ok);
+    anth_step(&arena, &o, "anth-text", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`, &ok);
+    anth_step(&arena, &o, "anth-text", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`, &ok);
+    anth_step(&arena, &o, "anth-text", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":", Claude!"}}`, &ok);
+    // 行宽豁免：message_delta 只带 output_tokens —— 合并判据就在这帧
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-text", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":7}}`, &ok);
+    anth_last(&arena, &o, "anth-text", `{"type":"message_stop"}`, &ok);
+    if !sse_buf_eq(&o.content, "Hello, Claude!") {
+        ty_fail("anth-text", "两段 text_delta 没拼成完整正文", &ok);
+    }
+    if o.reasoning.len != 0 {
+        ty_fail("anth-text", "不该有 reasoning", &ok);
+    }
+    if o.ncalls != 0 {
+        ty_fail("anth-text", "不该有工具调用", &ok);
+    }
+    if !o.saw_done || o.finish != LLM_FINISH_STOP {
+        ty_fail("anth-text", "saw_done/finish 不对", &ok);
+    }
+    if o.usage_in != 100 || o.usage_cache_read != 40
+        || o.usage_cache_write != 6 {
+        ty_fail("anth-text", "message_start 的 usage 没记账", &ok);
+    }
+    if o.usage_out != 7 {
+        ty_fail("anth-text", "message_delta 的 output_tokens 没合并进来", &ok);
+    }
+    if !o.usage_have_cache_split {
+        ty_fail("anth-text", "给了缓存明细就该置 usage_have_cache_split", &ok);
+    }
+    if o.first_token_ms == 0 {
+        ty_fail("anth-text", "正文增量必须打首 token 点", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ③ 工具调用流：content_block_start 给 id/name，input_json_delta **切三片**，
+// 拼回来必须是合法 JSON；stop_reason=tool_use → TOOL_CALLS。
+fn anth_case_tools() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-tools] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-tools", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-tools", `{"type":"message_start","message":{"id":"msg_2","role":"assistant","usage":{"input_tokens":20}}}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me look."}}`, &ok);
+    // 行宽豁免：tool_use 的 content_block_start（id/name 只在起始帧给一次）
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"read","input":{}}}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file"}}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"_path\":\""}}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"a.txt\"}"}}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"content_block_stop","index":1}`, &ok);
+    anth_step(&arena, &o, "anth-tools", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":25}}`, &ok);
+    anth_last(&arena, &o, "anth-tools", `{"type":"message_stop"}`, &ok);
+    if o.ncalls != 1 {
+        ty_fail("anth-tools", "ncalls 应为 1（按 index 分片，同 index 复用同一槽）", &ok);
+    } else {
+        if !sse_buf_eq(&o.calls[0].id, "toolu_01")
+            || !sse_buf_eq(&o.calls[0].name, "read") {
+            ty_fail("anth-tools", "content_block_start 的 id/name 没落到槽里", &ok);
+        }
+        // 行宽豁免：期望的 args 原文是一整段 JSON
+        if !sse_buf_eq(&o.calls[0].args, `{"file_path":"a.txt"}`) {
+            ty_fail("anth-tools", "三段 partial_json 没拼回原始参数文本", &ok);
+        }
+        var aroot: JsonValue = JsonValue.json_null();
+        var fsv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if !js_parse(&arena, o.calls[0].args.ptr, o.calls[0].args.len,
+            &aroot) {
+            ty_fail("anth-tools", "拼回来的 args 不是合法 JSON", &ok);
+        } else if !js_obj_get_str(&aroot, "file_path", 9, &fsv)
+            || !bufx_eq_cstr(fsv.ptr as &const byte, fsv.len, "a.txt") {
+            ty_fail("anth-tools", "args 里取不到 file_path=a.txt", &ok);
+        }
+    }
+    if !sse_buf_eq(&o.content, "Let me look.") {
+        ty_fail("anth-tools", "正文丢了", &ok);
+    }
+    if !o.saw_done || o.finish != LLM_FINISH_TOOL_CALLS {
+        ty_fail("anth-tools", "saw_done/finish 不对", &ok);
+    }
+    if o.usage_in != 20 || o.usage_out != 25 {
+        ty_fail("anth-tools", "usage 合并不对（message_delta 不许清掉 input）", &ok);
+    }
+    if o.first_token_ms == 0 {
+        ty_fail("anth-tools", "首 token 点没打上", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ④ thinking_delta：进 reasoning（不进正文），signature_delta 忽略；
+// 随后的 text_delta 进正文。
+fn anth_case_thinking() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-think] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-think", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-think", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`, &ok);
+    anth_step(&arena, &o, "anth-think", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}`, &ok);
+    anth_step(&arena, &o, "anth-think", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" hmm"}}`, &ok);
+    // 签名帧：不进正文、不进思考，但必须**存进 reasoning_sig**（多轮成对回传的前提）
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-think", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"Zm9v"}}`, &ok);
+    anth_step(&arena, &o, "anth-think", `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, &ok);
+    anth_step(&arena, &o, "anth-think", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}`, &ok);
+    anth_step(&arena, &o, "anth-think", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`, &ok);
+    anth_last(&arena, &o, "anth-think", `{"type":"message_stop"}`, &ok);
+    if !sse_buf_eq(&o.reasoning, "hmm hmm") {
+        ty_fail("anth-think", "thinking_delta 没进 reasoning（或被签名污染）", &ok);
+    }
+    if !sse_buf_eq(&o.content, "answer") {
+        ty_fail("anth-think", "text_delta 没进正文", &ok);
+    }
+    if o.ncalls != 0 || o.finish != LLM_FINISH_STOP || !o.saw_done {
+        ty_fail("anth-think", "ncalls/finish/saw_done 不对", &ok);
+    }
+    if o.first_token_ms == 0 {
+        ty_fail("anth-think", "思考 delta 也要算首 token", &ok);
+    }
+    // signature_delta **不许丢**：多轮回传 thinking 时必须成对带上签名
+    if !sse_buf_eq(&o.reasoning_sig, "Zm9v") {
+        ty_fail("anth-think", "signature_delta 没存进 reasoning_sig", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑤ max_tokens：stop_reason=max_tokens → LLM_FINISH_MAX_TOKENS（正文保留）。
+fn anth_case_maxtokens() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-maxtok] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-maxtok", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-maxtok", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`, &ok);
+    anth_step(&arena, &o, "anth-maxtok", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cut"}}`, &ok);
+    anth_step(&arena, &o, "anth-maxtok", `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":3}}`, &ok);
+    anth_last(&arena, &o, "anth-maxtok", `{"type":"message_stop"}`, &ok);
+    if o.finish != LLM_FINISH_MAX_TOKENS {
+        ty_fail("anth-maxtok", "max_tokens 没映射成 MAX_TOKENS", &ok);
+    }
+    if !o.have_finish || !o.saw_done {
+        ty_fail("anth-maxtok", "have_finish/saw_done 不对", &ok);
+    }
+    if !sse_buf_eq(&o.content, "cut") || o.usage_out != 3 {
+        ty_fail("anth-maxtok", "截断前的正文或 output_tokens 丢了", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑥ error 事件（overloaded_error）：终局、finish=ERROR、机器码进 err_code
+// （P82：判「该不该重发」只看它）、`code: message` 进 err_text。
+fn anth_case_error() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-error] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-error", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-error", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}`, &ok);
+    anth_last(&arena, &o, "anth-error", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, &ok);
+    if o.finish != LLM_FINISH_ERROR || !o.have_finish {
+        ty_fail("anth-error", "error 事件应当是终局错误", &ok);
+    }
+    if !sse_buf_eq(&o.err_code, "overloaded_error") {
+        ty_fail("anth-error", "err_code 应当是 error.type", &ok);
+    }
+    if !contains(&o.err_text, "overloaded_error")
+        || !contains(&o.err_text, "Overloaded") {
+        ty_fail("anth-error", "err_text 里应带上 code: message", &ok);
+    }
+    if !sse_buf_eq(&o.content, "half") {
+        ty_fail("anth-error", "错误帧之前收到的正文不该丢", &ok);
+    }
+    if !o.saw_done {
+        ty_fail("anth-error", "error 是终局：saw_done 要置上（不算流被截断）", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑦ 截断流：**故意不发** message_stop —— saw_done 必须为假。
+// 这与 chat 缺 [DONE]、responses 缺终局事件同语义：读流循环据此报
+// error.LlmStreamClosed（那一层由 llm_stream_style 负责，本轮只钉住位）。
+fn anth_case_truncated() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-trunc] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-trunc", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-trunc", `{"type":"message_start","message":{"id":"msg_7","usage":{"input_tokens":11}}}`, &ok);
+    anth_step(&arena, &o, "anth-trunc", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`, &ok);
+    if o.saw_done {
+        ty_fail("anth-trunc", "缺 message_stop 不许当作收尾", &ok);
+    }
+    if o.have_finish {
+        ty_fail("anth-trunc", "没有终局事件就不该有 finish", &ok);
+    }
+    if o.finish != LLM_FINISH_NONE {
+        ty_fail("anth-trunc", "finish 应保持 NONE", &ok);
+    }
+    if !sse_buf_eq(&o.content, "partial") || o.usage_in != 11 {
+        ty_fail("anth-trunc", "截断前拿到的正文与 usage 不该丢", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑧ 非流式体：content[] 三类块 + stop_reason + usage。
+// tool_use.input 是**对象**，必须重新序列化回 args 的 JSON 文本（含嵌套数组与浮点）。
+fn anth_case_nonstream() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-nonstream] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-nonstream", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    var body: Buf = buf_new(2048);
+    // 行宽豁免：一整个非流式响应体的 JSON 字面量，不可断
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    if !buf_append_cstr(&body, `{"id":"msg_9","type":"message","role":"assistant","content":[{"type":"text","text":"answer "},{"type":"tool_use","id":"toolu_9","name":"bash","input":{"command":"ls -l","timeout":30,"flags":[true,1.5]}},{"type":"thinking","thinking":"thought"}],"stop_reason":"tool_use","usage":{"input_tokens":80,"cache_read_input_tokens":30,"cache_creation_input_tokens":4,"output_tokens":12}}`) {
+        ty_fail("anth-nonstream", "罐头 body 装不下", &ok);
+    }
+    _ = buf_append_byte(&body, 0);
+    var root: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, body.ptr as &byte, body.len - 1, &root) {
+        ty_fail("anth-nonstream", "罐头 JSON 解析失败", &ok);
+    } else {
+        const fill: !void = anthropic_out_from_nonstream(&root, &o);
+        _ = fill catch {
+            ty_fail("anth-nonstream", "anthropic_out_from_nonstream 报错",
+                &ok);
+        };
+        if !sse_buf_eq(&o.content, "answer ") {
+            ty_fail("anth-nonstream", "text 块没进正文", &ok);
+        }
+        if !sse_buf_eq(&o.reasoning, "thought") {
+            ty_fail("anth-nonstream", "thinking 块没进 reasoning", &ok);
+        }
+        if o.ncalls != 1 {
+            ty_fail("anth-nonstream", "tool_use 没建槽", &ok);
+        } else {
+            if !sse_buf_eq(&o.calls[0].id, "toolu_9")
+                || !sse_buf_eq(&o.calls[0].name, "bash") {
+                ty_fail("anth-nonstream", "tool_use 的 id/name 不对", &ok);
+            }
+            // 行宽豁免：期望的 args 是一整段序列化后的 JSON
+            // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+            if !sse_buf_eq(&o.calls[0].args, `{"command":"ls -l","timeout":30,"flags":[true,1.5]}`) {
+                ty_fail("anth-nonstream",
+                    "input 对象没序列化回 args 文本", &ok);
+            }
+        }
+        if o.finish != LLM_FINISH_TOOL_CALLS || !o.saw_done {
+            ty_fail("anth-nonstream", "stop_reason/saw_done 不对", &ok);
+        }
+        if o.usage_in != 80 || o.usage_cache_read != 30
+            || o.usage_cache_write != 4 || o.usage_out != 12 {
+            ty_fail("anth-nonstream", "usage 四项映射不对", &ok);
+        }
+    }
+    buf_free(&body);
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑨ 非流式错误体 / 坏体：{"type":"error","error":{...}} 走 err_text + ERROR；
+// 连 content[] 都没有的体也要留下可打印的原因（不许 err_text 空着）。
+fn anth_case_nsbogus() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-nsbogus] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-nsbogus", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    var body: Buf = buf_new(512);
+    // 行宽豁免：错误体是一整句 JSON
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    if !buf_append_cstr(&body, `{"type":"error","error":{"type":"rate_limit_error","message":"Slow down"}}`) {
+        ty_fail("anth-nsbogus", "body 装不下", &ok);
+    }
+    _ = buf_append_byte(&body, 0);
+    var root: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, body.ptr as &byte, body.len - 1, &root) {
+        ty_fail("anth-nsbogus", "罐头 JSON 解析失败", &ok);
+    } else {
+        const f1: !void = anthropic_out_from_nonstream(&root, &o);
+        _ = f1 catch {
+            ty_fail("anth-nsbogus", "错误体不该让解析报错", &ok);
+        };
+        if o.finish != LLM_FINISH_ERROR || !o.have_finish {
+            ty_fail("anth-nsbogus", "错误体应当是 ERROR 终局", &ok);
+        }
+        if !sse_buf_eq(&o.err_code, "rate_limit_error") {
+            ty_fail("anth-nsbogus", "err_code 应是 error.type", &ok);
+        }
+        if !contains(&o.err_text, "Slow down") {
+            ty_fail("anth-nsbogus", "err_text 里没留下 message", &ok);
+        }
+    }
+    chat_out_free(&o);
+    arena_reset(&arena);
+    var o2: ChatOut = chat_out_new();
+    var body2: Buf = buf_new(128);
+    if !buf_append_cstr(&body2, `{"object":"message","foo":1}`) {
+        ty_fail("anth-nsbogus", "body2 装不下", &ok);
+    }
+    _ = buf_append_byte(&body2, 0);
+    var root2: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, body2.ptr as &byte, body2.len - 1, &root2) {
+        ty_fail("anth-nsbogus", "第二份罐头解析失败", &ok);
+    } else {
+        const f2: !void = anthropic_out_from_nonstream(&root2, &o2);
+        _ = f2 catch {
+            ty_fail("anth-nsbogus", "坏体也不该让解析报错", &ok);
+        };
+        if o2.finish != LLM_FINISH_ERROR || o2.err_text.len == 0 {
+            ty_fail("anth-nsbogus", "没有 content[] 的体要报错并给出原因", &ok);
+        }
+    }
+    buf_free(&body);
+    buf_free(&body2);
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o2);
+    return ok;
+}
+
+// ⑩ ping / content_block_stop / 未知事件名：一律忽略，且不许动任何已累积的读数。
+fn anth_case_ping() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-ping] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-ping", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    anth_step(&arena, &o, "anth-ping", `{"type":"ping"}`, &ok);
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-ping", `{"type":"message_start","message":{"id":"msg_8","usage":{"input_tokens":7,"cache_read_input_tokens":2}}}`, &ok);
+    anth_step(&arena, &o, "anth-ping", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`, &ok);
+    anth_step(&arena, &o, "anth-ping", `{"type":"content_block_stop","index":0}`, &ok);
+    anth_step(&arena, &o, "anth-ping", `{"type":"some_future_event","whatever":1}`, &ok);
+    anth_step(&arena, &o, "anth-ping", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`, &ok);
+    anth_last(&arena, &o, "anth-ping", `{"type":"message_stop"}`, &ok);
+    if !sse_buf_eq(&o.content, "ok") {
+        ty_fail("anth-ping", "忽略帧之间的正文丢了", &ok);
+    }
+    if o.usage_in != 7 || o.usage_cache_read != 2 || o.usage_out != 2 {
+        ty_fail("anth-ping", "未知事件把 usage 读数改掉了", &ok);
+    }
+    if o.err_text.len != 0 || o.finish != LLM_FINISH_STOP || !o.saw_done {
+        ty_fail("anth-ping", "ping/未知事件不该产生错误或改变终局", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑪ 裸 error 帧（DeepSeek 等待超时的形状：**顶层没有 type**，只有 error{message}，
+// 发完就断连）。不能当未知事件静默丢掉：必须终局、finish=ERROR、message 进 err_text
+// （spec §11）；err_code 保持空（这条形状没有机器码）。
+fn anth_case_bareerror() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-bareerr] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-bareerr", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-bareerr", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}`, &ok);
+    anth_last(&arena, &o, "anth-bareerr", `{"error":{"message":"upstream timeout"}}`, &ok);
+    if o.finish != LLM_FINISH_ERROR || !o.have_finish {
+        ty_fail("anth-bareerr", "裸 error 帧应当是终局错误", &ok);
+    }
+    if !contains(&o.err_text, "upstream timeout") {
+        ty_fail("anth-bareerr", "裸 error 帧的 message 没进 err_text", &ok);
+    }
+    if o.err_code.len != 0 {
+        ty_fail("anth-bareerr", "这条形状没有机器码，err_code 应为空", &ok);
+    }
+    if !sse_buf_eq(&o.content, "half") || !o.saw_done {
+        ty_fail("anth-bareerr", "之前的正文丢了 / 没置 saw_done", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑫ usage 累计语义（spec §7 的官方 Warning）：多个 message_delta 都可能出现，每帧
+// 带的是**整条消息的累计** —— output_tokens 取**最后一次**（覆盖），**绝不相加**；
+// message_start 的 input/cache_* 保持不动。
+fn anth_case_cumulative() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-cumulative] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-cumulative", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-cumulative", `{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":6,"output_tokens":1}}}`, &ok);
+    anth_step(&arena, &o, "anth-cumulative", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}`, &ok);
+    anth_step(&arena, &o, "anth-cumulative", `{"type":"message_delta","usage":{"output_tokens":30}}`, &ok);
+    anth_last(&arena, &o, "anth-cumulative", `{"type":"message_stop"}`, &ok);
+    if o.usage_out != 30 {
+        ty_fail("anth-cumulative",
+            "output_tokens 必须取最后一次的累计值，不能相加成 43", &ok);
+    }
+    if o.usage_in != 100 || o.usage_cache_read != 40
+        || o.usage_cache_write != 6 {
+        ty_fail("anth-cumulative", "message_start 的 input/cache 读数被冲掉了", &ok);
+    }
+    if o.finish != LLM_FINISH_STOP || !o.saw_done {
+        ty_fail("anth-cumulative", "end_turn/终局位不对", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑬ stop_reason 全枚举的补丁档（spec §6）：model_context_window_exceeded 归**截断**
+// （同 max_tokens 语义、可续）；schema_enforcement_failed 归错误（tool_use 块即使吐了
+// 也不许执行）；pause_turn / refusal 归 STOP。
+fn anth_case_stopmap() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-stopmap] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-stopmap", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-stopmap", `{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":9}}`, &ok);
+    if o.finish != LLM_FINISH_MAX_TOKENS {
+        ty_fail("anth-stopmap", "model_context_window_exceeded 应归截断档", &ok);
+    }
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-stopmap", `{"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"}}`, &ok);
+    if o.finish != LLM_FINISH_ERROR
+        || !contains(&o.bad_finish, "schema_enforcement_failed") {
+        ty_fail("anth-stopmap", "schema_enforcement_failed 应归错误档并留原文", &ok);
+    }
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-stopmap", `{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}`, &ok);
+    if o.finish != LLM_FINISH_STOP {
+        ty_fail("anth-stopmap", "pause_turn 应归 STOP（未完成但不是错误）", &ok);
+    }
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-stopmap", `{"type":"message_delta","delta":{"stop_reason":"refusal"}}`, &ok);
+    if o.finish != LLM_FINISH_STOP {
+        ty_fail("anth-stopmap", "refusal 应归 STOP", &ok);
+    }
+    anth_last(&arena, &o, "anth-stopmap", `{"type":"message_stop"}`, &ok);
+    if !o.saw_done {
+        ty_fail("anth-stopmap", "message_stop 必须终局", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑭ 「有 tool_use 块」**不**升级成 TOOL_CALLS（spec §12 第 10 条）：网关可能在别的
+// stop_reason 下也吐 tool_use 块 —— 执行工具的唯一许可是 stop_reason==tool_use。
+// 块本身（id/name/args）照旧记下来，只是 finish 保持 STOP。
+fn anth_case_notoolupgrade() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-noupgrade] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-noupgrade", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-noupgrade", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_x","name":"bash","input":{}}}`, &ok);
+    anth_step(&arena, &o, "anth-noupgrade", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}`, &ok);
+    anth_step(&arena, &o, "anth-noupgrade", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`, &ok);
+    anth_last(&arena, &o, "anth-noupgrade", `{"type":"message_stop"}`, &ok);
+    if o.finish != LLM_FINISH_STOP {
+        ty_fail("anth-noupgrade",
+            "stop_reason 不是 tool_use 就不许升级成 TOOL_CALLS", &ok);
+    }
+    if o.ncalls != 1 || !sse_buf_eq(&o.calls[0].args, `{"command":"ls"}`) {
+        ty_fail("anth-noupgrade", "tool_use 块照样要记下来（不执行 ≠ 丢弃）", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// ⑮ citations_delta 与未知 delta.type 一律忽略、不报错（spec §5/§12 第 12 条），
+// 且不许动已累积的正文与读数。
+fn anth_case_citations() bool {
+    var ok: bool = true;
+    out_err("selftest[anth-citations] ");
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail("anth-citations", "arena malloc 失败", &ok);
+        return false;
+    }
+    var o: ChatOut = chat_out_new();
+    // 行宽豁免：一帧 SSE 的完整 JSON payload 字面量，不可断
+    anth_step(&arena, &o, "anth-citations", `{"type":"message_start","message":{"usage":{"input_tokens":5}}}`, &ok);
+    anth_step(&arena, &o, "anth-citations", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}`, &ok);
+    anth_step(&arena, &o, "anth-citations", `{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"u"}}}`, &ok);
+    anth_step(&arena, &o, "anth-citations", `{"type":"content_block_delta","index":0,"delta":{"type":"weird_delta_of_the_future","x":1}}`, &ok);
+    anth_step(&arena, &o, "anth-citations", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`, &ok);
+    anth_last(&arena, &o, "anth-citations", `{"type":"message_stop"}`, &ok);
+    if !sse_buf_eq(&o.content, "a") || o.reasoning.len != 0 {
+        ty_fail("anth-citations", "忽略帧污染了正文/思考", &ok);
+    }
+    if o.usage_in != 5 || o.usage_out != 2 || o.reasoning_sig.len != 0 {
+        ty_fail("anth-citations", "忽略帧把读数或签名改掉了", &ok);
+    }
+    if o.err_text.len != 0 || o.finish != LLM_FINISH_STOP {
+        ty_fail("anth-citations", "未知 delta.type 不该报错", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    anth_end(raw, &o);
+    return ok;
+}
+
+// Anthropic 解析轮总入口：**一行一个用例，返回 && 汇总**。
+// P2（请求构建）与 P3（端到端）的构建类用例继续往这里加行即可。
+export fn anth_round() bool {
+    const c1: bool = anth_case_names();
+    const c2: bool = anth_case_text();
+    const c3: bool = anth_case_tools();
+    const c4: bool = anth_case_thinking();
+    const c5: bool = anth_case_maxtokens();
+    const c6: bool = anth_case_error();
+    const c7: bool = anth_case_truncated();
+    const c8: bool = anth_case_nonstream();
+    const c9: bool = anth_case_nsbogus();
+    const c10: bool = anth_case_ping();
+    const c11: bool = anth_case_bareerror();
+    const c12: bool = anth_case_cumulative();
+    const c13: bool = anth_case_stopmap();
+    const c14: bool = anth_case_notoolupgrade();
+    const c15: bool = anth_case_citations();
+    return c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10
+        && c11 && c12 && c13 && c14 && c15;
+}

@@ -1,36 +1,44 @@
-// src/net/llm.uya — 两种 OpenAI 系协议的**流式**响应解析（P1 + Responses）
+// src/net/llm.uya — 线协议的**流式**响应解析底座（chat + Responses + 分派）
 //
 // 本文件：SSE 事件 → `ChatOut` 的统一解析器 —— chat/completions 侧（llm_handle_payload /
 //   llm_apply_delta / llm_apply_finish / llm_apply_usage）、responses 侧（llm_resp_* 一族的
-//   事件表与终局回填）、读流总循环（llm_stream_style）、键位服务（llm_pump_input）、非流式
-//   回填（chat_out_from_nonstream / responses_out_from_nonstream）、协议名映射
-//   （llm_style_from_name / llm_style_name / llm_endpoint_path）。
+//   事件表与终局回填）、**anthropic 侧的分派入口**（Anthropic Messages 的事件表与非流式在
+//   llm_anth.uya，本文件只按 style 把它接进读流循环）、读流总循环（llm_stream_style）、
+//   键位服务（llm_pump_input）、非流式回填（chat_out_from_nonstream /
+//   responses_out_from_nonstream）、协议名映射（llm_style_from_name / llm_style_name /
+//   llm_endpoint_path）。
 // 不变量：① **每个事件 payload 先复制进本模块自己的 arena（逐事件 reset），解析后立刻
 //   `sv_unescape` 进 ChatOut 的堆缓冲 —— 绝不让 `JsonStrView` 活过下一次 `arena_reset`**；
-//   ② 两种协议都只产出「一条 assistant 消息 + usage + finish 语义」，上层不必知道协议；
+//   ② 三种协议都只产出「一条 assistant 消息 + usage + finish 语义」，上层不必知道协议；
 //   ③ `chat_out_new` 必须配对 `chat_out_free`（含每个 call 的 id/name/args）；④ `LlmCall.args`
 //   是 arguments 的**原始 JSON 文本**（已反转义、已拼接，但**未 parse**）；⑤ `usage_in` 是
-//   **非缓存输入**（prompt_tokens − cached）；⑥ 工具调用按 wire index（responses 下是
-//   output_index）分片累积，同 index 复用同一槽位；⑦ 首 token 判据 = 本帧出现任意一种非空
-//   增量（正文/思考/工具参数），空 delta 与 usage-only 帧不算。
+//   **非缓存输入**（chat 为 prompt_tokens − cached；anthropic 的 input_tokens 本身就不含
+//   缓存两类）；⑥ 工具调用按 wire index（responses 下是 output_index、anthropic 下是
+//   content_block 的 index）分片累积，同 index 复用同一槽位；⑦ 首 token 判据 = 本帧出现
+//   任意一种非空增量（正文/思考/工具参数），空 delta 与 usage-only 帧不算。
 // 依赖：libc（heap/stdlib/unistd）、std.json.value（JsonStrView/JsonValue）、std.mem.arena、
 //   std.mem.mem.mem_copy；本仓 foundation/bufx、foundation/jsonx、net/httpc、
 //   net/httpstream、net/sse、session/inbox；以及 term 显示层（term/tty、term/view、
 //   term/tui/entry、term/tui/hook、term/tui/style）—— 它自己负责把增量打到屏幕上。
 // 命名：`llm_*`（协议解析与读流）、`LlmCall`/`ChatOut`、`LLM_*` 常量、`chat_out_*`、
-//   `responses_out_*`。
+//   `responses_out_*`。anthropic 一族在前缀 `llm_anth_*` / `anth_*` 下（llm_anth.uya）。
 //
 //   * LLM_STYLE_CHAT      → POST {base}/chat/completions（SSE：choices[].delta）
 //   * LLM_STYLE_RESPONSES → POST {base}/responses（SSE：response.* 事件）
+//   * LLM_STYLE_ANTHROPIC → POST {base}/messages（SSE：Anthropic Messages 事件，
+//     按 data 的 "type" 分派；解析器在 net/llm_anth.uya）
 //
-// 两者都只负责把 SSE 事件流变成**同一份** ChatOut（一条 assistant 消息 + usage +
+// 三者都只负责把 SSE 事件流变成**同一份** ChatOut（一条 assistant 消息 + usage +
 // finish 语义），所以上层的 agent_finish_step / 历史 / 会话日志完全不必知道协议：
 //   * content / reasoning 增量可选地即时输出；
 //   * 工具调用按 wire index（responses 下是 output_index）分片累积；
 //   * usage：chat 取 prompt_tokens/completion_tokens/cached_tokens/reasoning_tokens；
 //     responses 取 input_tokens/output_tokens/input_tokens_details.cached_tokens/…；
+//     anthropic 取 input_tokens/output_tokens/cache_read_input_tokens/
+//     cache_creation_input_tokens（message_start 与 message_delta 两段合并）；
 //   * finish 映射成 stop / tool-calls / max-tokens / error；chat 缺 [DONE]、
-//     responses 缺终局事件（completed/incomplete/failed）都视为流被截断。
+//     responses 缺终局事件（completed/incomplete/failed）、anthropic 缺 message_stop
+//     都视为流被截断。
 //
 // 关键坑（§16 第 1、15 条）：
 //   std.json 零拷贝且字符串**未反转义** —— 每个事件 payload 先复制进本模块自己的
@@ -62,12 +70,21 @@ export const LLM_FINISH_ERROR: i32 = 4;
 // 线协议（DSH 设置里的 api:，见 §4.8）
 export const LLM_STYLE_CHAT: u8 = 0;
 export const LLM_STYLE_RESPONSES: u8 = 1;
+export const LLM_STYLE_ANTHROPIC: u8 = 2;
 
 // 协议名 → style：DSH 的正式取值 + 两个简写；认不出来给 -1（调用方自己决定告警/报错）。
 // 长度必须由调用方给：DSH 设置解析出来的 Buf **不带结尾 NUL**，按 NUL 找长度会读过头。
+// anthropic 那几条**先判**：正式名 `anthropic-messages` 与简写都不含 "chat"/"completions"，
+// 但先判一次就把「谁也不会被后面的分支误吃」变成代码顺序上的保证，不靠取值巧合。
 export fn llm_style_from_name(name: &const byte, n: usize) i32 {
     if n == 0 {
         return -1 as i32;
+    }
+    if bufx_eq_cstr(name, n, "anthropic-messages")
+        || bufx_eq_cstr(name, n, "anthropic")
+        || bufx_eq_cstr(name, n, "claude")
+        || bufx_eq_cstr(name, n, "claude-messages") {
+        return LLM_STYLE_ANTHROPIC as i32;
     }
     if bufx_eq_cstr(name, n, "openai-responses") || bufx_eq_cstr(name, n, "responses") {
         return LLM_STYLE_RESPONSES as i32;
@@ -79,11 +96,15 @@ export fn llm_style_from_name(name: &const byte, n: usize) i32 {
     return -1 as i32;
 }
 
-// style → 协议名（`openai-responses` / `openai-completions`），写进日志/错误信息用。
-// 未知 style 一律当 chat（返回 `openai-completions`），不做校验。
+// style → 协议名（`openai-responses` / `openai-completions` /
+//   `anthropic-messages`），写进日志/错误信息用。未知 style 一律当 chat
+//   （返回 `openai-completions`），不做校验。
 export fn llm_style_name(style: u8) &const byte {
     if style == LLM_STYLE_RESPONSES {
         return "openai-responses" as &const byte;
+    }
+    if style == LLM_STYLE_ANTHROPIC {
+        return "anthropic-messages" as &const byte;
     }
     return "openai-completions" as &const byte;
 }
@@ -92,6 +113,9 @@ export fn llm_style_name(style: u8) &const byte {
 export fn llm_endpoint_path(style: u8) &const byte {
     if style == LLM_STYLE_RESPONSES {
         return "responses" as &const byte;
+    }
+    if style == LLM_STYLE_ANTHROPIC {
+        return "messages" as &const byte;
     }
     return "chat/completions" as &const byte;
 }
@@ -123,6 +147,11 @@ const LLM_SPLIT_HITS: usize = 8;
 export struct ChatOut {
     content: Buf,
     reasoning: Buf,
+    // Anthropic thinking 块的**签名**（signature_delta 拼接而来）。为什么必须留：
+    // 多轮回传要求 thinking 与 signature **成对**原样发回 —— 只留思考文本、或只删
+    // 签名，服务端按「改动过块」处理（400，见 anthropic-messages-spec.md §3）。
+    // chat / responses 两路恒空。
+    reasoning_sig: Buf,
     calls: [LlmCall: LLM_MAX_CALLS],
     ncalls: usize,
     finish: i32,
@@ -168,6 +197,7 @@ export fn chat_out_new() ChatOut {
     var o: ChatOut = ChatOut{
         content: buf_empty(),
         reasoning: buf_empty(),
+        reasoning_sig: buf_empty(),
         calls: [],
         ncalls: 0,
         finish: LLM_FINISH_NONE,
@@ -192,6 +222,7 @@ export fn chat_out_new() ChatOut {
     };
     o.content = buf_new(8192);
     o.reasoning = buf_new(4096);
+    o.reasoning_sig = buf_new(1024);
     o.bad_finish = buf_new(64);
     o.err_text = buf_new(LLM_ERR_HEAD + 8);
     o.err_code = buf_new(64);
@@ -203,12 +234,13 @@ export fn chat_out_new() ChatOut {
     return o;
 }
 
-// 释放 content/reasoning/bad_finish/err_text/err_code 与**全部** LlmCall 槽的
-// id/name/args。
+// 释放 content/reasoning/reasoning_sig/bad_finish/err_text/err_code 与**全部**
+// LlmCall 槽的 id/name/args。
 // 与 chat_out_new 严格配对；释放后 ncalls 归零（可重复调用）。
 export fn chat_out_free(o: &ChatOut) void {
     buf_free(&o.content);
     buf_free(&o.reasoning);
+    buf_free(&o.reasoning_sig);
     buf_free(&o.bad_finish);
     buf_free(&o.err_text);
     buf_free(&o.err_code);
@@ -223,7 +255,7 @@ export fn chat_out_free(o: &ChatOut) void {
 }
 
 // 按 wire index 找槽位；没有就新建。返回 -1 表示槽位用尽。
-fn llm_slot(o: &ChatOut, index: i64) isize {
+export fn llm_slot(o: &ChatOut, index: i64) isize {
     var i: usize = 0;
     while i < o.ncalls {
         if o.calls[i].index == index {
@@ -243,7 +275,7 @@ fn llm_slot(o: &ChatOut, index: i64) isize {
 
 // 把坏 payload / 错误体的**前 LLM_ERR_HEAD（240）字节**拷进 o.err_text 作诊断（先 reset）。
 // 超出部分直接截断丢弃。
-fn llm_err_head(o: &ChatOut, p: &const byte, n: usize) void {
+export fn llm_err_head(o: &ChatOut, p: &const byte, n: usize) void {
     buf_reset(&o.err_text);
     var take: usize = n;
     if take > LLM_ERR_HEAD {
@@ -334,7 +366,7 @@ fn llm_apply_usage(u: &JsonValue, o: &ChatOut) void {
 //
 // 非流式解析与 responses 的终局回填（output_item.done / 整段 output[]）仍然不打点 ——
 // 那两处拿到的是「整段正文」，打点会把 TTFT 记成整段请求时间（DSH 也只认 chunk 边界）。
-fn llm_note_first_token(o: &ChatOut) void {
+export fn llm_note_first_token(o: &ChatOut) void {
     if o.first_token_ms == 0 {
         o.first_token_ms = ua_now_ms() as i64;
     }
@@ -677,7 +709,7 @@ export fn chat_out_from_nonstream(root: &JsonValue, o: &ChatOut) !void {
 // ============================================================
 
 // JsonStrView 与 C 字符串字面量按**精确长度**比较（含内嵌 NUL 也算数）。
-fn sv_eq_lit(sv: &const JsonStrView, lit: &const byte) bool {
+export fn sv_eq_lit(sv: &const JsonStrView, lit: &const byte) bool {
     const n: usize = bufx_cstr_len(lit);
     if sv.len != n {
         return false;
@@ -688,7 +720,8 @@ fn sv_eq_lit(sv: &const JsonStrView, lit: &const byte) bool {
 // responses 路径：把一段 content 文本增量反转义追加进 o.content，
 // 算作首 token（P18/P24），print_content 时先结算思考块再打到终端并累加 printed_chars。
 // 空片段直接返回；反转义失败报 `LlmMalformed`。
-fn llm_append_content(o: &ChatOut, sv: &const JsonStrView, print_content: bool) !void {
+export fn llm_append_content(o: &ChatOut, sv: &const JsonStrView,
+    print_content: bool) !void {
     if sv.len == 0 {
         return;
     }
@@ -709,7 +742,8 @@ fn llm_append_content(o: &ChatOut, sv: &const JsonStrView, print_content: bool) 
 // responses 路径：把一段思考文本增量反转义追加进 o.reasoning，算首 token，
 // 常驻状态区的实时行默认更新（与 --show-reasoning 无关），print_reasoning 时才递整段给 view。
 // 空片段直接返回；反转义失败报 `LlmMalformed`。
-fn llm_append_reasoning(o: &ChatOut, sv: &const JsonStrView, print_reasoning: bool) !void {
+export fn llm_append_reasoning(o: &ChatOut, sv: &const JsonStrView,
+    print_reasoning: bool) !void {
     if sv.len == 0 {
         return;
     }
@@ -1477,11 +1511,13 @@ export fn llm_pump_input() i32 {
 
 // 发流式请求并把整条 SSE 流消费完。返回 HTTP 状态码。
 //
-// style = LLM_STYLE_CHAT / LLM_STYLE_RESPONSES —— 只有「一帧 payload 交给谁解析」不同，
+// style = LLM_STYLE_CHAT / LLM_STYLE_RESPONSES / LLM_STYLE_ANTHROPIC —— 只有「一帧
+// payload 交给谁解析」不同（chat / responses / anthropic 三个 handle_payload），
 // 读流、chunked 解码、交互期间的中断服务都是同一套（见本文件头部注释）。
 //
 // 错误：网络/TLS 走 Hc* 错误；坏 payload 走 error.LlmMalformed；chat 缺 [DONE] /
-// responses 缺终局事件走 error.LlmStreamClosed（对齐 DSH 的 STREAM_CLOSED）。
+// responses 缺终局事件 / anthropic 缺 message_stop 走 error.LlmStreamClosed
+// （对齐 DSH 的 STREAM_CLOSED）。
 export fn llm_stream_style(
     style: u8,
     url: &[byte],
@@ -1548,6 +1584,8 @@ export fn llm_stream_style(
             var cont: bool = false;
             if style == LLM_STYLE_RESPONSES {
                 cont = try llm_resp_handle_payload(&arena, payload.ptr[0: payload.len], o, print_content, print_reasoning);
+            } else if style == LLM_STYLE_ANTHROPIC {
+                cont = try llm_anth_handle_payload(&arena, payload.ptr[0: payload.len], o, print_content, print_reasoning);
             } else {
                 cont = try llm_handle_payload(&arena, payload.ptr[0: payload.len], o, print_content, print_reasoning);
             }

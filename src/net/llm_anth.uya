@@ -1,0 +1,626 @@
+// src/net/llm_anth.uya — Anthropic Messages（claude）线协议的响应解析
+//
+// 本文件：Anthropic Messages 的 SSE 事件解析（llm_anth_handle_payload 与 anth_* 子函数：
+//   message_start / content_block_start / content_block_delta / message_delta /
+//   message_stop / ping / error / **裸 error 帧**）、非流式体回填
+//   （anthropic_out_from_nonstream），以及 tool_use.input 对象 → JSON 文本的序列化
+//   （anth_json_text / anth_enc）。
+// 不变量：① 与 llm.uya 同一条命根子 —— **payload 先复制进调用方的 arena（逐事件 reset），
+//   解析后立刻 sv_unescape 进 ChatOut 的堆缓冲，绝不让 JsonStrView 活过下一次
+//   arena_reset**；② 只产出「一条 assistant 消息 + usage + finish 语义」，与 chat /
+//   responses 共用同一个 ChatOut，上层不必知道协议；③ 工具调用按 content_block 的
+//   **wire index** 分片（llm_slot 同语义），`input_json_delta.partial_json` 是参数 JSON
+//   的**原文分片**，逐段反转义后拼接；**拼出来的串不保证是合法 JSON**（fine-grained
+//   流或 max_tokens 截断会切一半）—— 本层只负责拼接与保存，parse 与容错在上层
+//   （spec §4）；④ usage 是**整条消息的累计值**：字段级合并 + 值**覆盖**，事件里没带
+//   的字段保持原值，**绝不相加**、绝不整段覆盖成 0（spec §7）；input_tokens 本身就是
+//   **非缓存**输入（缓存两类另报），所以直接落 usage_in；⑤ 终局只有 message_stop /
+//   error / 裸 error 帧（[DONE] 是代理加的容错帧），缺终局 = saw_done 假 ⇒ 与 chat 缺
+//   [DONE] 同语义，读流循环据此报 error.LlmStreamClosed（**可重试的截断**）；
+//   ⑥ 非流式回填不打印、不打首 token 点（拿到的是整段正文，打点会把 TTFT 记成整段
+//   请求时间）；⑦ **finish 永远只由 stop_reason 决定**：有 tool_use 块**不**升级成
+//   TOOL_CALLS（网关可能在别的 stop_reason 下也吐 tool_use，spec §12 第 10 条）；
+//   ⑧ thinking 的 signature 必须**存进 ChatOut.reasoning_sig**（多轮成对回传的前提），
+//   不许丢。
+// 依赖：std.json（JsonValue/JsonStrView/JsonWriter/json_write_f64）、std.mem.arena、
+//   std.mem.mem.mem_copy；本仓 foundation（bufx/jsonx 的 jw_* / sv_unescape）、net
+//   （llm.uya 的 ChatOut/LlmCall，与它导出的 llm_slot / llm_append_content /
+//   llm_append_reasoning / llm_note_first_token / llm_err_head / sv_eq_lit /
+//   LLM_* 常量）、agent 的 diag 出口（agent_diag_log：refusal 那一行只落会话日志）。
+// 命名：`llm_anth_*`（对外分派入口，与 llm.uya 的 llm_* 同族）、`anth_*`（事件子处理与
+//   序列化）、`anthropic_*`（非流式入口）。
+//
+// 协议事实（**以 docs/anthropic-messages-spec.md §5/§6/§7/§8/§11/§12 为准**；设计文档
+//   §1.3 的表有四处已被该备忘推翻，本文件按备忘实现）：
+//   message_start          → message.usage 记账（input/cache_*）
+//   content_block_start    → tool_use{id,name} 建槽；**input:{} 是占位，忽略**
+//   content_block_delta    → delta.type 五取：text_delta / thinking_delta /
+//                            input_json_delta / signature_delta（存签名）/
+//                            citations_delta 与任何未知 delta → 忽略，不报错
+//   content_block_stop/ping→ 忽略
+//   message_delta          → delta.stop_reason + usage（**可出现多次**，累计口径）
+//   message_stop           → 终局：置 saw_done
+//   error                  → 终局错误：finish=LLM_FINISH_ERROR，message 进 err_text、
+//                            error.type 进 err_code
+//   裸 error 帧（DeepSeek 等待超时的形状：**顶层没有 type**、只有 error{message}）
+//                            → 同样按错误处理，绝不能当未知事件静默丢掉（§11）
+// stop_reason 映射：end_turn|stop_sequence|pause_turn|refusal → STOP、tool_use →
+//   TOOL_CALLS、max_tokens|model_context_window_exceeded → MAX_TOKENS（截断、可续）、
+//   schema_enforcement_failed 与其余未知取值 → 错误（原文进 bad_finish）。
+// **没有「有工具调用就升级成 TOOL_CALLS」这回事**：网关可能在别的 stop_reason 下也吐
+//   tool_use 块，执行与否只认 stop_reason==tool_use（§12 第 10 条）。
+
+use std.json.value.JsonValue;
+use std.json.value.JsonStrView;
+use std.json.encoder.JsonWriter;
+use std.json.encoder.json_write_f64;
+use std.mem.arena.Arena;
+use std.mem.arena.arena_alloc;
+use std.mem.arena.arena_reset;
+use std.mem.mem.mem_copy;
+
+// tool_use.input 序列化缓冲的起点与上限：不够就翻倍重试，超过上限按坏响应处理。
+const ANTH_ENC_INIT: usize = 1024;
+const ANTH_ENC_MAX: usize = 1048576;
+
+// Anthropic 的 usage 记账：usage 是**整条消息的累计值**（spec §7 的官方 Warning），
+// 所以这里是「字段级合并 + 值覆盖」：事件里带了该字段就用它**替换**旧值，没带就保持
+// 原值 —— **绝不相加**，也绝不整段覆盖（多个 message_delta 都只带 output_tokens 时，
+// 无条件覆盖会把 message_start 的 input/cache 读数清成 0）。
+// input_tokens 本身就是**非缓存**输入（缓存两类另报，总输入 = 三者之和）。
+fn anth_apply_usage(u: &JsonValue, o: &ChatOut) void {
+    var v: JsonValue = JsonValue.json_null();
+    var n: i64 = 0;
+    if js_obj_get(u, "input_tokens", 12, &v) && js_i64_of(&v, &n) {
+        o.usage_in = n;
+    }
+    if js_obj_get(u, "cache_read_input_tokens", 23, &v) && js_i64_of(&v, &n) {
+        o.usage_cache_read = n;
+        o.usage_have_cache_split = true;
+    }
+    if js_obj_get(u, "cache_creation_input_tokens", 27, &v)
+        && js_i64_of(&v, &n) {
+        o.usage_cache_write = n;
+        o.usage_have_cache_split = true;
+    }
+    if js_obj_get(u, "output_tokens", 13, &v) && js_i64_of(&v, &n) {
+        o.usage_out = n;
+    }
+}
+
+// stop_reason → finish（spec §6 的全枚举，8 个取值）：
+//   end_turn / stop_sequence / pause_turn / refusal → STOP
+//   tool_use → TOOL_CALLS（**唯一**能升级到工具档的取值）
+//   max_tokens / model_context_window_exceeded → MAX_TOKENS（都是「截断、可续」）
+//   schema_enforcement_failed 与认不出的取值 → 错误，原文留在 bad_finish
+// refusal 也落 STOP（内容是真的说完了、只是拒了），但**记一行 diag**：它不是普通拒绝，
+// 上层要能在会话日志里查到「这一轮被拒了」—— 只走 diag，绝不上屏。
+// 为什么不拆：这就是一张八行的表，拆函数会把「哪个取值归哪一档」的对应关系切开。
+fn anth_map_stop(sv: &const JsonStrView, o: &ChatOut) void {
+    o.have_finish = true;
+    if sv_eq_lit(sv, "end_turn") || sv_eq_lit(sv, "stop_sequence")
+        || sv_eq_lit(sv, "pause_turn") {
+        o.finish = LLM_FINISH_STOP;
+        return;
+    }
+    if sv_eq_lit(sv, "refusal") {
+        // refusal 是**已知**取值且内容确实说完了 → STOP；但它不是普通收尾，落一行
+        // 会话日志（只走 diag，绝不上屏、也不污染 bad_finish —— 那个字段专放
+        // 「认不出来的 finish」）。
+        o.finish = LLM_FINISH_STOP;
+        agent_diag_log("llm/anthropic-refusal", "refusal" as &const byte, 7,
+            7);
+        return;
+    }
+    if sv_eq_lit(sv, "tool_use") {
+        o.finish = LLM_FINISH_TOOL_CALLS;
+        return;
+    }
+    if sv_eq_lit(sv, "max_tokens")
+        || sv_eq_lit(sv, "model_context_window_exceeded") {
+        o.finish = LLM_FINISH_MAX_TOKENS;
+        return;
+    }
+    o.finish = LLM_FINISH_ERROR;
+    buf_reset(&o.bad_finish);
+    _ = sv_unescape(sv, &o.bad_finish);
+}
+
+// 取事件里的 content_block index；缺失或不是整数回 0（真机每条 content_block_* 都带，
+// 缺了也只能按第一块处理，不许猜别的槽）。
+fn anth_index(root: &JsonValue) i64 {
+    var iv: JsonValue = JsonValue.json_null();
+    var got: i64 = 0;
+    if js_obj_get(root, "index", 5, &iv) && js_i64_of(&iv, &got) {
+        return got;
+    }
+    return 0 as i64;
+}
+
+// content_block_start：tool_use 建槽并回填 id/name（text / thinking 块没有需要落进
+// ChatOut 的起始信息，直接放过）。index 与 chat 的 tool_calls[].index 同语义。
+// 块里的 `input:{}` 是**占位**、不是数据（spec §4）：参数只认 input_json_delta 的拼接。
+fn anth_block_start(blk: &JsonValue, index: i64, o: &ChatOut) !void {
+    if index < 0 {
+        return;
+    }
+    var tv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(blk, "type", 4, &tv) || !sv_eq_lit(&tv, "tool_use") {
+        return;
+    }
+    const slot: isize = llm_slot(o, index);
+    if slot < 0 {
+        return;
+    }
+    const si: usize = slot as usize;
+    if si >= LLM_MAX_CALLS {
+        return error.LlmMalformed;
+    }
+    var idv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(blk, "id", 2, &idv) && idv.len > 0
+        && !sv_unescape(&idv, &o.calls[si].id) {
+        return error.LlmMalformed;
+    }
+    var nv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(blk, "name", 4, &nv) && nv.len > 0
+        && !sv_unescape(&nv, &o.calls[si].name) {
+        return error.LlmMalformed;
+    }
+}
+
+// input_json_delta：partial_json 是参数 JSON 的**原文分片**，逐段反转义后拼接
+// （与 chat 的 arguments 分片同一口径：每个片段都是合法 JSON 字符串，逐片段解码后
+// 拼接与整体解码等价）。index 决定落在哪个槽；没开过槽就新建。
+fn anth_args(index: i64, delta: &JsonValue, o: &ChatOut) !void {
+    if index < 0 {
+        return;
+    }
+    var pv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(delta, "partial_json", 12, &pv) || pv.len == 0 {
+        return;
+    }
+    const slot: isize = llm_slot(o, index);
+    if slot < 0 {
+        return;
+    }
+    const si: usize = slot as usize;
+    if si >= LLM_MAX_CALLS {
+        return error.LlmMalformed;
+    }
+    if !sv_unescape(&pv, &o.calls[si].args) {
+        return error.LlmMalformed;
+    }
+    // P24：工具参数增量也算首 token（与 chat / responses 同口径）
+    llm_note_first_token(o);
+}
+
+// content_block_delta：按 delta.type 分派（官方恰好 5 种，spec §5）—— text_delta 进
+// 正文、thinking_delta 进思考、input_json_delta 进工具参数、signature_delta 进
+// ChatOut.reasoning_sig；citations_delta 与任何未知取值一律忽略、不报错。
+fn anth_delta(root: &JsonValue, o: &ChatOut, print_content: bool,
+    print_reasoning: bool) !void {
+    var delta: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "delta", 5, &delta) {
+        return;
+    }
+    var dt: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(&delta, "type", 4, &dt) {
+        return;
+    }
+    if sv_eq_lit(&dt, "text_delta") {
+        var tv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(&delta, "text", 4, &tv) {
+            try llm_append_content(o, &tv, print_content);
+        }
+        return;
+    }
+    if sv_eq_lit(&dt, "thinking_delta") {
+        var vv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(&delta, "thinking", 8, &vv) {
+            try llm_append_reasoning(o, &vv, print_reasoning);
+        }
+        return;
+    }
+    if sv_eq_lit(&dt, "input_json_delta") {
+        try anth_args(anth_index(root), &delta, o);
+        return;
+    }
+    // signature_delta：**存下来**（挂到 ChatOut.reasoning_sig）。多轮回传必须把
+    // thinking 与 signature 成对原样发回，删掉签名或只留思考文本都会 400
+    // （spec §3）；本轮不回传，但签名必须**取得到**。
+    if sv_eq_lit(&dt, "signature_delta") {
+        var sg: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(&delta, "signature", 9, &sg) && sg.len > 0
+            && !sv_unescape(&sg, &o.reasoning_sig) {
+            return error.LlmMalformed;
+        }
+    }
+    // citations_delta 与任何未知 delta.type 到这里：忽略，不报错（spec §12 第 12 条）
+}
+
+// message_start：message.usage 记账（input / cache_read / cache_creation）。
+// stop_reason 在这里恒为 null，不用看。
+fn anth_message_start(root: &JsonValue, o: &ChatOut) void {
+    var msg: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "message", 7, &msg) {
+        return;
+    }
+    var usage: JsonValue = JsonValue.json_null();
+    if js_obj_get(&msg, "usage", 5, &usage) {
+        anth_apply_usage(&usage, o);
+    }
+}
+
+// message_delta：delta.stop_reason + usage。**这类事件可以出现多次**（spec §5/§7），
+// 每帧带的都是**整条消息的累计**读数 —— 所以走 anth_apply_usage 的「字段级覆盖」：
+// output_tokens 取最后一次，message_start 的 input/cache_* 保持不动，绝不相加。
+fn anth_message_delta(root: &JsonValue, o: &ChatOut) void {
+    var delta: JsonValue = JsonValue.json_null();
+    if js_obj_get(root, "delta", 5, &delta) {
+        var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(&delta, "stop_reason", 11, &sv) {
+            anth_map_stop(&sv, o);
+        }
+    }
+    var usage: JsonValue = JsonValue.json_null();
+    if js_obj_get(root, "usage", 5, &usage) {
+        anth_apply_usage(&usage, o);
+    }
+}
+
+// error 事件 / 错误体：{"type":"error","error":{"type":"overloaded_error",
+//   "message":…}}。机器码进 err_code（P82：判「该不该重发」只看它，散文里猜会误判），
+// 进 err_text；Anthropic 的机器码字段叫 **type**，少数兼容网关按 OpenAI 习惯叫 code
+// —— 两处都认（顶层 envelope 的 "error" 不是机器码，跳过）。两处都没有时留原始
+// payload 头部，报错里至少有可 grep 的字节。
+fn anth_error(env: &JsonValue, o: &ChatOut, payload: &const byte,
+    n: usize) void {
+    var src: JsonValue = JsonValue.json_null();
+    if !js_obj_get(env, "error", 5, &src) {
+        src = env[0];
+    }
+    var emsg: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    var ecode: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    var have_code: bool = false;
+    if js_obj_get_str(&src, "type", 4, &ecode) && !sv_eq_lit(&ecode, "error") {
+        have_code = true;
+    }
+    if !have_code {
+        have_code = js_obj_get_str(&src, "code", 4, &ecode);
+    }
+    const have_msg: bool = js_obj_get_str(&src, "message", 7, &emsg);
+    buf_reset(&o.err_text);
+    buf_reset(&o.err_code);
+    if have_code {
+        _ = sv_unescape(&ecode, &o.err_code);
+        _ = sv_unescape(&ecode, &o.err_text);
+        _ = buf_append_cstr(&o.err_text, ": ");
+    }
+    if have_msg {
+        _ = sv_unescape(&emsg, &o.err_text);
+    } else if !have_code {
+        llm_err_head(o, payload, n);
+    } else {
+        // 只有 code：别把刚写的 code 冲掉，补一句占位（与 responses 侧同口径）
+        _ = buf_append_cstr(&o.err_text, "(no message)");
+    }
+    o.have_finish = true;
+    o.finish = LLM_FINISH_ERROR;
+}
+
+// 一个已解析的 Anthropic 事件 → ChatOut。返回 false = 终局（流该结束）。
+// 事件表见文件头；content_block_stop / ping / 未知事件名都无语义，忽略。
+fn anth_event(root: &JsonValue, o: &ChatOut, print_content: bool,
+    print_reasoning: bool) !bool {
+    var tv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(root, "type", 4, &tv) {
+        return true;   // 没有 type（心跳之类）：忽略
+    }
+    if sv_eq_lit(&tv, "message_start") {
+        anth_message_start(root, o);
+        return true;
+    }
+    if sv_eq_lit(&tv, "content_block_start") {
+        var blk: JsonValue = JsonValue.json_null();
+        if js_obj_get(root, "content_block", 13, &blk) {
+            try anth_block_start(&blk, anth_index(root), o);
+        }
+        return true;
+    }
+    if sv_eq_lit(&tv, "content_block_delta") {
+        try anth_delta(root, o, print_content, print_reasoning);
+        return true;
+    }
+    if sv_eq_lit(&tv, "message_delta") {
+        anth_message_delta(root, o);
+        return true;
+    }
+    if sv_eq_lit(&tv, "message_stop") {
+        if !o.have_finish {
+            // 漏了 message_delta 的兜底：终局必有一个 finish，别让上层看到 NONE。
+            // **不**因为「有 tool_use 块」就升级成 TOOL_CALLS —— 执行工具的唯一许可
+            // 是 stop_reason==tool_use（spec §12 第 10 条）。
+            o.have_finish = true;
+            o.finish = LLM_FINISH_STOP;
+        }
+        o.saw_done = true;
+        return false;
+    }
+    return true;
+}
+
+// 处理一个 Anthropic Messages 的 SSE data payload。返回 false = 收到终局事件
+// （message_stop / error / 代理补的 [DONE]），流应当结束。
+// 签名与 llm_handle_payload / llm_resp_handle_payload 逐字同形 —— 同步腿
+// （llm_stream_style）与异步腿（allm）按 style 分派到这三个之一。
+export fn llm_anth_handle_payload(arena: &Arena, payload: &[byte], o: &ChatOut,
+    print_content: bool, print_reasoning: bool) !bool {
+    o.events = o.events + 1;
+    var ps: usize = 0;
+    while ps < payload.len && (payload.ptr[ps] == 32 as byte
+        || payload.ptr[ps] == 9 as byte) {
+        ps = ps + 1;
+    }
+    const n: usize = payload.len - ps;
+    if n == 0 {
+        return true;
+    }
+    const head: &byte = &payload.ptr[ps];
+    if n == 6 && bufx_eq_cstr(head as &const byte, 6, "[DONE]") {
+        // 官方流里**没有** [DONE]（spec §5）；代理补这一帧时当正常收尾（缺
+        // message_stop 才是截断）。同样不做「有工具块就升级」那件事。
+        if !o.have_finish {
+            o.have_finish = true;
+            o.finish = LLM_FINISH_STOP;
+        }
+        o.saw_done = true;
+        return false;
+    }
+    arena_reset(arena);
+    const copy: &byte = arena_alloc(arena, n + 1);
+    if (copy as usize) == 0 {
+        return error.HcOutOfMemory;
+    }
+    _ = mem_copy(copy, head, n);
+    var root: JsonValue = JsonValue.json_null();
+    if !js_parse(arena, copy, n, &root) {
+        llm_err_head(o, head, n);
+        o.finish = LLM_FINISH_ERROR;
+        o.have_finish = true;
+        return error.LlmMalformed;
+    }
+    var tv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    const has_type: bool = js_obj_get_str(&root, "type", 4, &tv);
+    var errv: JsonValue = JsonValue.json_null();
+    const has_err: bool = js_obj_get(&root, "error", 5, &errv);
+    // 两条错误腿：① 标准形状 {"type":"error","error":{…}}；② **裸 error 帧** ——
+    // DeepSeek 一类网关等待超时会发一条既无 SSE event 名、data 里也**没有顶层 type**
+    // 的 `{"error":{"message":…}}` 然后断连（spec §11）。只认 ① 的话这一帧被当未知
+    // 事件静默丢掉，用户看到的就是「话说到一半流断了」，重试判据也无从落下。
+    if (has_type && sv_eq_lit(&tv, "error")) || (!has_type && has_err) {
+        anth_error(&root, o, head, n);
+        o.saw_done = true;
+        return false;
+    }
+    return anth_event(&root, o, print_content, print_reasoning);
+}
+
+// ============================================================
+// tool_use.input → JSON 文本
+//
+// LlmCall.args 要的是「参数 JSON 的原始文本」。流式路 partial_json 直接给文本；
+// 非流式路 input 是**已解析的对象**，必须重新序列化。
+// ============================================================
+
+// 一个字符串：std.json 的视图是**未反转义**的原始字节（`\"` 还是两个字符），直接
+// 抄会二次转义。所以先 sv_unescape 解成真文本，再交给 jw_str 按 RFC 8259 重新转义
+// —— 与请求体那套（jw_str / jw_write_escaped）同一个规则表。
+fn anth_enc_str(w: &JsonWriter, tmp: &Buf, sv: &JsonStrView) void {
+    buf_reset(tmp);
+    if !sv_unescape(sv, tmp) {
+        jw_raw(w, "\"\"" as &const byte, 2);
+        return;
+    }
+    jw_str(w, tmp.ptr as &const byte, tmp.len);
+}
+
+// 递归把一个 JsonValue 写成 JSON 文本。对象/数组的键与字符串值都走 anth_enc_str，
+// 数字原样保留 int_val / num_text（float 走 std 的 f64 格式）。溢出只置
+// JsonWriter.overflow，由调用方判。为什么不拆：这是按 JSON 语法递归的一张表，
+// 拆成两个函数只会把 brace 配对切开。
+fn anth_enc(w: &JsonWriter, tmp: &Buf, v: &JsonValue) void {
+    const val: JsonValue = v[0];
+    match val {
+        .obj(o) => {
+            jw_byte(w, 123);
+            var i: usize = 0;
+            while i < o.len {
+                if i > 0 {
+                    jw_byte(w, 44);
+                }
+                anth_enc_str(w, tmp, &o.pairs[i].key);
+                jw_byte(w, 58);
+                anth_enc(w, tmp, &o.pairs[i].value);
+                i = i + 1;
+            }
+            jw_byte(w, 125);
+        },
+        .arr(a) => {
+            jw_byte(w, 91);
+            var k: usize = 0;
+            while k < a.len {
+                if k > 0 {
+                    jw_byte(w, 44);
+                }
+                anth_enc(w, tmp, &a.items[k]);
+                k = k + 1;
+            }
+            jw_byte(w, 93);
+        },
+        .str(s) => {
+            anth_enc_str(w, tmp, &s);
+        },
+        .int_val(x) => {
+            jw_i64(w, x);
+        },
+        .bool_val(x) => {
+            jw_bool(w, x);
+        },
+        .float_val(x) => {
+            json_write_f64(w, x);
+        },
+        .num_text(t) => {
+            jw_raw(w, t.ptr as &const byte, t.len);
+        },
+        else => {
+            // 剩下的只有 json_null（无载荷变体：不能绑定名字，绑了 C 后端会生成
+            // `void _v = …` 这种非法初始化 —— 见 dshdoc 同款注释）
+            jw_raw(w, "null" as &const byte, 4);
+        },
+    }
+}
+
+// JsonValue → JSON 文本追加进 out。缓冲从 ANTH_ENC_INIT 起装不下就翻倍，超过
+// ANTH_ENC_MAX 返回 false（调用方按坏响应收口）。失败不动 out（buf_append 本身
+// 在分配失败时也不改 len），两条 scratch 缓冲在每圈出口都释放。
+fn anth_json_text(v: &JsonValue, out: &Buf) !bool {
+    var cap: usize = ANTH_ENC_INIT;
+    while cap <= ANTH_ENC_MAX {
+        var b: Buf = buf_new(cap);
+        var tmp: Buf = buf_new(256);
+        var keep: bool = false;
+        var oom: bool = false;
+        const have: bool = buf_valid(&b) && buf_valid(&tmp);
+        if have {
+            var w: JsonWriter = JsonWriter{ buf: b.ptr, cap: cap, used: 0,
+                overflow: false };
+            jw_init(&w, b.ptr, cap);
+            anth_enc(&w, &tmp, v);
+            const fits: bool = !jw_overflow(&w);
+            if fits {
+                const used: usize = jw_used(&w);
+                keep = buf_append(out, b.ptr as &const byte, used);
+                if !keep {
+                    oom = true;   // 目标缓冲长不动：再大一圈也一样，直接报
+                }
+            }
+            // fits 为假只是这一档装不下：oom 保持假，下一圈翻倍再来
+        } else {
+            oom = true;
+        }
+        buf_free(&b);
+        buf_free(&tmp);
+        if keep {
+            return true;
+        }
+        if oom {
+            return error.HcOutOfMemory;
+        }
+        cap = cap * 2;
+    }
+    return false;
+}
+
+// 非流式体里的一个 content 块 → ChatOut：text 进正文、thinking 进思考、tool_use 建槽
+// （id/name + input 序列化成 args）。index = 块在 content[] 里的下标。
+fn anth_ns_block(blk: &JsonValue, index: i64, o: &ChatOut) !void {
+    var tv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(blk, "type", 4, &tv) {
+        return;
+    }
+    if sv_eq_lit(&tv, "text") {
+        var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(blk, "text", 4, &sv) && sv.len > 0
+            && !sv_unescape(&sv, &o.content) {
+            return error.LlmMalformed;
+        }
+        return;
+    }
+    if sv_eq_lit(&tv, "thinking") {
+        var vv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(blk, "thinking", 8, &vv) && vv.len > 0
+            && !sv_unescape(&vv, &o.reasoning) {
+            return error.LlmMalformed;
+        }
+        // 非流式的签名在块里（流式走 signature_delta）：同样必须存进 reasoning_sig，
+        // 否则下一轮回传 thinking 时凑不成对（spec §3）。
+        var sg: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(blk, "signature", 9, &sg) && sg.len > 0
+            && !sv_unescape(&sg, &o.reasoning_sig) {
+            return error.LlmMalformed;
+        }
+        return;
+    }
+    if !sv_eq_lit(&tv, "tool_use") || index < 0 {
+        return;
+    }
+    const slot: isize = llm_slot(o, index);
+    if slot < 0 {
+        return;
+    }
+    const si: usize = slot as usize;
+    if si >= LLM_MAX_CALLS {
+        return error.LlmMalformed;
+    }
+    var idv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(blk, "id", 2, &idv) && idv.len > 0
+        && !sv_unescape(&idv, &o.calls[si].id) {
+        return error.LlmMalformed;
+    }
+    var nv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(blk, "name", 4, &nv) && nv.len > 0
+        && !sv_unescape(&nv, &o.calls[si].name) {
+        return error.LlmMalformed;
+    }
+    var input: JsonValue = JsonValue.json_null();
+    if js_obj_get(blk, "input", 5, &input) {
+        if !(try anth_json_text(&input, &o.calls[si].args)) {
+            // 参数序列化超上限：宁可报错也不给一个被截断的 args（上层会当坏 payload）
+            return error.LlmMalformed;
+        }
+    }
+}
+
+// 非流式 Anthropic 响应体 → ChatOut（--no-stream 路径；与 chat_out_from_nonstream /
+// responses_out_from_nonstream 同语义：错误体走 err_text + finish=ERROR，
+// 正常体收尾置 saw_done）。
+export fn anthropic_out_from_nonstream(root: &JsonValue, o: &ChatOut) !void {
+    var content: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "content", 7, &content) {
+        var errv: JsonValue = JsonValue.json_null();
+        if js_obj_get(root, "error", 5, &errv) {
+            anth_error(root, o, null as &const byte, 0);
+            return;
+        }
+        // 连 content[] 都没有：当坏响应（与 chat 的 "no choices[0].message" 同风格）
+        buf_reset(&o.err_text);
+        _ = buf_append_cstr(&o.err_text, "anthropic response has no content[]");
+        o.have_finish = true;
+        o.finish = LLM_FINISH_ERROR;
+        return;
+    }
+    const n: usize = js_arr_len(&content);
+    var k: usize = 0;
+    while k < n {
+        var blk: JsonValue = JsonValue.json_null();
+        if js_arr_get(&content, k, &blk) {
+            try anth_ns_block(&blk, k as i64, o);
+        }
+        k = k + 1;
+    }
+    var usage: JsonValue = JsonValue.json_null();
+    if js_obj_get(root, "usage", 5, &usage) {
+        anth_apply_usage(&usage, o);
+    }
+    var sr: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(root, "stop_reason", 11, &sr) {
+        anth_map_stop(&sr, o);
+    }
+    if !o.have_finish {
+        // 漏了 stop_reason 的兜底：终局必有一个 finish，别让上层看到 NONE。
+        // **不**因有 tool_use 块就升级成 TOOL_CALLS（与流式路同一规则）。
+        o.have_finish = true;
+        o.finish = LLM_FINISH_STOP;
+    }
+    o.saw_done = true;
+}
