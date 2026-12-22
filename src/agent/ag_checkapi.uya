@@ -1,0 +1,1941 @@
+// src/agent/ag_checkapi.uya — `/checkapi`：网关三协议的契约体检（18 项）
+//
+// 本文件：参数与族选择（`ckapi_scope_from_arg` / `ckapi_args`）、端点与请求头
+//   （`ckapi_url_into` / `ckapi_headers`）、单条请求（`ckapi_req` / `ck_send`）、
+//   缓存夹具前缀（`ckapi_prefix_into`）、SSE 取数（`ckapi_sse_usage`）、
+//   18 条检查（chat C1–C5 / responses R1–R4 / messages M1–M9）、四档判定与报告
+//   渲染（`ck_note` / `ck_cap` / `ck_con` / `ck_na_gate`）、证据 JSON 落盘
+//   （`ckapi_ev_write`），以及两个对外入口（`agent_checkapi_cmd_apply` /
+//   `agent_checkapi_cmd`）。
+// 不变量：① `cfg.api_key` **只**进请求头（`ckapi_headers`）—— 报告行、证据 JSON、
+//   日志里一个字节都不许出现它；报告文本只有一个生产者（`agent_checkapi_cmd`
+//   落屏，`agent_checkapi_cmd_apply` 拼 out），「开始」行只由 cmd 写一次，
+//   屏幕上每行都有且只有一份；② 上游响应体是**外来字节** → 进报告前必过
+//   `tty_diag_escape_into`（转义 + 字符边界截断）：detail 预览 ≤140 字节、
+//   证据节选 ≤800 字节；③ 档位固定四档：能力档（`ck_cap`）只出 PASS/FAIL，
+//   契约档（`ck_con`）出 PASS/DIFF，协议面不存在出 N/A（`ck_na_gate` 判一次，
+//   该族其余条目随之记 N/A 且**不再发请求**），传输层没通无论哪一档都是 FAIL；
+//   ④ **被 esc 叫停不是 FAIL** —— 每条检查前问一次 `tui_abort_check()`，停手时
+//   末行落「已中止」，未跑的条目不补齐；⑤ 夹具（工具名 / 单号 / 中文短语 /
+//   前缀 120 行）逐字照抄参考脚本，只有 nonce 随每次运行变 —— 不带 nonce 的话
+//   第二次跑命中上一轮的缓存，cache_write=0 会被误判成「没有缓存」。
+// 依赖：net/httpc（`http_request` / `Resp` / `tls_conn_empty`）、agent/ag_config
+//   （`Config` / `FdGuard` / `tls_noise_mute`）、foundation/jsonx（`js_*` 导航）、
+//   foundation/bufx（`Buf` / utf8 / `ua_now_ms` / `write_all_fd`）、
+//   session/session（`jw_str_into`：唯一一份 Buf 版 JSON 字符串写侧）、
+//   term/tty（`tty_diag_escape_into` / `tty_write`）、term/tui（`tui_abort_check` /
+//   `tui_add_notice` / `tui_active`）。不写 `use` 行（合并命名空间）。
+// 命名：对外 `agent_checkapi_*` + `CKAPI_*` 常量；本文件内部 `ckapi_*`（机制）、
+//   `ck_*`（条目与落账）、`CK_*`（夹具字面量）。
+
+// 三族与「全测」的位掩码
+export const CKAPI_SCOPE_CHAT: i32 = 1;
+export const CKAPI_SCOPE_RESPONSES: i32 = 2;
+export const CKAPI_SCOPE_MESSAGES: i32 = 4;
+export const CKAPI_SCOPE_ALL: i32 = 7;
+
+// 判定档位（顺序有意义：汇总按这四档计数；N/A 不参与「失败」的叙述）
+export const CKAPI_V_PASS: i32 = 0;
+export const CKAPI_V_DIFF: i32 = 1;
+export const CKAPI_V_FAIL: i32 = 2;
+// 第四档：**该协议面/该能力不存在**（端点没有这一族、404/405）。它既不是能力
+// 问题也不是契约偏差 —— 把它算成 FAIL 等于说「网关坏了」，而真话是「这里没有路」。
+export const CKAPI_V_NA: i32 = 3;
+
+const CKAPI_CMD_LEN: usize = 9;             // "/checkapi"
+const CKAPI_TIMEOUT_CAP: u32 = 240000;      // 单条请求的超时上限
+const CKAPI_BODY_MAX: usize = 1048576;      // 单条响应体上限（1 MiB）
+const CKAPI_DETAIL_MAX: usize = 140;        // detail 里的外来字节预览
+const CKAPI_EVID_MAX: usize = 800;          // 证据 JSON 里的响应节选
+const CKAPI_ROWS: usize = 120;              // 前缀条数（≈2700 token）
+const CKAPI_ARENA: usize = 524288;          // 解析上游响应的 bump 分配器
+// 证据 JSON 里的基线标识（跨报告比对用：同一份报告只有对着这个基线才有意义）
+const CKAPI_BASELINE: &const byte =
+    "kimi-k3.1-pro-official-2026-11-28" as &const byte;
+const CKAPI_USAGE: &const byte =
+    "[checkapi] 用法：/checkapi [chat|responses|messages|all] [--out 证据.json]"
+    as &const byte;
+
+// 行宽豁免：以下是参考脚本的夹具字面量（端点名与提示词都是网关/模型逐字认的串，
+// 断了就变成另一道题，跨报告也没法比对）
+const CKAPI_PATH_CHAT: &const byte = "chat/completions" as &const byte;
+const CKAPI_PATH_RESP: &const byte = "responses" as &const byte;
+const CKAPI_PATH_MSG: &const byte = "messages" as &const byte;
+const CK_P_OK: &const byte = "Reply with the single word OK." as &const byte;
+const CK_P_EXACT: &const byte = "Reply exactly: OK" as &const byte;
+const CK_P_HI: &const byte = "hi" as &const byte;
+const CK_P_LCM: &const byte = "Look up receipt LCM-42 using zqx_lookup_receipt." as &const byte;
+const CK_P_USE: &const byte = "Use zqx_lookup_receipt to look up receipt LCM-42." as &const byte;
+const CK_P_LOOK: &const byte = "Look up LCM-42." as &const byte;
+const CK_P_JSON: &const byte = "Always answer with a single JSON object." as &const byte;
+const CK_P_BOOK: &const byte = "Return JSON describing the book \"The Three-Body Problem\" with fields author, title." as &const byte;
+const CK_P_CN: &const byte = "Reply with exactly these 8 Chinese characters: 协议兼容测试通过" as &const byte;
+const CK_P_TRIBODY: &const byte = "The Three-Body Problem" as &const byte;
+const CK_CN: &const byte = "协议兼容测试通过" as &const byte;
+const CK_SYS_WH: &const byte = "You are an assistant answering questions about warehouse logs." as &const byte;
+const CK_REF: &const byte = "Reference data follows:" as &const byte;
+const CK_TOOL: &const byte = "zqx_lookup_receipt" as &const byte;
+const CK_LCM: &const byte = "LCM-42" as &const byte;
+// tool_result 回传的定值内容（脚本 case_02 同一段；jw_str_into 会把引号转义掉）
+const CK_RESULT: &const byte =
+    "{\"status\":\"approved\",\"key\":\"LCM-42\"}" as &const byte;
+
+// 行宽豁免：三段工具表是参考脚本 TOOLS_* 的 JSON 原文（chat 嵌 function{}、
+// responses 扁平、anthropic 用 input_schema）——形状本身就是被测的东西
+const CK_TOOLS_CHAT: &const byte = "[{\"type\":\"function\",\"function\":{\"name\":\"zqx_lookup_receipt\",\"description\":\"Look up a receipt by key.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}}}" as &const byte;
+const CK_TOOLS_RESP: &const byte = "[{\"type\":\"function\",\"name\":\"zqx_lookup_receipt\",\"description\":\"Look up a receipt by key.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}}]" as &const byte;
+const CK_TOOLS_ANTH: &const byte = "[{\"name\":\"zqx_lookup_receipt\",\"description\":\"Look up a receipt by key.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}}]" as &const byte;
+
+// 一次体检的全部状态。生命周期 = 一次 `agent_checkapi_cmd_apply` 调用；
+// 里面所有 Buf 都由本文件拥有（apply 收尾统一 buf_free），`out` 是调用方的。
+struct CkapiRun {
+    cfg: &const Config,       // 只读：端点 / 密钥 / 模型 / TLS 策略
+    out: &Buf,                // 报告文本（只追加，不打印）
+    ar: &Arena,               // 解析上游响应用（每次解析前 reset）
+    id: &const byte,          // 当前条目的 id（"C1"…）
+    name: &const byte,        // 当前条目的名称
+    body: Buf,                // 当前请求体
+    nonce: Buf,               // 本次运行的 nonce（秒 & 0xFFFF 的 4 位十六进制）
+    s1: Buf,                  // 取文 scratch：正文 / 反转义后的字符串字段
+    s2: Buf,                  // 取文 scratch：error.message
+    s3: Buf,                  // 取文 scratch：tool_use 的 id（跨请求要用）
+    last: Buf,                // 最近一次响应体（外来字节，未经转义）
+    why: Buf,                 // 传输层失败原因（本文件自产的短 ASCII 句）
+    det: Buf,                 // 当前条目的 detail
+    shots: Buf,               // 当前条目的证据 shots
+    ev: Buf,                  // 证据 items（--out 时才攒）
+    scope: i32,
+    st: i32,                  // 最近一次 HTTP 状态（0 = 传输层没通）
+    n_pass: i32,
+    n_diff: i32,
+    n_fail: i32,
+    n_run: i32,
+    n_ev: i32,                // 已写进 ev 的 item 数（决定要不要逗号）
+    n_na: i32,                // N/A 条目数（协议面不存在 + 随之跳过的）
+    fam_n: i32,               // 当前族在本 scope 下要记的条数（族循环写它）
+    want_ev: bool,
+    bad: bool,                // 请求体拼不动（内存不够）—— 条目按 FAIL 收
+    na: bool,                 // 本族的协议面不存在（404/405 或「路由不存在」形状）
+    silent: bool,             // 只记证据、不打报告行（跳过档的那些条目）
+    stopped: bool,            // 被 esc 叫停
+}
+
+// 参数 → 位掩码；空串 = ALL；认不出 = -1（调用方据此只回用法行）。
+// 别名照契约 §1：completions/openai-completions → chat，response/openai-responses
+// → responses，anthropic → messages。
+export fn ckapi_scope_from_arg(p: &const byte, n: usize) i32 {
+    if n == 0 || bufx_eq_cstr(p, n, "all") { return CKAPI_SCOPE_ALL; }
+    if bufx_eq_cstr(p, n, "chat") || bufx_eq_cstr(p, n, "completions")
+        || bufx_eq_cstr(p, n, "openai-completions") {
+        return CKAPI_SCOPE_CHAT;
+    }
+    if bufx_eq_cstr(p, n, "responses") || bufx_eq_cstr(p, n, "response")
+        || bufx_eq_cstr(p, n, "openai-responses") {
+        return CKAPI_SCOPE_RESPONSES;
+    }
+    if bufx_eq_cstr(p, n, "messages") || bufx_eq_cstr(p, n, "anthropic") {
+        return CKAPI_SCOPE_MESSAGES;
+    }
+    return -1;
+}
+
+// 位掩码 → 报告行里的族名（`/checkapi` 只认单个族或 all，不会出组合）
+fn ckapi_scope_word(scope: i32) &const byte {
+    if scope == CKAPI_SCOPE_CHAT { return "chat" as &const byte; }
+    if scope == CKAPI_SCOPE_RESPONSES { return "responses" as &const byte; }
+    if scope == CKAPI_SCOPE_MESSAGES { return "messages" as &const byte; }
+    return "all" as &const byte;
+}
+
+// 一个参数的字面量比较（区间 [s,e) 逐字等于 lit）
+fn ckapi_span_eq(line: &const Buf, s: usize, e: usize, lit: &const byte) bool {
+    return bufx_eq_cstr(line.ptr + s, e - s, lit);
+}
+
+// 从 cur 起取下一个参数（跳空白，到下一个空白为止）；没有东西了返回 false。
+// 三个出参：cur = 游标（推进到词尾），s/e = 这个参数的字节区间。
+fn ckapi_word(line: &const Buf, cur: &usize, s: &usize, e: &usize) bool {
+    const n: usize = line.len;
+    var i: usize = cur[0];
+    while i < n {
+        if line.ptr[i] != 32 as byte && line.ptr[i] != 9 as byte { break; }
+        i = i + 1;
+    }
+    if i >= n {
+        cur[0] = i;
+        return false;
+    }
+    s[0] = i;
+    while i < n && line.ptr[i] != 32 as byte && line.ptr[i] != 9 as byte {
+        i = i + 1;
+    }
+    e[0] = i;
+    cur[0] = i;
+    return true;
+}
+
+// 解析 `/checkapi` 的整行参数：`[族名] [--out 路径]`，两者顺序只认这一种
+// （`--out` 在前时族名省掉 = all）。认不出的一律 false ⇒ 调用方打用法行。
+// 路径拷进 `op`（Buf，调用方 buf_empty() 接、buf_free() 放）。
+fn ckapi_args(line: &const Buf, sc: &i32, op: &Buf) bool {
+    var cur: usize = CKAPI_CMD_LEN;
+    var s: usize = 0;
+    var e: usize = 0;
+    sc[0] = CKAPI_SCOPE_ALL;
+    if !ckapi_word(line, &cur, &s, &e) { return true; }
+    if !ckapi_span_eq(line, s, e, "--out") {
+        const v: i32 = ckapi_scope_from_arg(line.ptr + s, e - s);
+        if v < 0 { return false; }
+        sc[0] = v;
+        if !ckapi_word(line, &cur, &s, &e) { return true; }
+    }
+    if !ckapi_span_eq(line, s, e, "--out") { return false; }
+    if !ckapi_word(line, &cur, &s, &e) { return false; }
+    return buf_append(op, line.ptr + s, e - s);
+}
+
+// 端点 = base_url（补斜杠）+ 路径字。**不**复用 api_url_into：那条带 opencode
+// 改路状态机，体检要测的就是人自己配的那个端点本身，不该被改路影响。
+fn ckapi_url_into(cfg: &const Config, path: &const byte, u: &Buf) bool {
+    if cfg.base_url.len == 0 { return false; }
+    if !buf_append(u, cfg.base_url.ptr, cfg.base_url.len) { return false; }
+    if cfg.base_url.ptr[cfg.base_url.len - 1] != 47 as byte {
+        if !buf_append_byte(u, 47) { return false; }
+    }
+    return buf_append_cstr(u, path);
+}
+
+// 请求头。messages 一族多一条 anthropic-version。
+// ⚠ 全文件**只有这里**读 cfg.api_key，且只写进头缓冲；头缓冲既不落屏也不落盘。
+fn ckapi_headers(cfg: &const Config, is_msg: bool, h: &Buf) bool {
+    if !buf_append_cstr(h, "Content-Type: application/json\r\n") {
+        return false;
+    }
+    if !buf_append_cstr(h, "Authorization: Bearer ") { return false; }
+    if !buf_append(h, cfg.api_key.ptr, cfg.api_key.len) { return false; }
+    if !buf_append_cstr(h, "\r\n") { return false; }
+    if !is_msg { return true; }
+    return buf_append_cstr(h, "anthropic-version: 2023-06-01\r\n");
+}
+
+// 单条超时：min(cfg.timeout_ms, 240s)。0（没配）也按上限收 —— 体检整体要能在
+// 一两分钟内被 esc 收掉，不该出现「一条挂到永远」。
+fn ckapi_timeout(cfg: &const Config) u32 {
+    if cfg.timeout_ms == 0 || cfg.timeout_ms > CKAPI_TIMEOUT_CAP {
+        return CKAPI_TIMEOUT_CAP;
+    }
+    return cfg.timeout_ms;
+}
+
+// 传输层错误的**短**说法（进 detail 的是我们自己写的一句话，不是异常原文）。
+// 分档与 net/httpc 的导出码一一对应；代理那两条合成一句（修法同一条：看代理）。
+fn ckapi_err_text(eid: i32) &const byte {
+    if eid == @error_id(error.HcAborted) { return "已中止" as &const byte; }
+    if eid == @error_id(error.HcDnsFailed) { return "名字没解开" as &const byte; }
+    if eid == @error_id(error.HcConnectFailed) { return "连不上" as &const byte; }
+    if eid == @error_id(error.HcTimeout) { return "超时" as &const byte; }
+    if eid == @error_id(error.HcHandshakeFailed) {
+        return "TLS 握手失败" as &const byte;
+    }
+    if eid == @error_id(error.HcPinMismatch) { return "证书指纹不符" as &const byte; }
+    if eid == @error_id(error.HcProxyUnavailable)
+        || eid == @error_id(error.HcProxyFailed) {
+        return "代理没打通" as &const byte;
+    }
+    if eid == @error_id(error.HcTooLarge) { return "响应体过大" as &const byte; }
+    if eid == @error_id(error.HcBadResponse) { return "响应畸形" as &const byte; }
+    if eid == @error_id(error.HcBadUrl) { return "base_url 不合法" as &const byte; }
+    if eid == @error_id(error.HcOutOfMemory) { return "内存不够" as &const byte; }
+    return "请求失败" as &const byte;
+}
+
+// 发一条 POST。返回：
+//   2 = 拿到 HTTP 状态（含 4xx/5xx；响应体所有权转进 `raw`，调用方 buf_free）
+//   1 = 传输层没通（`why` 里是原因，st 置 0）
+//   0 = 人按了 esc（`stopped` 语义；调用方停手，别把它当 FAIL 报）
+fn ckapi_req(cfg: &const Config, path: &const byte, body: &const Buf,
+    st: &i32, raw: &Buf, why: &Buf) i32 {
+    st[0] = 0;
+    var u: Buf = buf_empty();
+    defer { buf_free(&u); }
+    if !ckapi_url_into(cfg, path, &u) {
+        _ = buf_append_cstr(why, "base_url 是空的");
+        return 1;
+    }
+    var h: Buf = buf_empty();
+    defer { buf_free(&h); }
+    const is_msg: bool = bufx_eq_cstr(path, bufx_cstr_len(path), "messages");
+    if !ckapi_headers(cfg, is_msg, &h) {
+        _ = buf_append_cstr(why, "请求头拼不出来");
+        return 1;
+    }
+    var resp: Resp = resp_empty();
+    var tc: TlsConn = tls_conn_empty();
+    var guard: FdGuard = FdGuard{ saved: -1, nullfd: -1, active: false };
+    tls_noise_mute(&guard, !cfg.tls_debug && !hc_debug);
+    const call: !void = http_request(
+        u.ptr[0: u.len],
+        &"POST"[0: 4],
+        h.ptr[0: h.len],
+        body.ptr as &const byte,
+        body.len,
+        ckapi_timeout(cfg),
+        CKAPI_BODY_MAX,
+        cfg.verify,
+        cfg.pin.ptr[0: cfg.pin.len],
+        &resp,
+        &tc
+    );
+    tls_noise_unmute(&guard);
+    var dead: bool = false;
+    var eid: i32 = 0;
+    _ = call catch |er| {
+        dead = true;
+        eid = (@error_id(er) as! i32).value;
+    };
+    if dead {
+        resp_free(&resp);
+        if eid == @error_id(error.HcAborted) { return 0; }
+        _ = buf_append_cstr(why, ckapi_err_text(eid));
+        return 1;
+    }
+    st[0] = resp.status;
+    raw[0] = resp.body;
+    resp.body = buf_empty();
+    return 2;
+}
+
+// ============================================================
+// 状态与落账（报告行 / 证据）
+// ============================================================
+
+// 开一条检查：记下 id/名称并复位 detail。请求体/证据 shots 也一并清掉。
+fn ck_begin(r: &CkapiRun, id: &const byte, name: &const byte) void {
+    r.id = id;
+    r.name = name;
+    buf_reset(&r.det);
+    buf_reset(&r.shots);
+    buf_reset(&r.body);
+    buf_reset(&r.why);
+    buf_reset(&r.s1);
+    buf_reset(&r.s2);
+    buf_reset(&r.s3);
+    r.st = 0;
+    r.bad = false;
+    r.silent = false;
+}
+
+// detail 追加一段固定文案（本文件自己的 ASCII/中文，不来自上游）
+fn ck_det(r: &CkapiRun, s: &const byte) void {
+    _ = buf_append_cstr(&r.det, s);
+}
+
+// detail 追加一个整数
+fn ck_det_i(r: &CkapiRun, v: i64) void {
+    _ = buf_append_i64(&r.det, v);
+}
+
+// detail 追加 `文案<数>`（体检行里一半的 detail 是这个形状）
+fn ck_det_kv(r: &CkapiRun, s: &const byte, v: i64) void {
+    ck_det(r, s);
+    ck_det_i(r, v);
+}
+
+// detail 起手：`HTTP <状态码>`（0 = 传输层没通）
+fn ck_http(r: &CkapiRun) void {
+    ck_det_kv(r, " HTTP ", r.st as i64);
+}
+
+// 往任意 Buf 追加固定文案 / 一个数 / `文案<数>`（报告、证据两处写侧共用）
+fn ck_put(b: &Buf, s: &const byte) void {
+    _ = buf_append_cstr(b, s);
+}
+
+// 往 Buf 追加一个整数
+fn ck_put_i(b: &Buf, v: i64) void {
+    _ = buf_append_i64(b, v);
+}
+
+// 往 Buf 追加 `文案<数>`
+fn ck_put_kv(b: &Buf, s: &const byte, v: i64) void {
+    ck_put(b, s);
+    ck_put_i(b, v);
+}
+
+// detail 追加**外来字节**的预览：转义 + 字符边界截断 + ≤140 字节。
+// 上游响应体永远不许原样进报告行（同 out_diag 那套判据）。
+fn ck_det_prev(r: &CkapiRun, p: &const byte, n: usize) void {
+    if n == 0 { return; }
+    _ = buf_append_cstr(&r.det, " ");
+    const room: usize = r.det.len + CKAPI_DETAIL_MAX;
+    const used: usize = tty_diag_escape_into(&r.det, p, n, room);
+    if used < n { _ = buf_append_cstr(&r.det, "…"); }
+}
+
+// 请求体追加一段固定 JSON 片段（拼坏了只置 r.bad，收尾统一判）
+fn ck_raw(r: &CkapiRun, s: &const byte) void {
+    if !buf_append_cstr(&r.body, s) { r.bad = true; }
+}
+
+// 请求体追加一个 JSON 字符串（含引号与转义）；模型名/前缀都走这里
+fn ck_str(r: &CkapiRun, p: &const byte, n: usize) void {
+    if !jw_str_into(&r.body, p, n) { r.bad = true; }
+}
+
+// 请求体起头：`{"model":"<模型名>",`（尾随逗号由调用方的片段带）
+fn ck_model(r: &CkapiRun) void {
+    ck_raw(r, "{\"model\":");
+    ck_str(r, r.cfg.model.ptr as &const byte, r.cfg.model.len);
+    ck_raw(r, ",");
+}
+
+// 一条 user 消息：`"messages":[{"role":"user","content":"<t>"}]`（不带尾逗号，
+// 调用方自己决定后面是 `,` 还是 `}`）
+fn ck_msg_user(r: &CkapiRun, t: &const byte) void {
+    ck_raw(r, "\"messages\":[{\"role\":\"user\",\"content\":");
+    ck_str(r, t, bufx_cstr_len(t));
+    ck_raw(r, "}]");
+}
+
+// system + user 两条：`"messages":[{"role":"system",…},{"role":"user",…}]`
+fn ck_msgs_su(r: &CkapiRun, sp: &const byte, up: &const byte) void {
+    ck_raw(r, "\"messages\":[{\"role\":\"system\",\"content\":");
+    ck_str(r, sp, bufx_cstr_len(sp));
+    ck_raw(r, "},{\"role\":\"user\",\"content\":");
+    ck_str(r, up, bufx_cstr_len(up));
+    ck_raw(r, "}]");
+}
+
+// 请求体拼不出来（内存不够）：整条按 FAIL 收 —— detail 说的是我们自己的失败，
+// 不冤枉网关（它根本没收到请求）。
+fn ck_oom(r: &CkapiRun) void {
+    ck_det(r, "请求体拼不出（内存不够）");
+    ck_note(r, CKAPI_V_FAIL);
+}
+
+// 判定档位 → 报告里的三档词
+fn ckapi_vword(v: i32) &const byte {
+    if v == CKAPI_V_PASS { return "PASS" as &const byte; }
+    if v == CKAPI_V_DIFF { return "DIFF" as &const byte; }
+    if v == CKAPI_V_NA { return "N/A" as &const byte; }
+    return "FAIL" as &const byte;
+}
+
+// 落一条检查的账：报告行 `[checkapi] <id> <名称> <档> <detail>` + 三档计数 +
+// 证据 item。detail 由条目自己拼好（外来字节都已过 ck_det_prev）。
+fn ck_note(r: &CkapiRun, v: i32) void {
+    if !r.silent { ck_line(r, v); }
+    ck_count(r, v);
+    ck_ev_item(r, v);
+}
+
+// 一行报告：`[checkapi] <id> <名称> <档> <detail>`
+fn ck_line(r: &CkapiRun, v: i32) void {
+    ck_put(r.out, "[checkapi] ");
+    _ = buf_append_cstr(r.out, r.id);
+    ck_put(r.out, " ");
+    _ = buf_append_cstr(r.out, r.name);
+    ck_put(r.out, " ");
+    _ = buf_append_cstr(r.out, ckapi_vword(v));
+    // detail 的每一段自己带前导空格做分隔；整段不留空格时才补一个（否则会粘连）
+    if r.det.len > 0 && r.det.ptr[0] != 32 as byte {
+        _ = buf_append_byte(r.out, 32);
+    }
+    if r.det.len > 0 {
+        _ = buf_append(r.out, r.det.ptr as &const byte, r.det.len);
+    }
+    _ = buf_append_byte(r.out, 10);
+}
+
+// 四档计数（n_run 是「已记账的条数」，跳过档也计进去 ⇒ 汇总的「共」对得上）
+fn ck_count(r: &CkapiRun, v: i32) void {
+    r.n_run = r.n_run +| 1;
+    if v == CKAPI_V_PASS {
+        r.n_pass = r.n_pass +| 1;
+    } else if v == CKAPI_V_DIFF {
+        r.n_diff = r.n_diff +| 1;
+    } else if v == CKAPI_V_NA {
+        r.n_na = r.n_na +| 1;
+    } else {
+        r.n_fail = r.n_fail +| 1;
+    }
+}
+
+// 能力档（只出 PASS/FAIL）：条件成立 = PASS，否则 FAIL 并把基线 + 响应预览写清楚
+fn ck_cap(r: &CkapiRun, ok: bool, want: &const byte) void {
+    if ok {
+        ck_note(r, CKAPI_V_PASS);
+        return;
+    }
+    ck_det(r, " 基线要 ");
+    ck_det(r, want);
+    ck_det_prev(r, r.last.ptr as &const byte, r.last.len);
+    ck_note(r, CKAPI_V_FAIL);
+}
+
+// 契约档（PASS/DIFF/FAIL）：400 且文案命中 = PASS；其余（给了 200，或 400 但
+// 文案不含基线短语）= DIFF —— 这正是「网关比官方宽松」不该算失败的那一档。
+fn ck_con(r: &CkapiRun, hit: bool, want: &const byte) void {
+    if hit {
+        ck_note(r, CKAPI_V_PASS);
+        return;
+    }
+    ck_det(r, " 基线要 ");
+    ck_det(r, want);
+    if r.s2.len == 0 { ck_det_prev(r, r.last.ptr as &const byte, r.last.len); }
+    ck_note(r, CKAPI_V_DIFF);
+}
+
+// 传输层收口。ck_send 的返回值：2 = 有 HTTP 响应（继续判）；1 = 传输层死
+// （落一条 FAIL，原因不是上游字节）；0 = 被叫停（**不**落条目，只置 stopped）。
+// 返回 false = 本条检查到此为止，调用方直接 return。
+fn ck_alive(r: &CkapiRun, rc: i32) bool {
+    if rc == 2 { return true; }
+    if rc == 0 {
+        r.stopped = true;
+        return false;
+    }
+    ck_det(r, " HTTP 0 ");
+    _ = buf_append(&r.det, r.why.ptr as &const byte, r.why.len);
+    ck_note(r, CKAPI_V_FAIL);
+    return false;
+}
+
+// 从 SSE 响应里读一个 usage 数（`usage[sub][key]`，sub 空 = usage[key]）。
+// 每次重新解析：取完就走，不留跨请求的视图。
+fn ck_sse_num(r: &CkapiRun, sub: &const byte, key: &const byte) i64 {
+    var at: usize = 0;
+    var n: usize = 0;
+    if !ckapi_sse_usage(&r.last, &at, &n) { return 0; }
+    arena_reset(r.ar);
+    var root: JsonValue = JsonValue.json_null();
+    if !js_parse(r.ar, r.last.ptr + at, n, &root) { return 0; }
+    return ckapi_usage(&root, sub, key);
+}
+
+// 跳过档只进证据、不打报告行 —— 报告里那一行信息量太低，一屏全是「跳过」
+// 等于把人要看的行淹掉。
+fn ck_na_item(r: &CkapiRun, id: &const byte, name: &const byte,
+    by: &const byte) void {
+    ck_begin(r, id, name);
+    r.silent = true;
+    ck_det(r, "协议面不提供（随 ");
+    ck_det(r, by);
+    ck_det(r, " 跳过）");
+    ck_note(r, CKAPI_V_NA);
+}
+
+// 条目之间的键盘问询：esc/ctrl+c 置 stopped，族循环立刻收手（不把中断当失败）。
+fn ck_gate(r: &CkapiRun) bool {
+    if tui_abort_check() != TUI_ABORT_NONE {
+        r.stopped = true;
+        return false;
+    }
+    return true;
+}
+
+// 该族的协议面不存在：404/405，或者响应里既没有 error.message 也没有任何业务
+// 字段（网关自己拼的「路由不存在」页）。只在**每族的第 1 条**判 —— 判一次就够。
+// 命中时落一行 N/A 并置 na 标记：族循环把剩下的条目按 N/A 记上（不发请求）。
+fn ck_na_gate(r: &CkapiRun, path: &const byte) bool {
+    if !ckapi_no_route(r) { return false; }
+    r.na = true;
+    ck_http(r);
+    ck_det(r, " 该端点不提供 ");
+    ck_det(r, path);
+    ck_det_kv(r, "，本族 ", r.fam_n as i64);
+    ck_det(r, " 项跳过");
+    ck_note(r, CKAPI_V_NA);
+    return true;
+}
+
+// 「路由不存在」的形状：404/405 直接算；其余状态只在 body 里既无 error.message
+// 又无任何业务字段（choices/output/content/usage）时算 —— 网关自定义 404 页
+// 也是这个形状，不能让它把「协议面不同」说成「网关坏了」。
+fn ckapi_no_route(r: &CkapiRun) bool {
+    if r.st == 404 || r.st == 405 { return true; }
+    if r.st == 200 || r.last.len == 0 { return false; }
+    const p: &const byte = r.last.ptr as &const byte;
+    const n: usize = r.last.len;
+    if ckapi_has(p, n, "message" as &const byte) { return false; }
+    return !ckapi_has(p, n, "choices" as &const byte)
+        && !ckapi_has(p, n, "output" as &const byte)
+        && !ckapi_has(p, n, "content" as &const byte)
+        && !ckapi_has(p, n, "usage" as &const byte)
+        && !ckapi_has(p, n, "input" as &const byte);
+}
+
+// 发一条请求（请求体在 r.body）并把「状态码 + 响应节选」记进证据。
+// 上一发的响应体在这里被释放，所以取数要在那之前。
+fn ck_send(r: &CkapiRun, path: &const byte) i32 {
+    buf_free(&r.last);
+    r.last = buf_empty();
+    buf_reset(&r.why);
+    r.st = 0;
+    const rc: i32 = ckapi_req(r.cfg, path, &r.body, &r.st, &r.last, &r.why);
+    ck_ev_shot(r, rc);
+    return rc;
+}
+
+// 证据 shots 的一项：序号 / 状态码 / 响应节选（≤800 字节，转义）。
+// 只有 --out 才攒；**绝不含**请求头，也就绝不含 Authorization。
+fn ck_ev_shot(r: &CkapiRun, rc: i32) void {
+    if !r.want_ev { return; }
+    if r.shots.len > 0 { _ = buf_append_byte(&r.shots, 44); }
+    ck_put_kv(&r.shots, "{\"status\":", r.st as i64);
+    ck_put_kv(&r.shots, ",\"sent\":", rc as i64);
+    if rc == 1 {
+        ck_put(&r.shots, ",\"why\":");
+        _ = jw_str_into(&r.shots, r.why.ptr as &const byte, r.why.len);
+        ck_put(&r.shots, "}");
+        return;
+    }
+    var prev: Buf = buf_empty();
+    defer { buf_free(&prev); }
+    _ = tty_diag_escape_into(&prev, r.last.ptr as &const byte, r.last.len,
+        CKAPI_EVID_MAX);
+    ck_put(&r.shots, ",\"body\":");
+    _ = jw_str_into(&r.shots, prev.ptr as &const byte, prev.len);
+    ck_put(&r.shots, "}");
+}
+
+// 证据 item（对齐参考脚本的 items[] 形状）
+fn ck_ev_item(r: &CkapiRun, v: i32) void {
+    if !r.want_ev { return; }
+    if r.n_ev > 0 { _ = buf_append_byte(&r.ev, 44); }
+    r.n_ev = r.n_ev +| 1;
+    ck_put(&r.ev, "{\"id\":");
+    _ = jw_str_into(&r.ev, r.id, bufx_cstr_len(r.id));
+    ck_put(&r.ev, ",\"name\":");
+    _ = jw_str_into(&r.ev, r.name, bufx_cstr_len(r.name));
+    ck_put_kv(&r.ev, ",\"verdict\":", v as i64);
+    ck_put(&r.ev, ",\"detail\":");
+    _ = jw_str_into(&r.ev, r.det.ptr as &const byte, r.det.len);
+    ck_put(&r.ev, ",\"evidence\":{\"shots\":[");
+    _ = buf_append(&r.ev, r.shots.ptr as &const byte, r.shots.len);
+    ck_put(&r.ev, "]}}");
+}
+
+// ============================================================
+// JSON / SSE 导航与夹具
+// ============================================================
+
+// 逐层取 object：v[k1][k2][k3]（空串 = 提前收口在这一层）。任一层缺失或类型
+// 不是 object 返回 false —— 三家协议的 usage 形状差异全靠这三个键名表达。
+fn ckapi_walk(v: &JsonValue, k1: &const byte, k2: &const byte,
+    k3: &const byte, out: &JsonValue) bool {
+    // 每层一个变量：JsonValue 是移动语义的，复用同一个变量会被判「已被移动」
+    if bufx_cstr_len(k1) == 0 {
+        out[0] = v[0];
+        return true;
+    }
+    var a: JsonValue = JsonValue.json_null();
+    if !js_obj_get(v, k1, bufx_cstr_len(k1), &a) { return false; }
+    if bufx_cstr_len(k2) == 0 {
+        out[0] = a;
+        return true;
+    }
+    var b: JsonValue = JsonValue.json_null();
+    if !js_obj_get(&a, k2, bufx_cstr_len(k2), &b) { return false; }
+    if bufx_cstr_len(k3) == 0 {
+        out[0] = b;
+        return true;
+    }
+    return js_obj_get(&b, k3, bufx_cstr_len(k3), out);
+}
+
+// 沿 k1→k3 取整数（缺失/非整数 → 0）。usage 里的数缺了就是「没缓存」，0 是对的。
+fn ckapi_num(v: &JsonValue, k1: &const byte, k2: &const byte,
+    k3: &const byte) i64 {
+    var node: JsonValue = JsonValue.json_null();
+    if !ckapi_walk(v, k1, k2, k3, &node) { return 0; }
+    var n: i64 = 0;
+    if !js_i64_of(&node, &n) { return 0; }
+    return n;
+}
+
+// usage 下的一个数（sub 为空 = 直接挂在 usage 上）
+fn ckapi_usage(root: &JsonValue, sub: &const byte, key: &const byte) i64 {
+    return ckapi_num(root, "usage" as &const byte, sub, key);
+}
+
+// 数组里每个块（type 匹配 kind；kind 为空 = 不挑）的 field 字段反转义后追加进
+// out。messages 的 content[] 与 responses 的 output[].content[] 都是这一个形状。
+fn ckapi_join(arr: &JsonValue, kind: &const byte, field: &const byte,
+    out: &Buf) bool {
+    const n: usize = js_arr_len(arr);
+    var hit: bool = false;
+    var i: usize = 0;
+    while i < n {
+        var blk: JsonValue = JsonValue.json_null();
+        if !js_arr_get(arr, i, &blk) {
+            i = i + 1;
+            continue;
+        }
+        var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        const kl: usize = bufx_cstr_len(kind);
+        if kl > 0 {
+            if !js_obj_get_str(&blk, "type" as &const byte, 4, &sv)
+                || sv.len != kl
+                || !bufx_mem_eq(sv.ptr as &const byte, kind, kl) {
+                i = i + 1;
+                continue;
+            }
+        }
+        var tsv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+        if js_obj_get_str(&blk, field, bufx_cstr_len(field), &tsv) {
+            hit = true;
+            _ = sv_unescape(&tsv, out);
+        }
+        i = i + 1;
+    }
+    return hit;
+}
+
+// messages 一族：content[] 里 type=="text" 的 text（正文）
+fn ckapi_msg_text(root: &JsonValue, out: &Buf) bool {
+    var arr: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "content" as &const byte, 7, &arr) { return false; }
+    return ckapi_join(&arr, "text" as &const byte, "text" as &const byte, out);
+}
+
+// messages 一族：content[] 里 type=="thinking" 的 thinking（思考块）
+fn ckapi_msg_think(root: &JsonValue, out: &Buf) bool {
+    var arr: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "content" as &const byte, 7, &arr) { return false; }
+    return ckapi_join(&arr, "thinking" as &const byte,
+        "thinking" as &const byte, out);
+}
+
+// chat 一族：choices[0].message.content（反转义追加）
+fn ckapi_chat_text(root: &JsonValue, out: &Buf) bool {
+    var arr: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "choices" as &const byte, 7, &arr) { return false; }
+    var it: JsonValue = JsonValue.json_null();
+    if !js_arr_get(&arr, 0, &it) { return false; }
+    var msg: JsonValue = JsonValue.json_null();
+    if !js_obj_get(&it, "message" as &const byte, 7, &msg) { return false; }
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(&msg, "content" as &const byte, 7, &sv) { return false; }
+    return sv_unescape(&sv, out);
+}
+
+// responses 一族：output[].content[].text（顶层 output_text 也兜底）
+fn ckapi_resp_text(root: &JsonValue, out: &Buf) bool {
+    var got: bool = false;
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(root, "output_text" as &const byte, 11, &sv) {
+        got = true;
+        _ = sv_unescape(&sv, out);
+    }
+    var items: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "output" as &const byte, 6, &items) { return got; }
+    const n: usize = js_arr_len(&items);
+    var i: usize = 0;
+    while i < n {
+        var it: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&items, i, &it) {
+            i = i + 1;
+            continue;
+        }
+        var parts: JsonValue = JsonValue.json_null();
+        if !js_obj_get(&it, "content" as &const byte, 7, &parts) {
+            i = i + 1;
+            continue;
+        }
+        if ckapi_join(&parts, "" as &const byte, "text" as &const byte, out) {
+            got = true;
+        }
+        i = i + 1;
+    }
+    return got;
+}
+
+// error.message 反转义后**追加**进 out（out 是复用 scratch，绝不能换掉它：
+// js_obj_get_str_unescaped 会 out[0]=buf_new(...)，那等于把复用缓冲换成新堆块）。
+fn ckapi_errmsg(root: &JsonValue, out: &Buf) bool {
+    var err: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "error" as &const byte, 5, &err) { return false; }
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(&err, "message" as &const byte, 7, &sv) { return false; }
+    return sv_unescape(&sv, out);
+}
+
+// 一个字符串字段是否等于某个值（用于 stop_reason）
+fn ckapi_is(root: &JsonValue, key: &const byte, want: &const byte) bool {
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(root, key, bufx_cstr_len(key), &sv) { return false; }
+    const n: usize = bufx_cstr_len(want);
+    return sv.len == n && bufx_mem_eq(sv.ptr as &const byte, want, n);
+}
+
+// 逐字节找一段字面量（区分大小写）
+fn ckapi_has(p: &const byte, n: usize, lit: &const byte) bool {
+    const m: usize = bufx_cstr_len(lit);
+    if m == 0 || n < m { return false; }
+    var i: usize = 0;
+    while i + m <= n {
+        if bufx_mem_eq(p + i, lit, m) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 大小写无关地找一段字面量（lit 必须本身是小写；对齐脚本里 msg.lower() 的判据）
+fn ckapi_has_ci(p: &const byte, n: usize, lit: &const byte) bool {
+    const m: usize = bufx_cstr_len(lit);
+    if m == 0 || n < m { return false; }
+    var i: usize = 0;
+    while i + m <= n {
+        var j: usize = 0;
+        while j < m {
+            if byte_lower(p[i + j]) != lit[j] { break; }
+            j = j + 1;
+        }
+        if j == m { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 两个数都命中（脚本 case_11/case_12 的「(a|b) 且 (c|d)」形状）
+fn ckapi_pair(p: &const byte, n: usize, a: &const byte, b: &const byte,
+    c: &const byte, d: &const byte) bool {
+    const first: bool = ckapi_has_ci(p, n, a) || ckapi_has_ci(p, n, b);
+    const second: bool = ckapi_has_ci(p, n, c) || ckapi_has_ci(p, n, d);
+    return first && second;
+}
+
+// 4 位小写十六进制（nonce）
+fn ckapi_hex4(out: &Buf, v: u64) void {
+    var sh: u64 = 12 as u64;
+    while sh < 16 as u64 {
+        const d: u64 = (v >> (sh as i32)) & (15 as u64);
+        var c: u64 = 48 as u64;
+        if d >= 10 as u64 { c = 87 as u64; }
+        c = c +% d;
+        _ = buf_append_byte(out, c as byte);
+        if sh == 0 { break; }
+        sh = sh - 4;
+    }
+}
+
+// 三位补零（前缀里的序号 i:03d）
+fn ckapi_pad3(out: &Buf, v: usize) void {
+    const div: usize = 100;
+    var left: usize = v;
+    var p: usize = 0;
+    while p < 3 {
+        const d: usize = left / div;
+        _ = buf_append_byte(out, (48 as usize +% d) as byte);
+        left = left % div;
+        p = p + 1;
+    }
+}
+
+// 本次运行的 nonce：秒 & 0xFFFF 的 4 位十六进制。每次跑都不一样，是为了让第二遍
+// 仍能观测到「写缓存」这一侧（照抄脚本 RUN_NONCE 的理由）。
+fn ckapi_nonce_into(out: &Buf) void {
+    const sec: u64 = ua_now_ms() / (1000 as u64);
+    ckapi_hex4(out, sec & (65535 as u64));
+}
+
+// ~2700 token 的稳定前缀（照抄脚本 make_prefix(tag, n=120)：120 行 × ~90 字节）。
+// 为什么必须这么长：缓存按 ~256 token 的块对齐，2300 token 的前缀会被向下取整到
+// 2048，命中率掉到 89% —— 于是「网关其实有缓存」被误判成没有（脚本注释同一条）。
+// 纯 ASCII，能直接嵌进 JSON 字符串；写坏了由调用方的 r.bad 兜。
+fn ckapi_prefix_into(tag: &const byte, nonce: &const Buf, out: &Buf) bool {
+    var i: usize = 0;
+    while i < CKAPI_ROWS {
+        if i > 0 { _ = buf_append_byte(out, 32); }
+        _ = buf_append_cstr(out, "[");
+        _ = ckapi_tag_nonce(tag, nonce, out);
+        _ = buf_append_cstr(out, "] entry ");
+        _ = buf_append_i64(out, i as i64);
+        _ = buf_append_cstr(out, ": batch ");
+        _ = ckapi_tag_nonce(tag, nonce, out);
+        _ = buf_append_byte(out, 45);
+        ckapi_pad3(out, i);
+        _ = buf_append_cstr(out, " warehouse log stored in aisle ");
+        _ = buf_append_i64(out, (i % 9) as i64);
+        _ = buf_append_cstr(out, " shelf ");
+        _ = buf_append_i64(out, (i % 4) as i64);
+        _ = buf_append_byte(out, 46);
+        i = i + 1;
+    }
+    return out.len > 0;
+}
+
+// `tag + nonce`（前缀每行出现两次：`[CHa1b2] entry 0: batch CHa1b2-000 …`）
+fn ckapi_tag_nonce(tag: &const byte, nonce: &const Buf, out: &Buf) bool {
+    _ = buf_append_cstr(out, tag);
+    return buf_append(out, nonce.ptr as &const byte, nonce.len);
+}
+
+// 解析最近一次的响应体（先 reset arena，所以上一条检查的视图到此作废）。
+// 空响应体 / 不是 JSON → false（调用方据此把条目按 FAIL 收）。
+fn ck_json(r: &CkapiRun, raw: &const Buf, out: &JsonValue) bool {
+    if raw.len == 0 { return false; }
+    arena_reset(r.ar);
+    return js_parse(r.ar, raw.ptr as &const byte, raw.len, out);
+}
+
+// 把 error.message 取进 r.s2（先清）。解析不出来就留空 —— 有些网关的 400 不带
+// error 对象，那时判据只看状态码，文案缺失本身就是 DIFF 的理由之一。
+fn ck_err(r: &CkapiRun, raw: &const Buf) void {
+    buf_reset(&r.s2);
+    var root: JsonValue = JsonValue.json_null();
+    if ck_json(r, raw, &root) { _ = ckapi_errmsg(&root, &r.s2); }
+}
+
+// s2 里两句短语**都**出现（R2/R3/M6 的文案判据是「与」）
+fn ck_err_both(r: &CkapiRun, a: &const byte, b: &const byte) bool {
+    return ckapi_has_ci(r.s2.ptr as &const byte, r.s2.len, a)
+        && ckapi_has_ci(r.s2.ptr as &const byte, r.s2.len, b);
+}
+
+// s2 里有没有这些短语之一（大小写无关，对齐脚本的 msg.lower()）
+fn ck_err_has(r: &CkapiRun, a: &const byte, b: &const byte) bool {
+    const p: &const byte = r.s2.ptr as &const byte;
+    const n: usize = r.s2.len;
+    return ckapi_has_ci(p, n, a) || ckapi_has_ci(p, n, b);
+}
+
+// s2 里「(a|b) 且 (c|d)」
+fn ck_err_pair(r: &CkapiRun, a: &const byte, b: &const byte,
+    c: &const byte, d: &const byte) bool {
+    return ckapi_pair(r.s2.ptr as &const byte, r.s2.len, a, b, c, d);
+}
+
+// 全空白（脚本里 `bool(t.strip())` 的等价判据）
+fn ck_blank(b: &const Buf) bool {
+    var i: usize = 0;
+    while i < b.len {
+        const c: byte = b.ptr[i];
+        if c != 32 as byte && c != 9 as byte && c != 10 as byte
+            && c != 13 as byte {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 百分比（整数，四舍五入到个位）；分母 0 → 0
+fn ck_pct(num: i64, den: i64) i64 {
+    if den <= 0 { return 0; }
+    var v: i64 = num;
+    if v < 0 { v = 0; }
+    const scaled: i64 = v *% 100;
+    const half: i64 = den / 2;
+    const rounded: i64 = scaled +% half;
+    return rounded / den;
+}
+
+// 发一条并按需收口：true = 拿到了 HTTP 响应（可以继续判）；false = 本条已经落账
+// （传输层没通 → FAIL）或被叫停（→ 不再补条目），调用方直接 return。
+fn ck_sent(r: &CkapiRun, path: &const byte) bool {
+    return ck_alive(r, ck_send(r, path));
+}
+
+// tool_choice 的对象形态（R2 的第三发）
+const CK_TC_OBJ: &const byte =
+    "{\"type\":\"function\",\"name\":\"zqx_lookup_receipt\"}" as &const byte;
+
+// 从 SSE 文本里取**最后一个**带 usage 的 data: 帧，返回它在 raw 里的区间。
+// 取最后一帧而不是第一帧：中间增量帧带的常常是空 usage（脚本 case_14 的
+// last_usage 同一个做法）。只找区间不解析 —— 整段响应喂 js_parse 白吃一份内存。
+fn ckapi_sse_usage(raw: &const Buf, s: &usize, n: &usize) bool {
+    const p: &const byte = raw.ptr as &const byte;
+    const total: usize = raw.len;
+    const needle: &const byte = "\"usage\"" as &const byte;
+    var hit: usize = 0;
+    var hit_n: usize = 0;
+    var i: usize = 0;
+    while i < total {
+        var e: usize = i;
+        while e < total && p[e] != 10 as byte {
+            e = e + 1;
+        }
+        ckapi_sse_line(p, i, e, needle, &hit, &hit_n);
+        i = e + 1;
+    }
+    if hit_n == 0 { return false; }
+    s[0] = hit;
+    n[0] = hit_n;
+    return true;
+}
+
+// 一行 SSE：以 `data:` 开头（允许前置空白、忽略行尾 \r）且载荷里带 needle 时，
+// 把载荷区间写进 hit/hit_n（后命中的覆盖先命中的 ⇒ 调用方拿到最后一帧）。
+fn ckapi_sse_line(p: &const byte, from: usize, to: usize,
+    needle: &const byte, hit: &usize, hit_n: &usize) void {
+    var a: usize = from;
+    while a < to && (p[a] == 32 as byte || p[a] == 9 as byte) {
+        a = a + 1;
+    }
+    if to - a < 5 || !bufx_mem_eq(p + a, "data:" as &const byte, 5) { return; }
+    var b: usize = a + 5;
+    while b < to && (p[b] == 32 as byte || p[b] == 9 as byte) {
+        b = b + 1;
+    }
+    var e: usize = to;
+    if e > b && p[e - 1] == 13 as byte { e = e - 1; }
+    if e <= b || !ckapi_has(p + b, e - b, needle) { return; }
+    hit[0] = b;
+    hit_n[0] = e - b;
+}
+
+// 从最近一次响应体里读一个 usage 数（`usage[sub][key]`，sub 空 = usage[key]）。
+// 每次调用都重新解析一遍：这些数都是 i64，取完就走，不留跨请求的视图。
+fn ck_usage(r: &CkapiRun, sub: &const byte, key: &const byte) i64 {
+    var root: JsonValue = JsonValue.json_null();
+    if !ck_json(r, &r.last, &root) { return 0; }
+    return ckapi_usage(&root, sub, key);
+}
+
+
+// ============================================================
+// chat 一族：C1–C5（开场由族循环做，这里只拼请求体 + 判定）
+// ============================================================
+
+// C1 Chat 正文（能力）：200 且 choices[0].message.content 非空。
+// 参考脚本没有这一条（它的 18 项全是「未通过项」），但体检得先证明这一族能用。
+fn ck_c1(r: &CkapiRun) void {
+    ck_model(r);
+    ck_msg_user(r, CK_P_OK);
+    ck_raw(r, ",\"max_tokens\":16}");
+    if !ck_sent(r, CKAPI_PATH_CHAT) { return; }
+    if ck_na_gate(r, CKAPI_PATH_CHAT) { return; }
+    var root: JsonValue = JsonValue.json_null();
+    var got: bool = false;
+    if ck_json(r, &r.last, &root) {
+        got = ckapi_chat_text(&root, &r.s1) && !ck_blank(&r.s1);
+    }
+    ck_http(r);
+    ck_det(r, " 正文 ");
+    ck_det_i(r, bufx_utf8_count(r.s1.ptr as &const byte, r.s1.len) as i64);
+    ck_det(r, " 字");
+    ck_cap(r, r.st == 200 && got, "200+choices[0].message.content 非空");
+}
+
+// C2 Chat 强制 tool_choice（契约）：400 且文案含 incompatible / thinking
+// （对齐脚本 case_01：强制指定工具与思考模式互斥）。
+fn ck_c2(r: &CkapiRun) void {
+    ck_model(r);
+    ck_msg_user(r, CK_P_LCM);
+    ck_raw(r, ",\"tools\":");
+    ck_raw(r, CK_TOOLS_CHAT);
+    ck_raw(r, ",\"tool_choice\":{\"type\":\"function\",\"function\":{");
+    ck_raw(r, "\"name\":");
+    ck_str(r, CK_TOOL, bufx_cstr_len(CK_TOOL));
+    ck_raw(r, "}},\"max_tokens\":96}");
+    if !ck_sent(r, CKAPI_PATH_CHAT) { return; }
+    ck_err(r, &r.last);
+    const hit: bool = r.st == 400
+        && ck_err_has(r, "incompatible" as &const byte,
+            "thinking" as &const byte);
+    ck_http(r);
+    ck_con(r, hit, "400+incompatible/thinking");
+}
+
+// C3 Chat 缓存（流式，能力）：stream + stream_options.include_usage 连发两次，
+// 第一发要看到 cache_write_tokens>0、第二发要看到 cached_tokens>0（脚本 case_14）。
+fn ck_c3(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"max_tokens\":16,\"stream\":true,");
+    ck_raw(r, "\"stream_options\":{\"include_usage\":true},\"messages\":[");
+    ck_raw(r, "{\"role\":\"system\",\"content\":\"");
+    ck_raw(r, CK_SYS_WH);
+    ck_raw(r, "\\n");
+    _ = ckapi_prefix_into("CH" as &const byte, &r.nonce, &r.body);
+    ck_raw(r, "\"},{\"role\":\"user\",\"content\":");
+    ck_str(r, CK_P_OK, bufx_cstr_len(CK_P_OK));
+    ck_raw(r, "}]}");
+    if !ck_sent(r, CKAPI_PATH_CHAT) { return; }
+    var w: i64 = ck_sse_num(r, "prompt_tokens_details" as &const byte,
+        "cache_write_tokens" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_CHAT) { return; }
+    var c: i64 = ck_sse_num(r, "prompt_tokens_details" as &const byte,
+        "cached_tokens" as &const byte);
+    var pt: i64 = ck_sse_num(r, "" as &const byte,
+        "prompt_tokens" as &const byte);
+    ck_http(r);
+    ck_det_kv(r, " 第1次 write=", w);
+    ck_det_kv(r, "；第2次 cached=", c);
+    ck_det_kv(r, "/", pt);
+    ck_det_kv(r, " ", ck_pct(c, pt));
+    ck_det(r, "%");
+    ck_cap(r, r.st == 200 && w > 0 && c > 0, "cache_write>0 且 cached>0");
+}
+
+// C4 Chat 缓存参数校验（契约）：mode=explicit+ttl=3m 那一发要 400，且文案同时
+// 点到（mode|implicit）与（ttl|5m）；只 mode 非法那一发只作证据（脚本 case_11）。
+fn ck_c4(r: &CkapiRun) void {
+    ck_model(r);
+    ck_msg_user(r, CK_P_HI);
+    ck_raw(r, ",\"prompt_cache_options\":{\"mode\":\"explicit\",");
+    ck_raw(r, "\"ttl\":\"3m\"},\"max_tokens\":16}");
+    if !ck_sent(r, CKAPI_PATH_CHAT) { return; }
+    const st1: i32 = r.st;
+    ck_err(r, &r.last);
+    ck_http(r);
+    ck_det(r, " （只 mode 非法那一发：");
+    if !ck_c4_mode_only(r) { return; }
+    ck_det_i(r, r.st as i64);
+    ck_det(r, "）");
+    const hit: bool = st1 == 400 && ck_err_pair(r,
+        "mode" as &const byte, "implicit" as &const byte,
+        "ttl" as &const byte, "5m" as &const byte);
+    ck_con(r, hit, "400+mode/ttl");
+}
+
+// C4 的第二发（只给非法 mode）：只为证据与文案对照，不参与判定。
+// false = 被叫停或传输层没通（那条 FAIL 已经落了账）。
+fn ck_c4_mode_only(r: &CkapiRun) bool {
+    buf_reset(&r.body);
+    ck_model(r);
+    ck_msg_user(r, CK_P_HI);
+    ck_raw(r, ",\"prompt_cache_options\":{\"mode\":\"explicit\"},");
+    ck_raw(r, "\"max_tokens\":16}");
+    if r.bad {
+        ck_oom(r);
+        return false;
+    }
+    return ck_sent(r, CKAPI_PATH_CHAT);
+}
+
+// C5 Chat JSON 模式（能力）：response_format=json_object 下正文要能 parse，
+// 且 author 是含非空白字符的字符串（脚本 case_18）。
+fn ck_c5(r: &CkapiRun) void {
+    ck_model(r);
+    ck_msgs_su(r, CK_P_JSON, CK_P_BOOK);
+    ck_raw(r, ",\"response_format\":{\"type\":\"json_object\"},");
+    ck_raw(r, "\"max_tokens\":256}");
+    if !ck_sent(r, CKAPI_PATH_CHAT) { return; }
+    var root: JsonValue = JsonValue.json_null();
+    var has: bool = false;
+    if ck_json(r, &r.last, &root) && ckapi_chat_text(&root, &r.s1) {
+        has = ck_c5_author(r);
+    }
+    ck_http(r);
+    if has {
+        ck_det(r, " author 非空");
+    } else {
+        ck_det(r, " author 空/不可解析");
+    }
+    ck_cap(r, r.st == 200 && has, "200+author 含非空白字符");
+}
+
+// 把正文（一段 JSON 文本）再 parse 一次取 author。先 reset arena ——
+// 上一次的树就此作废，所以调用方在这之后不许再碰 root。
+fn ck_c5_author(r: &CkapiRun) bool {
+    arena_reset(r.ar);
+    var inner: JsonValue = JsonValue.json_null();
+    if !js_parse(r.ar, r.s1.ptr as &const byte, r.s1.len, &inner) {
+        return false;
+    }
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(&inner, "author" as &const byte, 6, &sv) {
+        return false;
+    }
+    var txt: Buf = buf_empty();
+    defer { buf_free(&txt); }
+    if !sv_unescape(&sv, &txt) { return false; }
+    return !ck_blank(&txt);
+}
+
+// chat 一族的派发（Uya 没有函数指针，i → 实现就是一条 if 链）
+fn ck_chat_one(r: &CkapiRun, i: usize) void {
+    if i == 0 { ck_c1(r); return; }
+    if i == 1 { ck_c2(r); return; }
+    if i == 2 { ck_c3(r); return; }
+    if i == 3 { ck_c4(r); return; }
+    ck_c5(r);
+}
+
+// 本族在**当前 scope** 下要记的条数：scope 只整族开关，所以值要么是本族全量、
+// 要么是 0（这族整个不跑）。唯一入口的用意：族循环的上界与「N/A 行里的 N」
+// 必须是同一个数 —— 两处各写字面量迟早会漂（漏记条目、或报告说跳过了 5 项而
+// 实际只跳了 4 项）。
+fn ckapi_fam_n(r: &CkapiRun, bit: i32, n: i32) i32 {
+    if (r.scope & bit) == 0 { return 0; }
+    return n;
+}
+
+// chat 一族：C1 拿到 404/405 就判整族 N/A（官方直连的 /v1 没有 chat/completions
+// 这条路），剩下的条目照常记账（verdict=N/A），跨报告条数仍然对得上。
+fn ck_run_chat(r: &CkapiRun) void {
+    var ids: [&const byte: 5] = ["C1" as &const byte, "C2" as &const byte,
+        "C3" as &const byte, "C4" as &const byte, "C5" as &const byte];
+    var nms: [&const byte: 5] = ["Chat 正文" as &const byte,
+        "Chat 强制 tool_choice" as &const byte,
+        "Chat 缓存（流式）" as &const byte,
+        "Chat 缓存参数校验" as &const byte,
+        "Chat JSON 模式" as &const byte];
+    const total: i32 = ckapi_fam_n(r, CKAPI_SCOPE_CHAT, 5);
+    r.fam_n = total;
+    var i: usize = 0;
+    while (i as usize) < (total as usize) {
+        if !ck_gate(r) { return; }
+        if r.na {
+            ck_na_item(r, ids[i], nms[i], ids[0]);
+            i = i + 1;
+            continue;
+        }
+        ck_begin(r, ids[i], nms[i]);
+        ck_chat_one(r, i);
+        i = i + 1;
+    }
+}
+
+// ============================================================
+// responses 一族：R1–R4
+// ============================================================
+
+// R1 Responses 正文（能力）：200 且 output 里的文本非空
+// （output[].content[].text，顶层 output_text 兜底）。
+fn ck_r1(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"input\":");
+    ck_str(r, CK_P_OK, bufx_cstr_len(CK_P_OK));
+    ck_raw(r, ",\"max_output_tokens\":16}");
+    if !ck_sent(r, CKAPI_PATH_RESP) { return; }
+    if ck_na_gate(r, CKAPI_PATH_RESP) { return; }
+    var root: JsonValue = JsonValue.json_null();
+    var got: bool = false;
+    if ck_json(r, &r.last, &root) {
+        got = ckapi_resp_text(&root, &r.s1) && !ck_blank(&r.s1);
+    }
+    ck_http(r);
+    ck_det(r, " 正文 ");
+    ck_det_i(r, bufx_utf8_count(r.s1.ptr as &const byte, r.s1.len) as i64);
+    ck_det(r, " 字");
+    ck_cap(r, r.st == 200 && got, "200+output 文本非空");
+}
+
+// R2 的一发：`tc` 是 tool_choice 取值的 JSON 形态（字符串或对象）。
+// 三个出参：拿到响应 / 不是 400 / 两句短语全中。false = 已收口或叫停。
+fn ck_r2_try(r: &CkapiRun, tc: &const byte, tag: &const byte, alive: &i32,
+    wrong: &i32, hit: &i32) bool {
+    buf_reset(&r.body);
+    ck_model(r);
+    ck_raw(r, "\"input\":");
+    ck_str(r, CK_P_LCM, bufx_cstr_len(CK_P_LCM));
+    ck_raw(r, ",\"tools\":");
+    ck_raw(r, CK_TOOLS_RESP);
+    ck_raw(r, ",\"tool_choice\":");
+    ck_raw(r, tc);
+    ck_raw(r, ",\"max_output_tokens\":96}");
+    if !ck_sent(r, CKAPI_PATH_RESP) { return false; }
+    ck_err(r, &r.last);
+    alive[0] = alive[0] +| 1;
+    if r.st != 400 { wrong[0] = wrong[0] +| 1; }
+    if ck_err_both(r, "unsupported tool_choice" as &const byte,
+        "incompatible" as &const byte) {
+        hit[0] = hit[0] +| 1;
+    }
+    ck_det(r, tag);
+    ck_det_kv(r, "=", r.st as i64);
+    ck_det(r, " ");
+    return true;
+}
+
+// R2 Responses tool_choice（契约）：`required` / `none` / 对象三种形态都该 400，
+// 且文案含 unsupported tool_choice + incompatible（脚本 case_05 的报文）。
+fn ck_r2(r: &CkapiRun) void {
+    var alive: i32 = 0;
+    var wrong: i32 = 0;
+    var hit: i32 = 0;
+    if !ck_r2_try(r, "\"required\"" as &const byte,
+        "required" as &const byte, &alive, &wrong, &hit) {
+        return;
+    }
+    if !ck_r2_try(r, "\"none\"" as &const byte, "none" as &const byte,
+        &alive, &wrong, &hit) {
+        return;
+    }
+    if !ck_r2_try(r, CK_TC_OBJ, "对象形态" as &const byte, &alive, &wrong,
+        &hit) {
+        return;
+    }
+    // 判据取两种口径的交集：三种形态**都**要 400（契约表），且至少有一种形态的
+    // 文案两句齐全（参考脚本 case_05 是「任一命中即算」—— 只看文案不看全 400 会
+    // 把「只拒了 required」说成整族契约正确）。
+    ck_con(r, alive == 3 && wrong == 0 && hit >= 1,
+        "三形态都 400+至少一次两句齐全");
+}
+
+// R3 Responses reasoning.effort=none（契约）：400 且文案含
+// `"none" is not supported` 与 `is not a Responses wire value`
+// （参考脚本把这条拆成 case_09/case_10 两问，本仓并成一项，判据取「两句都要有」）。
+fn ck_r3(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"input\":");
+    ck_str(r, CK_P_EXACT, bufx_cstr_len(CK_P_EXACT));
+    ck_raw(r, ",\"reasoning\":{\"effort\":\"none\"},");
+    ck_raw(r, "\"max_output_tokens\":32}");
+    if !ck_sent(r, CKAPI_PATH_RESP) { return; }
+    ck_err(r, &r.last);
+    const hit: bool = r.st == 400 && ck_err_both(r,
+        "\"none\" is not supported" as &const byte,
+        "is not a Responses wire value" as &const byte);
+    ck_http(r);
+    ck_con(r, hit, "400+not supported+wire value");
+}
+
+// R4 Responses 缓存（能力）：同一条带前缀的请求连发两次，
+// usage.input_tokens_details 的 cache_write/cached 都要 >0 且命中率 ≥90%
+// （脚本 case_06 里 90% 那条线，低于它就是「有写没读」）。
+fn ck_r4(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"input\":\"");
+    ck_raw(r, CK_REF);
+    ck_raw(r, "\\n");
+    _ = ckapi_prefix_into("RS" as &const byte, &r.nonce, &r.body);
+    ck_raw(r, "\\nReply with the single word OK.\",");
+    ck_raw(r, "\"max_output_tokens\":16}");
+    if !ck_sent(r, CKAPI_PATH_RESP) { return; }
+    var w: i64 = ck_usage(r, "input_tokens_details" as &const byte,
+        "cache_write_tokens" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_RESP) { return; }
+    var c: i64 = ck_usage(r, "input_tokens_details" as &const byte,
+        "cached_tokens" as &const byte);
+    var tin: i64 = ck_usage(r, "" as &const byte,
+        "input_tokens" as &const byte);
+    ck_http(r);
+    ck_det_kv(r, " write=", w);
+    ck_det_kv(r, " cached=", c);
+    ck_det_kv(r, "/", tin);
+    ck_det_kv(r, " ", ck_pct(c, tin));
+    ck_det(r, "%");
+    ck_cap(r, w > 0 && c > 0 && ck_pct(c, tin) >= 90,
+        "write>0+cached>0+命中率≥90%");
+}
+
+// responses 一族的派发
+fn ck_resp_one(r: &CkapiRun, i: usize) void {
+    if i == 0 { ck_r1(r); return; }
+    if i == 1 { ck_r2(r); return; }
+    if i == 2 { ck_r3(r); return; }
+    ck_r4(r);
+}
+
+// responses 一族（4 项）
+fn ck_run_resp(r: &CkapiRun) void {
+    var ids: [&const byte: 4] = ["R1" as &const byte, "R2" as &const byte,
+        "R3" as &const byte, "R4" as &const byte];
+    var nms: [&const byte: 4] = ["Responses 正文" as &const byte,
+        "Responses tool_choice" as &const byte,
+        "Responses reasoning.effort=none" as &const byte,
+        "Responses 缓存" as &const byte];
+    const total: i32 = ckapi_fam_n(r, CKAPI_SCOPE_RESPONSES, 4);
+    r.fam_n = total;
+    var i: usize = 0;
+    while (i as usize) < (total as usize) {
+        if !ck_gate(r) { return; }
+        if r.na {
+            ck_na_item(r, ids[i], nms[i], ids[0]);
+            i = i + 1;
+            continue;
+        }
+        ck_begin(r, ids[i], nms[i]);
+        ck_resp_one(r, i);
+        i = i + 1;
+    }
+}
+
+// ============================================================
+// messages 一族：M1–M9（本 agent 不用这一族，纯网关兼容性体检）
+// ============================================================
+
+// detail 里的是/否
+fn ck_det_yes(r: &CkapiRun, v: bool) void {
+    if v {
+        ck_det(r, "是");
+        return;
+    }
+    ck_det(r, "否");
+}
+
+// 请求体追加一个数
+fn ck_num(r: &CkapiRun, v: i64) void {
+    if !buf_append_i64(&r.body, v) { r.bad = true; }
+}
+
+// messages 一族的缓存请求体（脚本 case_03/12/16 都是这一个形状）：cache_control
+// 挂在顶层；big=true 时 user 文本带 ~2700 token 的稳定前缀（要量到缓存），
+// false 时只发 "hi"（参数校验那一发要的是报错文案，不是缓存）。
+fn ck_ant_cache(r: &CkapiRun, tag: &const byte, big: bool,
+    ctype: &const byte, ttl: &const byte) void {
+    buf_reset(&r.body);
+    ck_model(r);
+    ck_raw(r, "\"max_tokens\":");
+    var mx: i64 = 16;
+    if big { mx = 24; }
+    ck_num(r, mx);
+    ck_raw(r, ",\"cache_control\":{\"type\":");
+    ck_str(r, ctype, bufx_cstr_len(ctype));
+    ck_raw(r, ",\"ttl\":");
+    ck_str(r, ttl, bufx_cstr_len(ttl));
+    ck_raw(r, "},\"messages\":[{\"role\":\"user\",\"content\":");
+    if big {
+        ck_ant_prefixed(r, tag);
+    } else {
+        ck_str(r, CK_P_HI, bufx_cstr_len(CK_P_HI));
+    }
+    ck_raw(r, "}]}");
+}
+
+// `"[<tag>] prefix <稳定前缀> Reply exactly: OK"` —— 前缀纯 ASCII，直接嵌进
+// JSON 字符串（省一次反转义，也保证两次请求字节完全一致）
+fn ck_ant_prefixed(r: &CkapiRun, tag: &const byte) void {
+    ck_raw(r, "\"[");
+    ck_raw(r, tag);
+    ck_raw(r, "] prefix ");
+    _ = ckapi_prefix_into(tag, &r.nonce, &r.body);
+    ck_raw(r, " Reply exactly: OK\"");
+}
+
+// M1–M4 是同一个形状：一条 messages 请求，判据在「正文含定值短语 / 正文非空 /
+// 有思考块」三选几（脚本 case_15/06/07/08）。判据用三个布尔位表达，
+// 请求体的差别只有中间那段固定 JSON。
+fn ck_m_basic(r: &CkapiRun, extra: &const byte, prompt: &const byte,
+    want_cn: bool, want_tx: bool, want_th: bool, first: bool,
+    want: &const byte) void {
+    ck_model(r);
+    ck_raw(r, extra);
+    ck_msg_user(r, prompt);
+    ck_raw(r, "}");
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    // 这一族的第一条兼当协议面探针：404/405 就整族记 N/A，不再发剩下的请求
+    if first && ck_na_gate(r, CKAPI_PATH_MSG) { return; }
+    var root: JsonValue = JsonValue.json_null();
+    var cn: bool = false;
+    var tx: bool = false;
+    var th: bool = false;
+    if ck_json(r, &r.last, &root) {
+        tx = ckapi_msg_text(&root, &r.s1) && !ck_blank(&r.s1);
+        th = ckapi_msg_think(&root, &r.s2) && !ck_blank(&r.s2);
+        if want_cn && tx {
+            cn = ckapi_has(r.s1.ptr as &const byte, r.s1.len, CK_CN);
+        }
+    }
+    ck_http(r);
+    if want_th {
+        ck_det(r, " thinking=");
+        ck_det_yes(r, th);
+    }
+    ck_det(r, " 正文 ");
+    ck_det_i(r, bufx_utf8_count(r.s1.ptr as &const byte, r.s1.len) as i64);
+    ck_det(r, " 字");
+    var ok: bool = r.st == 200 && tx;
+    if want_th && !th { ok = false; }
+    if want_cn && !cn { ok = false; }
+    ck_cap(r, ok, want);
+}
+
+// M1 Messages 协议兼容（能力）：200 且正文含「协议兼容测试通过」。
+// 这一条是这一族的门槛：文案都对不上，后面八条的判据就没有意义了。
+fn ck_m1(r: &CkapiRun) void {
+    ck_m_basic(r, "\"max_tokens\":256,", CK_P_CN, true, true, false, true,
+        "200+正文含「协议兼容测试通过」");
+}
+
+// M2 Messages 思考开关（能力）：thinking=disabled 仍要 200 且正文非空
+// （脚本 case_06：关掉思考不该把这一族打死）。
+fn ck_m2(r: &CkapiRun) void {
+    // 行宽豁免：同上（thinking 段的形状就是被测的东西）
+    ck_m_basic(r, "\"max_tokens\":128,\"thinking\":{\"type\":\"disabled\"},",
+        CK_P_EXACT, false, true, false, false, "200+正文非空");
+}
+
+// M3 Messages 思考强度（能力）：budget_tokens=1024 要 200 且有思考块、正文非空
+// （脚本 case_07）。
+fn ck_m3(r: &CkapiRun) void {
+    // 行宽豁免：这段 extra 是请求体里的一段固定 JSON，拆行会改变字面量本身
+    ck_m_basic(r,
+        "\"max_tokens\":256,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},",
+        CK_P_EXACT, false, true, true, false, "200+思考块+正文");
+}
+
+// M4 Messages 思考参数官号对齐（能力）：output_config.effort=high 要 200 且
+// 真的出思考块（脚本 case_08：thinking 输出为 true）。
+fn ck_m4(r: &CkapiRun) void {
+    ck_m_basic(r, "\"max_tokens\":256,\"output_config\":{\"effort\":\"high\"},",
+        CK_P_EXACT, false, false, true, false, "200+思考块非空");
+}
+
+// content[] 里第一个 name/input.key 都对得上的 tool_use 块：命中时把该块的 id
+// 拷进 id_out（第二步要用，解析树活不过下一次请求）。
+fn ckapi_tool_use(root: &JsonValue, want_name: &const byte,
+    want_key: &const byte, id_out: &Buf) bool {
+    var arr: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "content" as &const byte, 7, &arr) { return false; }
+    const n: usize = js_arr_len(&arr);
+    var i: usize = 0;
+    while i < n {
+        var blk: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&arr, i, &blk) {
+            i = i + 1;
+            continue;
+        }
+        if ckapi_tool_block(&blk, want_name, want_key, id_out) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 单个块：type=="tool_use" 且 name 对、input.key 对
+fn ckapi_tool_block(blk: &JsonValue, want_name: &const byte,
+    want_key: &const byte, id_out: &Buf) bool {
+    if !ckapi_is(blk, "type" as &const byte, "tool_use" as &const byte) {
+        return false;
+    }
+    if !ckapi_is(blk, "name" as &const byte, want_name) { return false; }
+    var inp: JsonValue = JsonValue.json_null();
+    if !js_obj_get(blk, "input" as &const byte, 5, &inp) { return false; }
+    if !ckapi_is(&inp, "key" as &const byte, want_key) { return false; }
+    // 用「视图 + 反转义追加」而不是 js_obj_get_str_unescaped：后者会
+    // out[0]=buf_new(...) 把复用缓冲换成新堆块（旧的漏掉）。
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(blk, "id" as &const byte, 2, &sv) { return false; }
+    return sv_unescape(&sv, id_out);
+}
+
+// M5 的第二步请求体：把上一步的 tool_use 块回显成 assistant 消息，再补一条
+// tool_result。脚本直接把 content[] 原样塞回去，这里按字段重建（同一条闭环，
+// 但不把上游字节回显进请求体）。
+fn ck_m5_follow(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"max_tokens\":256,"); ck_raw(r, "\"tools\":");
+    ck_raw(r, CK_TOOLS_ANTH);
+    ck_raw(r, ",\"messages\":[{\"role\":\"user\",\"content\":");
+    ck_str(r, CK_P_USE, bufx_cstr_len(CK_P_USE));
+    ck_raw(r, "},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\"");
+    ck_raw(r, ",\"id\":");
+    ck_str(r, r.s3.ptr as &const byte, r.s3.len);
+    ck_raw(r, ",\"name\":");
+    ck_str(r, CK_TOOL, bufx_cstr_len(CK_TOOL));
+    ck_raw(r, ",\"input\":{\"key\":");
+    ck_str(r, CK_LCM, bufx_cstr_len(CK_LCM));
+    ck_raw(r, "}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\"");
+    ck_raw(r, ",\"tool_use_id\":");
+    ck_str(r, r.s3.ptr as &const byte, r.s3.len);
+    ck_raw(r, ",\"content\":");
+    ck_str(r, CK_RESULT, bufx_cstr_len(CK_RESULT));
+    ck_raw(r, "}]}]}");
+}
+
+// M5 Messages 工具闭环（能力）：tool_use（name/input 对）→ tool_result 回传 →
+// 200 + end_turn + 正文非空（脚本 case_02 的前两步）。
+fn ck_m5(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"max_tokens\":256,"); ck_raw(r, "\"tools\":");
+    ck_raw(r, CK_TOOLS_ANTH);
+    ck_raw(r, ",");
+    ck_msg_user(r, CK_P_USE);
+    ck_raw(r, "}");
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    buf_reset(&r.s3);
+    var root: JsonValue = JsonValue.json_null();
+    var step1: bool = false;
+    if ck_json(r, &r.last, &root) {
+        step1 = ckapi_is(&root, "stop_reason" as &const byte,
+            "tool_use" as &const byte)
+            && ckapi_tool_use(&root, CK_TOOL, CK_LCM, &r.s3);
+    }
+    if !step1 || r.s3.len == 0 {
+        ck_http(r);
+        ck_det(r, " 第一步未拿到 tool_use");
+        ck_cap(r, false, "200+stop_reason=tool_use+name/key 对上");
+        return;
+    }
+    buf_reset(&r.body);
+    ck_m5_follow(r);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    var second: JsonValue = JsonValue.json_null();
+    var step2: bool = false;
+    if ck_json(r, &r.last, &second) {
+        step2 = ckapi_is(&second, "stop_reason" as &const byte,
+            "end_turn" as &const byte) && ckapi_msg_text(&second, &r.s1)
+            && !ck_blank(&r.s1);
+    }
+    ck_http(r);
+    ck_det(r, " 闭环=");
+    ck_det_yes(r, step2);
+    ck_cap(r, r.st == 200 && step2, "200+end_turn+正文非空");
+}
+
+// M6 Messages 强制 tool_choice（契约）：400 且文案含 tool_choice 与 incompatible
+// （脚本 case_02 的第三步，本仓单列一项：它测的是契约，不是闭环能力）。
+fn ck_m6(r: &CkapiRun) void {
+    ck_model(r);
+    ck_raw(r, "\"max_tokens\":128,"); ck_raw(r, "\"tools\":");
+    ck_raw(r, CK_TOOLS_ANTH);
+    ck_raw(r, ",\"tool_choice\":{\"type\":\"tool\",\"name\":");
+    ck_str(r, CK_TOOL, bufx_cstr_len(CK_TOOL));
+    ck_raw(r, "},");
+    ck_msg_user(r, CK_P_LOOK);
+    ck_raw(r, "}");
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    ck_err(r, &r.last);
+    const hit: bool = r.st == 400 && ck_err_both(r,
+        "tool_choice" as &const byte, "incompatible" as &const byte);
+    ck_http(r);
+    ck_con(r, hit, "400+tool_choice+incompatible");
+}
+
+// M7 Messages 缓存 TTL 写入（能力）：同一条带 cache_control 的请求连发两次，
+// 第一发 cache_creation_input_tokens>0、第二发 cache_read_input_tokens>0
+// （脚本 case_03）。
+fn ck_m7(r: &CkapiRun) void {
+    ck_ant_cache(r, "M7", true, "ephemeral" as &const byte,
+        "5m" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    var w: i64 = ck_usage(r, "" as &const byte,
+        "cache_creation_input_tokens" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    var c: i64 = ck_usage(r, "" as &const byte,
+        "cache_read_input_tokens" as &const byte);
+    ck_http(r);
+    ck_det_kv(r, " write=", w);
+    ck_det_kv(r, " read=", c);
+    ck_cap(r, r.st == 200 && w > 0 && c > 0,
+        "cache_creation>0 且 cache_read>0");
+}
+
+// M8 的一发非法参数：返回状态码并把文案取进 s2。false = 已收口或叫停。
+fn ck_m8_bad(r: &CkapiRun, ctype: &const byte, ttl: &const byte,
+    st: &i32) bool {
+    ck_ant_cache(r, "M8", false, ctype, ttl);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return false; }
+    st[0] = r.st;
+    ck_err(r, &r.last);
+    return true;
+}
+
+// M8 Messages 缓存参数校验（能力+契约）：合法 ttl 要真能用（写进缓存），两个
+// 非法形态该拒的要拒（脚本 case_12）。该拒没拒 = DIFF（网关更宽松），合法那次
+// 用不了才是 FAIL（能力没有）。
+fn ck_m8(r: &CkapiRun) void {
+    ck_ant_cache(r, "M8", true, "ephemeral" as &const byte,
+        "5m" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    var w: i64 = ck_usage(r, "" as &const byte,
+        "cache_creation_input_tokens" as &const byte);
+    ck_det_kv(r, "HTTP ", r.st as i64);
+    ck_det_kv(r, " write=", w);
+    if r.st != 200 || w <= 0 {
+        ck_det(r, " 基线要 200+写入>0");
+        ck_note(r, CKAPI_V_FAIL);
+        return;
+    }
+    var st3: i32 = 0;
+    if !ck_m8_bad(r, "ephemeral" as &const byte, "3m" as &const byte, &st3) {
+        return;
+    }
+    const hit3: bool = st3 == 400 && ck_err_pair(r,
+        "cache_control" as &const byte, "ephemeral" as &const byte,
+        "ttl" as &const byte, "5m" as &const byte);
+    var sty: i32 = 0;
+    if !ck_m8_bad(r, "persistent" as &const byte, "5m" as &const byte, &sty) {
+        return;
+    }
+    const hity: bool = sty == 400 && ck_err_has(r,
+        "cache_control" as &const byte, "ephemeral" as &const byte);
+    ck_det_kv(r, " ttl=3m:", st3 as i64);
+    if hit3 {
+        ck_det(r, " 文案全");
+    } else {
+        ck_det(r, " 文案缺");
+    }
+    ck_det_kv(r, " type=persistent:", sty as i64);
+    if hity {
+        ck_det(r, " 文案全");
+    } else {
+        ck_det(r, " 文案缺");
+    }
+    ck_con(r, hit3 && hity, "两种非法参数都 400+文案点到");
+}
+
+// M9 Messages 缓存命中率（能力）：两次同样请求后 write>0、read>0 且命中率 ≥90%。
+// 分母按脚本 case_16 的兼容口径：input_tokens 若已含缓存（≥read）就直接用它，
+// 否则加上 read/write —— 各家网关这两种口径都有，写死一种会把好的判成坏的。
+fn ck_m9(r: &CkapiRun) void {
+    ck_ant_cache(r, "M9", true, "ephemeral" as &const byte,
+        "5m" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    var w: i64 = ck_usage(r, "" as &const byte,
+        "cache_creation_input_tokens" as &const byte);
+    if !ck_sent(r, CKAPI_PATH_MSG) { return; }
+    var c: i64 = ck_usage(r, "" as &const byte,
+        "cache_read_input_tokens" as &const byte);
+    var inp: i64 = ck_usage(r, "" as &const byte,
+        "input_tokens" as &const byte);
+    var w2: i64 = ck_usage(r, "" as &const byte,
+        "cache_creation_input_tokens" as &const byte);
+    var total: i64 = inp;
+    if inp < c { total = inp +% c +% w2; }
+    ck_http(r);
+    ck_det_kv(r, " write=", w);
+    ck_det_kv(r, " read=", c);
+    ck_det_kv(r, " 分母=", total);
+    ck_det_kv(r, " ", ck_pct(c, total));
+    ck_det(r, "%");
+    ck_cap(r, r.st == 200 && w > 0 && c > 0 && ck_pct(c, total) >= 90,
+        "write>0+read>0+命中率≥90%");
+}
+
+// messages 一族的派发
+fn ck_msg_one(r: &CkapiRun, i: usize) void {
+    if i == 0 { ck_m1(r); return; }
+    if i == 1 { ck_m2(r); return; }
+    if i == 2 { ck_m3(r); return; }
+    if i == 3 { ck_m4(r); return; }
+    if i == 4 { ck_m5(r); return; }
+    if i == 5 { ck_m6(r); return; }
+    if i == 6 { ck_m7(r); return; }
+    if i == 7 { ck_m8(r); return; }
+    ck_m9(r);
+}
+
+// messages 一族（9 项）
+fn ck_run_msg(r: &CkapiRun) void {
+    var ids: [&const byte: 9] = ["M1" as &const byte, "M2" as &const byte,
+        "M3" as &const byte, "M4" as &const byte, "M5" as &const byte,
+        "M6" as &const byte, "M7" as &const byte, "M8" as &const byte,
+        "M9" as &const byte];
+    var nms: [&const byte: 9] = ["Messages 协议兼容" as &const byte,
+        "Messages 思考开关" as &const byte, "Messages 思考强度" as &const byte,
+        "Messages 思考参数对齐" as &const byte, "Messages 工具闭环" as &const byte,
+        "Messages 强制 tool_choice" as &const byte,
+        "Messages 缓存写入" as &const byte,
+        "Messages 缓存参数校验" as &const byte,
+        "Messages 缓存命中率" as &const byte];
+    const total: i32 = ckapi_fam_n(r, CKAPI_SCOPE_MESSAGES, 9);
+    r.fam_n = total;
+    var i: usize = 0;
+    while (i as usize) < (total as usize) {
+        if !ck_gate(r) { return; }
+        if r.na {
+            ck_na_item(r, ids[i], nms[i], ids[0]);
+            i = i + 1;
+            continue;
+        }
+        ck_begin(r, ids[i], nms[i]);
+        ck_msg_one(r, i);
+        i = i + 1;
+    }
+}
+
+// ============================================================
+// 一次体检的编排：开头两行 → 逐条 → 汇总 → 证据落盘
+// ============================================================
+
+// 18 条的判定口径写在报告开头：基线是 kimi-k3.1-pro 的官方行为
+// （official-baseline-2026-11-28）。换模型族（claude-haiku 这类不带强制思考的）
+// 时契约族会大面积 DIFF/FAIL —— 那是基线不匹配，不是网关故障。这一行**不受
+// scope 影响**，all/chat/responses/messages 都要打。
+fn ckapi_baseline_into(out: &Buf) void {
+    _ = buf_append_cstr(out,
+        "[checkapi] 基线 kimi-k3.1-pro 官方行为（2026-11-28）· ");
+    _ = buf_append_cstr(out,
+        "换模型族时 DIFF 多为基线不匹配，不是网关故障\n");
+}
+
+// 「开始」那一行。**唯一调用者是 `agent_checkapi_cmd`**（它先落屏这一行，再落屏
+// apply 那份 out）：报告文本里不再重复一遍，免得出现两份或裁掉一份两种错法。
+fn ckapi_head_write(cfg: &const Config, sc: i32, out: &Buf) bool {
+    if cfg.base_url.len == 0 { return false; }
+    _ = buf_append_cstr(out, "[checkapi] 开始 ");
+    _ = buf_append_cstr(out, ckapi_scope_word(sc));
+    _ = buf_append_cstr(out, " 目标 ");
+    _ = buf_append(out, cfg.base_url.ptr, cfg.base_url.len);
+    _ = buf_append_cstr(out, " 模型 ");
+    _ = buf_append(out, cfg.model.ptr, cfg.model.len);
+    _ = buf_append_cstr(out, " · 预计 8–30 请求、约 1–2 分钟 · esc 中止\n");
+    return true;
+}
+
+// 用法行（参数没认出来时唯一的一行）
+fn ckapi_usage_into(out: &Buf) void {
+    _ = buf_append_cstr(out, CKAPI_USAGE);
+    _ = buf_append_byte(out, 10);
+}
+
+// 汇总行：四档 + 共（共 = 已记账的条数，跳过档也算 —— 跨报告条数对得上）
+fn ck_summary(r: &CkapiRun) void {
+    ck_put_kv(r.out, "[checkapi] 汇总 PASS ", r.n_pass as i64);
+    ck_put_kv(r.out, " DIFF ", r.n_diff as i64);
+    ck_put_kv(r.out, " FAIL ", r.n_fail as i64);
+    ck_put_kv(r.out, " N/A ", r.n_na as i64);
+    ck_put_kv(r.out, " 共 ", r.n_run as i64);
+    _ = buf_append_byte(r.out, 10);
+}
+
+// 证据 JSON 落盘（--out）。只放状态码 + 响应节选（≤800 字节，转义）——**没有**
+// 请求头，也就没有 Authorization。写失败只在报告里补一行说明：体检结论已经
+// 出来了，不该因为证据没落盘被丢掉。
+fn ckapi_ev_write(r: &CkapiRun, path: &const Buf) void {
+    var doc: Buf = buf_empty();
+    ck_put(&doc, "{\"target\":");
+    _ = jw_str_into(&doc, r.cfg.base_url.ptr, r.cfg.base_url.len);
+    ck_put(&doc, ",\"model\":");
+    _ = jw_str_into(&doc, r.cfg.model.ptr, r.cfg.model.len);
+    ck_put_kv(&doc, ",\"time\":", ua_now_ms() as i64);
+    ck_put(&doc, ",\"baseline\":\"");
+    _ = buf_append_cstr(&doc, CKAPI_BASELINE);
+    ck_put_kv(&doc, "\",\"summary\":{\"total\":", r.n_run as i64);
+    ck_put_kv(&doc, ",\"pass\":", r.n_pass as i64);
+    ck_put_kv(&doc, ",\"diff\":", r.n_diff as i64);
+    ck_put_kv(&doc, ",\"fail\":", r.n_fail as i64);
+    ck_put_kv(&doc, ",\"na\":", r.n_na as i64);
+    ck_put(&doc, "},\"items\":[");
+    _ = buf_append(&doc, r.ev.ptr, r.ev.len);
+    _ = buf_append_cstr(&doc, "]}\n");
+    var pz: Buf = buf_empty();
+    defer { buf_free(&pz); }
+    if !buf_append(pz, path.ptr, path.len) || !buf_append_byte(&pz, 0) {
+        _ = buf_append_cstr(r.out, "[checkapi] 证据路径拼不出来\n");
+        buf_free(&doc);
+        return;
+    }
+    const fd: i32 = sys_open(pz.ptr as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch { -1; };
+    if fd < 0 {
+        _ = buf_append_cstr(r.out, "[checkapi] 证据没写进去（打不开路径）\n");
+        buf_free(&doc);
+        return;
+    }
+    const ok: bool = write_all_fd(fd, doc.ptr as &const byte, doc.len);
+    _ = sys_close(fd);
+    if !ok { _ = buf_append_cstr(r.out, "[checkapi] 证据写了一半断了\n"); }
+    buf_free(&doc);
+}
+
+// 一次体检：基线行 →（选中 messages 时一行说明）→ 三族 → 汇总 →（可选）证据
+// 落盘 → 收尾释放。**「开始」行不在这里写** —— 它由 `agent_checkapi_cmd` 在开跑
+// 之前落屏（体检要跑 1–2 分钟，得先给回执），一处写一处打，屏幕上不会有两份。
+// `opt` 是 --out 的路径（空 = 不落盘）。所有 Buf 都在这里结束生命周期。
+fn ckapi_run(cfg: &const Config, out: &Buf, sc: i32, ar: &Arena,
+    opt: &Buf) void {
+    var r: CkapiRun = CkapiRun{
+        cfg: cfg, out: out, ar: ar, scope: sc, want_ev: opt.len > 0,
+        id: "" as &const byte, name: "" as &const byte,
+        body: buf_empty(), nonce: buf_empty(), s1: buf_empty(),
+        s2: buf_empty(), s3: buf_empty(), last: buf_empty(),
+        why: buf_empty(), det: buf_empty(), shots: buf_empty(),
+        ev: buf_empty(),
+        st: 0, n_pass: 0, n_diff: 0, n_fail: 0, n_run: 0, n_ev: 0,
+        n_na: 0, fam_n: 0, bad: false, na: false, silent: false,
+        stopped: false
+    };
+    ckapi_nonce_into(&r.nonce);
+    ckapi_baseline_into(out);
+    if (sc & CKAPI_SCOPE_MESSAGES) != 0 {
+        _ = buf_append_cstr(out,
+            "[checkapi] messages 这一族本 agent 不使用，纯网关兼容性体检\n");
+    }
+    if (sc & CKAPI_SCOPE_CHAT) != 0 {
+        ck_run_chat(&r);
+        r.na = false;
+    }
+    if (sc & CKAPI_SCOPE_RESPONSES) != 0 {
+        ck_run_resp(&r);
+        r.na = false;
+    }
+    if (sc & CKAPI_SCOPE_MESSAGES) != 0 {
+        ck_run_msg(&r);
+        r.na = false;
+    }
+    ck_summary(&r);
+    if r.stopped { _ = buf_append_cstr(out, "[checkapi] 已中止\n"); }
+    if opt.len > 0 { ckapi_ev_write(&r, opt); }
+    buf_free(&r.body);
+    buf_free(&r.nonce);
+    buf_free(&r.s1);
+    buf_free(&r.s2);
+    buf_free(&r.s3);
+    buf_free(&r.last);
+    buf_free(&r.why);
+    buf_free(&r.det);
+    buf_free(&r.shots);
+    buf_free(&r.ev);
+}
+
+// 体检跑不起来的两种配置缺口：没密钥、没端点。cmd 用它决定要不要提前打「开始」
+// 行，apply 用它决定跑不跑 —— 两处必须同一个判据，否则会出现「打了开始行却没有
+// 报告」或反过来「有报告却没有开始行」。
+fn ckapi_ready(cfg: &const Config) bool {
+    return cfg.api_key.len > 0 && cfg.base_url.len > 0;
+}
+
+// 这条输入是不是 `/checkapi`（裸命令与带参数都算）。REPL 与 TUI 两处都用它，
+// 免得两边的认法漂移。
+fn ckapi_starts(line: &const Buf) bool {
+    return sv_eq_cstr(line, "/checkapi")
+        || arg_starts_with(line.ptr as &const byte, "/checkapi ");
+}
+
+// `/checkapi` 的执行体（只写报告，不打印）。报告 = out 里那一份，**不含**「开始」
+// 行（那一行由 `agent_checkapi_cmd` 落屏）。返回 0 = 执行了；1 = 没执行（不是这条
+// 命令 / 参数没认出来 / 没配密钥或端点 —— out 里各有一行说明）。
+export fn agent_checkapi_cmd_apply(cfg: &const Config, line: &const Buf,
+    out: &Buf) i32 {
+    if !ckapi_starts(line) { return 1; }
+    var sc: i32 = 0;
+    var opt: Buf = buf_empty();
+    defer { buf_free(&opt); }
+    if !ckapi_args(line, &sc, &opt) {
+        ckapi_usage_into(out);
+        return 1;
+    }
+    if !ckapi_ready(cfg) {
+        _ = buf_append_cstr(out,
+            "[checkapi] 没配 api_key 或 base_url，跑不了体检\n");
+        return 1;
+    }
+    var arena_raw: &void = malloc(CKAPI_ARENA);
+    if ((arena_raw as &byte) as usize) == 0 {
+        _ = buf_append_cstr(out, "[checkapi] 内存不够，跑不了体检\n");
+        return 1;
+    }
+    defer { free(arena_raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, arena_raw as &byte, CKAPI_ARENA);
+    ckapi_run(cfg, out, sc, &arena, &opt);
+    return 0;
+}
+
+// 报告落屏：TUI 里走 notice（滚得回来），非 TUI 直接 stderr
+fn ckapi_emit(p: &const byte, n: usize) void {
+    if n == 0 { return; }
+    if tui_active() {
+        tui_add_notice(p, n);
+        tui_mark_dirty();
+        return;
+    }
+    tty_write(&tty_ui, 2, p, n);
+}
+
+// `/checkapi`（TUI / REPL 唯一的落屏处，也是「开始」行唯一的写出者）：先把
+// 「开始」行打出去（体检要发 8–30 个请求、跑 1–2 分钟，不能让人盯着空屏），
+// 跑完把 out 整份落屏。两趟 emit 拼出来的次序 = 开始 → 基线 →（messages 说明）
+// → 逐条 → 汇总；报告本身不在 out 里重复那份回执，所以屏上每行都只有一份。
+export fn agent_checkapi_cmd(cfg: &const Config, line: &const Buf) void {
+    var sc: i32 = CKAPI_SCOPE_ALL;
+    var arg: Buf = buf_empty();
+    defer { buf_free(&arg); }
+    var head: Buf = buf_new(256);
+    defer { buf_free(&head); }
+    if ckapi_starts(line) && ckapi_args(line, &sc, &arg)
+        && ckapi_ready(cfg) {
+        ckapi_head_write(cfg, sc, &head);
+        ckapi_emit(head.ptr as &const byte, head.len);
+    }
+    var out: Buf = buf_new(16384);
+    defer { buf_free(&out); }
+    _ = agent_checkapi_cmd_apply(cfg, line, &out);
+    ckapi_emit(out.ptr as &const byte, out.len);
+}
