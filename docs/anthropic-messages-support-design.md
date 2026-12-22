@@ -151,6 +151,7 @@ make selftest
 | # | 落点 | 要做的事 | 判据 |
 |---|---|---|---|
 | W4-1 | `src/selftest/st_mock_server.uya:220-236` | `/messages` 现在整段判成 web_search 的 provider 请求。按**请求体**分流：含 `web_search_20250305` 才走搜索腿，否则走新的 LLM 腿（发 Anthropic SSE 脚本帧） | 既有轮号断言整批不错位（搜索腿**不占** chat 轮次） |
+| W4-1b | `src/selftest/st_mock_server.uya:244` 的 `mock_next` | **非流式腿必须自带分支**：`mock_next` 只走 `mock_wait_turn(300000000)`（300 秒）等 chat 轮次，而 `/messages` 的 LLM 腿不占 chat 轮 ⇒ 非流式请求直接超时。加一条独立 canned 分支（现成例：:419 的 `mock_next_tool_message`） | `--no-stream` 端到端腿不超时 |
 | W4-2 | `src/selftest/st_read_window.uya:744` `mock_send_messages` | 补一条 anthropic 形状的 canned 回复（text + tool_use + thinking + signature），交给 W4-3 用 | 单测可脱网跑 |
 | W4-3 | `src/selftest/st_responses.uya:914-1091` 那族 `round_run_api` | 新增 style=2 的端到端腿：完整回合（assistant→tool_result→assistant）、`--no-stream` 两条都要 | `make selftest-fast` 绿 |
 | W4-4 | `src/agent/ag_request_stream.uya:2318` `agent_parse_nonstream` | 加第三分支 → `anthropic_out_from_nonstream`（现落 else 走 chat，成功的回复被判 `AGENT_PROTO`） | `--no-stream` 下 claude 路线出正文 |
@@ -168,3 +169,19 @@ make selftest
 
 P3 收尾即全量验收：`make check build selftest lint-size doc-cover` 五条全绿后，
 由固定验收工人把 W4 树合入，再 `worktree finish` 合回 main。
+
+## 6. 实现期发现的坑（P1/P2 落地时确认，后续工人照此）
+* `--dry-run`（`src/agent/ag_request_stream.uya:3491` `agent_dry_run`）会打印
+  **整条请求体**（转义后）与 `api=<style>`；只有 `src_api == API_SRC_DEFAULT`
+  才印 `negotiable`。所以 dry-run 输出可以直接当请求形状的验收凭据，且
+  anthropic 腿的输出里**不应出现** `negotiable`。
+* 同步腿 `llm_chat_style`（`src/net/llm.uya:1648`）与异步腿 `allm_stream_style`
+  （`src/net/allm.uya:207`）在流没见到终局事件（anthropic 缺 `message_stop`）时
+  都返回 `error.LlmStreamClosed`（可重试的截断）。
+* 模型侧行为（非本仓缺陷，记录以免误判回归）：DeepSeek 的 anthropic 腿**不校验**
+  `max_tokens`，会把输出长度封顶在 `model_max_output_tokens`（实测 60000，而非
+  请求里的 8192），随后正常发 `message_delta`/`message_stop`；思考文本在
+  `thinking_enabled=true` 下才有，且**不返回 signature**（⇒ 无法多轮成对回传）。
+* 端点探测的判据是 404/405/501 触发协商回退 chat；anthropic 是显式协议，
+  **永不参与**，所以任何「claude 端点返回 404 后回退 chat」的现象都是配置漏了
+  `--api`/`api:` 声明，不是解析层问题。
