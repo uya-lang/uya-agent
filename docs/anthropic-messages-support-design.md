@@ -64,6 +64,11 @@
 * `temperature` / `top_p` / `top_k`：**Anthropic 腿一个都不发**（新版本+新模型上是纯 400
   触发器，top_p 与 top_k 还从不同时接受）；cfg.temperature 只作用于 OpenAI 两腿。
 * 不发 reasoning_effort / store / stream_options / metadata.session_id。
+* **思考档位（定稿）**：请求侧**默认不发 `thinking` 字段** —— 现售代 Claude 走自适应
+  思考，发 `{"type":"enabled","budget_tokens":…}` 在新版本上是 400 触发器，而 DeepSeek
+  忽略 budget。代价是**看不到思考文本**（不发 `display:"summarized"` 时 thinking_delta
+  恒为空串），这是**有意**的：本仓 `show_reasoning` 在 claude 路线上显示为空属正常。
+  留存 signature/思考块的回传口子留给后续（P2 不实现，只留 TODO 注释与解析侧字段）。
 * 工具表：`name` 匹配 `^[a-zA-Z0-9_-]{1,128}$`，`input_schema` 顶层必须
   `{"type":"object",…}`；**DeepSeek 腿 `tools[]` 不许带 `type` 字段**（给了 422）。
 
