@@ -121,8 +121,11 @@ expect_values() {
 }
 
 expect_values shells bash zsh
+# P226：apis 多四个取值（正式名 anthropic-messages + 三个简写，
+# 与 llm_style_from_name 那张表逐字一致）
 expect_values apis openai-completions completions chat \
-    openai-responses responses
+    openai-responses responses anthropic-messages anthropic \
+    claude claude-messages
 expect_values permissions read-only workspace-write danger-full-access
 expect_values clips auto term x11 helper off
 expect_values tls none pin tofu chain

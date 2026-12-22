@@ -2378,9 +2378,12 @@ e2e-mouse:
 #   * --api= / UYA_AGENT_API 显式声明后**不协商**（声明即权威）；
 #   * 非法取值必须报错退出（静默按默认跑会让人以为协议生效了）；
 #   * 组装出来的请求体也得跟着协议走（--dry-run 直接看 body）。
+# P226 另加 anthropic-messages（claude）四条：显式声明（cli / env 两条入口）、
+#   端点 /messages、没给 base_url 时兜官方端点、ANTHROPIC_API_KEY 进凭据链，
+#   并且**不许**出现 negotiable；非法值 --api=nope 仍报错退出。
 e2e-api: build
 	@set -e; \
-	out=$$($(OUT) --no-dsh-config --print-config 2>&1); \
+	out=$$(env -u UYA_AGENT_API $(OUT) --no-dsh-config --print-config 2>&1); \
 	echo "$$out" | grep -q "api = openai-responses  (source: default, negotiable→chat/completions)" \
 		|| { echo "FAIL: 默认协议应当是 responses + 可协商"; exit 1; }; \
 	echo "$$out" | grep -q "endpoint = responses" \
@@ -2395,7 +2398,29 @@ e2e-api: build
 	if $(OUT) --api=bogus --print-config >/dev/null 2>&1; then \
 		echo "FAIL: 非法 --api 应当报错退出"; exit 1; \
 	fi; \
-	out=$$($(OUT) --no-dsh-config --dry-run "x" 2>&1); \
+	out=$$(env -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+		-u UYA_AGENT_BASE_URL $(OUT) --no-dsh-config --api=anthropic \
+		--print-config 2>&1); \
+	echo "$$out" | grep -q "api = anthropic-messages  (source: cli)" \
+		|| { echo "FAIL: --api=anthropic 没落到 anthropic-messages"; echo "$$out" | head -6; exit 1; }; \
+	echo "$$out" | grep -q "endpoint = messages" \
+		|| { echo "FAIL: anthropic 腿的端点应当是 /messages"; exit 1; }; \
+	echo "$$out" | grep -q "base_url = https://api.anthropic.com/v1" \
+		|| { echo "FAIL: 没给 base_url 时 anthropic 腿应当兜官方端点"; exit 1; }; \
+	echo "$$out" | grep -q "sent as max_tokens" \
+		|| { echo "FAIL: anthropic 腿的输出上限键名就叫 max_tokens"; exit 1; }; \
+	if echo "$$out" | grep -q "negotiable"; then echo "FAIL: anthropic 是显式协议，不该标 negotiable"; exit 1; fi; \
+	out=$$(env -u UYA_AGENT_API_KEY -u UYA_AGENT_BASE_URL \
+		UYA_AGENT_API=anthropic-messages ANTHROPIC_API_KEY=sk-ant-e2e-key \
+		$(OUT) --no-dsh-config --print-config 2>&1); \
+	echo "$$out" | grep -q "api = anthropic-messages  (source: env)" \
+		|| { echo "FAIL: UYA_AGENT_API=anthropic-messages 没生效"; echo "$$out" | head -6; exit 1; }; \
+	echo "$$out" | grep -q "api_key = sk-…-key  (source: env)" \
+		|| { echo "FAIL: ANTHROPIC_API_KEY 没进 anthropic 腿的凭据链"; exit 1; }; \
+	if $(OUT) --api=nope --print-config >/dev/null 2>&1; then \
+		echo "FAIL: 非法 --api=nope 应当报错退出"; exit 1; \
+	fi; \
+	out=$$(env -u UYA_AGENT_API $(OUT) --no-dsh-config --dry-run "x" 2>&1); \
 	echo "$$out" | grep -q '\"input\":' \
 		|| { echo "FAIL: 默认应当组装 responses 请求体"; exit 1; }; \
 	if echo "$$out" | grep -q '\"messages\":'; then echo "FAIL: responses 请求体里不该有 messages"; exit 1; fi; \

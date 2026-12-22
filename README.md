@@ -251,7 +251,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--timeout-ms N` | 单次 HTTP 超时，默认 120 s |
 | `--no-shell` | 不提供 `bash` 工具（tools schema 里也不会出现） |
 | `--no-stream` | 关闭流式，回退一次性响应（老端点兼容） |
-| `--api=MODE` | 线协议：`openai-responses`（**默认**）/ `openai-completions`（也接受 `responses` / `chat` / `completions`）。**不写 = 未声明**：先打 `/responses`，只有 404/405/501 才回退 `chat/completions`（每进程一次） |
+| `--api=MODE` | 线协议：`openai-responses`（**默认**）/ `openai-completions` / `anthropic-messages`（claude 那条腿；也接受 `responses` / `chat` / `completions` / `anthropic` / `claude` / `claude-messages`）。**不写 = 未声明**：先打 `/responses`，只有 404/405/501 才回退 `chat/completions`（每进程一次）。`anthropic-messages` 是**显式**协议：永不参与那条协商，端点是 `{base}/messages`；三条入口都没给过 base_url 时兜 `https://api.anthropic.com/v1`，凭据另认 `ANTHROPIC_API_KEY` → `ANTHROPIC_AUTH_TOKEN`（见 §5） |
 | `--no-stream-options` | 不发送 `stream_options.include_usage` |
 | `--compat-fold` | 工具结果折叠成一条 user 消息（旧协议） |
 | `--show-reasoning` | 显示思考行。滚动模式下运行中在提示符那一行滚动、结束落一行；TUI 下另有一条默认就显示的实时行，这个开关在 TUI 里只管「额外把思考收进转录条目」。全文始终进会话日志 |
@@ -943,6 +943,32 @@ leaf 指纹怎么算、指纹库放哪儿 —— 见 [DESIGN.md §18](DESIGN.md)
 `.credentials.yaml` / `.env` 的目录）、临时一条（`--api-key sk-...`），末尾指向 `-h` 与
 `--print-config`。同一份文案三个入口共用（一次性任务 / `--no-tui` 滚动模式 / 全屏 TUI）；
 `--strict-dsh-config` 读不到设置时另有一段，明说它找的是哪个 `<dsh-home>/settings.yaml`。
+
+### 5.1 线协议的三种入口（含 claude / Anthropic Messages）
+
+同一个协议名，三条路都通；来源谁给过就以谁为准，`--print-config` 会把它印成
+`api = … (source: cli|env|dsh-settings)` 并附 `endpoint = responses|messages`：
+
+```bash
+uya-agent --api=anthropic "任务"                   # 命令行（也认 claude / claude-messages）
+UYA_AGENT_API=anthropic-messages uya-agent "任务"   # 环境变量
+```
+
+```yaml
+# $DSH_HOME/settings.yaml —— 提供方节里声明（正式名，与 DSH 设置页的取值一致）
+llm-pi-ai:
+  providers:
+    { claude: { api: anthropic-messages, baseURL: "https://api.anthropic.com/v1",
+                apiKeyEnv: ANTHROPIC_API_KEY,
+                models: [ { id: claude-sonnet-4-5 } ] } }
+agent-default-model: { provider: claude, model: claude-sonnet-4-5 }
+```
+
+凭据按 `ANTHROPIC_API_KEY` → `ANTHROPIC_AUTH_TOKEN` 取（后者是百炼那类只发 Bearer 的
+入口用的名字），`--api-key` / `UYA_AGENT_API_KEY` 是显式、优先级更高；base_url 只在
+**三条入口都没给过**时才兜 `https://api.anthropic.com/v1`（DeepSeek 的 `/anthropic`、
+OpenRouter 的 `/api/v1` 都得自己写）。`anthropic-messages` 是**显式**协议，永不参与
+「先试 `/responses`，404 回退 chat」那条一次性协商 —— 见 DESIGN §4.8。
 
 ---
 
