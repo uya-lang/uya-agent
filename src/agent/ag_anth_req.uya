@@ -1,0 +1,899 @@
+// src/agent/ag_anth_req.uya — Anthropic Messages（claude）线协议的请求侧
+//
+// 本文件：build_anthropic_request（POST {base}/messages 的请求体：model / system
+//   块数组 / messages / tools / max_tokens / stream）、anth_tools_json（工具表从
+//   chat 常量数组做**文本变换**成 {name,description,input_schema}）、
+//   anth_tools_max_bytes / anth_history_request_bound（anthropic 形状的容量入口）、
+//   anth_version_into / anth_auth_into（build_headers 的 anthropic 分支：
+//   anthropic-version 必发 + 鉴权二选一）、anth_base_ends_messages（端点防呆）。
+// 不变量：① **工具表只有一份真值**：先 tools_json(chat 形状) 再逐条顶层文本变换
+//   （去 `{"type":"function","function":{` 前缀、`"parameters":`→`"input_schema":`、
+//   去尾层花括号），关键字定位是**串感知 + 深度感知**的，绝不按首次子串乱替换；
+//   ② tools[] **不带 `type` 字段**（DeepSeek 给了 422，spec §11），名字必须匹配
+//   `^[a-zA-Z0-9_-]{1,128}$`，不合规矩的工具**跳过 + 一行诊断**（宁缺勿 400）；
+//   ③ 一个采样字段都不发：temperature / top_p / top_k / reasoning_effort /
+//   thinking / store / stream_options / metadata（设计 §1.2 定稿；不发 thinking
+//   ⇒ 思考文本为空属预期，signature 的回传口子留给 P4，见 anth_msg_assistant）；
+//   ④ ROLE_SYSTEM 收进顶层 system 块数组；ROLE_TOOL 的 tool_result **不被拆散**：
+//   连续 ROLE_TOOL 合并成一条 user 且块排在 content 最前（spec §12 第 4 条）；
+//   ⑤ tool_use.input 是 arguments 的**原文内联**（先结构校验：必须是对象且配平，
+//   半截 JSON / 空 / 非对象 → `{}`，对齐 P1 不变量③「拼出来的 args 不保证合法」）；
+//   id 一律原样（含 `call_x|fc_y` 这种复合形状，两端必须同字才配得上对）；
+//   ⑥ max_tokens 必填：显式配置原样发；未配置时 64000 保守常量与
+//   effective_max_tokens 取小，再走 clamp_output_to_window（P117/P199 的
+//   「窗口已知时给输入让位」口径不变，g_clamp_sent_tokens 也在里面记）；
+//   ⑦ 判据只认 style（api_style_now / 形参），**绝不读 cfg.opencode_free** ——
+//   免费门户那一族与线协议正交（docs/anthropic-style-branch-audit.md §5 红线）；
+//   ⑧ 剪枝照旧只发生在构请求这一层（cmp_prune_armed / cmp_maybe_prune_kind），
+//   历史不动，与 chat/responses 同一条压力闸门。
+// 依赖：见锚点 agent.uya 的文件头（本片与它同处合并命名空间，无本地 use）；实际用
+//   net/llm（LLM_STYLE_*）、foundation（bufx / jsonx 的 jw_*、js_*、sv_unescape）、
+//   media/imgx（附件读盘 + base64 + mime）、agent 本体的 tools_json /
+//   effective_max_tokens / clamp_output_to_window / cmp_prune_* /
+//   g_tools_scratch。
+// 命名：`anth_*`（请求侧一族；解析侧的 net/llm_anth 同名前缀互不冲突——那边全是
+//   事件/编码函数，本边全是构建函数）、对外入口 build_anthropic_request。
+
+// Anthropic 必填的 max_tokens：没显式配置时的保守常量。现售代真帽 128K
+// （Opus 4.5 / Haiku 4.5 才 64K，spec §8），所以它只是**兜底**，目录的
+// maxTokens 经 agent_model_adopt_caps 落进 cfg.max_tokens 走第一档。
+const ANTH_CONSERVATIVE_MAX: i64 = 64000;
+
+// 头口径（设计 §1.1）：anthropic-version 默认 2023-06-01（最新稳定值 2026-10-21
+// 会禁用 sampling 字段、旧网关只认旧值），UYA_AGENT_ANTHROPIC_VERSION 可覆盖；
+// 鉴权默认 Bearer（OpenRouter 只认 Bearer），UYA_AGENT_ANTHROPIC_AUTH=x-api-key
+// 切 legacy 口径。两个 env 每发读一次（构头每请求本来就一次，不进内层循环）。
+const ANTH_VERSION_DEFAULT: &const byte = "2023-06-01";
+const ANTH_VERSION_ENV: &const byte = "UYA_AGENT_ANTHROPIC_VERSION";
+const ANTH_AUTH_ENV: &const byte = "UYA_AGENT_ANTHROPIC_AUTH";
+const ANTH_AUTH_XAPIKEY: &const byte = "x-api-key";
+
+// 一条消息在 anthropic 形状下的固定外壳余量（块数组 + 块对象 + tool_result /
+// tool_use 的包装；text 走 esc 精确算，extra 走 8 倍最坏膨胀，同 P203 口径）。
+const ANTH_MSG_BASE: usize = 1024;
+
+// 一个字节是不是 JSON 的 insignificant whitespace。
+fn anth_ws(c: byte) bool {
+    return c == 32 as byte || c == 9 as byte || c == 10 as byte
+        || c == 13 as byte;
+}
+
+// p[at..] 是不是一条恰好等于 key 的 JSON 字符串键（后跟 `":"`）。
+fn anth_key_match(p: &const byte, n: usize, at: usize, key: &const byte,
+                  kn: usize) bool {
+    if at + 2 + kn >= n {
+        return false;
+    }
+    var i: usize = 0;
+    while i < kn {
+        if p[at + 1 + i] != key[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    if p[at + 1 + kn] != 34 as byte {
+        return false;
+    }
+    return p[at + 2 + kn] == 58 as byte;   // ':'
+}
+
+// 在一段 JSON **对象体**里找顶层键 `"key":` 的位置（串感知 + 深度感知：字符串值
+// 里出现的同样字面量不算数）。找不到返回 n。
+fn anth_key_at(p: &const byte, n: usize, key: &const byte) usize {
+    const kn: usize = bufx_cstr_len(key);
+    var depth: usize = 0;
+    var instr: bool = false;
+    var esc: bool = false;
+    var i: usize = 0;
+    while i < n {
+        const c: byte = p[i];
+        if instr {
+            if esc {
+                esc = false;
+            } else if c == 92 as byte {   // '\'
+                esc = true;
+            } else if c == 34 as byte {   // '"'
+                instr = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == 34 as byte {
+            if depth == 0 && anth_key_match(p, n, i, key, kn) {
+                return i;
+            }
+            instr = true;
+            i = i + 1;
+            continue;
+        }
+        if c == 123 as byte || c == 91 as byte {   // '{' '['
+            depth = depth + 1;
+        } else if c == 125 as byte || c == 93 as byte {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 工具名是否符合 Anthropic 的 `^[a-zA-Z0-9_-]{1,128}$`。带转义的名字直接判不合
+// 规矩（我们的表里不会出现；MCP 归一化名同样只含下划线族）。
+fn anth_name_ok(p: &const byte, n: usize) bool {
+    if n == 0 || n > 128 {
+        return false;
+    }
+    var i: usize = 0;
+    while i < n {
+        const c: byte = p[i];
+        const okc: bool = (c >= 97 as byte && c <= 122 as byte)
+            || (c >= 65 as byte && c <= 90 as byte)
+            || (c >= 48 as byte && c <= 57 as byte)
+            || c == 95 as byte || c == 45 as byte;   // a-z A-Z 0-9 _ -
+        if !okc {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// chat 形状的一条工具（`{"type":"function","function":{…}}`）→ anthropic 形状
+// `{"name":…,"description":…,"input_schema":…}`。任何不合形状 / 名字不合规的
+// 工具**一个字节都不写**并记一行诊断（调用方据此决定是否补逗号）。
+fn anth_tool_put(out: &Buf, p: &const byte, n: usize, comma: bool) bool {
+    if n < 33 || !bufx_eq_cstr(p, 31, TOOL_FLAT_STRIP) {
+        out_err("warn: anthropic tools: malformed schema entry (skipped)\n");
+        return false;
+    }
+    if p[n - 2] != 125 as byte || p[n - 1] != 125 as byte {   // 必须收在 `}}`
+        out_err("warn: anthropic tools: malformed schema entry (skipped)\n");
+        return false;
+    }
+    const inner: &const byte = p + 31;
+    const ilen: usize = n - 33;
+    const np: usize = anth_key_at(inner, ilen, "name");
+    const pp: usize = anth_key_at(inner, ilen, "parameters");
+    if np >= ilen || pp >= ilen {
+        out_err("warn: anthropic tools: entry without name/parameters\n");
+        return false;
+    }
+    if pp + 13 > ilen {   // 防 usize 下溢：键后必须还有值区
+        out_err("warn: anthropic tools: malformed parameters (skipped)\n");
+        return false;
+    }
+    // 值串：`"name":"` 之后到未转义的收尾引号；没有收尾引号 = 坏条目
+    const nstart: usize = np + 8;
+    var ve: usize = nstart;
+    while ve < ilen && inner[ve] != 34 as byte {
+        ve = ve + 1;
+    }
+    const nptr: &const byte = @ptr_from_usize(
+        @usize_from_ptr(inner as &const void) + nstart) as &const byte;
+    if ve >= ilen || ve <= nstart || !anth_name_ok(nptr, ve - nstart) {
+        out_err("warn: anthropic tools: name violates [a-zA-Z0-9_-]{1,128}: ");
+        if ve > nstart {
+            out_err_bytes(nptr, ve - nstart);
+        }
+        out_err("\n");
+        return false;
+    }
+    if comma && !buf_append_byte(out, 44) {
+        return false;
+    }
+    if !buf_append_byte(out, 123) || !buf_append_span(out, inner, 0, pp) {
+        return false;
+    }
+    if !buf_append_cstr(out, `"input_schema":`) {
+        return false;
+    }
+    const poff: usize = pp + 13;
+    const vs: &const byte = @ptr_from_usize(
+        @usize_from_ptr(inner as &const void) + poff) as &const byte;
+    if !buf_append(out, vs, ilen - poff) {
+        return false;
+    }
+    return buf_append_byte(out, 125);
+}
+
+// 从 s[start]（'{'）扫到配平的收尾 '}'，返回其后一个下标；失败返回 0。
+// 串感知 + 转义感知 —— 描述里出现花括号不会把切分点带歪。
+fn anth_entry_end(s: &const byte, n: usize, start: usize) usize {
+    // 空输入 / 极短输入 / 起点越界 / 起点不是 '{'：一律按失败收口（返回 0），
+    // 不让后面的扫描或减法碰到 usize 下溢边界。
+    if n == 0 || start >= n || s[start] != 123 as byte {
+        return 0;
+    }
+    var depth: usize = 0;
+    var instr: bool = false;
+    var esc: bool = false;
+    var i: usize = start;
+    while i < n {
+        const c: byte = s[i];
+        if instr {
+            if esc {
+                esc = false;
+            } else if c == 92 as byte {
+                esc = true;
+            } else if c == 34 as byte {
+                instr = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == 34 as byte {
+            instr = true;
+        } else if c == 123 as byte {
+            depth = depth + 1;
+        } else if c == 125 as byte {
+            if depth == 0 {   // 杂散 '}'：坏表，调用方按失败收口（防 usize 下溢）
+                return 0;
+            }
+            depth = depth - 1;
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// anthropic 形状的 tools 数组：把 tools_json 的 chat 产物逐条顶层变换（不变量①，
+// schema 真值只有 tools_json 那一份）。strict 开关在这一发里强制关（它是 chat 的
+// function 形状专用，anthropic 带 strict 只会多一个没人认的字段）。
+fn anth_tools_json(out: &Buf, allow_shell: bool) bool {
+    var src: Buf = buf_empty();
+    defer { buf_free(&src); }
+    const was: bool = g_oc_tool_strict;
+    oc_tool_strict_set(false);
+    const ok: bool = tools_json(&src, allow_shell, false);
+    oc_tool_strict_set(was);
+    if !ok {
+        return false;
+    }
+    const sp: &const byte = src.ptr as &const byte;
+    if src.len < 2 || sp[0] != 91 as byte {   // 空/极短/非 '[' 的坏表
+        return false;
+    }
+    buf_reset(out);
+    if !buf_append_byte(out, 91) {   // '['
+        return false;
+    }
+    var wrote: bool = false;
+    var i: usize = 1;
+    while i < src.len {
+        const c: byte = sp[i];
+        if c == 93 as byte {   // ']'
+            break;
+        }
+        if c == 44 as byte || anth_ws(c) {
+            i = i + 1;
+            continue;
+        }
+        if c != 123 as byte {   // 非 '{' 开头的数组内容是坏表
+            return false;
+        }
+        const e: usize = anth_entry_end(sp, src.len, i);
+        if e == 0 {
+            return false;
+        }
+        if anth_tool_put(out, sp + i, e - i, wrote) {
+            wrote = true;
+        }
+        i = e;
+    }
+    if !wrote {
+        return false;
+    }
+    return buf_append_byte(out, 93);   // ']'
+}
+
+// anthropic 工具表的最坏字节数（doubling 重试，纪律同 tools_json_max_bytes）。
+// 为什么单独一档：形状不同（外壳与键名都换了），拿 chat 数当 anthropic 数会把
+// 缓冲估小 —— 低估 = 构请求静默失败（P203 的现场）。
+fn anth_tools_max_bytes(allow_shell: bool) usize {
+    var cap: usize = 16384;
+    var tries: i32 = 0;
+    while tries < 5 {
+        var tmp: Buf = buf_new(cap);
+        if !buf_valid(&tmp) {
+            return 8192;
+        }
+        const ok: bool = anth_tools_json(&tmp, allow_shell);
+        const l: usize = tmp.len;
+        buf_free(&tmp);
+        if ok {
+            if l == 0 {
+                return 8192;
+            }
+            return l +% 512;   // 串接余量：逗号与未来字段，宁可多留
+        }
+        cap = cap * 2;
+        tries = tries + 1;
+    }
+    return 8192;
+}
+
+// 一条消息在 anthropic 形状下的最坏请求体字节数（msg_request_bound 的同族口径）。
+// 与 chat 的差别在**外壳**：content 是块数组、tool 结果还套一层 content。
+fn anth_msg_request_bound(m: &const Msg) usize {
+    var total: usize = ANTH_MSG_BASE;
+    if m.text_len > 0 {
+        total = total +% jw_str_esc_len(m.text as &const byte, m.text_len);
+    } else {
+        total = total +% 2;
+    }
+    if m.reasoning_len > 0 {
+        total = total
+            +% jw_str_esc_len(m.reasoning as &const byte, m.reasoning_len);
+    }
+    if m.extra_len > 0 {
+        if m.role == ROLE_USER {
+            total = total +% 256;
+        } else {
+            total = total +% (m.extra_len *% 8 +% 256);
+        }
+    }
+    return total;
+}
+
+// 整份历史在 anthropic 形状下的最坏字节数。
+fn anth_history_request_bound(h: &const History) usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    while i < h.len {
+        total = total +% anth_msg_request_bound(msg_at(h, i));
+        i = i + 1;
+    }
+    return total;
+}
+
+// `{"type":"text","text":…}` 块（三个调用点共用；空串照样发 —— 历史的
+// placeholder 纪律保证 user 正文非空，见 AGENT_USER_IMG_PLACEHOLDER）。
+fn anth_text_block(w: &JsonWriter, p: &byte, n: usize) void {
+    jw_byte(w, 123);
+    jw_key(w, "type");
+    jw_str_cstr(w, "text");
+    jw_byte(w, 44);
+    jw_key(w, "text");
+    jw_str(w, p, n);
+    jw_byte(w, 125);
+}
+
+// 一条 user 消息上的附件 → Anthropic 的图片块
+// `{"type":"image","source":{"type":"base64","media_type":…,"data":…}}`。
+// media_type 只有 jpeg/png/gif/webp 四种（imgx_mime 认识的就这些）；认不出的
+// 跳过。读盘/编码失败**只少一张图**，不让整轮失败（与 chat 腿同一条纪律）。
+fn anth_emit_images(w: &JsonWriter, att: &const byte,
+                    att_len: usize) void {
+    if att_len == 0 {
+        return;
+    }
+    var list: ImgList = imgx_list_new();
+    defer { imgx_list_free(&list); }
+    if !imgx_list_parse(att, att_len, &list) {
+        return;
+    }
+    var i: usize = 0;
+    while i < list.len {
+        const r: &const ImgRef = &list.items[i];
+        const mime: &const byte = imgx_mime(r.kind);
+        i = i + 1;
+        if bufx_cstr_len(mime) == 0 {
+            continue;
+        }
+        var raw: Buf = buf_new(1 << 16);
+        defer { buf_free(&raw); }
+        if !imgx_load(r.path.ptr as &const byte, r.path.len, &raw)
+            || raw.len == 0 {
+            out_diag("image", "anthropic: 附件读不到（已跳过）",
+                r.path.ptr as &const byte, r.path.len);
+            continue;
+        }
+        var b64: Buf = buf_new((raw.len / 3 + 2) * 4 + 16);
+        defer { buf_free(&b64); }
+        if !imgx_b64(raw.ptr as &const byte, raw.len, &b64) {
+            out_diag("image", "anthropic: 附件 base64 失败（已跳过）",
+                r.path.ptr as &const byte, r.path.len);
+            continue;
+        }
+        jw_byte(w, 44);
+        jw_byte(w, 123);
+        jw_key(w, "type");
+        jw_str_cstr(w, "image");
+        jw_byte(w, 44);
+        jw_key(w, "source");
+        jw_byte(w, 123);
+        jw_key(w, "type");
+        jw_str_cstr(w, "base64");
+        jw_byte(w, 44);
+        jw_key(w, "media_type");
+        jw_str_cstr(w, mime);
+        jw_byte(w, 44);
+        jw_key(w, "data");
+        jw_str(w, b64.ptr, b64.len);
+        jw_byte(w, 125);
+        jw_byte(w, 125);
+    }
+}
+
+// arguments 的 JSON 文本能不能原样内联进 `input`：必须是**对象**、括号配平、
+// 收尾之后只剩空白。半截 JSON（fine-grained 流 / max_tokens 截断切一半，
+// P1 不变量③）与非对象（数字/字符串/数组）一律不过 → 调用方落 `{}`。
+fn anth_json_obj(p: &const byte, n: usize) bool {
+    var depth: usize = 0;
+    var instr: bool = false;
+    var esc: bool = false;
+    var started: bool = false;
+    var i: usize = 0;
+    while i < n {
+        const c: byte = p[i];
+        if instr {
+            if esc {
+                esc = false;
+            } else if c == 92 as byte {
+                esc = true;
+            } else if c == 34 as byte {
+                instr = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if !started {
+            if anth_ws(c) {
+                i = i + 1;
+                continue;
+            }
+            if c != 123 as byte {   // '{'
+                return false;
+            }
+            started = true;
+            depth = 1;
+            i = i + 1;
+            continue;
+        }
+        if c == 34 as byte {
+            instr = true;
+        } else if c == 123 as byte || c == 91 as byte {
+            depth = depth + 1;
+        } else if c == 125 as byte || c == 93 as byte {
+            if depth == 0 {
+                return false;
+            }
+            depth = depth - 1;
+            if depth == 0 {
+                var j: usize = i + 1;
+                while j < n && anth_ws(p[j]) {
+                    j = j + 1;
+                }
+                return j == n;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 一条 tool_use 调用的 `input` 值：arguments 原文校验通过就 jw_raw 内联
+// （绝不二次转义），否则 `{}`（设计 §1.2）。
+fn anth_input_json(w: &JsonWriter, ab: &const Buf) void {
+    if ab.len > 0 && anth_json_obj(ab.ptr as &const byte, ab.len) {
+        jw_raw(w, ab.ptr as &const byte, ab.len);
+        return;
+    }
+    jw_raw(w, "{}" as &const byte, 2);
+}
+
+// 解析 assistant 的 extra（OpenAI tool_calls 数组原文）到 arena，条数写进 n。
+// 解析失败返回 false（调用方按 REQ_BUILD_FAIL_CALLS 收口，同 responses 腿）；
+// 非数组按 0 条算（空 content 的 assistant 整条跳过，不发空 content 数组）。
+fn anth_calls_parse(arena: &Arena, m: &const Msg, root: &JsonValue,
+                    n: &usize) bool {
+    arena_reset(arena);
+    root[0] = JsonValue.json_null();
+    n[0] = 0;
+    if m.extra_len == 0 {
+        return true;
+    }
+    if !js_parse(arena, m.extra as &const byte, m.extra_len, root) {
+        return false;
+    }
+    n[0] = js_arr_len(root);
+    return true;
+}
+
+// 把解析好的 tool_calls 数组逐条写成 `{"type":"tool_use","id":…,"name":…,
+// "input":…}`。单条 arguments 坏 → `input:{}`，不废整轮。
+fn anth_calls_emit(w: &JsonWriter, arena: &Arena, root: &JsonValue,
+                   n: usize, blocks: &usize) bool {
+    var idb: Buf = buf_empty();
+    defer { buf_free(&idb); }
+    var nb: Buf = buf_empty();
+    defer { buf_free(&nb); }
+    var ab: Buf = buf_empty();
+    defer { buf_free(&ab); }
+    var k: usize = 0;
+    while k < n {
+        var call: JsonValue = JsonValue.json_null();
+        if js_arr_get(root, k, &call) {
+            if !anth_one_call(arena, &call, w, &idb, &nb, &ab, blocks) {
+                return false;
+            }
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// 数组里的一条调用 → 一个 tool_use 块。id/name/arguments 都是原始视图，
+// 必须先 sv_unescape 再写（直接喂 jw_str 会二次转义，同 resp_emit_calls）。
+fn anth_one_call(arena: &Arena, call: &JsonValue, w: &JsonWriter,
+                 idb: &Buf, nb: &Buf, ab: &Buf, blocks: &usize) bool {
+    var idv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    var nv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    var av: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    var fnv: JsonValue = JsonValue.json_null();
+    if js_obj_get(call, "function", 8, &fnv) {
+        _ = js_obj_get_str(&fnv, "name", 4, &nv);
+        _ = js_obj_get_str(&fnv, "arguments", 9, &av);
+    }
+    _ = js_obj_get_str(call, "id", 2, &idv);
+    buf_reset(idb);
+    buf_reset(nb);
+    buf_reset(ab);
+    if idv.len > 0 && !sv_unescape(&idv, idb) {
+        return false;
+    }
+    if nv.len > 0 && !sv_unescape(&nv, nb) {
+        return false;
+    }
+    if av.len > 0 && !sv_unescape(&av, ab) {
+        return false;
+    }
+    if blocks[0] > 0 {
+        jw_byte(w, 44);
+    }
+    blocks[0] = blocks[0] + 1;
+    jw_byte(w, 123);
+    jw_key(w, "type");
+    jw_str_cstr(w, "tool_use");
+    jw_byte(w, 44);
+    jw_key(w, "id");
+    jw_str(w, idb.ptr, idb.len);
+    jw_byte(w, 44);
+    jw_key(w, "name");
+    jw_str(w, nb.ptr, nb.len);
+    jw_byte(w, 44);
+    jw_key(w, "input");
+    anth_input_json(w, ab);
+    jw_byte(w, 125);
+    return true;
+}
+
+// assistant（含调用）一条：text 块 + tool_use 块。调用方已保证至少有一个块
+// （空正文 + 空 tool_calls 的消息在 anth_messages_into 里整条跳过）。
+// TODO(P4)：thinking/signature 的**成对回传**口子（ChatOut.reasoning_sig，
+// P1 已存下）。设计 §1.2 定稿本轮一个 thinking 块都不发 —— 挑着删才是 400 的
+// 那条路；要回传必须连 signature 原样带回。这里整条丢干净。
+fn anth_msg_assistant(w: &JsonWriter, arena: &Arena, m: &const Msg,
+                      root: &JsonValue, ncalls: usize) bool {
+    jw_byte(w, 123);
+    jw_key(w, "role");
+    jw_str_cstr(w, "assistant");
+    jw_byte(w, 44);
+    jw_key(w, "content");
+    jw_byte(w, 91);
+    var blocks: usize = 0;
+    if m.text_len > 0 {
+        anth_text_block(w, m.text, m.text_len);
+        blocks = 1;
+    }
+    if ncalls > 0 {
+        if !anth_calls_emit(w, arena, root, ncalls, &blocks) {
+            return false;
+        }
+    }
+    jw_byte(w, 93);
+    jw_byte(w, 125);
+    return true;
+}
+
+// 一条工具结果 → user content 里的 tool_result 块（剪枝与 chat 腿同一条闸门，
+// 空结果在线上写 "(no output)" —— Anthropic 拒收空 text 块，同 responses 腿）。
+fn anth_tool_result(w: &JsonWriter, m: &const Msg, armed: bool) void {
+    jw_byte(w, 123);
+    jw_key(w, "type");
+    jw_str_cstr(w, "tool_result");
+    jw_byte(w, 44);
+    jw_key(w, "tool_use_id");
+    jw_str(w, m.extra, m.extra_len);
+    jw_byte(w, 44);
+    jw_key(w, "content");
+    jw_byte(w, 91);
+    var pruned: Buf = buf_empty();
+    defer { buf_free(&pruned); }
+    const cp: &const byte = m.text as &const byte;
+    const hit: bool = m.text_len > 0
+        && cmp_maybe_prune_kind(cp, m.text_len, m.kind, &pruned);
+    if armed && hit {
+        anth_text_block(w, pruned.ptr, pruned.len);
+    } else if m.text_len > 0 {
+        anth_text_block(w, m.text, m.text_len);
+    } else {
+        jw_byte(w, 123);
+        jw_key(w, "type");
+        jw_str_cstr(w, "text");
+        jw_byte(w, 44);
+        jw_key(w, "text");
+        jw_str_cstr(w, "(no output)");
+        jw_byte(w, 125);
+    }
+    jw_byte(w, 93);
+    jw_byte(w, 125);
+}
+
+// 从 at 开始的**连续** ROLE_TOOL 合并成一条 user（不变量④：块排在最前，
+// 本条 content 里只有 tool_result）。返回下一个未消费的下标。
+fn anth_tool_run(w: &JsonWriter, h: &const History, at: usize,
+                 armed: bool) usize {
+    jw_byte(w, 123);
+    jw_key(w, "role");
+    jw_str_cstr(w, "user");
+    jw_byte(w, 44);
+    jw_key(w, "content");
+    jw_byte(w, 91);
+    var i: usize = at;
+    var blocks: usize = 0;
+    while i < h.len {
+        const m: &const Msg = msg_at(h, i);
+        if m.role != ROLE_TOOL {
+            break;
+        }
+        if blocks > 0 {
+            jw_byte(w, 44);
+        }
+        blocks = blocks + 1;
+        anth_tool_result(w, m, armed);
+        i = i + 1;
+    }
+    jw_byte(w, 93);
+    jw_byte(w, 125);
+    return i;
+}
+
+// 一条 user 消息：文本块 + 图片块。
+fn anth_msg_user(w: &JsonWriter, m: &const Msg) void {
+    jw_byte(w, 123);
+    jw_key(w, "role");
+    jw_str_cstr(w, "user");
+    jw_byte(w, 44);
+    jw_key(w, "content");
+    jw_byte(w, 91);
+    anth_text_block(w, m.text, m.text_len);
+    anth_emit_images(w, m.extra as &const byte, m.extra_len);
+    jw_byte(w, 93);
+    jw_byte(w, 125);
+}
+
+// messages 数组主体。ROLE_SYSTEM 不在这里（收进顶层，见 anth_system_into）；
+// 正文为空且没有 tool_calls 的 assistant 整条跳过（空 content 的 assistant 就是
+// prefill 形状，端点要么 400 要么替模型编话 —— 两条都别）。返回 false = tool_calls 坏。
+fn anth_messages_into(w: &JsonWriter, h: &const History, arena: &Arena,
+                      armed: bool) bool {
+    var items: usize = 0;
+    var i: usize = 0;
+    while i < h.len {
+        const m: &const Msg = msg_at(h, i);
+        if m.role == ROLE_SYSTEM {
+            i = i + 1;
+            continue;
+        }
+        if m.role == ROLE_TOOL {
+            if items > 0 {
+                jw_byte(w, 44);
+            }
+            items = items + 1;
+            i = anth_tool_run(w, h, i, armed);
+            continue;
+        }
+        if m.role == ROLE_USER {
+            if items > 0 {
+                jw_byte(w, 44);
+            }
+            items = items + 1;
+            anth_msg_user(w, m);
+            i = i + 1;
+            continue;
+        }
+        // assistant（含 tool_calls）：先解析 extra 判「有没有内容」，
+        // 空正文 + 空/非数组 tool_calls 整条跳过（绝不发空 content 数组）。
+        var root: JsonValue = JsonValue.json_null();
+        var ncalls: usize = 0;
+        if m.role == ROLE_ASSISTANT_CALLS && m.extra_len > 0 {
+            if !anth_calls_parse(arena, m, &root, &ncalls) {
+                return false;
+            }
+        }
+        if m.text_len == 0 && ncalls == 0 {
+            i = i + 1;
+            continue;
+        }
+        if items > 0 {
+            jw_byte(w, 44);
+        }
+        items = items + 1;
+        if !anth_msg_assistant(w, arena, m, &root, ncalls) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// 顶层 system 块数组（History 里全部 ROLE_SYSTEM，按序各成一块；无则整键不发）。
+fn anth_system_into(w: &JsonWriter, h: &const History) void {
+    var cnt: usize = 0;
+    var i: usize = 0;
+    while i < h.len {
+        const m: &const Msg = msg_at(h, i);
+        if m.role == ROLE_SYSTEM && m.text_len > 0 {
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    if cnt == 0 {
+        return;
+    }
+    jw_byte(w, 44);
+    jw_key(w, "system");
+    jw_byte(w, 91);
+    var k: usize = 0;
+    var wrote: usize = 0;
+    while k < h.len {
+        const m2: &const Msg = msg_at(h, k);
+        if m2.role == ROLE_SYSTEM && m2.text_len > 0 {
+            if wrote > 0 {
+                jw_byte(w, 44);
+            }
+            wrote = wrote + 1;
+            anth_text_block(w, m2.text, m2.text_len);
+        }
+        k = k + 1;
+    }
+    jw_byte(w, 93);
+}
+
+// 这一发该写的 max_tokens：显式配置原样（effective 第一档）；没配置时把
+// 窗口剩余 room 与 64000 保守常量取小；最后仍过 clamp_output_to_window ——
+// P117/P199 的「窗口已知时给输入让位」语义与 g_clamp_sent_tokens 记账都在那。
+fn anth_max_tokens(cfg: &const Config, used_bytes: usize) i64 {
+    var want: i64 = effective_max_tokens(cfg, used_bytes);
+    if cfg.max_tokens <= 0 && want > ANTH_CONSERVATIVE_MAX {
+        want = ANTH_CONSERVATIVE_MAX;
+    }
+    return clamp_output_to_window(cfg, used_bytes, want);
+}
+
+// 构 Anthropic Messages 请求体。**字段顺序固定**：model / system / messages /
+// tools / max_tokens / stream。max_tokens 与 stream 排最后是硬依赖：
+// clamp_output_to_window 要吃 jw_used 的现值（输入侧全貌，P117），与 chat 腿
+// 「新增字段一律追加末尾」同一条纪律。与另两条腿同签名、同失败码口径。
+fn build_anthropic_request(cfg: &const Config, h: &const History,
+                           out: &Buf) bool {
+    var w: JsonWriter = JsonWriter{ buf: null, cap: 0, used: 0,
+        overflow: false };
+    jw_init(&w, out.ptr, out.cap);
+    // 没有 responses 的 input 数组 ⇒ 上一次构建的下标表必须作废（同 chat 腿）
+    req_map_clear();
+    jw_byte(&w, 123);
+    jw_key(&w, "model");
+    jw_str(&w, cfg.model.ptr, cfg.model.len);
+    anth_system_into(&w, h);
+    // tool_calls parse 的 arena：逐条消息 reset，容量按最大一条 extra 给
+    var max_extra: usize = 0;
+    var mi: usize = 0;
+    while mi < h.len {
+        const me: usize = msg_at(h, mi).extra_len;
+        if me > max_extra {
+            max_extra = me;
+        }
+        mi = mi + 1;
+    }
+    const arena_cap: usize = max_extra + 8192;
+    const arena_raw: &void = malloc(arena_cap);
+    if ((arena_raw as &byte) as usize) == 0 {
+        g_req_build_fail = REQ_BUILD_FAIL_OOM;
+        return false;
+    }
+    defer { free(arena_raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, arena_raw as &byte, arena_cap);
+    jw_byte(&w, 44);
+    jw_key(&w, "messages");
+    jw_byte(&w, 91);
+    const armed: bool = cmp_prune_armed(cmp_raw_tool_bytes(h),
+                                        cfg.context_window, 0);
+    if !anth_messages_into(&w, h, &arena, armed) {
+        g_req_build_fail = REQ_BUILD_FAIL_CALLS;
+        return false;
+    }
+    jw_byte(&w, 93);
+    jw_byte(&w, 44);
+    jw_key(&w, "tools");
+    if !anth_tools_json(&g_tools_scratch, cfg.allow_shell) {
+        g_req_build_fail = REQ_BUILD_FAIL_TOOLS;
+        return false;
+    }
+    jw_raw(&w, g_tools_scratch.ptr as &const byte, g_tools_scratch.len);
+    jw_byte(&w, 44);
+    jw_key(&w, "max_tokens");
+    const used_a: usize = jw_used(&w);
+    jw_i64(&w, anth_max_tokens(cfg, used_a));
+    jw_byte(&w, 44);
+    jw_key(&w, "stream");
+    jw_bool(&w, cfg.stream);
+    jw_byte(&w, 125);
+    if jw_overflow(&w) {
+        g_req_build_fail = REQ_BUILD_FAIL_OVERFLOW;
+        return false;
+    }
+    out.len = jw_used(&w);
+    return true;
+}
+
+// `anthropic-version: …` 一行（env 可覆盖，默认 2023-06-01；设计 §1.1）。
+// build_headers 在 Content-Type 之后调用它 —— 只在 style==ANTHROPIC 时走。
+fn anth_version_into(out: &Buf) bool {
+    if !buf_append_cstr(out, "anthropic-version: ") {
+        return false;
+    }
+    const ev: &byte = getenv(ANTH_VERSION_ENV);
+    const has: bool = (ev as usize) != 0 && bufx_cstr_len(ev) > 0;
+    if has {
+        if !buf_append_cstr(out, ev) {
+            return false;
+        }
+    } else if !buf_append_cstr(out, ANTH_VERSION_DEFAULT) {
+        return false;
+    }
+    return buf_append_cstr(out, "\r\n");
+}
+
+// 鉴权头**二选一**（不变量：发了一个就绝不叠发另一个）：默认
+// `Authorization: Bearer`；UYA_AGENT_ANTHROPIC_AUTH=x-api-key 切 legacy。
+// 调用方已保证 cfg.api_key 非空。
+fn anth_auth_into(cfg: &const Config, out: &Buf) bool {
+    const ea: &byte = getenv(ANTH_AUTH_ENV);
+    const xkey: bool = (ea as usize) != 0
+        && bufx_eq_cstr(ea, bufx_cstr_len(ea), ANTH_AUTH_XAPIKEY);
+    if xkey {
+        if !buf_append_cstr(out, "x-api-key: ") {
+            return false;
+        }
+    } else if !buf_append_cstr(out, "Authorization: Bearer ") {
+        return false;
+    }
+    if !buf_append(out, cfg.api_key.ptr, cfg.api_key.len) {
+        return false;
+    }
+    return buf_append_cstr(out, "\r\n");
+}
+
+// 端点防呆（设计 §1.1）：拼好的 base（u 里现存的内容，含 P189 改路重写过的）
+// 已经以 `/messages` 结尾时**不再追加**，别产出 `/v1/messages/messages`。
+fn anth_base_ends_messages(u: &const Buf) bool {
+    if u.len < 9 {
+        return false;
+    }
+    var n: usize = u.len;
+    if u.ptr[n - 1] == 47 as byte {   // '/'
+        n = n - 1;
+    }
+    if n < 9 {
+        return false;
+    }
+    const tail: &const byte = u.ptr as &const byte + (n - 9);
+    return bufx_eq_cstr(tail, 9, "/messages");
+}
