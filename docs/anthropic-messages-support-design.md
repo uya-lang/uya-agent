@@ -143,3 +143,28 @@ make selftest
   还会发裸 error 帧）：解析层要「宽松收、严格判」，请求层要「少发字段」。
 * 压缩/剪枝路径（compact.uya）与标题侧路（ag_title_prompt.uya）复用
   build_model_request，anthropic 分支必须同样可用，否则压缩在 claude 路线上必炸。
+
+## 5. P3-W4 工作单（P2 合入后照这张表开工）
+
+行号来自 P1 已合入后的父分支，动手前先 grep 确认。**只列必须做且尚未做的**：
+
+| # | 落点 | 要做的事 | 判据 |
+|---|---|---|---|
+| W4-1 | `src/selftest/st_mock_server.uya:220-236` | `/messages` 现在整段判成 web_search 的 provider 请求。按**请求体**分流：含 `web_search_20250305` 才走搜索腿，否则走新的 LLM 腿（发 Anthropic SSE 脚本帧） | 既有轮号断言整批不错位（搜索腿**不占** chat 轮次） |
+| W4-2 | `src/selftest/st_read_window.uya:744` `mock_send_messages` | 补一条 anthropic 形状的 canned 回复（text + tool_use + thinking + signature），交给 W4-3 用 | 单测可脱网跑 |
+| W4-3 | `src/selftest/st_responses.uya:914-1091` 那族 `round_run_api` | 新增 style=2 的端到端腿：完整回合（assistant→tool_result→assistant）、`--no-stream` 两条都要 | `make selftest-fast` 绿 |
+| W4-4 | `src/agent/ag_request_stream.uya:2318` `agent_parse_nonstream` | 加第三分支 → `anthropic_out_from_nonstream`（现落 else 走 chat，成功的回复被判 `AGENT_PROTO`） | `--no-stream` 下 claude 路线出正文 |
+| W4-5 | `src/agent/ag_request_stream.uya:1286` | `h.style == 0 ? '0' : '1'` 的二元打印改成三分支（或直接印十进制），否则诊断里 anthropic 显示成 responses | 打印与 `--print-config` 一致 |
+| W4-6 | `src/net/retryx.uya:170`/`:266` | 重试集合补 **409**；body code 补 `rate_limit_error`；`invalid_request_error` 与 4xx（含 422/400/401）**不重试** | 单测：429/529 重试、422 不重试 |
+| W4-7 | `src/net/httpc.uya:2929` 附近 | 提取 **`x-should-retry`** 响应头，优先级排在状态码与 `retry-after` 之前（Anthropic 官方语义）；`retry-after` 已支持 | 头部 `x-should-retry: false` + 5xx ⇒ 不重试 |
+| W4-8 | `Makefile`（`e2e-api`:2381 / `selftest`:571） | 加 `e2e-anthropic` 目标并挂进 `selftest`（**只新增**，旧 grep 串一个都不改） | `make e2e-anthropic` 单独可跑 |
+| W4-9 | 侧路复跑（不改码） | 压缩（`ag_worktree.uya:713`）、标题（`ag_title_prompt.uya:190`）、子代理（`deleg.uya:849` + `websrv.uya:527` env）三条侧路在 style=2 下各跑一次 | 全量 `make selftest` 绿 |
+| W4-10 | `src/agent/ag_oc_route.uya:420-470` | 反应式改路后**验证** `/messages` 后缀仍正确（判据本身不许动，见审计 §5） | 改路腿的 URL 断言 |
+
+红线（审计 §5 的「不许动」族在 P3 依旧成立）：`api_may_negotiate`
+（`ag_config.uya:553`）已经保证显式协议永不协商，**不许为「让 claude 也回退」
+放宽**；`ag_oc_route.uya:770` 的 429 降级判据 `style != CHAT ⇒ false` 保持原样；
+`net/webx.uya` 的 provider 搜索腿与 `llm_anth.uya` 只共用 HTTP 客户端，不合流。
+
+P3 收尾即全量验收：`make check build selftest lint-size doc-cover` 五条全绿后，
+由固定验收工人把 W4 树合入，再 `worktree finish` 合回 main。
