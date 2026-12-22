@@ -202,6 +202,8 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
 SRC += src/selftest/st_clip_incr.uya
 # P202：DSH 默认模型的 maxTokens 不泄漏到 env 覆盖后的模型
 SRC += src/selftest/st_maxtokens.uya
+# P204：/checkapi 的离线自测轮（只打 127.0.0.1，毫秒级）
+SRC += src/selftest/st_checkapi.uya
 OUT := build/uya-agent
 
 BASE ?= https://api.deepseek.com/v1
@@ -594,7 +596,7 @@ selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-
 #   * RETRY —— 要等退避窗口，改一行文档时它零信息量。
 # NET 传输层重试那几条腿（n0..n5）也不在这里：它们要等退避，由 `make e2e-retry` 单独覆盖。
 FAST_ROUNDS := TITLE DIFF TASKS SHELL SESS PANEL MODEL PM PERM GOAL EMPTY \
-               PROXY DNS MCP NOTIFY ASYNC WS TLS PROMBUDGET
+               PROXY DNS MCP NOTIFY ASYNC WS TLS PROMBUDGET CHECKAPI
 
 selftest-fast: build codegen-audit doc-audit doc-cover ui-audit e2e-version
 	@set -e; total=0; for r in $(FAST_ROUNDS); do \
