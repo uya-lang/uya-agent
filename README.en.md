@@ -41,12 +41,12 @@ GCC 15. **The Linux build contains no C logic written by this project.**
 | **Provably offline** | 104 assertions, 35 `make e2e-*` targets, a built-in mock LLM: `make selftest` never touches the network |
 
 > **State the size the release actually ships — never one lone number**:
-> the `uya-agent-linux-x86_64` asset measures 10,580,944 bytes (10.58 MB,
-> v1.3.0 shipped without stripping); after `strip --strip-all` it is
-> 8,050,560 bytes (8.05 MB) — the pipeline now strips, so the next
-> release ships that. A local unstripped build is 8,924,232 bytes
-> (8.92 MB), and it still runs on a machine with no compiler; the
-> published size drifts with the runner toolchain.
+> the asset ships stripped from v1.3.1 on (the pipeline runs strip): a
+> local `strip --strip-all` build measures 8,095,808 bytes (8.10 MB,
+> 2026-12-22). The previous v1.3.0 asset shipped unstripped at
+> 10,580,944 bytes (10.58 MB). A local unstripped build is 8,974,144
+> bytes (8.97 MB), and it still runs on a machine with no compiler;
+> the published size drifts with the runner toolchain.
 
 **The constraint chain** — not showing off, just three constraints pushing
 downhill:
