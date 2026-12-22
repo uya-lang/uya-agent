@@ -213,7 +213,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -568,7 +568,7 @@ lint-size-all:
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
 # 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -2428,6 +2428,52 @@ e2e-api: build
 	echo "$$out" | grep -q '\"messages\":' \
 		|| { echo "FAIL: --api=chat 应当组装 chat 请求体"; exit 1; }; \
 	echo "e2e-api: 通过（默认 responses+一次性协商；--api= / UYA_AGENT_API 显式声明；非法值报错）"
+
+# W4-8：Anthropic Messages（claude）腿的离线端到端（--print-config / --dry-run）。
+# 判据：显式声明落到 anthropic-messages + /messages 端点；请求体是 anthropic 形状
+# （messages / system 块数组 / tools[].input_schema / max_tokens / stream），
+# 不带 OpenAI 的 input / temperature / thinking；显式协议不标 negotiable；
+# --no-stream 时请求体里的 stream 是 false。
+e2e-anthropic: build
+	@set -e; \
+	out=$$(env -u UYA_AGENT_API -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY \
+		-u ANTHROPIC_AUTH_TOKEN -u UYA_AGENT_BASE_URL \
+		$(OUT) --no-dsh-config --api=anthropic --print-config 2>&1); \
+	echo "$$out" | grep -q "api = anthropic-messages  (source: cli)" \
+		|| { echo "FAIL: --api=anthropic 没落到 anthropic-messages"; echo "$$out" | head -6; exit 1; }; \
+	echo "$$out" | grep -q "endpoint = messages" \
+		|| { echo "FAIL: anthropic 腿的端点应当是 /messages"; exit 1; }; \
+	if echo "$$out" | grep -q "negotiable"; then \
+		echo "FAIL: anthropic 是显式协议，不该标 negotiable"; exit 1; fi; \
+	out=$$(env -u UYA_AGENT_API -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY \
+		-u ANTHROPIC_AUTH_TOKEN -u UYA_AGENT_BASE_URL \
+		$(OUT) --no-dsh-config --api=anthropic --dry-run "x" 2>&1); \
+	echo "$$out" | grep -q "\[dry-run\] api=anthropic-messages" \
+		|| { echo "FAIL: --dry-run 没按 anthropic 组装"; echo "$$out" | head -4; exit 1; }; \
+	if echo "$$out" | grep -q "negotiable"; then \
+		echo "FAIL: dry-run 里不该出现 negotiable"; exit 1; fi; \
+	echo "$$out" | grep -q '\"messages\":' \
+		|| { echo "FAIL: anthropic 请求体里没有 messages"; exit 1; }; \
+	echo "$$out" | grep -q '\"system\":\[{\"type\":\"text\"' \
+		|| { echo "FAIL: anthropic 请求体里没有 system 块数组"; exit 1; }; \
+	echo "$$out" | grep -q '\"input_schema\":' \
+		|| { echo "FAIL: anthropic 工具表应当是 input_schema"; exit 1; }; \
+	echo "$$out" | grep -q '\"max_tokens\":' \
+		|| { echo "FAIL: anthropic 请求体里没有 max_tokens"; exit 1; }; \
+	echo "$$out" | grep -q '\"stream\":true' \
+		|| { echo "FAIL: 流式 anthropic 请求体里 stream 应当是 true"; exit 1; }; \
+	if echo "$$out" | grep -q '\"input\":'; then \
+		echo "FAIL: anthropic 请求体里不该出现 responses 的 input"; exit 1; fi; \
+	if echo "$$out" | grep -q '\"temperature\"'; then \
+		echo "FAIL: anthropic 腿不该发 temperature"; exit 1; fi; \
+	if echo "$$out" | grep -q '\"thinking\"'; then \
+		echo "FAIL: anthropic 腿默认不该发 thinking"; exit 1; fi; \
+	out=$$(env -u UYA_AGENT_API -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY \
+		-u ANTHROPIC_AUTH_TOKEN -u UYA_AGENT_BASE_URL \
+		$(OUT) --no-dsh-config --api=anthropic --no-stream --dry-run "x" 2>&1); \
+	echo "$$out" | grep -q '\"stream\":false' \
+		|| { echo "FAIL: --no-stream 的 anthropic 请求体里 stream 应当是 false"; exit 1; }; \
+	echo "e2e-anthropic: 通过（anthropic-messages 显式声明；/messages 端点；请求体形状；无 negotiable；--no-stream）"
 
 # DNS 解析器发现的端到端（离线，踩坑 133）：全程只打 127.0.0.1。
 #   * 正腿：`UYA_AGENT_DNS` 指向假解析器 + `--base-url http://mock-dns-e2e.invalid:…`
