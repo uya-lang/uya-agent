@@ -1,0 +1,348 @@
+// src/selftest/st_checkapi_gw.uya — /checkapi 自测的假网关骨架与脚本化应答（纯搬移）
+//
+// 本文件：假网关骨架（`cka_listen` / `cka_gw_conn` / `cka_gw_serve`）与脚本化应答。
+// 不变量：与原文件一致 —— 拆分只搬移，不改任何声明的代码；同族段集中在一片里。
+// 依赖：st_checkapi.uya（`CKA_*` / `CkaCounts` / `g_cka_mode` / `cka_fail`）、bufx。
+// 命名：沿用原文件前缀（本片是同一模块的内部拆分，对外是一个整体）。
+
+// 起一个 127.0.0.1 上的监听套接字（端口 0 = 内核分配），照 pxr_listen 抄。
+fn cka_listen(out_port: &u16) i32 {
+    const lfd: i32 =
+        sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch { return -1; };
+    var one: i32 = 1;
+    _ = sys_setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one as &void,
+        4 as u32) catch {};
+    var addr: [byte: 16] = [0: 16];
+    fill_sockaddr_ipv4(127, 0, 0, 1, 0, &addr[0]);
+    if (sys_bind(lfd, &addr[0] as &void, 16 as u32) catch { -1; }) != 0 {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    }
+    if (sys_listen(lfd, 8) catch { -1; }) != 0 {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    }
+    const p: u16 = srv_local_port(lfd);
+    if p == 0 {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    }
+    out_port[0] = p;
+    return lfd;
+}
+
+// 解析请求头里的 Content-Length（没有 = 0；超过上限按 0 处理让上层拒绝）。
+fn cka_gw_clen(rx: &const Buf, hn: usize) usize {
+    const head: &[byte] = rx.ptr[0: hn];
+    const off: isize = find_sub(head, &"Content-Length: "[0: 16], 0);
+    if off < 0 {
+        return 0;
+    }
+    var v: usize = 0;
+    var i: usize = (off as usize) + 16;
+    while i < hn {
+        const c: byte = rx.ptr[i];
+        if c < 48 as byte || c > 57 as byte {
+            break;
+        }
+        if v >= 1048576 {
+            return 0;
+        }
+        const t: usize = v *% 10;
+        v = t +% ((c - 48 as byte) as usize);
+        i = i + 1;
+    }
+    return v;
+}
+
+// 回一条固定报文（状态词 + JSON 体；Content-Length 现算，不写魔法数字）。
+fn cka_gw_reply(cfd: i32, st: &const byte, body: &const byte) i32 {
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    _ = buf_append_cstr(&out, "HTTP/1.1 ");
+    _ = buf_append_cstr(&out, st);
+    _ = buf_append_cstr(&out,
+        "\r\nContent-Type: application/json\r\nConnection: close\r\n");
+    _ = buf_append_cstr(&out, "Content-Length: ");
+    _ = buf_append_u64(&out, bufx_cstr_len(body));
+    _ = buf_append_cstr(&out, "\r\n\r\n");
+    _ = buf_append_cstr(&out, body);
+    _ = https_write_all(cfd, out.ptr as &const byte, out.len)
+        catch { return 84; };
+    return 0;
+}
+
+// 按脚本选应答：SKIP 全 404、500 全 500、其余按体内标记分档。
+fn cka_gw_respond(cfd: i32, rx: &const Buf) i32 {
+    if g_cka_mode == CKA_M_SKIP {
+        return cka_gw_reply(cfd, CKA_S_404, CKA_B_NA);
+    }
+    if g_cka_mode == CKA_M_500 {
+        return cka_gw_reply(cfd, CKA_S_500, CKA_B_NA);
+    }
+    const body: &[byte] = rx.ptr[0: rx.len];
+    const tc: bool =
+        find_sub(body, &"tool_choice"[0: 11], 0) >= 0;
+    const pc: bool =
+        find_sub(body, &"prompt_cache_options"[0: 20], 0) >= 0;
+    if tc && g_cka_mode == CKA_M_STRICT {
+        return cka_gw_reply(cfd, CKA_S_400, CKA_B_IC);
+    }
+    if tc && g_cka_mode == CKA_M_MISS {
+        return cka_gw_reply(cfd, CKA_S_400, CKA_B_NA);
+    }
+    if pc && g_cka_mode == CKA_M_STRICT {
+        return cka_gw_reply(cfd, CKA_S_400, CKA_B_TTL);
+    }
+    return cka_gw_reply(cfd, CKA_S_200, CKA_B_OK);
+}
+
+// 服务一条连接：读头 + 读体 + 线上字节断言 + 按脚本回。返回判定码（0 = 好）。
+fn cka_gw_conn(cfd: i32, rx: &Buf, cnt: &CkaCounts, done: &bool) i32 {
+    buf_reset(rx);
+    var tmp: [byte: 4096] = [0: 4096];
+    while find_sub(rx.ptr[0: rx.len], &"\r\n\r\n"[0: 4], 0) < 0 {
+        if rx.len > CKA_GW_HEAD_MAX {
+            return 80;
+        }
+        const n: usize = https_read_some(cfd, &tmp[0], 4096)
+            catch { return 81; };
+        if n == 0 {
+            return 82;
+        }
+        if !buf_append(rx, &tmp[0], n) {
+            return 83;
+        }
+    }
+    const hi: isize = find_sub(rx.ptr[0: rx.len], &"\r\n\r\n"[0: 4], 0);
+    const hn: usize = (hi as usize) + 4;
+    const cl: usize = cka_gw_clen(rx, hn);
+    while rx.len < hn + cl {
+        if rx.len - hn > CKA_GW_BODY_MAX {
+            return 85;
+        }
+        const n: usize = https_read_some(cfd, &tmp[0], 4096)
+            catch { return 81; };
+        if n == 0 {
+            return 82;
+        }
+        if !buf_append(rx, &tmp[0], n) {
+            return 83;
+        }
+    }
+    const head: &[byte] = rx.ptr[0: hn];
+    if find_sub(head, CKA_W_BYE[0: 4], 0) >= 0 {
+        done[0] = true;
+        return 0;
+    }
+    const an: usize = bufx_cstr_len(CKA_W_AUTH);
+    const vn: usize = bufx_cstr_len(CKA_W_ANTH);
+    const has_v: bool = find_sub(head, CKA_W_ANTH[0: vn], 0) >= 0;
+    if find_sub(head, CKA_W_AUTH[0: an], 0) < 0 {
+        return 60;
+    }
+    const is_c: bool =
+        find_sub(head, CKA_W_CHAT[0: bufx_cstr_len(CKA_W_CHAT)], 0) >= 0;
+    const is_r: bool =
+        find_sub(head, CKA_W_RESP[0: bufx_cstr_len(CKA_W_RESP)], 0) >= 0;
+    const is_m: bool =
+        find_sub(head, CKA_W_MSG[0: bufx_cstr_len(CKA_W_MSG)], 0) >= 0;
+    if is_m {
+        if !has_v {
+            return 61;
+        }
+        cnt.msg = cnt.msg +| 1;
+    } else {
+        if has_v {
+            return 62;
+        }
+        if is_c {
+            cnt.chat = cnt.chat +| 1;
+        } else if is_r {
+            cnt.resp = cnt.resp +| 1;
+        } else {
+            return 64;
+        }
+    }
+    return cka_gw_respond(cfd, rx);
+}
+
+// 子进程的族计数对账（判据写死在自测里，不读被测的任何状态）。
+fn cka_gw_counts(c: &CkaCounts) i32 {
+    if g_cka_mode == CKA_M_SKIP {
+        if c.chat != 1 || c.resp != 1 || c.msg != 1 {
+            return 70;
+        }
+        return 0;
+    }
+    if c.resp != 0 || c.msg != 0 {
+        return 73;
+    }
+    if c.chat < 5 {
+        return 74;
+    }
+    return 0;
+}
+
+// 假网关主体（跑在 fork 出来的子进程里）：服务到 BYE 或预算到点。
+fn cka_gw_serve(lfd: i32) i32 {
+    var rx: Buf = buf_new(8192);
+    if !buf_valid(&rx) {
+        return 90;
+    }
+    var cnt: CkaCounts = CkaCounts{ chat: 0, resp: 0, msg: 0 };
+    var done: bool = false;
+    const t0: u64 = ua_now_ms();
+    var bad: i32 = 0;
+    while !done {
+        if (ua_now_ms() - t0) > CKA_GW_BUDGET_MS {
+            bad = 91;
+            break;
+        }
+        var pfds: [PollFd: 1] =
+            [PollFd{ fd: lfd, events: POLLIN, revents: 0 }];
+        const pr: i32 = sys_poll(&pfds[0], 1, 200) catch { 0; };
+        if pr <= 0 {
+            continue;
+        }
+        var peer: [byte: 16] = [0: 16];
+        var plen: u32 = 16;
+        const cfd: i32 =
+            sys_accept(lfd, &peer[0] as &void, &plen) catch { -1; };
+        if cfd < 0 {
+            continue;
+        }
+        const rc: i32 = cka_gw_conn(cfd, &rx, &cnt, &done);
+        _ = sys_close(cfd) catch {};
+        if rc != 0 {
+            bad = rc;
+            break;
+        }
+    }
+    _ = sys_close(lfd) catch {};
+    if bad != 0 {
+        return bad;
+    }
+    return cka_gw_counts(&cnt);
+}
+
+// 父进程对假网关发 BYE（一条普通 TCP 连接，子进程看到就收摊）。
+fn cka_gw_bye(port: u16) void {
+    const fd: i32 =
+        sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch { return; };
+    var addr: [byte: 16] = [0: 16];
+    fill_sockaddr_ipv4(127, 0, 0, 1, port, &addr[0]);
+    if (sys_connect(fd, &addr[0] as &void, 16 as u32) catch { -1; }) != 0 {
+        _ = sys_close(fd) catch {};
+        return;
+    }
+    _ = https_write_all(fd, CKA_W_BYE, bufx_cstr_len(CKA_W_BYE)) catch {};
+    _ = sys_close(fd) catch {};
+}
+
+// 腿 C 的一场：起网关 → fork → 跑一次 apply → BYE → 收子进程判定码。
+fn cka_gw_run(mode: i32, lit: &const byte, out: &Buf, ok: &bool) void {
+    var port: u16 = 0;
+    const lfd: i32 = cka_listen(&port);
+    if lfd < 0 {
+        cka_fail("C: 假网关没监听起来", ok);
+        return;
+    }
+    g_cka_mode = mode;
+    const pid64: i64 = sys_fork() catch {
+        _ = sys_close(lfd) catch {};
+        cka_fail("C: fork 假网关失败", ok);
+        return;
+    };
+    if pid64 == 0 {
+        sys_exit(cka_gw_serve(lfd));
+    }
+    const pid: i32 = i64_to_i32(pid64);
+    _ = sys_close(lfd) catch {};
+    var cfg: Config = cka_cfg_port(port, 4000);
+    if cka_apply(&cfg, lit, out) != 0 {
+        cka_fail("C: agent_checkapi_cmd_apply 没跑（rc=1）", ok);
+    }
+    cka_gw_bye(port);
+    const rc: i32 = wait_child(pid);
+    if rc != 0 {
+        out_err("selftest[checkapi] note: 网关判定码 = ");
+        out_err_dec(rc as usize);
+        out_err("（60..74 = 线上字节/族计数；80..91 = 夹具/预算）\n");
+        cka_fail("C: 网关侧（线上字节或族计数）没过", ok);
+    }
+}
+
+// 腿 C/loose：该 400 的一律回 200 ⇒ C2 必须判 DIFF（不许算 FAIL）。
+fn cka_gw_loose(ok: &bool) void {
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    cka_gw_run(CKA_M_LOOSE, CKA_L_CHAT, &out, ok);
+    if !cka_line_has(&out, "[checkapi] C2 ", CKA_DIFF)
+        || cka_line_has(&out, "[checkapi] C2 ", CKA_FAILW) {
+        cka_fail("C/loose: 该 400 回了 200，C2 应判 DIFF 不许 FAIL", ok);
+    }
+    if !cka_line_has(&out, "[checkapi] C1 ", CKA_PASS) {
+        cka_fail("C/loose: C1 拿到 200+正文应判 PASS", ok);
+    }
+    if !cka_line_has(&out, CKA_SUM, "共 5") {
+        cka_fail("C/loose: 汇总的共数不是 5", ok);
+    }
+}
+
+// 腿 C/strict：400 且文案全中 ⇒ C2/C4 都必须 PASS。
+fn cka_gw_strict(ok: &bool) void {
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    cka_gw_run(CKA_M_STRICT, CKA_L_CHAT, &out, ok);
+    if !cka_line_has(&out, "[checkapi] C2 ", CKA_PASS) {
+        cka_fail("C/strict: 400+incompatible 应判 PASS", ok);
+    }
+    if !cka_line_has(&out, "[checkapi] C4 ", CKA_PASS) {
+        cka_fail("C/strict: 400+mode/ttl 文案应判 PASS", ok);
+    }
+}
+
+// 腿 C/miss：400 但文案不含基线短语 ⇒ C2 判 DIFF（且状态码还是 400）。
+fn cka_gw_miss(ok: &bool) void {
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    cka_gw_run(CKA_M_MISS, CKA_L_CHAT, &out, ok);
+    if !cka_line_has(&out, "[checkapi] C2 ", CKA_DIFF)
+        || !cka_line_has(&out, "[checkapi] C2 ", "HTTP 400") {
+        cka_fail("C/miss: 400 文案不中应判 DIFF（HTTP 400）", ok);
+    }
+}
+
+// 腿 C/skip：三族全 404 ⇒ 每族首条 N/A、整族跳过（每族只发 1 个探针）。
+fn cka_gw_skip(ok: &bool) void {
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    cka_gw_run(CKA_M_SKIP, CKA_L_BARE, &out, ok);
+    if !cka_line_has(&out, "[checkapi] C1 ", CKA_NAV)
+        || !cka_line_has(&out, "[checkapi] R1 ", CKA_NAV)
+        || !cka_line_has(&out, "[checkapi] M1 ", CKA_NAV) {
+        cka_fail("C/skip: 404 的族首条没判 N/A", ok);
+    }
+    if cka_line_count(&out, "[checkapi] C") != 1
+        || cka_line_count(&out, "[checkapi] R") != 1
+        || cka_line_count(&out, "[checkapi] M") != 1 {
+        cka_fail("C/skip: 跳过档不该打报告行（每族只许 1 行）", ok);
+    }
+    if !cka_line_has(&out, CKA_SUM, "N/A 18")
+        || !cka_line_has(&out, CKA_SUM, "共 18") {
+        cka_fail("C/skip: 汇总没有 N/A 18 共 18", ok);
+    }
+}
+
+// 腿 C/500：网关回 5xx ⇒ 能力档 FAIL（状态码出现在行里）。
+fn cka_gw_500(ok: &bool) void {
+    var out: Buf = buf_empty();
+    defer { buf_free(&out); }
+    cka_gw_run(CKA_M_500, CKA_L_CHAT, &out, ok);
+    if !cka_line_has(&out, "[checkapi] C1 ", CKA_FAILW)
+        || !cka_line_has(&out, "[checkapi] C1 ", "HTTP 500") {
+        cka_fail("C/500: 5xx 应判 FAIL（HTTP 500）", ok);
+    }
+}
+
