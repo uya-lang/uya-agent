@@ -7,6 +7,9 @@
 //   usage **累计覆盖不相加**、stop_reason 的 model_context_window_exceeded /
 //   schema_enforcement_failed / pause_turn / refusal、「有 tool_use 块**不**升级成
 //   TOOL_CALLS」、citations_delta 与未知 delta.type 忽略。
+//   P2 起追加请求侧纯函数用例（build_anthropic_request / 头 / 端点 / 工具表，
+//   全离线）：纯 user、tool_calls+连续 tool_result 合并、图片、工具表、头两档、
+//   端点防呆、chat 反腿。
 //   全部把 payload 直接喂给 llm_anth_handle_payload，不起 mock 端点、不 fork。
 // 不变量：① 只测解析：不碰网络、不碰线程、不碰终端 —— 任何 target（含 Windows）都跑；
 //   ② 每帧 payload 都是 **SseReader 剥掉 `data: ` 之后**的形状，夹具里不写 `event:` 行
@@ -764,6 +767,857 @@ fn anth_case_citations() bool {
     return ok;
 }
 
+// ============================================================
+// P2 请求侧（build_anthropic_request / 头 / 端点 / 工具表）
+// ============================================================
+
+// 请求侧用例的公共 Config：model / api_key / base_url 都填好，style 显式声明
+// （src_api=2 ⇒ api_style_now 不协商），max_tokens=0 + 窗口未知（走默认档）。
+fn anth_req_cfg(c: &Config, style: u8) void {
+    c.model = buf_new(32);
+    _ = buf_append_cstr(&c.model, "selftest-model");
+    c.api_key = buf_new(32);
+    _ = buf_append_cstr(&c.api_key, "sk-anth-test");
+    c.base_url = buf_new(64);
+    _ = buf_append_cstr(&c.base_url, "https://api.anthropic.com/v1");
+    c.api_style = style;
+    c.src_api = 2;
+    c.max_tokens = 0;
+    c.context_window = -1;
+    c.temperature = -1;
+    c.stream = true;
+    c.stream_options = true;
+    c.opencode_free = false;
+}
+
+// 请求体 parse 用的 arena（比 SSE 事件 arena 大：整份请求含 30+ 工具表）。
+fn anth_req_arena_begin(arena: &Arena) &void {
+    const cap: usize = 1 << 20;
+    const raw: &void = malloc(cap);
+    if ((raw as &byte) as usize) == 0 {
+        return null;
+    }
+    arena_init(arena, raw as &byte, cap);
+    return raw;
+}
+
+// 构请求并判失败（失败记一条 ty_fail）；成功返回 true。
+fn anth_req_build(cfg: &const Config, h: &const History, req: &Buf,
+                  style: u8, tag: &const byte, ok: &bool) bool {
+    buf_reset(req);
+    if !build_model_request(cfg, h, req, style) {
+        ty_fail(tag, "build_model_request 失败", ok);
+        return false;
+    }
+    return true;
+}
+
+// 把构好的请求体 parse 进 arena；失败记一条 ty_fail 并返回 false。
+fn anth_req_parse(arena: &Arena, req: &const Buf, root: &JsonValue,
+                  tag: &const byte, ok: &bool) bool {
+    if !js_parse(arena, req.ptr as &const byte, req.len, root) {
+        ty_fail(tag, "请求体不是合法 JSON", ok);
+        return false;
+    }
+    return true;
+}
+
+// v 是对象且 key 的字符串值正好等于 lit（C 串字面量）。
+fn anth_field_eq(v: &JsonValue, key: &const byte, lit: &const byte) bool {
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(v, key, bufx_cstr_len(key), &sv) {
+        return false;
+    }
+    return bufx_eq_cstr(sv.ptr as &const byte, sv.len, lit);
+}
+
+// v 是对象且含 key（不管值是什么类型）。
+fn anth_has_key(v: &JsonValue, key: &const byte) bool {
+    var tmp: JsonValue = JsonValue.json_null();
+    return js_obj_get(v, key, bufx_cstr_len(key), &tmp);
+}
+
+// 取对象里的整数字段；缺失或不是整数返回 false。
+fn anth_obj_i64(v: &JsonValue, key: &const byte, out: &i64) bool {
+    var tmp: JsonValue = JsonValue.json_null();
+    if !js_obj_get(v, key, bufx_cstr_len(key), &tmp) {
+        return false;
+    }
+    return js_i64_of(&tmp, out);
+}
+
+// 保存一个环境变量（原值带 NUL 拷进 saved；had=false 表示原本没有）。
+fn anth_env_save(name: &const byte, saved: &Buf, had: &bool) void {
+    buf_reset(saved);
+    had[0] = false;
+    const old: &byte = getenv(name);
+    if (old as usize) != 0 && bufx_cstr_len(old) > 0 {
+        had[0] = true;
+        _ = buf_append_cstr_z(saved, old as &const byte);
+    }
+}
+
+// 还原环境变量：原来有就写回，原来没有就 unset。
+fn anth_env_restore(name: &const byte, saved: &const Buf, had: bool) void {
+    if had {
+        _ = setenv(name, saved.ptr as &const byte, 1);
+    } else {
+        _ = unsetenv(name);
+    }
+}
+
+// ① 纯 user（带一条 ROLE_SYSTEM）：请求体必须是合法 JSON、顶层有 system 块数组、
+// 有 max_tokens，且**一个 sampling 字段都不发**（temperature / top_p / top_k）。
+fn anth_case_req_basic() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-basic" as &const byte;
+    out_err("selftest[anth-req-basic] ");
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "SYS-ANTH" as &const byte, 8);
+    _ = hist_push(&h, ROLE_USER, "hello" as &const byte, 5);
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_ANTHROPIC);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !anth_req_build(&cfg, &h, &req, LLM_STYLE_ANTHROPIC, tag, &ok) {
+        return ok;
+    }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_req_arena_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "arena malloc 失败", &ok);
+        return ok;
+    }
+    defer { free(raw); }
+    var root: JsonValue = JsonValue.json_null();
+    if !anth_req_parse(&arena, &req, &root, tag, &ok) {
+        return ok;
+    }
+    var sysv: JsonValue = JsonValue.json_null();
+    if !js_obj_get(&root, "system", 6, &sysv) || js_arr_len(&sysv) != 1 {
+        ty_fail(tag, "顶层 system 不是 1 块的数组", &ok);
+    } else {
+        var b0: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&sysv, 0, &b0)
+            || !anth_field_eq(&b0, "type", "text")
+            || !anth_field_eq(&b0, "text", "SYS-ANTH") {
+            ty_fail(tag, "system[0] 不是 {type:text,text:SYS-ANTH}", &ok);
+        }
+    }
+    var mt: i64 = 0;
+    if !anth_obj_i64(&root, "max_tokens", &mt) || mt <= 0 {
+        ty_fail(tag, "顶层 max_tokens 缺失或非正", &ok);
+    }
+    if anth_has_key(&root, "temperature")
+        || anth_has_key(&root, "top_p")
+        || anth_has_key(&root, "top_k") {
+        ty_fail(tag, "anthropic 请求不该带 sampling 字段", &ok);
+    }
+    if anth_has_key(&root, "stream_options")
+        || anth_has_key(&root, "thinking")
+        || anth_has_key(&root, "reasoning_effort") {
+        ty_fail(tag, "anthropic 请求不该带 chat/thinking 字段", &ok);
+    }
+    var msgs: JsonValue = JsonValue.json_null();
+    if !js_obj_get(&root, "messages", 8, &msgs)
+        || js_arr_len(&msgs) != 1 {
+        ty_fail(tag, "messages 应当只有 1 条 user", &ok);
+    } else {
+        var m0: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&msgs, 0, &m0)
+            || !anth_field_eq(&m0, "role", "user") {
+            ty_fail(tag, "messages[0] 不是 user", &ok);
+        }
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// ② 的断言部分：messages 必须是 user / assistant(text+2 tool_use) /
+// user(2 个 tool_result 合并) 三条，且 tool_result 排在同条 content 最前。
+fn anth_check_merge_msgs(root: &JsonValue, tag: &const byte,
+                         ok: &bool) void {
+    var msgs: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "messages", 8, &msgs)
+        || js_arr_len(&msgs) != 3 {
+        ty_fail(tag, "messages 应当是 user/assistant/user 共 3 条", ok);
+        return;
+    }
+    var m1: JsonValue = JsonValue.json_null();
+    var m2: JsonValue = JsonValue.json_null();
+    if !js_arr_get(&msgs, 1, &m1) || !js_arr_get(&msgs, 2, &m2) {
+        ty_fail(tag, "取不到 messages[1]/[2]", ok);
+        return;
+    }
+    var c1: JsonValue = JsonValue.json_null();
+    if !anth_field_eq(&m1, "role", "assistant")
+        || !js_obj_get(&m1, "content", 7, &c1)
+        || js_arr_len(&c1) != 3 {
+        ty_fail(tag, "assistant 应当是 text + 2 个 tool_use 块", ok);
+    } else {
+        var b0: JsonValue = JsonValue.json_null();
+        var b1: JsonValue = JsonValue.json_null();
+        var b2: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&c1, 0, &b0) || !js_arr_get(&c1, 1, &b1)
+            || !js_arr_get(&c1, 2, &b2)
+            || !anth_field_eq(&b0, "type", "text")
+            || !anth_field_eq(&b0, "text", "calling")
+            || !anth_field_eq(&b1, "type", "tool_use")
+            || !anth_field_eq(&b1, "id", "call_1")
+            || !anth_field_eq(&b1, "name", "read")
+            || !anth_field_eq(&b2, "type", "tool_use")
+            || !anth_field_eq(&b2, "id", "call_2")
+            || !anth_field_eq(&b2, "name", "bash") {
+            ty_fail(tag, "assistant 的 text/tool_use 块形状不对", ok);
+        }
+    }
+    var c2: JsonValue = JsonValue.json_null();
+    if !anth_field_eq(&m2, "role", "user")
+        || !js_obj_get(&m2, "content", 7, &c2)
+        || js_arr_len(&c2) != 2 {
+        ty_fail(tag, "两条连续 ROLE_TOOL 必须合并成一条 user 的两块", ok);
+    } else {
+        var r0: JsonValue = JsonValue.json_null();
+        var r1: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&c2, 0, &r0) || !js_arr_get(&c2, 1, &r1)
+            || !anth_field_eq(&r0, "type", "tool_result")
+            || !anth_field_eq(&r0, "tool_use_id", "call_1")
+            || !anth_field_eq(&r1, "type", "tool_result")
+            || !anth_field_eq(&r1, "tool_use_id", "call_2") {
+            ty_fail(tag, "tool_result 块没排最前或 id 不对", ok);
+        }
+    }
+}
+
+// ② assistant 带 tool_calls（含半截 JSON 的 arguments → input:{}）+ 紧跟两条
+// 连续 ROLE_TOOL → 合并成一条 user 消息，且 tool_result 块排在同条 content 最前。
+fn anth_case_req_tools_merge() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-merge" as &const byte;
+    out_err("selftest[anth-req-merge] ");
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_USER, "hi" as &const byte, 2);
+    // 行宽豁免：两条 tool_calls 的完整 JSON 字面量（第二条 arguments 故意半截）
+    const calls: &const byte = `[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"file_path\":\"a.txt\"}"}},{"id":"call_2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls"}}]`;
+    _ = hist_push_msg(&h, ROLE_ASSISTANT_CALLS, "calling" as &const byte, 7,
+        calls, bufx_cstr_len(calls));
+    _ = hist_push_msg(&h, ROLE_TOOL, "result-1" as &const byte, 8,
+        "call_1" as &const byte, 6);
+    _ = hist_push_msg(&h, ROLE_TOOL, "result-2" as &const byte, 8,
+        "call_2" as &const byte, 6);
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_ANTHROPIC);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !anth_req_build(&cfg, &h, &req, LLM_STYLE_ANTHROPIC, tag, &ok) {
+        return ok;
+    }
+    // 行宽豁免：期望的 tool_use 原文（id/name/input 顺序固定）
+    if !contains(&req, `"id":"call_1","name":"read","input":{"file_path":"a.txt"}`) {
+        ty_fail(tag, "合法 arguments 没有原文内联进 input", &ok);
+    }
+    // 行宽豁免：期望的坏样本落成 input:{}
+    if !contains(&req, `"id":"call_2","name":"bash","input":{}`) {
+        ty_fail(tag, "半截 JSON 的 arguments 应当落成 input:{}", &ok);
+    }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_req_arena_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "arena malloc 失败", &ok);
+        return ok;
+    }
+    defer { free(raw); }
+    var root: JsonValue = JsonValue.json_null();
+    if anth_req_parse(&arena, &req, &root, tag, &ok) {
+        anth_check_merge_msgs(&root, tag, &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// 造一张能被 imgx_sniff / imgx_mime 认出来的最小 PNG（头 + IHDR + 1 字节尾）。
+fn anth_png_into(out: &Buf) void {
+    var hdr: [byte: 33] = [0: 33];
+    hdr[0] = 137; hdr[1] = 80; hdr[2] = 78; hdr[3] = 71;
+    hdr[4] = 13; hdr[5] = 10; hdr[6] = 26; hdr[7] = 10;
+    hdr[8] = 0; hdr[9] = 0; hdr[10] = 0; hdr[11] = 13;
+    hdr[12] = 73; hdr[13] = 72; hdr[14] = 68; hdr[15] = 82;
+    hdr[16] = 0; hdr[17] = 0; hdr[18] = 0; hdr[19] = 2;
+    hdr[20] = 0; hdr[21] = 0; hdr[22] = 0; hdr[23] = 3;
+    hdr[24] = 8; hdr[25] = 6; hdr[26] = 0; hdr[27] = 0; hdr[28] = 0;
+    hdr[29] = 1; hdr[30] = 2; hdr[31] = 3; hdr[32] = 65;
+    buf_reset(out);
+    _ = buf_append(out, &hdr[0], 33);
+    _ = buf_append_byte(out, 65);
+}
+
+// 把 n 字节写到 path（C 串）；失败返回 false。用于图片附件夹具。
+fn anth_write_file(path: &const byte, p: &const byte, n: usize) bool {
+    var pz: Buf = buf_new(bufx_cstr_len(path) + 1);
+    defer { buf_free(&pz); }
+    if !buf_append_cstr_z(&pz, path) {
+        return false;
+    }
+    const fd: i32 = sys_open(&pz.ptr[0] as *const byte,
+        (O_WRONLY | O_CREAT | O_TRUNC) as i32, 420) catch {
+        return false;
+    };
+    const wok: bool = write_all_fd(fd, p, n);
+    _ = sys_close(fd) catch {};
+    return wok;
+}
+
+// ③ 的断言：messages[0].content = [text, image]，image.source 是
+// {type:base64, media_type:image/png, data:<文件字节的 base64>}。
+fn anth_check_image_req(root: &JsonValue, b64: &const Buf,
+                        tag: &const byte, ok: &bool) void {
+    var msgs: JsonValue = JsonValue.json_null();
+    var m0: JsonValue = JsonValue.json_null();
+    var cont: JsonValue = JsonValue.json_null();
+    var t0: JsonValue = JsonValue.json_null();
+    var img: JsonValue = JsonValue.json_null();
+    var src: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "messages", 8, &msgs)
+        || !js_arr_get(&msgs, 0, &m0)
+        || !js_obj_get(&m0, "content", 7, &cont)
+        || js_arr_len(&cont) != 2
+        || !js_arr_get(&cont, 0, &t0)
+        || !js_arr_get(&cont, 1, &img)
+        || !anth_field_eq(&t0, "type", "text")
+        || !anth_field_eq(&img, "type", "image")
+        || !js_obj_get(&img, "source", 6, &src)
+        || !anth_field_eq(&src, "type", "base64")
+        || !anth_field_eq(&src, "media_type", "image/png") {
+        ty_fail(tag, "image 块形状不对（type/source.base64/media_type）", ok);
+        return;
+    }
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if !js_obj_get_str(&src, "data", 4, &sv)
+        || sv.len != b64.len
+        || !bufx_mem_eq(sv.ptr as &const byte, b64.ptr as &const byte,
+            b64.len) {
+        ty_fail(tag, "image.source.data 不是文件字节的 base64", ok);
+    }
+}
+
+// ③ 图片附件 → Anthropic 的 image 块（source.type=base64 + media_type + data），
+// 排在 text 块之后；data 必须与文件字节的 base64 逐字节一致。
+fn anth_case_req_image() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-image" as &const byte;
+    out_err("selftest[anth-req-image] ");
+    const path: &const byte = "build/selftest_anth_img.png" as &const byte;
+    _ = sess_mkdir_p("build" as &const byte);
+    var raw: Buf = buf_new(128);
+    defer { buf_free(&raw); }
+    anth_png_into(&raw);
+    if !anth_write_file(path, raw.ptr as &const byte, raw.len) {
+        ty_fail(tag, "图片夹具写不进去", &ok);
+        return ok;
+    }
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    // 行宽豁免：附件 JSON 夹具（一条不可断的路径字面量）
+    const att: &const byte = `[{"mime":"image/png","path":"build/selftest_anth_img.png","w":2,"h":3,"bytes":34}]`;
+    _ = hist_push_msg(&h, ROLE_USER, "看图" as &const byte, 6,
+        att, bufx_cstr_len(att));
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_ANTHROPIC);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !anth_req_build(&cfg, &h, &req, LLM_STYLE_ANTHROPIC, tag, &ok) {
+        return ok;
+    }
+    var b64: Buf = buf_new((raw.len / 3 + 2) * 4 + 16);
+    defer { buf_free(&b64); }
+    if !imgx_b64(raw.ptr as &const byte, raw.len, &b64) {
+        ty_fail(tag, "夹具 base64 编码失败", &ok);
+        return ok;
+    }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const ar: &void = anth_req_arena_begin(&arena);
+    if ((ar as &byte) as usize) == 0 {
+        ty_fail(tag, "arena malloc 失败", &ok);
+        return ok;
+    }
+    defer { free(ar); }
+    var root: JsonValue = JsonValue.json_null();
+    if anth_req_parse(&arena, &req, &root, tag, &ok) {
+        anth_check_image_req(&root, &b64, tag, &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// 拼一条 chat 形状的工具条目（name 由调用方给，parameters 固定 object）。
+fn anth_tool_entry(name: &const byte, n: usize, out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, `{"type":"function","function":{"name":"`);
+    _ = buf_append(out, name, n);
+    // 行宽豁免：工具条目尾部的固定 JSON 字面量，不可断
+    _ = buf_append_cstr(out,
+        `","description":"d","parameters":{"type":"object","properties":{}}}}`);
+}
+
+// 一个坏名字的工具条目必须被 anth_tool_put 跳过（返回 false 且不写任何字节）。
+fn anth_bad_name_case(name: &const byte, n: usize, ent: &Buf,
+                      out: &Buf, tag: &const byte, ok: &bool) void {
+    anth_tool_entry(name, n, ent);
+    buf_reset(out);
+    if anth_tool_put(out, ent.ptr as &const byte, ent.len, false)
+        || out.len != 0 {
+        ty_fail(tag, "坏名字工具没被跳过", ok);
+    }
+}
+
+// ④ 的工具表断言：每个工具不带 type、名字合 ^[a-zA-Z0-9_-]{1,128}$、
+// input_schema.type == "object"；内置 read 必须还在。
+fn anth_check_tool_table(root: &JsonValue, tag: &const byte,
+                         ok: &bool) void {
+    var tools: JsonValue = JsonValue.json_null();
+    if !js_obj_get(root, "tools", 5, &tools) {
+        ty_fail(tag, "请求里缺 tools 数组", ok);
+        return;
+    }
+    const n: usize = js_arr_len(&tools);
+    if n < 20 {
+        ty_fail(tag, "tools 条数太少（内置表没进来？）", ok);
+        return;
+    }
+    var saw_read: bool = false;
+    var i: usize = 0;
+    while i < n {
+        var t: JsonValue = JsonValue.json_null();
+        if !js_arr_get(&tools, i, &t) {
+            ty_fail(tag, "tools 元素取不到", ok);
+        } else {
+            if anth_has_key(&t, "type") {
+                ty_fail(tag, "tools[] 不该带 type 字段（DeepSeek 422）", ok);
+            }
+            var nv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+            if !js_obj_get_str(&t, "name", 4, &nv)
+                || !anth_name_ok(nv.ptr as &const byte, nv.len) {
+                ty_fail(tag, "tools[].name 缺失或不合规", ok);
+            } else if bufx_eq_cstr(nv.ptr as &const byte, nv.len, "read") {
+                saw_read = true;
+            }
+            var sv: JsonValue = JsonValue.json_null();
+            if !js_obj_get(&t, "input_schema", 12, &sv)
+                || !anth_field_eq(&sv, "type", "object") {
+                ty_fail(tag, "tools[].input_schema.type 不是 object", ok);
+            }
+        }
+        i = i + 1;
+    }
+    if !saw_read {
+        ty_fail(tag, "内置工具 read 不在表里", ok);
+    }
+}
+
+// ④ 的负例：名字不合 ^[a-zA-Z0-9_-]{1,128}$ 的工具整条跳过（一个字节都不写），
+// 合规的照常输出 {name,description,input_schema}（顶层不带 type）。
+fn anth_check_tool_put(tag: &const byte, ok: &bool) void {
+    var out: Buf = buf_new(512);
+    defer { buf_free(&out); }
+    // 行宽豁免：一条 chat 形状的工具条目字面量，不可断
+    const good: &const byte = `{"type":"function","function":{"name":"ok_tool","description":"d","parameters":{"type":"object","properties":{}}}}`;
+    if !anth_tool_put(&out, good, bufx_cstr_len(good), false) {
+        ty_fail(tag, "合规工具被 anth_tool_put 拒了", ok);
+    } else {
+        // 行宽豁免：期望的 anthropic 工具形状字面量，不可断
+        if !sse_buf_eq(&out,
+            `{"name":"ok_tool","description":"d","input_schema":{"type":"object","properties":{}}}`) {
+            ty_fail(tag, "合规工具的输出形状不对", ok);
+        }
+    }
+    var ent: Buf = buf_new(512);
+    defer { buf_free(&ent); }
+    anth_bad_name_case("bad name" as &const byte, 8, &ent, &out, tag, ok);
+    anth_bad_name_case("bad.name" as &const byte, 8, &ent, &out, tag, ok);
+    anth_bad_name_case("bad/name" as &const byte, 8, &ent, &out, tag, ok);
+    anth_bad_name_case("" as &const byte, 0, &ent, &out, tag, ok);
+    var longn: Buf = buf_new(160);
+    defer { buf_free(&longn); }
+    var li: usize = 0;
+    while li < 129 {
+        _ = buf_append_byte(&longn, 97);
+        li = li + 1;
+    }
+    anth_bad_name_case(longn.ptr as &const byte, 129, &ent, &out, tag, ok);
+    anth_tool_entry(longn.ptr as &const byte, 128, &ent);
+    buf_reset(&out);
+    if !anth_tool_put(&out, ent.ptr as &const byte, ent.len, false) {
+        ty_fail(tag, "128 字符名字的工具应当被接受", ok);
+    }
+}
+
+// anth_entry_end 的边界：空输入 / 极短输入 / 起点越界 / 杂散 '}' 都返回 0，
+// 不触发 usize 下溢；字符串里的 '}' 不算配平。
+fn anth_check_entry_end(tag: &const byte, ok: &bool) void {
+    const e0: &const byte = "" as &const byte;
+    if anth_entry_end(e0, 0, 0) != 0 {
+        ty_fail(tag, "空输入应当返回 0", ok);
+    }
+    const e1: &const byte = "}" as &const byte;
+    if anth_entry_end(e1, 1, 0) != 0 {
+        ty_fail(tag, "杂散 '}' 应当返回 0（防 usize 下溢）", ok);
+    }
+    const e2: &const byte = "{" as &const byte;
+    if anth_entry_end(e2, 1, 0) != 0 {
+        ty_fail(tag, "未闭合的 '{' 应当返回 0", ok);
+    }
+    const e3: &const byte = "{}" as &const byte;
+    if anth_entry_end(e3, 2, 0) != 2 {
+        ty_fail(tag, "最短合法对象 {} 应当返回 2", ok);
+    }
+    if anth_entry_end(e3, 2, 5) != 0 {
+        ty_fail(tag, "起点越界应当返回 0", ok);
+    }
+    const e4: &const byte = `{"a":"}"}` as &const byte;
+    const n4: usize = bufx_cstr_len(e4);
+    if anth_entry_end(e4, n4, 0) != n4 {
+        ty_fail(tag, "字符串里的 '}' 把配平带歪了", ok);
+    }
+    const e5: &const byte = `{"a":1}}` as &const byte;
+    if anth_entry_end(e5, 8, 0) != 7 {
+        ty_fail(tag, "对象后的杂散 '}' 应当停在配平处", ok);
+    }
+}
+
+// ④ 工具表：每个工具不带 type、input_schema.type == "object"、名字不合
+// ^[a-zA-Z0-9_-]{1,128}$ 的跳过；顺带钉住 anth_entry_end 的边界。
+fn anth_case_req_tool_table() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-tools" as &const byte;
+    out_err("selftest[anth-req-tools] ");
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_USER, "hi" as &const byte, 2);
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_ANTHROPIC);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if anth_req_build(&cfg, &h, &req, LLM_STYLE_ANTHROPIC, tag, &ok) {
+        if contains(&req, "\"type\":\"function\"") {
+            ty_fail(tag, "anthropic 请求里混进了 chat 的 function 外壳", &ok);
+        }
+        var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+        const raw: &void = anth_req_arena_begin(&arena);
+        if ((raw as &byte) as usize) == 0 {
+            ty_fail(tag, "arena malloc 失败", &ok);
+        } else {
+            defer { free(raw); }
+            var root: JsonValue = JsonValue.json_null();
+            if anth_req_parse(&arena, &req, &root, tag, &ok) {
+                anth_check_tool_table(&root, tag, &ok);
+            }
+        }
+    }
+    anth_check_tool_put(tag, &ok);
+    anth_check_entry_end(tag, &ok);
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// ⑤ 头两档：默认 Authorization: Bearer；UYA_AGENT_ANTHROPIC_AUTH=x-api-key
+// 切 x-api-key（二选一，不叠发）；两档都带 anthropic-version（默认 2023-06-01，
+// UYA_AGENT_ANTHROPIC_VERSION 可覆盖）。
+fn anth_case_req_headers() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-headers" as &const byte;
+    out_err("selftest[anth-req-headers] ");
+    var saved_auth: Buf = buf_new(256);
+    defer { buf_free(&saved_auth); }
+    var saved_ver: Buf = buf_new(256);
+    defer { buf_free(&saved_ver); }
+    var had_auth: bool = false;
+    var had_ver: bool = false;
+    anth_env_save("UYA_AGENT_ANTHROPIC_AUTH" as &const byte,
+        &saved_auth, &had_auth);
+    anth_env_save("UYA_AGENT_ANTHROPIC_VERSION" as &const byte,
+        &saved_ver, &had_ver);
+    _ = unsetenv("UYA_AGENT_ANTHROPIC_AUTH" as &const byte);
+    _ = unsetenv("UYA_AGENT_ANTHROPIC_VERSION" as &const byte);
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_ANTHROPIC);
+    var hdrs: Buf = buf_new(1024);
+    defer { buf_free(&hdrs); }
+    buf_reset(&hdrs);
+    if !build_headers(&cfg, &hdrs) {
+        ty_fail(tag, "build_headers 失败（默认档）", &ok);
+    } else {
+        if !contains(&hdrs, "anthropic-version: 2023-06-01\r\n") {
+            ty_fail(tag, "默认档缺 anthropic-version: 2023-06-01", &ok);
+        }
+        if !contains(&hdrs, "Authorization: Bearer sk-anth-test\r\n") {
+            ty_fail(tag, "默认档应当是 Authorization: Bearer", &ok);
+        }
+        if contains(&hdrs, "x-api-key:") {
+            ty_fail(tag, "默认档不该叠发 x-api-key", &ok);
+        }
+    }
+    _ = setenv("UYA_AGENT_ANTHROPIC_AUTH" as &const byte,
+        "x-api-key" as &const byte, 1);
+    buf_reset(&hdrs);
+    if !build_headers(&cfg, &hdrs) {
+        ty_fail(tag, "build_headers 失败（x-api-key 档）", &ok);
+    } else {
+        if !contains(&hdrs, "x-api-key: sk-anth-test\r\n") {
+            ty_fail(tag, "x-api-key 档缺 x-api-key 头", &ok);
+        }
+        if contains(&hdrs, "Authorization:") {
+            ty_fail(tag, "x-api-key 档不该叠发 Authorization", &ok);
+        }
+        if !contains(&hdrs, "anthropic-version: 2023-06-01\r\n") {
+            ty_fail(tag, "x-api-key 档也要带 anthropic-version", &ok);
+        }
+    }
+    _ = setenv("UYA_AGENT_ANTHROPIC_VERSION" as &const byte,
+        "2025-01-01" as &const byte, 1);
+    buf_reset(&hdrs);
+    if !build_headers(&cfg, &hdrs) {
+        ty_fail(tag, "build_headers 失败（版本覆盖档）", &ok);
+    } else if !contains(&hdrs, "anthropic-version: 2025-01-01\r\n") {
+        ty_fail(tag, "UYA_AGENT_ANTHROPIC_VERSION 没覆盖默认版本", &ok);
+    }
+    anth_env_restore("UYA_AGENT_ANTHROPIC_AUTH" as &const byte,
+        &saved_auth, had_auth);
+    anth_env_restore("UYA_AGENT_ANTHROPIC_VERSION" as &const byte,
+        &saved_ver, had_ver);
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// ⑥ 的一个 base 断言：api_url_into 必须拼出同一个 /messages 端点。
+fn anth_url_case(cfg: &Config, base: &const byte, u: &Buf,
+                 tag: &const byte, ok: &bool) void {
+    buf_reset(&cfg.base_url);
+    _ = buf_append_cstr(&cfg.base_url, base);
+    if !api_url_into(cfg, LLM_STYLE_ANTHROPIC, u) {
+        ty_fail(tag, "api_url_into 失败", ok);
+        return;
+    }
+    if !sse_buf_eq(u, "https://h/v1/messages") {
+        ty_fail(tag, "base 没拼出 https://h/v1/messages", ok);
+    }
+    if contains(u, "/messages/messages") {
+        ty_fail(tag, "出现了 /messages/messages", ok);
+    }
+}
+
+// ⑥ 端点防呆：base 为 /v1、/v1/、/v1/messages 三种都拼出同一个 /messages 端点，
+// 绝不产出 /messages/messages。
+fn anth_case_req_url() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-url" as &const byte;
+    out_err("selftest[anth-req-url] ");
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    cfg.base_url = buf_new(64);
+    cfg.api_style = LLM_STYLE_ANTHROPIC;
+    cfg.src_api = 2;
+    var u: Buf = buf_new(128);
+    defer { buf_free(&u); }
+    anth_url_case(&cfg, "https://h/v1" as &const byte, &u, tag, &ok);
+    anth_url_case(&cfg, "https://h/v1/" as &const byte, &u, tag, &ok);
+    anth_url_case(&cfg, "https://h/v1/messages" as &const byte, &u, tag, &ok);
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// ⑦ 的交叉腿：同一份 cfg 走 anthropic 时 max_tokens 落 64000 保守常量
+// （chat 是 256000），证明两腿的 max_tokens 口径不串。
+fn anth_check_anth_maxtokens(cfg: &const Config, h: &const History,
+                             arena: &Arena, tag: &const byte,
+                             ok: &bool) void {
+    var areq: Buf = buf_new(request_bytes_needed(h, cfg));
+    defer { buf_free(&areq); }
+    if !build_model_request(cfg, h, &areq, LLM_STYLE_ANTHROPIC) {
+        ty_fail(tag, "anthropic 腿组装失败", ok);
+        return;
+    }
+    arena_reset(arena);
+    var aroot: JsonValue = JsonValue.json_null();
+    if !js_parse(arena, areq.ptr as &const byte, areq.len, &aroot) {
+        ty_fail(tag, "anthropic 请求体不是合法 JSON", ok);
+        return;
+    }
+    var amt: i64 = 0;
+    if !anth_obj_i64(&aroot, "max_tokens", &amt) || amt != 64000 {
+        ty_fail(tag, "anthropic 的 max_tokens 应是 64000", ok);
+    }
+}
+
+// ⑦ chat 反腿：--api=chat（style=0）时请求体与头里不含 anthropic 字段 ——
+// 无顶层 system 块、无 anthropic-version、max_tokens 仍是 chat 的默认档
+// （256000，不是 anthropic 的 64000 保守常量）。
+fn anth_case_req_chat_fallback() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-chat" as &const byte;
+    out_err("selftest[anth-req-chat] ");
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_SYSTEM, "SYS-CHAT" as &const byte, 8);
+    _ = hist_push(&h, ROLE_USER, "hello" as &const byte, 5);
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_CHAT);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !anth_req_build(&cfg, &h, &req, LLM_STYLE_CHAT, tag, &ok) {
+        return ok;
+    }
+    if !contains(&req, "\"stream_options\"") {
+        ty_fail(tag, "chat 请求应当带 stream_options", &ok);
+    }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_req_arena_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "arena malloc 失败", &ok);
+        return ok;
+    }
+    defer { free(raw); }
+    var root: JsonValue = JsonValue.json_null();
+    if !anth_req_parse(&arena, &req, &root, tag, &ok) {
+        return ok;
+    }
+    if anth_has_key(&root, "system") {
+        ty_fail(tag, "chat 请求不该有顶层 system 块", &ok);
+    }
+    if contains(&req, "input_schema")
+        || contains(&req, "anthropic-version") {
+        ty_fail(tag, "chat 请求体里混进了 anthropic 字段", &ok);
+    }
+    var mt: i64 = 0;
+    if !anth_obj_i64(&root, "max_tokens", &mt) || mt != 256000 {
+        ty_fail(tag, "chat 的 max_tokens 应是默认 256000", &ok);
+    }
+    var msgs: JsonValue = JsonValue.json_null();
+    var m0: JsonValue = JsonValue.json_null();
+    if !js_obj_get(&root, "messages", 8, &msgs)
+        || !js_arr_get(&msgs, 0, &m0)
+        || !anth_field_eq(&m0, "role", "system") {
+        ty_fail(tag, "chat 的 system 应当留在 messages[0]", &ok);
+    }
+    var hdrs: Buf = buf_new(1024);
+    defer { buf_free(&hdrs); }
+    buf_reset(&hdrs);
+    if !build_headers(&cfg, &hdrs) {
+        ty_fail(tag, "chat build_headers 失败", &ok);
+    } else {
+        if contains(&hdrs, "anthropic-version") {
+            ty_fail(tag, "chat 头里不该有 anthropic-version", &ok);
+        }
+        if !contains(&hdrs, "Authorization: Bearer sk-anth-test\r\n") {
+            ty_fail(tag, "chat 头里应当是 Authorization: Bearer", &ok);
+        }
+    }
+    cfg.api_style = LLM_STYLE_ANTHROPIC;
+    anth_check_anth_maxtokens(&cfg, &h, &arena, tag, &ok);
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
+// 空 assistant content 边界：assistant 没有正文也没有 tool_calls（extra 为空 /
+// [] / 非数组）时整条跳过，绝不产出空 content 数组；坏 JSON 的 tool_calls 按
+// REQ_BUILD_FAIL_CALLS 收口（不产出半截请求）。
+fn anth_case_req_empty_assistant() bool {
+    var ok: bool = true;
+    const tag: &const byte = "anth-req-empty" as &const byte;
+    out_err("selftest[anth-req-empty] ");
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    _ = hist_push(&h, ROLE_USER, "hi" as &const byte, 2);
+    _ = hist_push_msg(&h, ROLE_ASSISTANT_CALLS, "" as &const byte, 0,
+        "[]" as &const byte, 2);
+    _ = hist_push(&h, ROLE_ASSISTANT, "" as &const byte, 0);
+    _ = hist_push_msg(&h, ROLE_ASSISTANT_CALLS, "" as &const byte, 0,
+        "{}" as &const byte, 2);
+    _ = hist_push(&h, ROLE_USER, "again" as &const byte, 5);
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    anth_req_cfg(&cfg, LLM_STYLE_ANTHROPIC);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !anth_req_build(&cfg, &h, &req, LLM_STYLE_ANTHROPIC, tag, &ok) {
+        return ok;
+    }
+    if contains(&req, "\"role\":\"assistant\"")
+        || contains(&req, "\"content\":[]") {
+        ty_fail(tag, "空 assistant 不该产出空 content 数组", &ok);
+    }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    const raw: &void = anth_req_arena_begin(&arena);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "arena malloc 失败", &ok);
+        return ok;
+    }
+    defer { free(raw); }
+    var root: JsonValue = JsonValue.json_null();
+    if anth_req_parse(&arena, &req, &root, tag, &ok) {
+        var msgs: JsonValue = JsonValue.json_null();
+        if !js_obj_get(&root, "messages", 8, &msgs)
+            || js_arr_len(&msgs) != 2 {
+            ty_fail(tag,
+                "空 assistant 应当整条跳过（messages 只剩 2 条 user）", &ok);
+        }
+    }
+    // 有 tool_calls 但正文为空：仍然要产出 assistant（1 个 tool_use 块）。
+    var h2: History = hist_init();
+    defer { hist_free(&h2); }
+    _ = hist_push(&h2, ROLE_USER, "hi" as &const byte, 2);
+    // 行宽豁免：一条 tool_calls 的完整 JSON 字面量，不可断
+    const one: &const byte = `[{"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]`;
+    _ = hist_push_msg(&h2, ROLE_ASSISTANT_CALLS, "" as &const byte, 0,
+        one, bufx_cstr_len(one));
+    _ = hist_push(&h2, ROLE_USER, "next" as &const byte, 4);
+    var req2: Buf = buf_new(request_bytes_needed(&h2, &cfg));
+    defer { buf_free(&req2); }
+    if anth_req_build(&cfg, &h2, &req2, LLM_STYLE_ANTHROPIC, tag, &ok) {
+        // 行宽豁免：期望的 assistant + tool_use 原文，不可断
+        if !contains(&req2, `"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"read","input":{}}]`) {
+            ty_fail(tag, "空正文 + tool_calls 应当产出 tool_use 块", &ok);
+        }
+    }
+    // 坏 JSON 的 tool_calls：构请求失败并报 REQ_BUILD_FAIL_CALLS。
+    var h3: History = hist_init();
+    defer { hist_free(&h3); }
+    _ = hist_push(&h3, ROLE_USER, "hi" as &const byte, 2);
+    _ = hist_push_msg(&h3, ROLE_ASSISTANT_CALLS, "" as &const byte, 0,
+        "[{bad" as &const byte, 5);
+    buf_reset(&req);
+    if build_model_request(&cfg, &h3, &req, LLM_STYLE_ANTHROPIC) {
+        ty_fail(tag, "坏 JSON 的 tool_calls 不该构出请求", &ok);
+    } else if g_req_build_fail != REQ_BUILD_FAIL_CALLS {
+        ty_fail(tag, "坏 JSON 的 tool_calls 应当报 REQ_BUILD_FAIL_CALLS", &ok);
+    }
+    if ok {
+        out_err("ok\n");
+    }
+    return ok;
+}
+
 // Anthropic 解析轮总入口：**一行一个用例，返回 && 汇总**。
 // P2（请求构建）与 P3（端到端）的构建类用例继续往这里加行即可。
 export fn anth_round() bool {
@@ -782,6 +1636,15 @@ export fn anth_round() bool {
     const c13: bool = anth_case_stopmap();
     const c14: bool = anth_case_notoolupgrade();
     const c15: bool = anth_case_citations();
+    const c16: bool = anth_case_req_basic();
+    const c17: bool = anth_case_req_tools_merge();
+    const c18: bool = anth_case_req_image();
+    const c19: bool = anth_case_req_tool_table();
+    const c20: bool = anth_case_req_headers();
+    const c21: bool = anth_case_req_url();
+    const c22: bool = anth_case_req_chat_fallback();
+    const c23: bool = anth_case_req_empty_assistant();
     return c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10
-        && c11 && c12 && c13 && c14 && c15;
+        && c11 && c12 && c13 && c14 && c15 && c16 && c17 && c18 && c19
+        && c20 && c21 && c22 && c23;
 }
