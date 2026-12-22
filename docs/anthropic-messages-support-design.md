@@ -170,6 +170,14 @@ make selftest
 P3 收尾即全量验收：`make check build selftest lint-size doc-cover` 五条全绿后，
 由固定验收工人把 W4 树合入，再 `worktree finish` 合回 main。
 
+**W4 落地记录（实测）**：W4A（运行时）与 W4B（端到端）分两棵树并行做完，
+W4A 先合（`bde12a1`），W4B 后合。W4B 树里 `anthropic-nostream` 一条红是**已知
+依赖**（缺 W4A 的 `agent_parse_nonstream` 分支），合体后必须转绿 —— 验收口径：
+「W4B 树允许且仅允许这一条红、父树必须全绿」。`UYA_SELFTEST_ANTHROPIC_ONLY=1`
+是 W4B 新加的调试入口（只跑 anthropic 那几轮），别把它当 selftest-fast 的替代。
+W4B 实测：mock 的 mode 54/55/56/57/58 分别覆盖流式完整回合、非流式、压缩、
+子代理、标题五条腿；`/messages` 的 LLM 腿占 chat 轮次、搜索腿不占。
+
 ## 6. 实现期发现的坑（P1/P2 落地时确认，后续工人照此）
 * `--dry-run`（`src/agent/ag_request_stream.uya:3491` `agent_dry_run`）会打印
   **整条请求体**（转义后）与 `api=<style>`；只有 `src_api == API_SRC_DEFAULT`
