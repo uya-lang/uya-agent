@@ -91,6 +91,21 @@ Uya 是**目录即模块**，而且本仓实测：**跨目录是合并命名空�
   P80 清夹具 + 绊线又加了几行）、`agent/ag_title_prompt.uya` 2095（monitor
   无标题兜底那轮 +6；改前 2089 就已越线）
   （加段前先看一眼目标文件行数，别把拆完的账欠回去；拆法仍是纯搬移，见本节末）。
+* `testdata/opencode_native_selftest.py`（`make e2e-opencode-free` 跑的那一个文件）
+  也被 P209 加腿推到过线：main 上 1754 行 → 该轮之后 **2315 行**，而它不在上面那份
+  `.uya` 清单里 —— 见下条的盲区。本轮按本节末的口径**只搬移**拆成三份，各 ≤2000：
+  入口 `testdata/opencode_native_selftest.py` **459 行**（路径与调用方式不变，
+  `Makefile` 一行没改）、`testdata/oc_selftest_harness.py` **980 行**（假网关
+  `MockServer`、报文组装/落盘、被 ≥2 条腿共用的通用 `assert_*` 家族、env 组装）、
+  `testdata/oc_selftest_legs.py` **964 行**（27 条腿的 `run_*_leg()` 与只服务单族
+  的断言）。27 条腿仍 PASS 27 / SKIP 0 / FAIL 0、耗时同量级，且「腿名 → 断言调用
+  序列」拆前拆后逐条相同（函数体逐字节未动，只有 import 与文件头注释是新的）。
+* **盲区（照实记，不是已修）**：`scripts/lint_size.py` 只在两处认 `.uya`
+  （:275 未跟踪新文件、:299 `collect_targets` 且只走 `src/`），所以
+  `testdata/*.py` 这类**非 `.uya`、又不在 `src/` 下**的文件长过 2000 行时，
+  `make lint-size` / `lint-size-all` 都照旧报「通过」退出码 0 —— 后果是这类越线
+  只能靠人肉 `wc -l` 发现（上面那 561 行就是这么溜进来的）。要不要把检查面扩到
+  `.py`／扩到 `testdata/` 是另一个决定，本轮没动 `scripts/` 与 `Makefile`。
 * **单函数 > 200 行** → **仍是历史欠账**，本轮拆分刻意没动函数边界（纯搬移，函数体逐行不变）：
   当前最大是 `selftest/st_mock_server.uya` 的 `mock_server`（1609 行）、`agent/agent.uya`
   的 `main`（818 行）、`selftest/tuis_diff_scroll.uya` 的 `tui_diff_round`（634 行）。
