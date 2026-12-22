@@ -150,10 +150,10 @@ make selftest
 
 | # | 落点 | 要做的事 | 判据 |
 |---|---|---|---|
-| W4-1 | `src/selftest/st_mock_server.uya:220-236` | `/messages` 现在整段判成 web_search 的 provider 请求。按**请求体**分流：含 `web_search_20250305` 才走搜索腿，否则走新的 LLM 腿（发 Anthropic SSE 脚本帧） | 既有轮号断言整批不错位（搜索腿**不占** chat 轮次） |
+| W4-1 | `src/selftest/st_mock_server.uya:221` | `/messages` 现在整段判成 web_search 的 provider 请求（体里没有 `web_search_20250305` 就 verdict=93）。按**请求体**分流：含 `web_search_20250305` 才走搜索腿（原逻辑一字不改），否则走新的 LLM 腿（发 Anthropic SSE 脚本帧） | 既有轮号断言整批不错位（搜索腿**不占** chat 轮次；LLM 腿占轮次） |
 | W4-1b | `src/selftest/st_mock_server.uya:244` 的 `mock_next` | **非流式腿必须自带分支**：`mock_next` 只走 `mock_wait_turn(300000000)`（300 秒）等 chat 轮次，而 `/messages` 的 LLM 腿不占 chat 轮 ⇒ 非流式请求直接超时。加一条独立 canned 分支（现成例：:419 的 `mock_next_tool_message`） | `--no-stream` 端到端腿不超时 |
-| W4-2 | `src/selftest/st_read_window.uya:744` `mock_send_messages` | 补一条 anthropic 形状的 canned 回复（text + tool_use + thinking + signature），交给 W4-3 用 | 单测可脱网跑 |
-| W4-3 | `src/selftest/st_responses.uya:914-1091` 那族 `round_run_api` | 新增 style=2 的端到端腿：完整回合（assistant→tool_result→assistant）、`--no-stream` 两条都要 | `make selftest-fast` 绿 |
+| W4-2 | canned 回复放 `st_mock_server.uya`（别放 `st_read_window.uya:744` —— 它已 1997 行，别推过 2000；`mock_send_messages` 是 web_search 的 provider 响应，不改） | 补一条 anthropic 形状的 canned 回复（text + tool_use + thinking + signature），交给 W4-3 用 | 单测可脱网跑 |
+| W4-3 | `src/selftest/selftest.uya:939-977` 的 `round_run_api` 族（定义在 `st_read_window.uya:936`） | 新增 style=2 的端到端腿：完整回合（assistant→tool_result→assistant）、`--no-stream` 两条都要（新增 mock_mode 号）。**只新增调用**，`selftest.uya:899` 的 default-api 腿与既有轮次不许动 | `make selftest-fast` 绿 |
 | W4-4 | `src/agent/ag_request_stream.uya:2318` `agent_parse_nonstream` | 加第三分支 → `anthropic_out_from_nonstream`（现落 else 走 chat，成功的回复被判 `AGENT_PROTO`） | `--no-stream` 下 claude 路线出正文 |
 | W4-5 | `src/agent/ag_request_stream.uya:1286` | `h.style == 0 ? '0' : '1'` 的二元打印改成三分支（或直接印十进制），否则诊断里 anthropic 显示成 responses | 打印与 `--print-config` 一致 |
 | W4-6 | `src/net/retryx.uya:170`/`:266` | 重试集合补 **409**；body code 补 `rate_limit_error`；`invalid_request_error` 与 4xx（含 422/400/401）**不重试** | 单测：429/529 重试、422 不重试 |
