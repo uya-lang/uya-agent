@@ -193,3 +193,14 @@ W4B 实测：mock 的 mode 54/55/56/57/58 分别覆盖流式完整回合、非�
 * 端点探测的判据是 404/405/501 触发协商回退 chat；anthropic 是显式协议，
   **永不参与**，所以任何「claude 端点返回 404 后回退 chat」的现象都是配置漏了
   `--api`/`api:` 声明，不是解析层问题。
+
+## 7. 变更记录（按时间）
+| 阶段 | 提交 | 内容 |
+|---|---|---|
+| P0 | `99d8cb2`→`1fddb17` | 设计稿 + 协议事实核查（`docs/anthropic-messages-spec.md`） |
+| P1 | `e378c21` | 解析层：`LLM_STYLE_ANTHROPIC` + `llm_anth.uya` + 双路分派 + 15 条自测 |
+| P1 | `6137399` | 分支点审计（`docs/anthropic-style-branch-audit.md`） |
+| P2 | `7bda7cd` | 配置入口/凭据链/诊断/补全表/`e2e-api` anthropic 腿/DESIGN+README |
+| P2 | `0473d04` | 请求侧：`ag_anth_req.uya` + `build_model_request`/`build_headers`/`api_url_into` + 8 条用例 |
+| P3 | `6edc482` | 运行时：非流式分派 + style 三分 + retryx 409/`rate_limit_error` + `x-should-retry` |
+| P3 | 待合 | 端到端：mock `/messages` 分流 + `anthropic-nostream` + `e2e-anthropic` + 侧路 |
