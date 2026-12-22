@@ -162,7 +162,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/term/wincon.uya \
        src/rt/rtloop.uya src/rt/rtio.uya \
        src/net/tlspin.uya src/net/proxyx.uya src/net/rsav.uya src/net/x509min.uya src/net/cachain.uya \
-       src/net/httpc.uya src/net/tlsa.uya src/net/httpsrv.uya src/net/httpstream.uya src/net/ahttp.uya src/net/llm.uya src/net/allm.uya src/net/retryx.uya src/net/sse.uya src/net/webx.uya \
+       src/net/httpc.uya src/net/tlsa.uya src/net/httpsrv.uya src/net/httpstream.uya src/net/ahttp.uya src/net/llm.uya src/net/llm_anth.uya src/net/allm.uya src/net/retryx.uya src/net/sse.uya src/net/webx.uya \
        src/term/emu.uya src/term/emu_op.uya src/term/emu_vt.uya \
        src/term/oscin.uya src/term/mdview.uya src/term/tasks.uya src/term/tty.uya src/term/pty.uya src/term/pane.uya \
        src/term/tui/style.uya src/term/tui/chip.uya src/term/tui/keys.uya src/term/tui/frame.uya src/term/tui/entry.uya src/term/tui/screen.uya src/term/tui/queue.uya src/term/tui/sel.uya src/term/tui/overlay.uya src/term/tui/tabs.uya src/term/tui/paneblit.uya src/term/tui/panein.uya src/term/tui/status.uya src/term/tui/ask.uya src/term/tui/watch.uya src/term/tui/diff.uya src/term/tui/hook.uya src/term/tui/inp.uya \
@@ -171,14 +171,14 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
        src/plugin/mcpcfg.uya src/plugin/mcprun.uya src/plugin/mcp.uya src/plugin/mcptool.uya \
        src/session/dshcfg.uya src/session/dshcred.uya src/session/dshdoc.uya src/session/dshfile.uya src/session/dshsave.uya src/session/dshsess.uya src/session/inbox.uya src/session/provcfg.uya src/session/modelx.uya src/session/procx.uya src/session/sessred.uya src/session/session.uya src/session/sessidx.uya src/session/sigx.uya src/session/stats.uya src/session/resprobe.uya \
-       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_checkapi.uya src/agent/ag_checkapi_wire.uya src/agent/ag_checkapi_openai.uya src/agent/ag_checkapi_anthropic.uya src/agent/ag_checkapi_run.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
+       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_checkapi.uya src/agent/ag_checkapi_wire.uya src/agent/ag_checkapi_openai.uya src/agent/ag_checkapi_anthropic.uya src/agent/ag_checkapi_run.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_anth_req.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
        src/pm/pm_repo.uya src/pm/pm_store.uya src/pm/pm_ingest.uya src/pm/pm_seed.uya src/pm/pm_digest.uya \
        src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtworker.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya src/vcs/tmpsweep.uya \
        src/web/dshauth.uya src/web/dshget.uya src/web/webui.uya src/web/wsess.uya src/web/dwhchild.uya src/web/dwhmodel.uya src/web/dwhschema.uya src/web/dwhset.uya src/web/whost.uya src/web/websrv.uya src/web/webhttp.uya src/web/webpump.uya \
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya src/media/clipkind.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya src/selftest/st_par_cap.uya src/selftest/st_resprobe.uya \
-       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_read_bin.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_model_switch.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_goal.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
+       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_read_bin.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_anthropic.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_model_switch.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_goal.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/st_sess_compact.uya src/selftest/st_sess_prefix.uya \
        src/selftest/st_sess_clamp_resume.uya \
        src/selftest/st_sess_clamp_auto.uya \
@@ -217,7 +217,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -572,7 +572,7 @@ lint-size-all:
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
 # 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -2382,9 +2382,12 @@ e2e-mouse:
 #   * --api= / UYA_AGENT_API 显式声明后**不协商**（声明即权威）；
 #   * 非法取值必须报错退出（静默按默认跑会让人以为协议生效了）；
 #   * 组装出来的请求体也得跟着协议走（--dry-run 直接看 body）。
+# P226 另加 anthropic-messages（claude）四条：显式声明（cli / env 两条入口）、
+#   端点 /messages、没给 base_url 时兜官方端点、ANTHROPIC_API_KEY 进凭据链，
+#   并且**不许**出现 negotiable；非法值 --api=nope 仍报错退出。
 e2e-api: build
 	@set -e; \
-	out=$$($(OUT) --no-dsh-config --print-config 2>&1); \
+	out=$$(env -u UYA_AGENT_API $(OUT) --no-dsh-config --print-config 2>&1); \
 	echo "$$out" | grep -q "api = openai-responses  (source: default, negotiable→chat/completions)" \
 		|| { echo "FAIL: 默认协议应当是 responses + 可协商"; exit 1; }; \
 	echo "$$out" | grep -q "endpoint = responses" \
@@ -2399,7 +2402,29 @@ e2e-api: build
 	if $(OUT) --api=bogus --print-config >/dev/null 2>&1; then \
 		echo "FAIL: 非法 --api 应当报错退出"; exit 1; \
 	fi; \
-	out=$$($(OUT) --no-dsh-config --dry-run "x" 2>&1); \
+	out=$$(env -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN \
+		-u UYA_AGENT_BASE_URL $(OUT) --no-dsh-config --api=anthropic \
+		--print-config 2>&1); \
+	echo "$$out" | grep -q "api = anthropic-messages  (source: cli)" \
+		|| { echo "FAIL: --api=anthropic 没落到 anthropic-messages"; echo "$$out" | head -6; exit 1; }; \
+	echo "$$out" | grep -q "endpoint = messages" \
+		|| { echo "FAIL: anthropic 腿的端点应当是 /messages"; exit 1; }; \
+	echo "$$out" | grep -q "base_url = https://api.anthropic.com/v1" \
+		|| { echo "FAIL: 没给 base_url 时 anthropic 腿应当兜官方端点"; exit 1; }; \
+	echo "$$out" | grep -q "sent as max_tokens" \
+		|| { echo "FAIL: anthropic 腿的输出上限键名就叫 max_tokens"; exit 1; }; \
+	if echo "$$out" | grep -q "negotiable"; then echo "FAIL: anthropic 是显式协议，不该标 negotiable"; exit 1; fi; \
+	out=$$(env -u UYA_AGENT_API_KEY -u UYA_AGENT_BASE_URL \
+		UYA_AGENT_API=anthropic-messages ANTHROPIC_API_KEY=sk-ant-e2e-key \
+		$(OUT) --no-dsh-config --print-config 2>&1); \
+	echo "$$out" | grep -q "api = anthropic-messages  (source: env)" \
+		|| { echo "FAIL: UYA_AGENT_API=anthropic-messages 没生效"; echo "$$out" | head -6; exit 1; }; \
+	echo "$$out" | grep -q "api_key = sk-…-key  (source: env)" \
+		|| { echo "FAIL: ANTHROPIC_API_KEY 没进 anthropic 腿的凭据链"; exit 1; }; \
+	if $(OUT) --api=nope --print-config >/dev/null 2>&1; then \
+		echo "FAIL: 非法 --api=nope 应当报错退出"; exit 1; \
+	fi; \
+	out=$$(env -u UYA_AGENT_API $(OUT) --no-dsh-config --dry-run "x" 2>&1); \
 	echo "$$out" | grep -q '\"input\":' \
 		|| { echo "FAIL: 默认应当组装 responses 请求体"; exit 1; }; \
 	if echo "$$out" | grep -q '\"messages\":'; then echo "FAIL: responses 请求体里不该有 messages"; exit 1; fi; \
@@ -2407,6 +2432,52 @@ e2e-api: build
 	echo "$$out" | grep -q '\"messages\":' \
 		|| { echo "FAIL: --api=chat 应当组装 chat 请求体"; exit 1; }; \
 	echo "e2e-api: 通过（默认 responses+一次性协商；--api= / UYA_AGENT_API 显式声明；非法值报错）"
+
+# W4-8：Anthropic Messages（claude）腿的离线端到端（--print-config / --dry-run）。
+# 判据：显式声明落到 anthropic-messages + /messages 端点；请求体是 anthropic 形状
+# （messages / system 块数组 / tools[].input_schema / max_tokens / stream），
+# 不带 OpenAI 的 input / temperature / thinking；显式协议不标 negotiable；
+# --no-stream 时请求体里的 stream 是 false。
+e2e-anthropic: build
+	@set -e; \
+	out=$$(env -u UYA_AGENT_API -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY \
+		-u ANTHROPIC_AUTH_TOKEN -u UYA_AGENT_BASE_URL \
+		$(OUT) --no-dsh-config --api=anthropic --print-config 2>&1); \
+	echo "$$out" | grep -q "api = anthropic-messages  (source: cli)" \
+		|| { echo "FAIL: --api=anthropic 没落到 anthropic-messages"; echo "$$out" | head -6; exit 1; }; \
+	echo "$$out" | grep -q "endpoint = messages" \
+		|| { echo "FAIL: anthropic 腿的端点应当是 /messages"; exit 1; }; \
+	if echo "$$out" | grep -q "negotiable"; then \
+		echo "FAIL: anthropic 是显式协议，不该标 negotiable"; exit 1; fi; \
+	out=$$(env -u UYA_AGENT_API -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY \
+		-u ANTHROPIC_AUTH_TOKEN -u UYA_AGENT_BASE_URL \
+		$(OUT) --no-dsh-config --api=anthropic --dry-run "x" 2>&1); \
+	echo "$$out" | grep -q "\[dry-run\] api=anthropic-messages" \
+		|| { echo "FAIL: --dry-run 没按 anthropic 组装"; echo "$$out" | head -4; exit 1; }; \
+	if echo "$$out" | grep -q "negotiable"; then \
+		echo "FAIL: dry-run 里不该出现 negotiable"; exit 1; fi; \
+	echo "$$out" | grep -q '\"messages\":' \
+		|| { echo "FAIL: anthropic 请求体里没有 messages"; exit 1; }; \
+	echo "$$out" | grep -q '\"system\":\[{\"type\":\"text\"' \
+		|| { echo "FAIL: anthropic 请求体里没有 system 块数组"; exit 1; }; \
+	echo "$$out" | grep -q '\"input_schema\":' \
+		|| { echo "FAIL: anthropic 工具表应当是 input_schema"; exit 1; }; \
+	echo "$$out" | grep -q '\"max_tokens\":' \
+		|| { echo "FAIL: anthropic 请求体里没有 max_tokens"; exit 1; }; \
+	echo "$$out" | grep -q '\"stream\":true' \
+		|| { echo "FAIL: 流式 anthropic 请求体里 stream 应当是 true"; exit 1; }; \
+	if echo "$$out" | grep -q '\"input\":'; then \
+		echo "FAIL: anthropic 请求体里不该出现 responses 的 input"; exit 1; fi; \
+	if echo "$$out" | grep -q '\"temperature\"'; then \
+		echo "FAIL: anthropic 腿不该发 temperature"; exit 1; fi; \
+	if echo "$$out" | grep -q '\"thinking\"'; then \
+		echo "FAIL: anthropic 腿默认不该发 thinking"; exit 1; fi; \
+	out=$$(env -u UYA_AGENT_API -u UYA_AGENT_API_KEY -u ANTHROPIC_API_KEY \
+		-u ANTHROPIC_AUTH_TOKEN -u UYA_AGENT_BASE_URL \
+		$(OUT) --no-dsh-config --api=anthropic --no-stream --dry-run "x" 2>&1); \
+	echo "$$out" | grep -q '\"stream\":false' \
+		|| { echo "FAIL: --no-stream 的 anthropic 请求体里 stream 应当是 false"; exit 1; }; \
+	echo "e2e-anthropic: 通过（anthropic-messages 显式声明；/messages 端点；请求体形状；无 negotiable；--no-stream）"
 
 # DNS 解析器发现的端到端（离线，踩坑 133）：全程只打 127.0.0.1。
 #   * 正腿：`UYA_AGENT_DNS` 指向假解析器 + `--base-url http://mock-dns-e2e.invalid:…`

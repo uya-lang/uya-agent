@@ -115,9 +115,18 @@ milliseconds, zero dependencies.
 
 ### 1.2 Capabilities
 
-* **Protocols**: streaming SSE, a strict tool protocol, and two wire protocols
-  (`openai-responses` by default, `openai-completions`), with `--no-stream`
-  and `--compat-fold` fallbacks.
+* **Protocols**: streaming SSE, a strict tool protocol, and three wire
+  protocols — `openai-responses` (default), `openai-completions`, and
+  `anthropic-messages` (Claude; aliases `anthropic` / `claude` /
+  `claude-messages`) — with `--no-stream` and `--compat-fold` fallbacks.
+  All three entries work for the third one too:
+  `--api=anthropic`, `UYA_AGENT_API=anthropic-messages`, and a provider's
+  `api: anthropic-messages` in `settings.yaml`. It is an **explicit**
+  protocol: it never takes part in the one-shot "try `/responses` first,
+  fall back to `chat/completions` on 404" negotiation, its endpoint is
+  `{base}/messages`, credentials come from `ANTHROPIC_API_KEY` →
+  `ANTHROPIC_AUTH_TOKEN`, and `https://api.anthropic.com/v1` is only used
+  as the default when nobody gave a base URL. See DESIGN §4.8.
 * **DSH interop**: reads `~/.dsh` directly (zero-config against a real
   gateway), uses DSH's original tool names, honours the read-before-write
   observation policy, and can import DSH's own sessions, including zstd.

@@ -711,18 +711,44 @@ malloc(LLM_EVENT_ARENA) + arena_init
 
 ### 4.8 协议协商
 
-`--api=` 是**三态**，不是布尔：
+`--api=` 是**四态**，不是布尔：
 
 | 取值 | 行为 |
 |---|---|
 | 不写（**未声明**） | 先打 `/responses`；只有 **404/405/501** 才回退 `chat/completions`，**每进程一次**，在**同一步**重发 |
 | `openai-responses` | 显式，不回退 |
 | `openai-completions` | 显式，不回退 |
+| `anthropic-messages`（也认 `anthropic` / `claude` / `claude-messages`） | 显式，**永不协商**：既不回退 chat，也不因为谁给了 404 就换协议 |
 
 > **为什么只有 404/405/501 回退**：这三个码的语义是「**这个端点不存在**」。其它 4xx 是请求
 > 内容问题 —— 换协议重发只会掩盖真正的错误。
 
+> **为什么 anthropic 连这条都不参与**：`/v1/messages` 上的 404 意思是「**base_url 写错了**」
+> （官方、OpenRouter、DeepSeek、百炼四家的路径前缀各不相同），不是「协议选错了」。换协议重发
+> 等于把配置错误盖成一次成功的 chat 回复。判据上它天然是这样：`api_may_negotiate` 第三条要求
+> `style == LLM_STYLE_RESPONSES`，而三条入口（`UYA_AGENT_API` / `--api=` / 提供方 `api:`）落
+> anthropic 时一定同时写 `src_api ≠ 0`，`api_style_now` 直接走「声明过」那一支。
+> `g_api_resolved` 的取值域里没有 ANTHROPIC —— 协商状态机整族只服务 OpenAI 两腿
+> （见 `docs/anthropic-style-branch-audit.md` §5「不许动」）。
+
 `api_style_now` / `api_url_into` / `api_negotiate` / `api_lock` 四个函数实现这条链。
+
+**Anthropic Messages 腿的三个反直觉点**（协议事实见 [docs/anthropic-messages-spec.md](docs/anthropic-messages-spec.md)，
+接入设计见 [docs/anthropic-messages-support-design.md](docs/anthropic-messages-support-design.md)）：
+
+1. **`Authorization: Bearer` 是一等公民，`x-api-key` 才是 legacy 回退**。直觉上「Anthropic 就
+   该发 `x-api-key`」，但 OpenRouter 只认 Bearer、阿里云百炼走 `ANTHROPIC_AUTH_TOKEN`，而
+   DeepSeek 两个都吃。所以本仓默认发 Bearer，凭据链是 `ANTHROPIC_API_KEY` →
+   `ANTHROPIC_AUTH_TOKEN` → 提供方 `apiKeyEnv`；`--api-key` / `UYA_AGENT_API_KEY` 是显式，
+   一个字节都不覆盖。base_url 同理：只有**谁都没给过**（来源码 0）时才兜
+   `https://api.anthropic.com/v1`，提供方写了 `baseURL` 的一律跟随提供方。
+2. **`usage` 是累计值，字段级合并、后到者覆盖，绝不相加**。流式里 `message_start` 先给一份
+   input/cache 记账，随后可能有**多个** `message_delta` 各自带一份累计 usage；逐帧相加会把
+   token 数报成实际的几倍（会话累计、压缩阈值、`/status` 全跟着错）。
+3. **错误可能是一帧没有顶层 `type` 的裸 `{"error":{…}}`**。解析层如果只按 `data.type` 分派，
+   DeepSeek 的「等待生成超时」那一帧会被静默吞掉，症状是「流断了但没说为什么」。所以判据是
+   「有 `type` 按表走；没 `type` 但有 `error` 也按终局错误处理」，并且没见 `message_stop`
+   就断开必须算可重试的截断（`LlmStreamClosed`），而不是当成正常收尾。
 
 ### 4.9 错误分层
 
