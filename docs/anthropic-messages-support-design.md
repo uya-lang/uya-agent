@@ -171,12 +171,19 @@ P3 收尾即全量验收：`make check build selftest lint-size doc-cover` 五�
 由固定验收工人把 W4 树合入，再 `worktree finish` 合回 main。
 
 **W4 落地记录（实测）**：W4A（运行时）与 W4B（端到端）分两棵树并行做完，
-W4A 先合（`bde12a1`），W4B 后合。W4B 树里 `anthropic-nostream` 一条红是**已知
-依赖**（缺 W4A 的 `agent_parse_nonstream` 分支），合体后必须转绿 —— 验收口径：
-「W4B 树允许且仅允许这一条红、父树必须全绿」。`UYA_SELFTEST_ANTHROPIC_ONLY=1`
-是 W4B 新加的调试入口（只跑 anthropic 那几轮），别把它当 selftest-fast 的替代。
-W4B 实测：mock 的 mode 54/55/56/57/58 分别覆盖流式完整回合、非流式、压缩、
-子代理、标题五条腿；`/messages` 的 LLM 腿占 chat 轮次、搜索腿不占。
+W4A 先合（`bde12a1`），W4B 后合（`91e7f45`）。合体后 8 条基础检查全绿，但
+`UYA_SELFTEST_ANTHROPIC_ONLY=1` 唯一红点：`selftest[anthropic-compact] FAIL: mock
+server verdict 3`（压缩未产出 checkpoint；全量亦 `false: x19`）。根因已定位为
+**测试进程全局状态泄漏**：`round_run_api` 每轮不复位 `g_last_prompt_tokens` /
+`cmp_last_compact_step` / `cmp_last_compact_pressure` / `cmp_growth_base_tokens`；
+anthropic canned 回复带 usage（100+40=140）而 responses 不带（0 → 走字节估算），
+于是 anthropic-compact 的 pressure=140 < `cmp_pressure_limit(200)=160`，且 x16 的
+`cmp_last_compact_step=1` 在 x19（step=1）撞上 cooldown 2 步闸门 →
+`cmp_should_compact_ctx` 直接 false。修法：`round_run_api` 每轮复位上述四枚全局
+（测试侧、不改生产判据）。`UYA_SELFTEST_ANTHROPIC_ONLY=1` 是 W4B 新加的调试入口
+（只跑 anthropic 那几轮），别把它当 selftest-fast 的替代。W4B 实测：mock 的
+mode 54/55/56/57/58 分别覆盖流式完整回合、非流式、压缩、子代理、标题五条腿；
+`/messages` 的 LLM 腿占 chat 轮次、搜索腿不占。
 
 ## 6. 实现期发现的坑（P1/P2 落地时确认，后续工人照此）
 * `--dry-run`（`src/agent/ag_request_stream.uya:3491` `agent_dry_run`）会打印
@@ -203,4 +210,5 @@ W4B 实测：mock 的 mode 54/55/56/57/58 分别覆盖流式完整回合、非�
 | P2 | `7bda7cd` | 配置入口/凭据链/诊断/补全表/`e2e-api` anthropic 腿/DESIGN+README |
 | P2 | `0473d04` | 请求侧：`ag_anth_req.uya` + `build_model_request`/`build_headers`/`api_url_into` + 8 条用例 |
 | P3 | `6edc482` | 运行时：非流式分派 + style 三分 + retryx 409/`rate_limit_error` + `x-should-retry` |
-| P3 | 待合 | 端到端：mock `/messages` 分流 + `anthropic-nostream` + `e2e-anthropic` + 侧路 |
+| P3 | `91e7f45` | 端到端：mock `/messages` 分流 + `anthropic-nostream` + `e2e-anthropic` + 侧路 |
+| P3 fix | 进行中 | `round_run_api` 每轮复位压缩全局 → 修 `anthropic-compact` verdict 3 |
