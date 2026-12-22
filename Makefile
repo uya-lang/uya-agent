@@ -171,7 +171,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
        src/plugin/mcpcfg.uya src/plugin/mcprun.uya src/plugin/mcp.uya src/plugin/mcptool.uya \
        src/session/dshcfg.uya src/session/dshcred.uya src/session/dshdoc.uya src/session/dshfile.uya src/session/dshsave.uya src/session/dshsess.uya src/session/inbox.uya src/session/provcfg.uya src/session/modelx.uya src/session/procx.uya src/session/sessred.uya src/session/session.uya src/session/sessidx.uya src/session/sigx.uya src/session/stats.uya src/session/resprobe.uya \
-       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
+       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_checkapi.uya src/agent/ag_checkapi_wire.uya src/agent/ag_checkapi_openai.uya src/agent/ag_checkapi_anthropic.uya src/agent/ag_checkapi_run.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
        src/pm/pm_repo.uya src/pm/pm_store.uya src/pm/pm_ingest.uya src/pm/pm_seed.uya src/pm/pm_digest.uya \
        src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtworker.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya src/vcs/tmpsweep.uya \
        src/web/dshauth.uya src/web/dshget.uya src/web/webui.uya src/web/wsess.uya src/web/dwhchild.uya src/web/dwhmodel.uya src/web/dwhschema.uya src/web/dwhset.uya src/web/whost.uya src/web/websrv.uya src/web/webhttp.uya src/web/webpump.uya \
@@ -202,6 +202,10 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
 SRC += src/selftest/st_clip_incr.uya
 # P202：DSH 默认模型的 maxTokens 不泄漏到 env 覆盖后的模型
 SRC += src/selftest/st_maxtokens.uya
+# P204：/checkapi 的离线自测轮（只打 127.0.0.1，毫秒级）
+SRC += src/selftest/st_checkapi.uya
+# /checkapi 自测的假网关骨架与脚本化应答（st_checkapi.uya 的拆分片）
+SRC += src/selftest/st_checkapi_gw.uya
 OUT := build/uya-agent
 
 BASE ?= https://api.deepseek.com/v1
@@ -594,7 +598,7 @@ selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-
 #   * RETRY —— 要等退避窗口，改一行文档时它零信息量。
 # NET 传输层重试那几条腿（n0..n5）也不在这里：它们要等退避，由 `make e2e-retry` 单独覆盖。
 FAST_ROUNDS := TITLE DIFF TASKS SHELL SESS PANEL MODEL PM PERM GOAL EMPTY \
-               PROXY DNS MCP NOTIFY ASYNC WS TLS PROMBUDGET
+               PROXY DNS MCP NOTIFY ASYNC WS TLS PROMBUDGET CHECKAPI
 
 selftest-fast: build codegen-audit doc-audit doc-cover ui-audit e2e-version
 	@set -e; total=0; for r in $(FAST_ROUNDS); do \

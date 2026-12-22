@@ -356,7 +356,17 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 `ctrl+b` 是 tmux 前缀：`c` 新终端 · `n`/`p` 切 · `g`/`w` 窗口列表 · `x` 关 · `Esc` 取消）
 `/monitor`（build 与 monitor 之间切换；monitor 下代码文件不可写、文档放行）`/msg [sub-N <text>]`（给 worker 补一句话：运行中排队到
 下一步边界，已经跑完的用同一个会话续跑；裸命令列现役 worker）
-`/paste` `/fullscreen [on|off]` `/mouse on|off` `/proxy [on|off]` `/exit`（`/quit` 同义）
+`/paste` `/fullscreen [on|off]` `/mouse on|off` `/proxy [on|off]` `/checkapi [chat|responses|messages|all] [--out 证据.json] [--baseline kimi|claude]` `/exit`（`/quit` 同义）
+（`/checkapi`：**网关协议体检** —— 对你配的 `base_url` 逐项核对三族协议面：chat
+C1–C5 / responses R1–R4 / messages M1–M9，共 18 项，默认 `all`；messages 这一族
+本 agent 自己不使用，纯网关兼容性体检。约 8–30 个请求、1–2 分钟，`esc` 随时中止。
+18 项的「应当」基线是 **kimi-k3.1-pro 官方行为**：换模型族（claude-haiku 这类不带
+强制思考的）时契约族 C2/R2/R3/M6 会大面积 DIFF —— 那是基线不匹配不是网关故障，
+所以看模型族差异请以能力档（PASS/FAIL）为准。`--baseline kimi|claude` 显式选基线表，
+默认按模型名自动（模型名含 `claude` → Claude 表，否则 kimi 表）；Claude 表按
+Anthropic Messages 语义：C3/C4/R2–R4/M4 记 N/A，C2/M6 要 200 且真调了工具、
+M7–M9 用 content-block 缓存夹具。密钥只在请求头里，报告与
+`--out` 证据文件里都不会出现）
 （`/proxy`：`on`/`off` 立即生效 —— `on` 用启动时配的代理值重新走代理、`off` 本会话直连但
 **值留着**（`/proxy on` 开得回来）；裸命令看开/关、生效取值与能不能开回来。参数只认
 `on`/`off`，不做 `/proxy <url>`）
