@@ -2226,12 +2226,14 @@ e2e-accept-nudge: build
 #   ③ git status（只读）不算改动；写侧 git 照算；真实改动后 git status 再跑仍追加；
 #   ④ 退出码非 0 → 不追加；
 #   ⑤ UYA_AGENT_ACCEPT_CMD 生效（make test 追加 / make check 不追加），未设时内置表 make check 追加；
-#   ⑥ 文案不得再出现「验收命令已通过 / 不要再跑 / 提交并给出最终答复」，且必须带 [harness]。
+#   ⑥ 文案不得再出现「验收命令已通过 / 不要再跑 / 提交并给出最终答复」，且必须带 [harness]；
+#   ⑦ 内置表按 target **词首/整词**匹配：`make latest` / `make fastest`（只含 "test"
+#      子串）不追加，`make e2e-accept-note` / `make check-split` 这类前缀命中要追加。
 e2e-accept-note: build
 	@set -e; \
 	base=$(CURDIR)/build/e2e_accnote; \
 	rm -rf $$base; mkdir -p $$base/ws_ok $$base/ws_fail; \
-	printf 'all:\n\t@echo ALL-OK\ntoolchain:\n\t@echo TOOLCHAIN-OK\nweb-assets:\n\t@echo WEB-OK\ndebug:\n\t@echo DEBUG-OK\ntest:\n\t@echo TEST-OK\ncheck:\n\t@echo CHECK-OK\ncheck-split:\n\t@echo CHECK-SPLIT-OK\n' > $$base/ws_ok/Makefile; \
+	printf 'all:\n\t@echo ALL-OK\ntoolchain:\n\t@echo TOOLCHAIN-OK\nweb-assets:\n\t@echo WEB-OK\ndebug:\n\t@echo DEBUG-OK\ntest:\n\t@echo TEST-OK\ncheck:\n\t@echo CHECK-OK\ncheck-split:\n\t@echo CHECK-SPLIT-OK\nlatest:\n\t@echo LATEST-OK\nfastest:\n\t@echo FASTEST-OK\ne2e-accept-note:\n\t@echo ACCNOTE-OK\n' > $$base/ws_ok/Makefile; \
 	printf 'test:\n\t@echo TEST-FAIL; exit 1\n' > $$base/ws_fail/Makefile; \
 	run_case() { \
 		name=$$1; ws=$$2; want=$$3; acc=$$4; shift 4; \
@@ -2269,8 +2271,10 @@ e2e-accept-note: build
 	run_case decl_check_no $$base/ws_ok 0 "UYA_AGENT_ACCEPT_CMD=make test" "touch mut.txt" "make check"; \
 	run_case builtin_check $$base/ws_ok 1 "" "touch mut.txt" "make check"; \
 	run_case builtin_check_split $$base/ws_ok 1 "" "touch mut.txt" "make check-split"; \
+	run_case builtin_substr_no $$base/ws_ok 0 "" "touch mut.txt" "make latest" "make fastest"; \
+	run_case builtin_prefix_acc $$base/ws_ok 1 "" "touch mut.txt" "make e2e-accept-note"; \
 	run_case decl_bare_no $$base/ws_ok 0 "UYA_AGENT_ACCEPT_CMD=make test" "touch mut.txt" "make"; \
-	echo "e2e-accept-note: 通过（make test 才提醒；git 只读不算改动；非零退出不提醒；ACCEPT_CMD 生效；文案诚实）"
+	echo "e2e-accept-note: 通过（make test 才提醒；git 只读不算改动；非零退出不提醒；ACCEPT_CMD 生效；target 词首匹配；文案诚实）"
 
 # 终端标题开关（P22）回归：默认开；--no-title / UYA_AGENT_TITLE=0 都要在 --print-config 的
 # 来源列上看得出来（来源码与 cfg_src_name 同口径：default / env / cli），而且 CLI 压过 env。
