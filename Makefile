@@ -217,7 +217,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
 
 all: build
 
@@ -572,7 +572,7 @@ lint-size-all:
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
 # 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -2187,15 +2187,15 @@ e2e-config-flags: build
 		&& { echo "FAIL: 没给 --dsh-root 却读到了夹具的值"; exit 1; }; \
 	echo "e2e-config-flags: 通过（--dsh-home / --no-dsh-config / --strict-dsh-config / --dsh-root 都在加载前生效；没凭据时印出下一步）"
 
-# P55 收工提醒（--grace-steps 的锚点也靠它）：验收类命令在**改动之后**跑绿时，工具结果尾部要出现
-# 一行 `[acceptance] …`；三种反例都不该出现 —— 非验收类命令（`ls -la`）、以及**文本里出现过
+# P55 收工提醒（--grace-steps 的锚点也靠它）：疑似验收类命令在**改动之后**跑绿时，工具结果尾部要出现
+# 一行 `[harness] …`；三种反例都不该出现 —— 非验收类命令（`ls -la`）、以及**文本里出现过
 # make 但没有哪一段以验收命令开头**（`grep -n "make build" Makefile && echo ok`，第一版误报的形状）、
 # 以及「还没改动就跑验收」（这里由假网关的第一发 touch 之外的单测覆盖）。
 e2e-accept-nudge: build
 	@set -e; \
 	ws=$(CURDIR)/build/e2e_nudge_ws; \
 	rm -rf $$ws; mkdir -p $$ws; \
-	printf 'build:\n\t@echo NUDGE-BUILD-OK\n' > $$ws/Makefile; \
+	printf 'build:\n\t@echo NUDGE-BUILD-OK\ntest:\n\t@echo NUDGE-TEST-OK\n' > $$ws/Makefile; \
 	for spec in ACCEPT-NUDGE:1 ACCEPT-CONTROL:0 ACCEPT-FALSEPOS:0; do \
 		mode=$${spec%%:*}; want=$${spec##*:}; \
 		home=$(CURDIR)/build/e2e_nudge_home_$$mode; \
@@ -2205,18 +2205,72 @@ e2e-accept-nudge: build
 		sleep 0.4; \
 		port=$$(awk '/^PORT/{print $$2}' $(CURDIR)/build/e2e_nudge_gw_$$mode.log); \
 		if [ -z "$$port" ]; then echo "FAIL: 假网关没起来"; cat $(CURDIR)/build/e2e_nudge_gw_$$mode.log; kill $$gw 2>/dev/null || true; exit 1; fi; \
-		UYA_AGENT_API_KEY=k $(OUT) --no-dsh-config --no-stream --no-tui --quiet \
+		env -u UYA_AGENT_ACCEPT_CMD UYA_AGENT_API_KEY=k $(OUT) --no-dsh-config --no-stream --no-tui --quiet --no-worktree \
 			--base-url "http://127.0.0.1:$$port/v1" --api=chat --model mock-model \
 			--workspace $$ws --agent-home $$home --tls-verify=none \
 			"任务标记 $$mode" > $(CURDIR)/build/e2e_nudge_out_$$mode.txt 2>&1 || true; \
 		kill $$gw 2>/dev/null || true; \
 		log=$$(ls $$home/sessions/*/*/session.jsonl 2>/dev/null | head -1); \
 		if [ -z "$$log" ]; then echo "FAIL: $$mode 没有落会话日志"; cat $(CURDIR)/build/e2e_nudge_out_$$mode.txt; exit 1; fi; \
-		cnt=$$(grep -c "\[acceptance\] 验收命令已通过" $$log || true); \
+		cnt=$$(grep -c "\[harness\] 疑似验收命令刚跑绿" $$log || true); \
 		[ "$$cnt" = "$$want" ] || { echo "FAIL: $$mode 期望 $$want 条提醒，实际 $$cnt 条"; exit 1; }; \
 		grep -q "touch nudge_changed.txt" $(CURDIR)/build/e2e_nudge_gw_$$mode.log || { echo "FAIL: $$mode 的假网关没发改动类命令"; exit 1; }; \
 	done; \
 	echo "e2e-accept-nudge: 通过（验收类 → 1 条；ls -la / 文本里含 make 的非验收命令 → 0 条）"
+
+# P55 收工提醒的**误判**回归（2026-12 修复）：旧表把任何 make 都当验收 → 裸 make /
+# make toolchain / make web-assets / make debug 都诱导提前收工；新表收窄为真测试类，
+# 并新增 UYA_AGENT_ACCEPT_CMD 显式声明口。本目标用可脚本化假网关逐条钉住：
+#   ① 裸 make / make toolchain / web-assets / debug → 不追加；
+#   ② make test（改动后）→ 追加一次；未再改动再跑 → 不追加；改动后再跑 → 上限 2 条；
+#   ③ git status（只读）不算改动；写侧 git 照算；真实改动后 git status 再跑仍追加；
+#   ④ 退出码非 0 → 不追加；
+#   ⑤ UYA_AGENT_ACCEPT_CMD 生效（make test 追加 / make check 不追加），未设时内置表 make check 追加；
+#   ⑥ 文案不得再出现「验收命令已通过 / 不要再跑 / 提交并给出最终答复」，且必须带 [harness]。
+e2e-accept-note: build
+	@set -e; \
+	base=$(CURDIR)/build/e2e_accnote; \
+	rm -rf $$base; mkdir -p $$base/ws_ok $$base/ws_fail; \
+	printf 'all:\n\t@echo ALL-OK\ntoolchain:\n\t@echo TOOLCHAIN-OK\nweb-assets:\n\t@echo WEB-OK\ndebug:\n\t@echo DEBUG-OK\ntest:\n\t@echo TEST-OK\ncheck:\n\t@echo CHECK-OK\ncheck-split:\n\t@echo CHECK-SPLIT-OK\n' > $$base/ws_ok/Makefile; \
+	printf 'test:\n\t@echo TEST-FAIL; exit 1\n' > $$base/ws_fail/Makefile; \
+	run_case() { \
+		name=$$1; ws=$$2; want=$$3; acc=$$4; shift 4; \
+		cmdsfile=$$base/cmds_$$name.txt; : > $$cmdsfile; \
+		for c in "$$@"; do printf '%s\n' "$$c" >> $$cmdsfile; done; \
+		home=$$base/home_$$name; rm -rf $$home; mkdir -p $$home; \
+		ACCEPT_NOTE_CMDS_FILE=$$cmdsfile python3 testdata/mock_gateway_accept_note.py 0 > $$base/gw_$$name.log 2>&1 & \
+		gw=$$!; \
+		sleep 0.4; \
+		port=$$(awk '/^PORT/{print $$2}' $$base/gw_$$name.log); \
+		if [ -z "$$port" ]; then echo "FAIL: $$name 假网关没起来"; cat $$base/gw_$$name.log; kill $$gw 2>/dev/null || true; exit 1; fi; \
+		if [ -n "$$acc" ]; then \
+			env "$$acc" UYA_AGENT_API_KEY=k $(OUT) --no-dsh-config --no-stream --no-tui --quiet --no-worktree --base-url "http://127.0.0.1:$$port/v1" --api=chat --model mock-model --workspace "$$ws" --agent-home "$$home" --tls-verify=none "任务 $$name" > $$base/out_$$name.txt 2>&1 || true; \
+		else \
+			env -u UYA_AGENT_ACCEPT_CMD UYA_AGENT_API_KEY=k $(OUT) --no-dsh-config --no-stream --no-tui --quiet --no-worktree --base-url "http://127.0.0.1:$$port/v1" --api=chat --model mock-model --workspace "$$ws" --agent-home "$$home" --tls-verify=none "任务 $$name" > $$base/out_$$name.txt 2>&1 || true; \
+		fi; \
+		kill $$gw 2>/dev/null || true; \
+		log=$$(ls $$home/sessions/*/*/session.jsonl 2>/dev/null | head -1); \
+		if [ -z "$$log" ]; then echo "FAIL: $$name 没有落会话日志"; cat $$base/out_$$name.txt; exit 1; fi; \
+		cnt=$$(grep -o '\[harness\] 疑似验收命令刚跑绿' "$$log" | wc -l | tr -d ' '); \
+		[ "$$cnt" = "$$want" ] || { echo "FAIL: $$name 期望 $$want 条 [harness] 提醒，实际 $$cnt 条"; exit 1; }; \
+		if grep -q '验收命令已通过\|不要再跑\|提交并给出最终答复' "$$log"; then echo "FAIL: $$name 文案里还有旧断言/越权指令"; exit 1; fi; \
+		if [ "$$want" != "0" ]; then grep -q '未核对这是否真是本任务的验收命令' "$$log" || { echo "FAIL: $$name 提醒缺少诚实声明"; exit 1; }; fi; \
+	}; \
+	run_case noaccept_make $$base/ws_ok 0 "" "touch mut.txt" "make toolchain" "make web-assets" "make debug" "make"; \
+	run_case builtin_test $$base/ws_ok 1 "" "touch mut.txt" "make test"; \
+	run_case builtin_twice $$base/ws_ok 1 "" "touch mut.txt" "make test" "make test"; \
+	run_case builtin_gracemax $$base/ws_ok 2 "" "touch mut.txt" "make test" "touch mut2.txt" "make test" "touch mut3.txt" "make test"; \
+	run_case git_after_mod $$base/ws_ok 1 "" "touch mut.txt" "git status" "make test"; \
+	run_case git_readonly_no_mut $$base/ws_ok 1 "" "touch mut.txt" "make test" "git status" "make test"; \
+	run_case readonly_git_only $$base/ws_ok 0 "" "git status" "make test"; \
+	run_case wgit_counts $$base/ws_ok 1 "" "git add foo" "make test"; \
+	run_case exit_nonzero $$base/ws_fail 0 "" "touch mut.txt" "make test"; \
+	run_case decl_test $$base/ws_ok 1 "UYA_AGENT_ACCEPT_CMD=make test" "touch mut.txt" "make test"; \
+	run_case decl_check_no $$base/ws_ok 0 "UYA_AGENT_ACCEPT_CMD=make test" "touch mut.txt" "make check"; \
+	run_case builtin_check $$base/ws_ok 1 "" "touch mut.txt" "make check"; \
+	run_case builtin_check_split $$base/ws_ok 1 "" "touch mut.txt" "make check-split"; \
+	run_case decl_bare_no $$base/ws_ok 0 "UYA_AGENT_ACCEPT_CMD=make test" "touch mut.txt" "make"; \
+	echo "e2e-accept-note: 通过（make test 才提醒；git 只读不算改动；非零退出不提醒；ACCEPT_CMD 生效；文案诚实）"
 
 # 终端标题开关（P22）回归：默认开；--no-title / UYA_AGENT_TITLE=0 都要在 --print-config 的
 # 来源列上看得出来（来源码与 cfg_src_name 同口径：default / env / cli），而且 CLI 压过 env。
