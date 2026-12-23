@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""收工提醒假网关 —— 只用于验收「验收类命令跑绿后注入一行 [acceptance] 提醒」（§19 的 P55）。
+"""收工提醒假网关 —— 只用于验收「疑似验收命令跑绿后注入一行 [harness] 提醒」（§19 的 P55）。
 
 三轮脚本（模式由请求体里的关键字选）：
   第 1 轮：`touch nudge_changed.txt` —— **改动类**命令（提醒判据要求「改动之后」）
@@ -7,7 +7,7 @@
      `ACCEPT-CONTROL`  → `ls -la`（非验收类，提醒不该出现）
      `ACCEPT-FALSEPOS`  → `grep -n "make build" Makefile && echo ok`（文本里有 make，
                           但没有哪一段以验收命令开头 —— 这正是第一版误报的形状）
-     否则               → `make build`（验收类，跑绿之后应当出现提醒）
+     否则               → `make test`（内置表里的真验收类，跑绿之后应当出现提醒）
   第 3 轮：最终答案 `ACCEPT-DONE 模式=…`。
 
 这不是产品的一部分（产品是纯 Uya，只依赖 Uya 标准库）；它只是本地验收用的假端点。
@@ -82,14 +82,14 @@ class Handler(BaseHTTPRequestHandler):
             elif "ACCEPT-FALSEPOS" in text:
                 STATE["cmds"].append('grep -n "make build" Makefile && echo ok')
             else:
-                STATE["cmds"].append("make build")
+                STATE["cmds"].append("make test")
         if not STATE["cmds"]:
             if "ACCEPT-CONTROL" in text:
                 second = "ls -la"
             elif "ACCEPT-FALSEPOS" in text:
                 second = 'grep -n "make build" Makefile && echo ok'
             else:
-                second = "make build"
+                second = "make test"
             STATE["cmds"] = ["touch nudge_changed.txt", second]
         print("REQ %d path=%s stream=%s bytes=%d cmds=%s"
               % (STATE["n"] + 1, self.path, stream, len(raw), STATE["cmds"]), flush=True)
