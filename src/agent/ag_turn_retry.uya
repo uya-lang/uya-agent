@@ -34,6 +34,14 @@
 // P176：闸门之前再加一手 —— 上游按**路径**点名某一项（`input/<N>/<field>`）时，
 // 先修掉那一条再发一次（`turn_retry_try_heal`），修不动才走 3 次闸门。为什么值得：
 // 「同一个坏请求原样重发」不会自愈，而修一次就有机会过去。四条硬边界写在文件末尾。
+//
+// P210：同一手里再加一条**摘图自愈** —— 网关回 `invalid_image_data`（图片解码或压缩
+// 失败）时，把本次请求的图片附件摘掉、纯文本重发一次（`tr_img_heal`），并在屏幕上点名
+// 「被拒的是内联图片这一整类」+ 四条出路。为什么不能照旧走「自动继续」：图一直留在
+// 历史里，之后**每一回合**都会吃同一个 400（用户现场的 `reason:"protocol-error" rc:3`
+// 就是这么烧掉的）。为什么**只摘一次**：实测那是网关侧的图片通道故障（同一份字节在
+// 一个模型组 13/13 全收、另一个在失败窗口内 6/6 全拒，与图的大小/格式无关），窗口内
+// 连发图片必全拒 ⇒ 任何「隔几秒再带图试」都是烧钱。判据在 `net/retryx::rtx_invalid_image`。
 
 // 出厂预算 = **不限次数**（与传输层重试同一个值）。理由见文件头 ②：任何固定次数都只是把
 // 「人还得再敲一次继续」往后挪几格。
@@ -406,6 +414,9 @@ export fn turn_retry_sig_reset() void {
     g_tr_heal_used = false;
     g_tr_heal_item = 0;
     g_tr_heal_field_len = 0;
+    // P210：「已经摘过一次图」同样跟着「连续」清零（同一条纪律：放 `turn_retry_clear`
+    // 里等于每一发都允许再摘一次，那颗钉子会被锤成死循环）。
+    g_tr_img_used = false;
 }
 
 // 历史的**真实**条数：把尾部由本机制注入的「继续」剥掉再数。
@@ -527,6 +538,14 @@ fn tr_no_heal_note() void {
     out_diag("no-self-heal" as &const byte,
         "  上游 body（前 200 字节）：" as &const byte,
         &g_tr_fail_body[0] as &const byte, show);
+    // P210：网关拒收图片那一档，下一步**不是** /compact —— 被拒的是内联图片这一整类
+    // （网关侧故障，与图的大小/格式无关），压历史压不掉它，同一个 400 还会回来。
+    if tr_img_body_hit() {
+        out_err("  被拒的是**内联图片**这一整类（该模型组的图片通道当前全拒），");
+        out_err("不是你的图坏了 —— 压历史与再发一次都救不了它。\n");
+        tr_img_ways_out();
+        return;
+    }
     out_err("  下一步：/compact 压小上下文，或 /new 开个新会话；");
     out_err("也可以 /continue 手动再试一次\n");
 }
@@ -548,7 +567,7 @@ export fn turn_retry_gate(h: &const History, rc: i32, attempt: i32) bool {
         tr_sig_capture(rc, hl);
         g_tr_sig_n = 1;
     }
-    if g_tr_sig_n < TR_SIG_STOP {
+    if g_tr_sig_n < TR_SIG_STOP && !tr_img_stop_now(h) {
         return false;
     }
     tr_no_heal_note();
@@ -869,6 +888,13 @@ export fn turn_retry_try_heal(h: &History, rc: i32, attempt: i32) bool {
     if !tr_sig_eligible(rc) {
         return false;   // 网络错 / 截断 / 空响应：没有路径可言（边界③）
     }
+    // P210：网关拒收图片 ⇒ 摘掉本次请求里的附件表、纯文本重发这一发。
+    // 排在路径修复**之前**：`invalid_image_data` 那句不给 item 路径，而它要动的东西
+    // （附件表）与路径修复要动的东西（工具条目）没有交集 —— 先摘图，别把一发请求
+    // 改两处（改两处就没法归因「是哪一手救回来的」，账也记不成一条）。
+    if tr_img_heal(h, rc, attempt) {
+        return true;
+    }
     var n: usize = 0;
     var field: [byte: TR_HEAL_FIELD_MAX] = [0: TR_HEAL_FIELD_MAX];
     var flen: usize = 0;
@@ -910,6 +936,212 @@ export fn turn_retry_try_heal(h: &History, rc: i32, attempt: i32) bool {
     tr_heal_log(n, how);
     // 这一次自动继续的 `outcome` 用新名字（`healed`）：事后分得清「修了才成」与
     // 「原样再发」。`attempt` 与 `backoffMs=0` 与闸门那条同口径（没退避）。
+    tr_log(attempt, 0, rc, TR_OUT_HEALED);
+    return true;
+}
+
+// ============================================================
+// P210：网关拒收图片 ⇒ 摘掉附件、纯文本重发一次
+//
+// 现场（用户报的「连着好几个回合全在烧同一个请求」）：网关回
+//   HTTP 400 {"error":{"message":"图片解码或压缩失败，…","type":"invalid_image_data"}}
+// 而回合级把它当普通协议错 —— 替人打一句「继续」再跑一回合，历史里那张图**一个字节
+// 都没变**，于是同一句 400 又来一遍：`turn/retry` 里两条 `retry` + 一条 `no-self-heal`，
+// 用户那边只看见 HTTP 400，不知道是挂上来的图被拒、也不知道该怎么办。
+//
+// 实测定性（探针同批跑出来的结论）：这**不是图的问题**。同一份逐字节相同的 PNG，
+// 在同一个网关的两个模型组上一个 13/13 全收且识别正确，另一个在失败窗口内 6/6 全拒；
+// 而且窗口内 1×1 的 PNG、真 JPEG、转码后的 JPEG 一律同样 400 —— 没有任何可对齐的
+// 字节/像素阈值，成败只取决于**时间窗口**；同一窗口里 text-only 请求照样 200。所以
+// 下面的话术一律按「网关侧图片通道故障」写（**不**建议缩图/转码 —— 实测无效），
+// 自愈摘图后**只发文本、不再带图重试**（窗口内连发图片必全拒）。
+//
+// 与 P176 那一手同一条思路（**改得动就别原样重发**），但动的是另一个东西：这里坏的是
+// user 条目上的附件表（`Msg.extra`；构请求时 `agent_emit_images_json` 按它读盘、base64、
+// 拼 `image_url` / `input_image`）。摘掉它 ⇒ 同一条消息的**正文**照发（那是人打过的话，
+// 一个字都不许丢），而这一发与上一发**不再逐字节相同** —— 这才叫自愈。
+//
+// 四条硬边界（与 P176 同一条纪律，一条都别松）：
+//   ① 只摘**一次**：摘完还吃同一个 400 ⇒ 摘图救不了它，当场落闸（`tr_img_stop_now`），
+//      不再等「同签名连续 3 次」—— 那一档是给「我们改不动」的错留的；
+//   ② 只动 `role == user` 且**解析得出附件项**的 extra：tool_calls 原文与 tool_call_id
+//      也存在同一个字段里，误清就是破坏配对（比不修更糟，见 §19.11）；
+//   ③ 历史里没有图可摘 ⇒ 不自欺说「摘过了」，直接落闸并给可执行话术；
+//   ④ 落账照旧**只追加**：`turn/retry.outcome` 复用已有的 `healed`，`turn/heal` 事件
+//      多一种 `how=detach-images` 与 `reason=invalid-image`（老的读法按 key 取值）。
+//
+// 为什么**不**顺手清 `g_pending_imgs`（待发图）：那是还没发出去的东西，不属于本次请求，
+// 清它等于偷偷丢掉用户刚挂的图。要清它有自己的入口（`/image clear`）—— 诊断里给这条
+// 出路就够了。
+// ============================================================
+
+// 这一次自动继续序列里「已经摘过一次图了吗」（边界①）。与 `g_tr_heal_used` 同一条
+// 复位纪律：只在 `turn_retry_sig_reset` 里清（理由见那里的注释）。
+var g_tr_img_used: bool = false;
+
+// 闸门落的这一次是不是「网关拒收图片」。判据只有 `net/retryx::rtx_invalid_image`
+// 那一份真值（这里不另写一遍关键词）。`g_tr_fail_body` 是上游原文的前缀副本（定长
+// 数组），包一个**只读视图**递过去：不拷贝、不接管所有权，所以也绝不 buf_free 它
+// （与 `st_tls_ca.uya` 那个同名手法一致）。
+fn tr_img_body_hit() bool {
+    if g_tr_fail_body_len == 0 {
+        return false;
+    }
+    var view: Buf = Buf{
+        ptr: &g_tr_fail_body[0],
+        len: g_tr_fail_body_len,
+        cap: TR_FAIL_BODY_KEEP,
+    };
+    return rtx_invalid_image(&view);
+}
+
+// 这条消息带不带**真的**图片附件（边界②的判据）。与构请求那一侧同源：
+// `role == user && extra_len > 0` 是「带附件的 user 条目」的形状（见
+// `build_chat_request` 的 `is_user_img`），而只有解析得出附件项的那些才真的会被
+// 发出去 —— 解析不出来的 extra 本来就发不出去，摘它等于白丢用户的东西。
+fn tr_msg_has_imgs(m: &const Msg) bool {
+    if m.role != ROLE_USER || m.extra_len == 0 {
+        return false;
+    }
+    var list: ImgList = imgx_list_new();
+    defer { imgx_list_free(&list); }
+    return imgx_list_parse(m.extra as &const byte, m.extra_len, &list);
+}
+
+// 本次请求里带图片的历史条目数（只数、不改）。闸门用它分辨「还能摘」与「没得摘」。
+// 为什么不复用 `agent_request_img_extra`（那已经算过一遍字节）：它回答的是「装得下吗」，
+// 这里回答的是「摘得掉吗」，两个口径迟早分叉 —— 而且它把附件的**字节数**算进去，
+// 我们只要条数。
+fn tr_img_count(h: &const History) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < h.len {
+        if tr_msg_has_imgs(msg_at(h, i)) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 摘图之后这一发要不要**当场**落闸（边界①③）：摘过一次还是同一个 400，或者
+// 历史里根本没图可摘。其余情况照旧交给「同签名连续 3 次」那道账。
+fn tr_img_stop_now(h: &const History) bool {
+    if !tr_img_body_hit() {
+        return false;
+    }
+    if g_tr_img_used {
+        return true;
+    }
+    return tr_img_count(h) == 0;
+}
+
+// 动作：把带附件的 user 条目的 extra 摘掉（正文一个字不动 ⇒ 纯文本重发）。
+// 为什么必须 free 且同步 `h.bytes`：extra 是 `hist_push_msg_full` 拷进历史的堆内存
+// （所有权在历史），只清长度不 free 就是每摘一次漏一片；而 `h.bytes` 漏减会让压缩的
+// 保留量单调偏大（踩坑 162，见 `History.bytes` 的注释）。
+// 为什么返回**条数**而不是 bool：屏幕上那句「摘掉了 N 条图」是人唯一能核对的数字。
+fn tr_img_detach(h: &History) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while i < h.len {
+        if tr_msg_has_imgs(msg_at(h, i)) {
+            const m: &Msg = msg_at_mut(h, i);
+            h.bytes = h.bytes - m.extra_len;
+            if (m.extra as usize) != 0 {
+                free(m.extra as &void);
+            }
+            m.extra = null;
+            m.extra_len = 0;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 四条出路（自愈与落闸**共用一份话术**：两处各写一遍迟早分叉）。
+// ⚠ 措辞是**网关侧故障**口径，不是「你的图坏了」：实测同一份逐字节相同的 PNG 在同一个
+// 网关的两个模型组上一个 13/13 全收、另一个在失败窗口内 6/6 全拒，且 1×1 的图、真
+// JPEG、转码后的 JPEG 一律同样被拒 —— **没有任何可对齐的字节/像素阈值**，成败只取决于
+// 时间窗口。所以这里**不许**建议「缩图 / 转 JPEG 再挂」（实测无效，只会让用户白折腾
+// 一轮），也不许暗示畸形或超限（那是挂图那一层的口径，见 §13.1）。四条的分工：
+//   ① `/image clear` 管「本轮就别带图了」（待发图与历史里的图都算）；
+//   ② `/model` 管「换一个图片路实测可用的模型」（同网关、实测收图正常那一组）；
+//   ③ 稍后再发管「窗口自己会恢复」——这是**唯一**让「带图重发」成立的情形，所以必须
+//      由人来发，机器不许在这个回合里自动再带图试（见边界①）；
+//   ④ `--no-input-image` / `UYA_AGENT_INPUT_IMAGE=0` 管「这个模型压根不该收图」，
+//      与挂图被拒那两条回执（`agent_attach_no_vision_notice`）同一个口径。
+fn tr_img_ways_out() void {
+    out_err("  四条出路：/image clear 本轮去图；/model 换到图片路实测可用的模型");
+    out_err("（同网关的 deepseek-v4-flash 实测收图正常）；\n");
+    out_err("  稍后等该模型组的图片通道恢复再发（本轮不会自动带图重试）；");
+    out_err("--no-input-image 或 UYA_AGENT_INPUT_IMAGE=0\n");
+    out_err("  彻底关掉这个模型收图（文本请求不受这个窗口影响）\n");
+}
+
+// 自愈那一发上屏的行：说清「被拒的是**内联图片**这一整类，不是用户那张图」+ 已摘图
+// 重发。别只报 HTTP 400 —— 用户那边看不出是挂上来的图被拒。
+// 走 out_err（转录）与 `tr_heal_note` 同一条路子：--quiet 也照打。
+fn tr_img_heal_note(k: usize) void {
+    out_err("[turn-retry] 网关（HTTP ");
+    out_err_dec(g_tr_fail_status as usize);
+    out_err("）拒收**内联图片**：该模型组的图片通道当前拒绝所有图片，");
+    out_err("不是你的图坏了\n");
+    out_err("  已摘掉本次请求里的 ");
+    out_err_dec(k);
+    out_err(" 条图片附件，纯文本重发这一发（实测文本不受影响）\n");
+    tr_img_ways_out();
+}
+
+// 同一条账进会话日志（`turn/heal` 事件族，`how=detach-images`）。这里没有 item 可言
+// （网关不给路径），给的是摘掉的**条数**与被拒的状态码；字段全是新增，老事件形状不动。
+fn tr_img_heal_log(k: usize) void {
+    if !g_sess.save {
+        return;
+    }
+    var ev: Buf = buf_new(256);
+    defer { buf_free(&ev); }
+    if !sess_begin(&g_sess, "turn/heal", &ev) {
+        return;
+    }
+    _ = buf_append_cstr(&ev, "{\"turn\":");
+    _ = buf_append_i64(&ev, g_turn as i64);
+    _ = buf_append_cstr(&ev, ",\"images\":");
+    _ = buf_append_u64(&ev, k as u64);
+    _ = buf_append_cstr(&ev, ",\"status\":");
+    _ = buf_append_i64(&ev, g_tr_fail_status as i64);
+    _ = buf_append_cstr(&ev, ",\"how\":");
+    const hn: &const byte = "detach-images" as &const byte;
+    _ = jw_str_into(&ev, hn, bufx_cstr_len(hn));
+    _ = buf_append_cstr(&ev, ",\"reason\":");
+    const rs: &const byte = "invalid-image" as &const byte;
+    _ = jw_str_into(&ev, rs, bufx_cstr_len(rs));
+    _ = buf_append_cstr(&ev, "}");
+    _ = sess_end(&g_sess, &ev);
+}
+
+// 摘图自愈的**唯一**入口（`turn_retry_try_heal` 在路径修复之前调它）。
+// 返回 true = 摘掉了、这一发重发（不退避、不压「继续」：历史不需要模型接着说话）。
+// `g_tr_img_used` 在**动手之前**就置位：摘得成与摘不动都算这条路用过了 —— 闸门那侧
+// 靠这一位决定要不要当场落闸（边界①）。摘图只改 extra、不改历史**条数**，所以闸门
+// 的签名照旧连着数，不必像 drop 那样 `tr_sig_rebase`。
+fn tr_img_heal(h: &History, rc: i32, attempt: i32) bool {
+    if !tr_img_body_hit() {
+        return false;   // 不是「图坏了」那一档：历史一个字都不动
+    }
+    if g_tr_img_used {
+        return false;   // 已经摘过一次（边界①：同一条出路不试第二遍）
+    }
+    g_tr_img_used = true;
+    const k: usize = tr_img_detach(h);
+    if k == 0 {
+        return false;   // 边界③：没得摘 ⇒ 别说「修好了」，交给闸门落闸
+    }
+    tr_img_heal_note(k);
+    tr_img_heal_log(k);
+    // `outcome` 复用 `healed`（P176 那一位）：事后靠 `turn/heal.how` 分「修路径」与
+    // 「摘图」。`backoffMs=0` 与闸门那条同口径（没退避：这一发立刻重发）。
     tr_log(attempt, 0, rc, TR_OUT_HEALED);
     return true;
 }
