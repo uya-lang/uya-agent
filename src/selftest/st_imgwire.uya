@@ -1,0 +1,728 @@
+// src/selftest/st_imgwire.uya — selftest 的图片上线腿：钉住「发出去的图 == 落盘的图」
+//
+// 本文件：img-sniff 轮的第 15 段（入口 iw_round，由 st_tty_sse.uya::img_round 调）——
+//   自造 PNG 夹具（iw_png：签名 + IHDR + zlib stored 块的 IDAT + 可选 tEXt + IEND，
+//   每个 chunk 的 CRC 真算）、逐 chunk 校验（iw_audit）、落盘→读回对账（iw_disk）、
+//   附件表进历史（iw_history）、两种协议各构一次请求（iw_requests → build_model_request
+//   → agent_emit_images_json 的 resp_style 两档）、抠 data URI 并逐字节对账
+//   （iw_payload / iw_b64_dec / iw_dec_ok / iw_shape_ok）。
+// 不变量：① **只走真实链路** —— 请求体一律由 build_model_request 产出，本文件绝不
+//   自搓一份「长得像」的 JSON；② 夹具**自造且可重复**（像素值按位置算，不用随机数、
+//   不读外部文件），三张分别钉 len%3 == 0 / 1 / 2（覆盖 base64 的 rem 尾巴）且都
+//   > 64 KiB（大图才会让 imgx_load 走满几轮 65536 分块读）；③ 判据是**无损**：长度 +
+//   memcmp（坏了要报首个差异偏移）+ sha256 三口径，且解回来的字节仍须逐 chunk CRC
+//   合法、imgx_mime(kind) 与实字节嗅探出的格式一致（防「后缀 png、里面是 jpeg」）；
+//   ④ 容量必须**不溢出**：build_model_request 返回 true 且 req.len+1 ≤
+//   request_bytes_needed（jw_overflow 为假），另配一条反证钉住「明显装不下时一定报
+//   REQ_BUILD_FAIL_OVERFLOW」—— jw_* 溢出是静默丢弃，不许它变成「发出去半张图」；
+//   ⑤ 只断言、不留全局状态（不碰 g_pending_imgs / 历史，只往 build/selftest_imgwire
+//   写夹具文件）。
+// 依赖：st_tty_sse.uya 的既有小工具（ty_fail）与 agent/ag_config 的 out_err /
+//   out_err_dec；media/imgx（imgx_sniff / imgx_mime / imgx_store / imgx_load /
+//   imgx_list_* / imgx_id_of / imgx_at）；agent/ag_tools_schema
+//   （build_model_request / request_bytes_needed / agent_request_img_extra /
+//   request_build_fail_kind）；foundation/bufx（Buf / buf_* / bufx_*）与
+//   jsonx 的 jw_overflow 口径。
+// 命名：`iw_`（image wire）。本仓是合并命名空间，前缀就是归属标记 —— 这一族只在
+//   自测里活，生产代码不许调。
+//
+// 为什么单开一片：img-sniff 轮所在的 st_tty_sse.uya 改动前就已是 2215 行，再加
+//   ~700 行等于新造一条最大欠账（AGENTS.md 第一条硬指标是 ≤2000 物理行，而
+//   make lint-size 只量新增行与新文件、量不到它）。按 CODING.md §1.3 的口径
+//   **只搬移、不重写**：函数体逐行未动，只把 img_wire_ 前缀统一改成 iw_，切点落在
+//   段落 banner 上。
+
+// ============================================================
+// iw-wire（本轮）：钉住「**发出去的图 == 落盘的图**」
+//
+// 现场：模型网关回 `HTTP 400 invalid_image_data`（「图片解码或压缩失败」），而
+// 落盘那张 PNG 本身结构完好（逐 chunk CRC 全过）。JSON 坏不了（坏了解析就 400
+// 在别处），剩下的唯一怀疑是「读文件 → base64 → data URI → 写进 JSON → 发出去」
+// 这条路上把**字节**弄坏了 —— 坏了 JSON 依然合法、图解不开，症状正好吻合。
+//
+// 所以这一腿全程走**真实链路**，不复刻任何一步：
+//   自造真 PNG → `imgx_store` 落盘 → `imgx_load` 读回 → 附件 JSON（`imgx_list_json`）
+//   进 user 消息的 extra → `request_bytes_needed` 开缓冲 → `build_model_request`
+//   （chat / responses 各一次，内部就是 `agent_emit_images_json` 的两种形状）
+//   → 从产出的 body 里抠出 `data:<mime>;base64,` 那段 → 严格 base64 解码
+//   → 与原字节逐字节比（长度 + memcmp + sha256）→ 再按 PNG 规范逐 chunk 验 CRC
+//   与 MIME。
+// 夹具是**自造、可重复**的一张真 PNG：8-bit RGB，IDAT 走 zlib 的 stored（不压缩）
+// 块 —— 本仓没有 deflate 编码器（imgx 头注释那条），但 stored 块只要长度/补码
+// 写对就是合法 zlib 流，于是不需要任何压缩器也能产出一张**网关真能解码**的 PNG；
+// 每个 chunk 的 CRC 都是真算的。体积刻意 >64 KiB：`imgx_load` 按 65536 一块读，
+// 小图一辈子只走一轮循环，恰恰测不到分块拼接。
+// 解码器也自带一份（不用 std.encoding.base64 的 decode）：拿同一套表自检 = 没检，
+// 而且这里要的是**严格**——出现换行/空格/URL-safe 的 -_/padding 个数不对一律算坏。
+// ============================================================
+
+// 逐位 CRC-32（IEEE / ZIP，也就是 PNG chunk 用的那个）的可续算形式：
+// 返回**未做末尾异或**的中间值，好让「类型 + 数据」两段分开喂（PNG 的 CRC 不
+// 含长度字段）。不用 std.crypto.crc32 —— 那个模块全仓无人 use、没被链进来，
+// 为一个自测夹具拖一份 256 项表进依赖表不值当；逐位版 8 次/字节，400 KB 也就
+// 几毫秒。
+fn iw_crc32_run(crc: u32, p: &const byte, n: usize) u32 {
+    var v: u32 = crc;
+    var i: usize = 0;
+    while i < n {
+        v = v ^ (p[i] as u32);
+        var k: i32 = 0;
+        while k < 8 {
+            if (v & 1u32) != 0u32 {
+                v = (v >> 1) ^ 0xedb88320u32;
+            } else {
+                v = v >> 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return v;
+}
+
+// adler32（zlib 尾部那个，模 65521）
+fn iw_adler32(p: &const byte, n: usize) u32 {
+    var a: u32 = 1u32;
+    var b: u32 = 0u32;
+    var i: usize = 0;
+    while i < n {
+        a = (a + (p[i] as u32)) % 65521u32;
+        b = (b + a) % 65521u32;
+        i = i + 1;
+    }
+    return (b << 16) | a;
+}
+
+// 往 Buf 尾追加一个大端 u32（PNG 的长度与 CRC 字段都是大端）
+fn iw_be32(out: &Buf, v: u32) void {
+    var k: i32 = 0;
+    while k < 4 {
+        const sh: i32 = 24 - (8 * k);
+        _ = buf_append_byte(out, ((v >> sh) & 255u32) as byte);
+        k = k + 1;
+    }
+}
+
+// 往字节数组的 off 处写一个大端 u32（IHDR 的宽与高）
+fn iw_put_be32(p: &byte, off: usize, v: u32) void {
+    var k: usize = 0;
+    while k < 4 {
+        const sh: i32 = 24 - (8 * (k as i32));
+        p[off + k] = ((v >> sh) & 255u32) as byte;
+        k = k + 1;
+    }
+}
+
+// 从字节数组的 off 处读一个大端 u32（逐 chunk 校验读长度与 CRC）
+fn iw_get_be32(p: &const byte, off: usize) u32 {
+    var v: u32 = 0u32;
+    var k: usize = 0;
+    while k < 4 {
+        v = (v << 8) | (p[off + k] as u32);
+        k = k + 1;
+    }
+    return v;
+}
+
+// 一条 PNG chunk：长度（大端，不含类型与 CRC）+ 类型 + 数据 + CRC。
+// CRC 覆盖「类型 + 数据」，所以先把两段一起喂进 crc32_run 再落笔。
+fn iw_chunk(out: &Buf, typ: &const byte, p: &const byte,
+    n: usize) void {
+    _ = iw_be32(out, n as u32);
+    var crc: u32 = iw_crc32_run(0xffffffffu32, typ, 4);
+    crc = iw_crc32_run(crc, p, n);
+    _ = buf_append(out, typ, 4);
+    _ = buf_append(out, p, n);
+    _ = iw_be32(out, crc ^ 0xffffffffu32);
+}
+
+// 决定性的像素流：每行一个 filter 0（None）+ 3*w 字节，值按位置算出来
+// —— 不用随机数，两次跑出来的字节一模一样（自测要能重复）。
+fn iw_pixels(w: usize, hgt: usize, out: &Buf) void {
+    buf_reset(out);
+    const M256: usize = 256 as usize;
+    const span: usize = w *% 3;
+    var r: usize = 0;
+    while r < hgt {
+        _ = buf_append_byte(out, 0);
+        const a1: usize = r *% 131;
+        var c: usize = 0;
+        while c < span {
+            const a2: usize = c *% 37;
+            const v: usize = (a1 +% a2 +% 7) % M256;
+            _ = buf_append_byte(out, v as byte);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+}
+
+// 把 usize 的低 16 位按**小端**写进 Buf（zlib stored 块的 LEN 与 NLEN）
+fn iw_le16(out: &Buf, v: usize) void {
+    const M256: usize = 256 as usize;
+    _ = buf_append_byte(out, (v % M256) as byte);
+    _ = buf_append_byte(out, ((v / M256) % M256) as byte);
+}
+
+// 造一张**真** PNG：签名 + IHDR + IDAT（zlib stored 块）+ 可选 tEXt + IEND。
+// pad = tEXt 的填充字节数，用来把总长精确凑到 len%3 的某一档（钉住 base64 的
+// rem==1 / rem==2 尾巴 —— 每加 1 个填充字节总长正好 +1，所以 0..2 一定覆盖全）。
+fn iw_png(w: usize, hgt: usize, pad: usize, out: &Buf) void {
+    buf_reset(out);
+    const sig: [byte: 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    _ = buf_append(out, &sig[0], 8);
+    var ih: [byte: 13] = [0: 13];
+    iw_put_be32(&ih[0], 0, w as u32);
+    iw_put_be32(&ih[0], 4, hgt as u32);
+    ih[8] = 8;      // bit depth = 8
+    ih[9] = 2;      // color type = 2（truecolor RGB，无 alpha、无调色板）
+    iw_chunk(out, "IHDR" as &const byte, &ih[0], 13);
+    const rowlen: usize = 1 +% (w *% 3);
+    var raw: Buf = buf_new(hgt *% rowlen +% 16);
+    defer { buf_free(&raw); }
+    iw_pixels(w, hgt, &raw);
+    var z: Buf = buf_new(raw.len + 64);
+    defer { buf_free(&z); }
+    _ = buf_append_byte(&z, 120);    // CMF = 0x78（deflate，32K 窗口）
+    _ = buf_append_byte(&z, 1);      // FLG = 0x01（0x7801 是 31 的整倍数）
+    var off: usize = 0;
+    while off < raw.len {
+        var ln: usize = raw.len - off;
+        if ln > 65535 {
+            ln = 65535;              // stored 块的 LEN 是 16 位
+        }
+        var hdr: byte = 0;
+        if off + ln >= raw.len {
+            hdr = 1;                 // BFINAL
+        }
+        _ = buf_append_byte(&z, hdr);
+        iw_le16(&z, ln);
+        const nl: usize = 65535 - ln;    // NLEN = ~LEN（16 位取反）
+        iw_le16(&z, nl);
+        if !buf_append_span(&z, raw.ptr as &const byte, off, ln) {
+            return;
+        }
+        off = off + ln;
+    }
+    const ad: u32 = iw_adler32(raw.ptr as &const byte, raw.len);
+    _ = iw_be32(&z, ad);
+    iw_chunk(out, "IDAT" as &const byte, z.ptr as &const byte, z.len);
+    if pad > 0 {
+        var tx: Buf = buf_new(pad + 16);
+        defer { buf_free(&tx); }
+        _ = buf_append(&tx, "selftest" as &const byte, 8);
+        _ = buf_append_byte(&tx, 0);
+        var k: usize = 0;
+        while k < pad {
+            _ = buf_append_byte(&tx, 32);
+            k = k + 1;
+        }
+        iw_chunk(out, "tEXt" as &const byte, tx.ptr as &const byte,
+            tx.len);
+    }
+    iw_chunk(out, "IEND" as &const byte, "IEND" as &const byte, 0);
+}
+
+// 逐 chunk 走一遍（现场那句「逐 chunk CRC 通过」用的就是这条判据）。
+// 0 = 完好；1 签名不对；2 长度越界；3 CRC 不符；4 没以 IEND 收尾/有零头。
+// bad 回填**第一个**坏点在整份字节里的偏移（真坏了就能说清差在哪）。
+fn iw_audit(p: &const byte, n: usize, bad: &usize) i32 {
+    const sig: [byte: 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    bad[0] = 0;
+    if n < 8 || !bufx_mem_eq(p, &sig[0], 8) {
+        return 1;
+    }
+    var i: usize = 8;
+    var last_iend: bool = false;
+    while i + 12 <= n {
+        const ln: usize = iw_get_be32(p, i) as usize;
+        if ln > n - i - 8 {
+            bad[0] = i;
+            return 2;
+        }
+        var crc: u32 = iw_crc32_run(0xffffffffu32,
+            imgx_at(p, i + 4), 4);
+        crc = iw_crc32_run(crc, imgx_at(p, i + 8), ln);
+        if (crc ^ 0xffffffffu32) != iw_get_be32(p, i + 8 + ln) {
+            bad[0] = i + 8 + ln;
+            return 3;
+        }
+        last_iend = bufx_mem_eq(imgx_at(p, i + 4), "IEND" as &const byte, 4);
+        i = i + 12 + ln;
+    }
+    if i != n || !last_iend {
+        bad[0] = i;
+        return 4;
+    }
+    return 0;
+}
+
+// 在 hay 里找 C 串 needle（自带长度，不用切片的「第二项是长度」那套口径）
+fn iw_index(hay: &const byte, hn: usize, nd: &const byte,
+    from: usize) isize {
+    const nl: usize = bufx_cstr_len(nd);
+    var i: usize = from;
+    while i + nl <= hn {
+        var k: usize = 0;
+        while k < nl && hay[i + k] == nd[k] {
+            k = k + 1;
+        }
+        if k == nl {
+            return i as isize;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// 第一个不同的字节下标（全同则返回 n）—— 报告「差在哪个偏移」用
+fn iw_first_diff(a: &const byte, b: &const byte, n: usize) usize {
+    var i: usize = 0;
+    while i < n {
+        if a[i] != b[i] {
+            return i;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// 标准字母表（62/+ 与 /；'=' 由调用侧当 padding 处理）
+fn iw_b64_val(c: byte) i32 {
+    if c >= 65 as byte && c <= 90 as byte {
+        return (c as i32) - 65;
+    }
+    if c >= 97 as byte && c <= 122 as byte {
+        return (c as i32) - 97 + 26;
+    }
+    if c >= 48 as byte && c <= 57 as byte {
+        return (c as i32) - 48 + 52;
+    }
+    if c == 43 as byte {
+        return 62;
+    }
+    if c == 47 as byte {
+        return 63;
+    }
+    return -1;
+}
+
+// **严格** base64 解码：长度必须是 4 的整倍、只认标准字母表（换行/空格/URL-safe
+// 一律算坏）、'=' 只许出现在末尾 1..2 个、被填掉的位必须全是 0。
+// 返回解出的字节数；-1 = 非法（宁可疑罪，别放过去）。
+fn iw_b64_dec(p: &const byte, n: usize, out: &Buf) isize {
+    buf_reset(out);
+    const M4: usize = 4 as usize;
+    if n % M4 != 0 {
+        return -1;
+    }
+    var pad: usize = 0;
+    while pad < 2 && pad < n && p[n - 1 - pad] == 61 as byte {
+        pad = pad + 1;
+    }
+    if pad > 0 && p[n - 1 - pad] == 61 as byte {
+        return -1;               // 三个以上 '='：不是标准 padding
+    }
+    var bits: u32 = 0u32;
+    var bc: i32 = 0;
+    var i: usize = 0;
+    const body: usize = n - pad;
+    while i < body {
+        const v: i32 = iw_b64_val(p[i]);
+        if v < 0 {
+            return -1;
+        }
+        bits = (bits << 6) | (v as u32);
+        bc = bc + 6;
+        if bc >= 8 {
+            bc = bc %- 8;
+            if !buf_append_byte(out, ((bits >> bc) & 255u32) as byte) {
+                return -1;
+            }
+        }
+        i = i + 1;
+    }
+    if bc > 0 && (bits & ((1u32 << bc) - 1u32)) != 0u32 {
+        return -1;               // 尾巴上有非 0 的垃圾位
+    }
+    return out.len as isize;
+}
+
+// 抠出 body 里 `data:<mime>;base64,` 之后、下一个 `"` 之前的那一段。
+// 返回**出现次数**（一张图的请求体里应当恰好一次）。
+fn iw_payload(body: &const Buf, key: &const byte, out: &Buf) i32 {
+    buf_reset(out);
+    const kl: usize = bufx_cstr_len(key);
+    var hits: i32 = 0;
+    var from: usize = 0;
+    while from < body.len {
+        const at: isize = iw_index(body.ptr as &const byte, body.len,
+            key, from);
+        if at < 0 {
+            break;
+        }
+        hits = hits + 1;
+        const st: usize = (at as usize) + kl;
+        var en: usize = st;
+        while en < body.len && body.ptr[en] != 34 as byte {
+            en = en + 1;
+        }
+        if hits == 1 {
+            _ = buf_append_span(out, body.ptr as &const byte, st, en - st);
+        }
+        from = en;
+    }
+    return hits;
+}
+
+// 抠出请求体里那段 base64（`data:<mime>;base64,` 之后到下一个 `"` 为止）。
+// 出现次数必须恰好 1 —— 多出来是同一张图被写了两遍，0 是压根没发出去。
+fn iw_pay_of(tag: &const byte, ok: &bool, what: &const byte,
+    body: &const Buf, mime: &const byte, pay: &Buf) bool {
+    var key: Buf = buf_new(64);
+    defer { buf_free(&key); }
+    _ = buf_append_cstr(&key, "data:");
+    _ = buf_append_cstr(&key, mime);
+    _ = buf_append_cstr(&key, ";base64,");
+    _ = buf_append_byte(&key, 0);
+    const hits: i32 = iw_payload(body, key.ptr as &const byte, pay);
+    if hits != 1 {
+        out_err("wire: data URI 出现次数=");
+        out_err_dec(hits as usize);
+        out_err("（应当恰好 1）\n");
+        ty_fail(tag, what, ok);
+        return false;
+    }
+    return true;
+}
+
+// 尾巴那一档：base64 长度必须是 4 的整倍，'=' 的个数必须等于 len%3 该补的个数
+// （rem1 → '=='、rem2 → '='、rem0 → 不补）—— 补错一位，网关解出来就差一位。
+fn iw_tail_ok(tag: &const byte, ok: &bool, pay: &const Buf,
+    src: &const Buf) bool {
+    const M3: usize = 3 as usize;
+    const M4: usize = 4 as usize;
+    var want_pad: usize = 0;
+    if src.len % M3 == 1 {
+        want_pad = 2;
+    }
+    if src.len % M3 == 2 {
+        want_pad = 1;
+    }
+    var got_pad: usize = 0;
+    while got_pad < pay.len && pay.ptr[pay.len - 1 - got_pad] == 61 as byte {
+        got_pad = got_pad + 1;
+    }
+    if pay.len % M4 != 0 || got_pad != want_pad {
+        out_err("wire: base64 尾巴不对 长度=");
+        out_err_dec(pay.len);
+        out_err(" padding=");
+        out_err_dec(got_pad);
+        out_err(" 应当=");
+        out_err_dec(want_pad);
+        out_err("\n");
+        ty_fail(tag, "base64 尾巴（padding/长度）与原字节不吻合", ok);
+        return false;
+    }
+    return true;
+}
+
+// 严格解码 → 逐字节比（报**首个差异偏移**与两边的字节值）→ sha256 再对一遍。
+fn iw_dec_ok(tag: &const byte, ok: &bool, what: &const byte,
+    pay: &const Buf, src: &const Buf, dec: &Buf) bool {
+    const dl: isize = iw_b64_dec(pay.ptr as &const byte, pay.len, dec);
+    if dl < 0 {
+        out_err("wire: 请求体里那段 base64 严格解码失败（长度 ");
+        out_err_dec(pay.len);
+        out_err("）\n");
+        ty_fail(tag, what, ok);
+        return false;
+    }
+    var cn: usize = src.len;
+    if dec.len < cn {
+        cn = dec.len;
+    }
+    const diff: usize = iw_first_diff(src.ptr as &const byte,
+        dec.ptr as &const byte, cn);
+    if dec.len != src.len || diff < cn {
+        out_err("wire: 发出去的图 != 落盘的图（原 ");
+        out_err_dec(src.len);
+        out_err(" 字节 / 解出 ");
+        out_err_dec(dec.len);
+        out_err(" 字节，首个差异偏移 ");
+        out_err_dec(diff);
+        if diff < cn {
+            out_err(" 期望 ");
+            out_err_dec(src.ptr[diff] as usize);
+            out_err(" 实得 ");
+            out_err_dec(dec.ptr[diff] as usize);
+        }
+        out_err("）\n");
+        ty_fail(tag, what, ok);
+        return false;
+    }
+    // sha256 同口径再对一遍（内容寻址用的就是它，顺手钉住 id_of 没算飘）
+    var s1: Buf = buf_new(80);
+    var s2: Buf = buf_new(80);
+    defer { buf_free(&s1); }
+    defer { buf_free(&s2); }
+    imgx_id_of(src.ptr as &const byte, src.len, &s1);
+    imgx_id_of(dec.ptr as &const byte, dec.len, &s2);
+    if s1.len != 64 || s2.len != 64 ||
+        !bufx_mem_eq(s1.ptr as &const byte, s2.ptr as &const byte, 64) {
+        ty_fail(tag, "发出去的图与原图 sha256 不同", ok);
+        return false;
+    }
+    return true;
+}
+
+// 解回来的字节自己还得站得住：逐 chunk CRC（现场那条判据）+ 嗅探出的格式必须
+// 与写进请求的 MIME 一致 —— 防「后缀 png、里面是 jpeg」这类错配。
+fn iw_shape_ok(tag: &const byte, ok: &bool, dec: &const Buf,
+    mime: &const byte) void {
+    var bad: usize = 0;
+    const rc: i32 = iw_audit(dec.ptr as &const byte, dec.len, &bad);
+    if rc != 0 {
+        out_err("wire: 解回来的 PNG 第 ");
+        out_err_dec(bad);
+        out_err(" 字节处不合法（audit 码 ");
+        out_err_dec(rc as usize);
+        out_err("）\n");
+        ty_fail(tag, "解回来的字节已经不是一张合法 PNG", ok);
+        return;
+    }
+    var info: ImgInfo = ImgInfo{ kind: IMGX_NONE, width: 0, height: 0,
+        bytes: 0 };
+    if !imgx_sniff(dec.ptr as &const byte, dec.len, &info) {
+        ty_fail(tag, "解回来的字节嗅探不出图片格式", ok);
+        return;
+    }
+    const got: &const byte = imgx_mime(info.kind);
+    if !bufx_eq_cstr(got, bufx_cstr_len(got), mime) {
+        out_err("wire: 请求里的 MIME 与字节实际格式不一致\n");
+        ty_fail(tag, "MIME 与图片实际格式错配", ok);
+    }
+}
+
+// 一份请求体 = 一次完整对账（抠 → 尾巴 → 解码 → 逐字节 → CRC → MIME）
+fn iw_verify(tag: &const byte, ok: &bool, what: &const byte,
+    body: &const Buf, src: &const Buf, mime: &const byte) void {
+    var pay: Buf = buf_new(src.len + src.len / 3 + 64);
+    defer { buf_free(&pay); }
+    if !iw_pay_of(tag, ok, what, body, mime, &pay) {
+        return;
+    }
+    if !iw_tail_ok(tag, ok, &pay, src) {
+        return;
+    }
+    var dec: Buf = buf_new(pay.len + 8);
+    defer { buf_free(&dec); }
+    if !iw_dec_ok(tag, ok, what, &pay, src, &dec) {
+        return;
+    }
+    iw_shape_ok(tag, ok, &dec, mime);
+}
+
+// 夹具：自造那张真 PNG，钉体积（远超 64 KiB）与 len%3（覆盖 rem 尾巴），
+// 并在源头上自证合法 —— 生成器自己写坏了，后面所有判据都没意义。
+fn iw_fixture(tag: &const byte, ok: &bool, w: usize, hgt: usize,
+    want_mod: usize, min_bytes: usize, png: &Buf) bool {
+    const M3: usize = 3 as usize;
+    var pad: usize = 0;
+    while pad < 3 {
+        iw_png(w, hgt, pad, png);
+        if png.len % M3 == want_mod {
+            pad = 3;
+            break;
+        }
+        pad = pad + 1;
+    }
+    if png.len % M3 != want_mod || png.len < min_bytes {
+        out_err("wire: 夹具不对（长度 ");
+        out_err_dec(png.len);
+        out_err("，len%3=");
+        out_err_dec(png.len % M3);
+        out_err("）\n");
+        ty_fail(tag, "自造 PNG 夹具没达到体积/长度模的要求", ok);
+        return false;
+    }
+    var bad: usize = 0;
+    if iw_audit(png.ptr as &const byte, png.len, &bad) != 0 {
+        out_err("wire: 夹具自身在第 ");
+        out_err_dec(bad);
+        out_err(" 字节处就不合法\n");
+        ty_fail(tag, "PNG 夹具生成器写坏了（后面的判据都没意义）", ok);
+        return false;
+    }
+    return true;
+}
+
+// 落盘 → 按记下的路径读回 → 逐字节比。这一环先钉住「落盘的图 == 内存里的图」：
+// 只有大图才会让 imgx_load 走满几轮 65536 的分块读（小图一辈子只走一轮）。
+fn iw_disk(tag: &const byte, ok: &bool, png: &const Buf,
+    stored: &Buf) bool {
+    var dir: Buf = buf_new(64);
+    defer { buf_free(&dir); }
+    _ = buf_append_cstr(&dir, "build/selftest_imgwire");
+    var id: Buf = buf_new(96);
+    defer { buf_free(&id); }
+    if imgx_store(dir.ptr as &const byte, dir.len, png.ptr as &const byte,
+        png.len, IMGX_PNG, stored, &id) != IMGX_OK {
+        ty_fail(tag, "大图落盘失败", ok);
+        return false;
+    }
+    var back: Buf = buf_new(png.len + 4096);
+    defer { buf_free(&back); }
+    if !imgx_load(stored.ptr as &const byte, stored.len, &back) {
+        ty_fail(tag, "按记下的路径读不回大图", ok);
+        return false;
+    }
+    var bn: usize = png.len;
+    if back.len < bn {
+        bn = back.len;
+    }
+    const d0: usize = iw_first_diff(png.ptr as &const byte,
+        back.ptr as &const byte, bn);
+    if back.len != png.len || d0 < bn {
+        out_err("wire: 落盘往返首个差异偏移 ");
+        out_err_dec(d0);
+        out_err("\n");
+        ty_fail(tag, "落盘再读回的字节和原图不一样（读盘/写盘这一环坏了）",
+            ok);
+        return false;
+    }
+    return true;
+}
+
+// 附件表 → extra → 带图的 user 消息 + 一份 cfg：全走生产的
+// `imgx_list_json` / `hist_push_msg`，不自搓请求里那份 JSON。
+fn iw_history(tag: &const byte, ok: &bool, png: &const Buf,
+    stored: &Buf, w: usize, hgt: usize, h: &History, cfg: &Config) bool {
+    var list: ImgList = imgx_list_new();
+    defer { imgx_list_free(&list); }
+    var r: ImgRef = ImgRef{
+        kind: IMGX_PNG, width: w as i64, height: hgt as i64,
+        bytes: png.len, path: buf_empty(), name: buf_empty(),
+    };
+    r.path = stored[0];
+    var att: Buf = buf_new(1024);
+    defer { buf_free(&att); }
+    if !imgx_list_push(&list, &r) || !imgx_list_json(&list, &att) ||
+        att.len == 0 {
+        ty_fail(tag, "附件表拼不出 extra", ok);
+        return false;
+    }
+    const txt: &const byte = "看看这张图" as &const byte;
+    if !hist_push(h, ROLE_SYSTEM, "SYS" as &const byte, 3) ||
+        !hist_push_msg(h, ROLE_USER, txt, bufx_cstr_len(txt),
+            att.ptr as &const byte, att.len) {
+        ty_fail(tag, "带附件的用户消息进不了历史", ok);
+        return false;
+    }
+    cfg.model = buf_new(32);
+    _ = buf_append_cstr(&cfg.model, "selftest-imgwire");
+    return true;
+}
+
+// 两种协议各构一次请求（内部就是 agent_emit_images_json 的 resp_style 两档），
+// 每次都对账；末尾再加一条反证：缓冲明显不够时必须**报溢出**，而不是悄悄发出
+// 一个短一截的 body（jw_* 溢出是静默丢弃，唯一的信号就是这个构造码）。
+fn iw_requests(tag: &const byte, ok: &bool, png: &const Buf,
+    h: &History, cfg: &Config) void {
+    const extra: usize = agent_request_img_extra(h);
+    const need: usize = request_bytes_needed(h, cfg);
+    const want: usize = png.len + png.len / 3;
+    if extra <= want {
+        out_err("wire: img_extra=");
+        out_err_dec(extra);
+        out_err(" 盖不住 4/3 膨胀（要 ");
+        out_err_dec(want);
+        out_err("）\n");
+        ty_fail(tag, "附件容量没按 base64 的 4/3 膨胀留", ok);
+    }
+    var req: Buf = buf_new(need);
+    defer { buf_free(&req); }
+    if !buf_valid(&req) {
+        ty_fail(tag, "按 request_bytes_needed 开缓冲失败", ok);
+        return;
+    }
+    if !build_model_request(cfg, h, &req, LLM_STYLE_CHAT) {
+        out_err("wire: chat 构请求失败（构造码 ");
+        out_err_dec(request_build_fail_kind() as usize);
+        out_err("）—— 缓冲被估小 = 静默截断\n");
+        ty_fail(tag, "chat 请求体装不下这张大图（容量口径低估了）", ok);
+    } else {
+        if req.len + 1 > need {
+            ty_fail(tag, "chat 请求体超过了 request_bytes_needed", ok);
+        }
+        if !bufx_contains(&req, "\"type\":\"image_url\"" as &const byte) {
+            ty_fail(tag, "chat 请求里没有 image_url 图项", ok);
+        }
+        iw_verify(tag, ok, "chat 请求体里的图与原图不一致",
+            &req, png, imgx_mime(IMGX_PNG));
+    }
+    buf_reset(&req);
+    if !build_model_request(cfg, h, &req, LLM_STYLE_RESPONSES) {
+        out_err("wire: responses 构请求失败（构造码 ");
+        out_err_dec(request_build_fail_kind() as usize);
+        out_err("）\n");
+        ty_fail(tag, "responses 请求体装不下这张大图", ok);
+    } else {
+        if req.len + 1 > need {
+            ty_fail(tag, "responses 请求体超过了 request_bytes_needed", ok);
+        }
+        if !bufx_contains(&req, "\"type\":\"input_image\"" as &const byte) {
+            ty_fail(tag, "responses 请求里没有 input_image 图项", ok);
+        }
+        iw_verify(tag, ok, "responses 请求体里的图与原图不一致",
+            &req, png, imgx_mime(IMGX_PNG));
+    }
+    var tiny: Buf = buf_new(png.len / 2);
+    defer { buf_free(&tiny); }
+    if (tiny.ptr as usize) != 0 &&
+        build_model_request(cfg, h, &tiny, LLM_STYLE_CHAT) {
+        ty_fail(tag, "缓冲只有一半大小时 chat 居然构成功了（截断没信号）",
+            ok);
+    } else if request_build_fail_kind() != REQ_BUILD_FAIL_OVERFLOW {
+        out_err("wire: 装不下时报的构造码是 ");
+        out_err_dec(request_build_fail_kind() as usize);
+        out_err("\n");
+        ty_fail(tag, "装不下时报的不是缓冲溢出（诊断口径不对）", ok);
+    }
+}
+
+// 一条完整腿：造图 → 落盘 → 读回 → 进历史 → 两种协议各构一次请求 → 对账。
+// want_mod 钉住 len%3（覆盖 base64 的 rem==1 / rem==2 尾巴），min_bytes 钉体积
+// （大图必须远超 64 KiB，才逼得到 imgx_load 的多轮读循环与容量的 4/3 膨胀）。
+fn iw_case(tag: &const byte, ok: &bool, w: usize, hgt: usize,
+    want_mod: usize, min_bytes: usize) void {
+    var png: Buf = buf_new(min_bytes + min_bytes / 2 + 65536);
+    defer { buf_free(&png); }
+    if !iw_fixture(tag, ok, w, hgt, want_mod, min_bytes, &png) {
+        return;
+    }
+    var stored: Buf = buf_new(256);
+    defer { buf_free(&stored); }
+    if !iw_disk(tag, ok, &png, &stored) {
+        return;
+    }
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    if !iw_history(tag, ok, &png, &stored, w, hgt, &h, &cfg) {
+        return;
+    }
+    iw_requests(tag, ok, &png, &h, &cfg);
+}
+
+// 三条腿：一张 ~400 KB 的大图（钉 len%3==0，等于「没有 padding」那档）与两张
+// ~100 KB 的中图（分别钉 len%3==1 / ==2，覆盖 rem 尾巴）。三张都 >64 KiB。
+fn iw_round(tag: &const byte, ok: &bool) void {
+    iw_case(tag, ok, 360, 370, 0, 300000);
+    iw_case(tag, ok, 170, 200, 1, 100000);
+    iw_case(tag, ok, 170, 200, 2, 100000);
+    if ok[0] {
+        out_err("wire ok（三张真 PNG 上线往返无损）");
+    }
+}
