@@ -1288,12 +1288,24 @@ e2e-model-save: build
 #   对照旧行为：请求继续打到 prov-a（假网关的 stderr 记账里看得见）、带 prov-a 的 key，
 #   于是屏幕上永远只有 PROV-A-ANSWER；带参那条还会被当成**给模型的文本**（`/model b-two`
 #   出现在请求体里）。两个假网关的记账是各自独立的，所以「打到哪」是硬事实不是推断。
+#   ⚠ 夹具目录必须**每次都不一样**（下面用 mktemp）：这条腿的 DSH home 是 `<ws>/dsh`，
+#   两次并发跑共用同一个目录时，开头那句 `rm -rf` 会把**另一次正在跑的同一腿**的设置
+#   文件一起抽走 —— 而切换那一刻 `agent_route_apply` 要**再读一次** settings.yaml
+#   （模型目录是启动时读的，早就成功了），于是那条腿必红：`switch_visible True` +
+#   `final_screen_has_b_answer False` + 屏幕上回执说端点没跟上。共享机器上「同一腿被
+#   跑两次」就是这个形状（本轮实测：切换前手工把 settings.yaml 抽掉 ⇒ 那组判据逐条
+#   复现），不是产品回归。
+#   ⚠ 也别图省事写成 `selftest_p37_route.$$`：recipe 里的 `$` 会被 make **展开一次**，
+#   `$$` 到 shell 只剩一个字面的 `$`（实测 `make -n` 印出 `ws=build/selftest_p37_route.$`），
+#   目录于是恒定同名 —— 看着像按进程隔离、其实一点没隔离。真要 shell 的 PID 得写
+#   `$$$$`；这里直接 mktemp 更稳（不依赖 PID 语义，也不会撞名）。与 :1099 那句
+#   「一律 `env -i` 起」同族：都是「写法看着对、展开/继承之后不是那回事」。
 e2e-model-route: build
 	@set -e; \
-	ws=build/selftest_p37_route; rm -rf $$ws; mkdir -p $$ws; \
+	ws=$$(mktemp -d "$(CURDIR)/build/selftest_p37_route.XXXXXX"); \
 	python3 testdata/mock_gateway_route.py 10 > $$ws/gw.log 2>&1 & \
 	gw=$$!; \
-	trap "kill $$gw 2>/dev/null || true" EXIT; \
+	trap "kill $$gw 2>/dev/null || true; rm -rf $$ws" EXIT; \
 	sleep 1.2; \
 	pa=$$(awk '/^PORT-A/{print $$2}' $$ws/gw.log); \
 	pb=$$(awk '/^PORT-B/{print $$2}' $$ws/gw.log); \
