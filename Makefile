@@ -2149,12 +2149,23 @@ e2e-opencode-free: build
 # 还得印出可粘贴的下一步 —— 先说 DSH 设置查到哪儿（没读到 / --no-dsh-config 没读 / 已读到
 # 但里面没凭据），再给环境变量与 --api-key 两条配方；--strict-dsh-config 则要指名找的是哪个
 # settings.yaml。
+# ⚠ 一律 `env -i` 起（照 :1099 e2e-ctxwindow 的纪律）：这台机器导出了
+#   `UYA_AGENT_BASE_URL` / `UYA_AGENT_MODEL` / `UYA_AGENT_PROVIDER` 之类，头一腿会把
+#   「base_url 来源 = default」读成「来源 = env」—— 判据被宿主搅浑，不是产品缺陷。
+#   env -i 之后只补这条腿真需要的 PATH 与 HOME（--print-config 不联网、不读别的）。
+# 夹具根走 mktemp（唯一后缀）：与 e2e-sessions 并发跑时两边各自一棵临时树，
+#   收尾各删各的，不撞名，也不在 build/ 里留残渣。
 e2e-config-flags: build
 	@set -e; \
-	out=$$($(OUT) --no-dsh-config --print-config 2>&1); \
+	root=$$(mktemp -d /tmp/uya-e2e-cfgflags.XXXXXX); \
+	cleanup() { rm -rf $$root; }; \
+	trap cleanup EXIT; \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+		--no-dsh-config --print-config 2>&1); \
 	echo "$$out" | grep -q "base_url = https://api.deepseek.com/v1  (source: default)" \
 		|| { echo "FAIL: --no-dsh-config 没有生效（仍在读 DSH 设置）"; exit 1; }; \
-	out=$$($(OUT) --dsh-home /nonexistent --print-config 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+		--dsh-home /nonexistent --print-config 2>&1); \
 	echo "$$out" | grep -q "dsh_home = /nonexistent  (loaded: no)" \
 		|| { echo "FAIL: --dsh-home 没有生效"; exit 1; }; \
 	echo "$$out" | grep -q "tls_verify = tofu  (source: default)" \
@@ -2163,11 +2174,13 @@ e2e-config-flags: build
 		|| { echo "FAIL: P92 的学习开关默认应当开且来源是 default"; exit 1; }; \
 	echo "$$out" | grep -q "ca_bundle = (auto:" \
 		|| { echo "FAIL: P92 没打印系统 CA 库的落点（默认自动找）"; exit 1; }; \
-	if $(OUT) --strict-dsh-config --dsh-home /nonexistent --print-config >/dev/null 2>&1; then \
+	if env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+		--strict-dsh-config --dsh-home /nonexistent \
+		--print-config >/dev/null 2>&1; then \
 		echo "FAIL: --strict-dsh-config 读不到设置却没有报错退出"; exit 1; \
 	fi; \
-	nh=$(CURDIR)/build/e2e_nokey_home; \
-	rm -rf $$nh; mkdir -p $$nh; \
+	nh=$$root/nokey_home; \
+	mkdir -p $$nh; \
 	if env -i PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) "hi" >$$nh/out.txt 2>&1; then \
 		echo "FAIL: 一个凭据都没配却退出 0"; exit 1; \
 	fi; \
@@ -2185,12 +2198,14 @@ e2e-config-flags: build
 	env -i PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) --strict-dsh-config --dsh-home /nonexistent --print-config >$$nh/out3.txt 2>&1 || true; \
 	grep -q "hint: 找的是 /nonexistent/settings.yaml" $$nh/out3.txt \
 		|| { echo "FAIL: --strict-dsh-config 的提示没指名找的是哪个 settings.yaml"; exit 1; }; \
-	out=$$($(OUT) --dsh-root testdata/preset-root --print-config 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+		--dsh-root testdata/preset-root --print-config 2>&1); \
 	echo "$$out" | grep -q "knobs (source: preset)" \
 		|| { echo "FAIL: --dsh-root 没有生效（旋钮仍来自内置默认）"; exit 1; }; \
 	echo "$$out" | grep -q "readLimit=1777" \
 		|| { echo "FAIL: --dsh-root 指到的 preset 树没被读到（夹具 readLimit=1777 没出现）"; exit 1; }; \
-	out=$$($(OUT) --print-config 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+		--print-config 2>&1); \
 	echo "$$out" | grep -q "readLimit=1777" \
 		&& { echo "FAIL: 没给 --dsh-root 却读到了夹具的值"; exit 1; }; \
 	echo "e2e-config-flags: 通过（--dsh-home / --no-dsh-config / --strict-dsh-config / --dsh-root 都在加载前生效；没凭据时印出下一步）"
@@ -3121,9 +3136,20 @@ e2e-sub-detach: build
 #   * `/sessions all` 看得见 ws_b 的 CTITLE，且搬家的 id 只出现一次、最新排最后一行；
 #   * ws_b 的默认口径里**看不到**已经搬走的 id（过滤在去重之后 —— 否则两边都出现）；
 #   * `--list-sessions` / `--list-sessions-all` 两条 CLI 入口各钉一次。
+# 夹具根必须落在**任何 git 仓之外**（mktemp 到 /tmp，收尾删）：夹具建在仓库里时，
+# 每一次 run 都会给会话另建一条 `<仓根>/.git/dsh-worktrees/session-<新 id>` 并搬进去
+# （跑完的 index.jsonl 里就留着那些 cwd），P144 的归类于是把 want 折回**主仓根**，
+# 与记录侧 ws-a / ws-b 的键再也对不上 —— 默认口径只剩空态（与二进制版本无关，
+# 实测老二进制同红）。挪出 git 仓后 `pm_repo_root` 与 worktree 那条路都无从命中，
+# 两侧键逐字节同旧口径，断言一条不松。
+# 宿主 env 一并隔掉（`env -i`，照 :1099 e2e-ctxwindow 的纪律）：`UYA_AGENT_WORKSPACE`
+# 之类会和 --workspace 打架；HOME 指到临时根，别把会话落进操作者的真家目录。
 e2e-sessions: build
 	@set -e; \
-	home=build/selftest_sess_e2e; rm -rf $$home; \
+	root=$$(mktemp -d /tmp/uya-e2e-sessions.XXXXXX); \
+	cleanup() { rm -rf $$root; }; \
+	trap cleanup EXIT; \
+	home=$$root/agent; \
 	mkdir -p $$home/ws-a $$home/ws-b $$home/ws-empty $$home/ws-wt; \
 	ws_a=$$(cd $$home/ws-a && pwd -P); \
 	ws_b=$$(cd $$home/ws-b && pwd -P); \
@@ -3142,7 +3168,10 @@ e2e-sessions: build
 	  printf '%s\n' "{\"id\":\"$$idw\",\"cwd\":\"$$ws_w/.git/dsh-worktrees/session-eeee5555-5555-4555-8555-555555555555\",\"lastActiveAt\":8000,\"title\":\"WTTITLE-工作树里的会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idk\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":10000,\"title\":\"WORKERTITLE-工人会话\",\"model\":\"m\",\"delegationDepth\":1,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	} > $$home/index.jsonl; \
-	run() { printf '%s\n' "$$1" '/exit' | $(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$2" 2>&1; }; \
+	ei() { env -i PATH=/usr/bin:/bin HOME=$$root "$$@"; }; \
+	run() { printf '%s\n' "$$1" '/exit' | ei $(OUT) --no-dsh-config \
+			--no-tui --quiet --api-key dummy-key --agent-home $$home \
+			--workspace "$$2" 2>&1; }; \
 	out=$$(run /sessions "$$ws_a"); \
 	echo "$$out" | grep -qF "NEWTITLE" \
 		|| { echo "FAIL: 默认口径里没有当前工作区的会话"; echo "$$out"; exit 1; }; \
@@ -3195,17 +3224,23 @@ e2e-sessions: build
 		|| { echo "FAIL: 工作树会话的工作区列没画成主仓名（P144 的归类没接到显示层）"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "NEWTITLE" \
 		&& { echo "FAIL: 工作树折回时把别的项目的会话混进来了"; echo "$$out"; exit 1; }; \
-	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_w" --list-sessions 2>&1); \
+	out=$$(ei $(OUT) --no-dsh-config --no-tui --quiet \
+		--api-key dummy-key --agent-home $$home \
+		--workspace "$$ws_w" --list-sessions 2>&1); \
 	echo "$$out" | grep -qF "WTTITLE" \
 		|| { echo "FAIL: --list-sessions 从工作树里没折回当前项目（P144）"; echo "$$out"; exit 1; }; \
-	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_a" --list-sessions 2>&1); \
+	out=$$(ei $(OUT) --no-dsh-config --no-tui --quiet \
+		--api-key dummy-key --agent-home $$home \
+		--workspace "$$ws_a" --list-sessions 2>&1); \
 	echo "$$out" | grep -qF "NEWTITLE" \
 		|| { echo "FAIL: --list-sessions 没列出当前工作区的会话"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "CTITLE" \
 		&& { echo "FAIL: --list-sessions 混进了别的工作区的会话"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "WORKERTITLE" \
 		&& { echo "FAIL: --list-sessions 里混进了工人（子代理）会话"; echo "$$out"; exit 1; }; \
-	out=$$($(OUT) --no-dsh-config --no-tui --quiet --api-key dummy-key --agent-home $$home --workspace "$$ws_e" --list-sessions-all 2>&1); \
+	out=$$(ei $(OUT) --no-dsh-config --no-tui --quiet \
+		--api-key dummy-key --agent-home $$home \
+		--workspace "$$ws_e" --list-sessions-all 2>&1); \
 	echo "$$out" | grep -qF "NEWTITLE" \
 		|| { echo "FAIL: --list-sessions-all 没列出全部工作区"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "CTITLE" \
