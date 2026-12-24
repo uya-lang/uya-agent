@@ -52,10 +52,23 @@ def spawn(port_a, port_b, workspace, home, extra):
     env = dict(os.environ)
     env["ROUTE_KEY_A"] = "key-of-prov-a"
     env["ROUTE_KEY_B"] = "key-of-prov-b"
-    env.pop("UYA_AGENT_API_KEY", None)
-    env.pop("UYA_AGENT_BASE_URL", None)
+    # ⚠ 宿主 env 里的 `UYA_AGENT_*` / `DSH_*` **一律清掉**（只留 PATH/HOME/TERM）：
+    # 这一腿的路线、模型、凭据全部由 `write_settings()` 那份 settings.yaml 与上面
+    # 两个 ROUTE_KEY 给全，宿主再压一层就不是在测产品了。真机现场：
+    #   * `UYA_AGENT_MODEL` / `_PROVIDER` 在目录里查不到 ⇒ 代理直接打用法退出（TUI 不开）；
+    #   * `UYA_AGENT_BASE_URL` / `_API` 落来源码 2 ⇒ 按纪律 2「显式优先」端点**不该**跟随，
+    #     于是这条腿必红，而红的是宿主、不是代码；
+    #   * `UYA_AGENT_PROVIDER_CONFIG` 会把路线来源从 settings.yaml 换成那份文件（P150）；
+    #   * `DSH_PROFILE` 会让 `<home>/profiles/<档>/cordis.patch.yml` 叠进设置文本。
+    # 以前只 pop 四个变量，剩下的每一样都能造出「看起来像 P37 复发」的假红。
+    for k in list(env):
+        if k.startswith("UYA_AGENT_") or k.startswith("UYA_SELFTEST") or k == "UYA_BIN":
+            env.pop(k, None)
+        if k == "DSH_HOME" or k.startswith("DSH_PROFILE") or k.startswith("DSH_SESSION"):
+            env.pop(k, None)
     env.pop("DEEPSEEK_API_KEY", None)
     env.pop("OPENAI_API_KEY", None)
+    env["UYA_BIN"] = BIN
     argv = [BIN,
             "--dsh-home", home,
             "--agent-home", os.path.join(workspace, ".home"),
@@ -203,6 +216,20 @@ def main():
         verdict["final_screen_has_b_answer"] = ("PROV-B-ANSWER" in scr.text())
         if not verdict["final_screen_has_b_answer"]:
             failures.append("切换之后那一轮不是 prov-b 答的（屏幕上没有 PROV-B-ANSWER）")
+        # ⑤ 把「切换那一行回执」单独拎出来当判据外的**诊断**信息：回执按档说清
+        # 「端点跟没跟、为什么没跟」（agent_route_apply 的 AGENT_ROUTE_* 五档）。
+        # 以前这条腿红的时候只有整屏，谁也看不见那句谎 —— 屏幕上印着「该提供方
+        # 没声明 baseURL」，而真实原因其实是「切换那一刻读不到设置」（实测现场：
+        # 两个 make 同时跑在同一个目录里，一方把另一方的 settings.yaml 抽走了）。
+        # 顺带钉一层屏幕事实：正常腿上回执必须印「端点 →」，没有它说明路线没跟。
+        note = ""
+        for ln in scr.text().splitlines():
+            if "model →" in ln:
+                note = ln.strip()
+                break
+        verdict["route_note"] = note
+        if note and "端点 →" not in note and not verdict["final_screen_has_b_answer"]:
+            failures.append("切换回执没印「端点 →」（路线没跟上）：" + note)
         # 失败时也打屏：flake 的现场（那一刻屏幕上到底是什么）是最难补的证据，
         # 以前只有 PTY_DUMP=1 才打，定位一次要手工重跑好几轮。
         if os.environ.get("PTY_DUMP") or failures:
@@ -224,7 +251,7 @@ def main():
 
     print("VERDICT: %s" % ("PASS" if not failures else "FAIL"))
     for k in ("tui_ok", "turn_running", "overlay_seen", "switch_visible", "switch_ms",
-              "final_screen_has_b_answer"):
+              "final_screen_has_b_answer", "route_note"):
         if k in verdict:
             print("  %-26s %s" % (k, verdict[k]))
     for f in failures:
