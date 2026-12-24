@@ -1161,13 +1161,23 @@ e2e-ctxwindow: build
 #      裸 `/image` 报 0 张、**同一张图还能再挂上**（只丢引用不删盘）、空表再清要**明说**
 #      没得清（不许静默）。顺带数回执张数：两次「已清掉 1 张」一次都不能漏。
 #   ⚠ 一律 `env -i` 起（宿主导出的 `UYA_AGENT_*` 会把这几条判据搅在一起，同 e2e-ctxwindow）。
+# 夹具根必须落在**任何 git 仓之外**（mktemp 到 /tmp，唯一后缀，收尾删）：这条腿以前把
+# 夹具建在仓库里（build/selftest_p84_e2e），跑 REPL 的会话会给自己建一条
+# `<仓根>/.git/dsh-worktrees/session-<新 id>` 并搬进去（session.uya 的 sess_ws_key
+# 纯字符串折叠 + P144 的工作区归类），于是别的树上次跑这条腿留下的 index.jsonl 会把
+# cwd 指回那棵早已删除的 worktree ⇒ 本次再跑继承到别人的 workspace 路径，相对图片
+# 路径解析到不存在的目录（与二进制版本无关，实测同红）。挪出 git 仓后 P144 那条路
+# 无从命中。HOME 一并指临时根：本腿判据不依赖宿主 HOME，/image 用的是绝对路径。
 e2e-inputimage: build
 	@set -e; \
-	home=build/selftest_p84_e2e; rm -rf $$home; mkdir -p $$home/att; \
+	root=$$(mktemp -d /tmp/uya-e2e-inputimage.XXXXXX); \
+	cleanup() { rm -rf $$root; }; \
+	trap cleanup EXIT; \
+	home=$$root/home; mkdir -p $$home/att; \
 	printf 'llm-pi-ai:\n  providers:\n    {\n      alpha:\n        {\n          api: openai-responses,\n          baseURL: https://alpha.example/v1,\n          apiKeyEnv: ALPHA_KEY,\n          models:\n            [\n              { id: a-vision, input: [ text, image ] },\n              { id: a-plain, input: [ text ] },\n              { id: a-none }\n            ]\n        }\n    }\nagent-default-model:\n  provider: alpha\n  model: a-vision\n' > $$home/settings.yaml; \
 	printf '\211PNG\015\012\032\012\000\000\000\015IHDR\000\000\000\001\000\000\000\001\010\002\000\000\000\220wS\336\000\000\000\000IEND\256B\140\202' > $$home/att/one.png; \
 	printf '\211PNG\015\012\032\012\000\000\000\015IHDR\000\000\012\000\000\000\006\100\000\000\000\000\000\000\000\000\000' > $$home/att/twok.png; \
-	run() { env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key "$$@"; }; \
+	run() { env -i PATH=/usr/bin:/bin HOME=$$root $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key "$$@"; }; \
 	: "① 目录条目：含 image ⇒ 开；存在但不含 ⇒ 关；整键没写 ⇒ 沿用（默认支持）"; \
 	out=$$(run --print-config 2>&1); \
 	echo "$$out" | grep -q "^input_image = true  (source: dsh-settings)" || { echo "FAIL: \`input: [text, image]\` 没被认成支持"; echo "$$out"; exit 1; }; \
@@ -1176,32 +1186,32 @@ e2e-inputimage: build
 	out=$$(run --print-config --model a-none 2>&1); \
 	echo "$$out" | grep -q "^input_image = true  (source: default；没有声明过 ⇒ 默认支持)" || { echo "FAIL: 整键没写 \`input:\` 时应当沿用「默认支持」，且来源不许冒称 dsh-settings"; echo "$$out"; exit 1; }; \
 	: "② 纯 env 路线**零配置**就能挂图（本轮的正题：以前这里必被拒）"; \
-	out=$$(printf '/image %s\n/exit\n' "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent2 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	out=$$(printf '/image %s\n/exit\n' "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent2 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "已挂上：" || { echo "FAIL: 纯 env 路线（默认支持）应当能挂上图，实际被拒了"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "图片 image/png" || { echo "FAIL: 挂上的图没有逐项元数据行"; echo "$$out"; exit 1; }; \
 	: "②b 2K 屏截图（2560×1600）必须收下（踩坑 167：修前被像素预算当场拒）"; \
-	out=$$(printf '/image %s\n/exit\n' "$$home/att/twok.png" | env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent4 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	out=$$(printf '/image %s\n/exit\n' "$$home/att/twok.png" | env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent4 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "已挂上：" || { echo "FAIL: 2K 截图被拒了（缺省像素上限还是 640000？）"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "2560×1600" || { echo "FAIL: 2K 图挂上后占位行没有真尺寸"; echo "$$out"; exit 1; }; \
 	: "②c P161：/image clear 清掉**还没发出去**的待发图（只丢引用，盘上字节还在）"; \
-	out=$$(printf '/image %s\n/image\n/image clear\n/image\n/image %s\n/image clear\n/image clear\n/exit\n' "$$home/att/one.png" "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent3 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	out=$$(printf '/image %s\n/image\n/image clear\n/image\n/image %s\n/image clear\n/image clear\n/exit\n' "$$home/att/one.png" "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent3 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "待发图片 1 张" || { echo "FAIL: 挂上一张后裸 /image 应报待发图片 1 张"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "待发图片 0 张" || { echo "FAIL: /image clear 之后裸 /image 应报待发图片 0 张"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c "已挂上：")" = "2" ] || { echo "FAIL: 清掉后同一张图应还能再挂上（盘上字节不许删）"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c "已清掉 1 张待发图片")" = "2" ] || { echo "FAIL: /image clear 的回执张数不对或漏报"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "没有待发图片可清" || { echo "FAIL: 空表再 /image clear 必须明确说没得清（不许静默）"; echo "$$out"; exit 1; }; \
 	: "③ 钉子：env=0 压过目录的「支持」；cli 压过 env；--no-input-image 压过目录"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: env)" || { echo "FAIL: UYA_AGENT_INPUT_IMAGE=0 没压过目录条目里的「支持」"; echo "$$out"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --input-image 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --input-image 2>&1); \
 	echo "$$out" | grep -q "^input_image = true  (source: cli)" || { echo "FAIL: --input-image 没压过 env"; echo "$$out"; exit 1; }; \
 	out=$$(run --print-config --no-input-image 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: cli)" || { echo "FAIL: --no-input-image 没压过目录里的「支持」"; echo "$$out"; exit 1; }; \
 	: "③b 钉子切模型也不动（显式优先）"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-vision 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-vision 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: env)" || { echo "FAIL: env 给的钉子被 --model 的目录条目覆盖了"; echo "$$out"; exit 1; }; \
 	: "④ 非法值只告警并忽略（绝不静默当开）」"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_INPUT_IMAGE=maybe $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-plain 2>&1); \
+	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=maybe $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-plain 2>&1); \
 	echo "$$out" | grep -q "warning: UYA_AGENT_INPUT_IMAGE 取值须为" || { echo "FAIL: 非法 env 值没有告警"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "^input_image = false  (source: dsh-settings)" || { echo "FAIL: 非法 env 值被忽略之后应当回落到目录条目"; echo "$$out"; exit 1; }; \
 	: "⑤ 人这一侧的出口：/model 报告的 image 行（含「要收图」的出口名）」"; \
