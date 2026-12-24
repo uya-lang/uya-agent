@@ -232,11 +232,93 @@ check:
 	@mkdir -p build
 	$(UYA) check $(SRC)
 
+# ---- `build` 的两处修复：① 增量 stamp；② 并发等待锁 ----
+#
+# ① 空跑也全量重编（缺陷）：`build` 在 .PHONY 清单里（:216），源码一个字节没改时
+#    `make build` 仍每次真的起一遍编译器 —— 实测空跑两次 41.6s / 42.5s；全仓七十来
+#    个目标（selftest、e2e-model-route 等几乎全部 e2e 腿）都以它为前置，每条腿白付
+#    这 40s。改法：编译成功后把 mtime 记进 stamp（$(BUILD_STAMP)），下次进来先
+#    `find $(BUILD_DEPS) -newer $(BUILD_STAMP) -print -quit` 判「要不要重编」：
+#    命中即编，没命中亚秒返回。刻意**不**把 $(SRC) 展开成几千条 prerequisites ——
+#    make 解析贵，且 SRC 清单漏列的文件反而兜不住；按目录起点扫是保守超集。
+#    口径：宁可保守（多编）也别漏 —— 漏 = 拿旧产物给 e2e 当判据，比慢 40s 严重。
+#    ⚠ stamp 的扫描集必须覆盖**编译器可执行文件与标准库**（uya/bin/ 里启动器真正
+#    exec 的 uya-real、uya/stdlib/，即 $(UYA)/$(UYA_ROOT) 的默认指向）：生成 .c /
+#    uya_*.h 的形状由 codegen 决定，换编译器、动 stdlib 时 .uya 一个没变，产物也
+#    必须跟着变 —— 只盯源码会一直复用旧编译器编出的旧产物，而这正是 README §3
+#    「make UYA=… 换编译器」要撞的场景。目录 mtime 兜「原地替换」；
+#    $(BUILD_STAMP).cfg 里的档位指纹（编译器/根/重试脚本路径 + CFLAGS/LDFLAGS/
+#    STATIC/jobs）兜「换了个路径」—— 后者 mtime 根本看不见。
+#    ⚠ 其余保守边界：src 全树任一变动（含 src/cshim/*.h 原型头、SRC 之外的文件）
+#    触发重编；**删除**源文件会动目录 mtime，同样触发；Makefile 自己触发（SRC 清单
+#    改了也逃不掉）；find 自身失败（某起点不存在）按「需要重编」算，绝不跳过。
+#    强制重编出口：`make build FORCE=1`；或既有 `make clean`（文件末尾，整个 build/
+#    连 stamp / 锁一起删）。
+#
+# ② 并发互杀（缺陷）：编译器对 UYA_SPLIT_C_DIR（:213 导出为 build/uyacache）持一把
+#    **排他锁**，第二个进程直接失败 —— 实测同一棵树两条字面 `make e2e-model-route`
+#    并发 ⇒ 一绿一红，红的那条死在前置上、0 条 VERDICT、recipe 一字节没执行：
+#      错误：多文件 C 输出目录 '…/build/uyacache' 正在被另一编译进程使用
+#    改法：编译步先抢 $(BUILD_LOCK) 这把**等待型** flock —— 第二条排队等第一条编完，
+#    等到后多半直接命中 ① 的「已是最新」；拿不到锁**绝不静默跳过编译**（否则 e2e
+#    拿旧二进制跑判据）；超时（$(BUILD_LOCK_WAIT)s）报明确错误 + 可行动提示。
+#    ⚠ 为什么**不能**把这个锁错误塞给 scripts/uya_build_retry.sh 重试：那个脚本的
+#    重试判据是「生成物 .c / uya_*.h 的行列错、或末尾缺换行」，动作是 **rm -rf 整个
+#    缓存目录**（见其头注释「为什么整目录清」）。锁错误的语义是「**别人正在编译**」，
+#    不是「生成物坏了」，而两种失败的日志形状重叠（锁错误原文里就带 …/uyacache/…
+#    路径）—— 一旦误判，就会把**另一条正在编译的腿的缓存**整个清掉：一条腿的预期
+#    失败升级成给别人使坏。正解是本步用 flock 串行化，锁错误根本不再发生。
+#    ⚠ 锁文件放 build/ 下：与 uyacache 同一棵树，`make clean` 一并带走，换机器/挪
+#    仓不留残锁。用 fd 语义（`exec 9>` + flock），**不用**编译器那种「建目录当锁」
+#    —— 那种被 kill -9 / 断电后留残，要人手工自救；flock 在进程退出时由内核释放。
+#    起编译子进程时 `9>&-` 关掉继承的锁 fd，防 uya 的遗留子进程把锁拖到 recipe 后。
+
+BUILD_STAMP := build/.build-stamp
+BUILD_LOCK  := build/.build.lock
+# 等锁上限：全量重编约 42s（实测），最坏再叠 uya_build_retry 清缓存重试（共 4 次
+# ≈ 170s）；900s 还在等只能是持锁者挂死 —— 报错带提示，好过无限等。
+BUILD_LOCK_WAIT ?= 900
+# find 的起点（目录整扫 = 保守超集，判据口径见上）。带上 $(UYA)/$(UYA_ROOT) 当前
+# 指向：默认与 uya/ 重叠（多扫一遍，代价可忽略），被覆盖成仓外路径时才显出作用。
+BUILD_DEPS := src uya Makefile $(UYA) $(UYA_ROOT) scripts/uya_build_retry.sh
+
 build:
 	@mkdir -p build
-	CFLAGS="$(AGENT_CFLAGS)" LDFLAGS="$(AGENT_LDFLAGS)" \
-		$(UYA_RETRY) "$(CURDIR)/build/uyacache" build/build.log 4 -- \
-		$(UYA) build $(UYA_JOBS_ARG) $(SRC) -o $(OUT)
+	@conf='UYA=$(UYA) UYA_ROOT=$(UYA_ROOT) RETRY=$(UYA_RETRY)'; \
+	conf="$$conf CFLAGS=$(AGENT_CFLAGS) LDFLAGS=$(AGENT_LDFLAGS)"; \
+	conf="$$conf JOBS=$(UYA_JOBS_ARG) STATIC=$(STATIC)"; \
+	exec 9>"$(BUILD_LOCK)" || { echo "build: 打不开锁文件 $(BUILD_LOCK)"; exit 1; }; \
+	if ! command -v flock >/dev/null 2>&1; then \
+		echo "build: 找不到 flock（util-linux），无法给编译步加等待锁；拒绝裸跑"; exit 1; \
+	fi; \
+	if ! flock -w $(BUILD_LOCK_WAIT) 9; then \
+		echo "build: 等编译锁 $(BUILD_LOCK) 超过 $(BUILD_LOCK_WAIT)s，放弃"; \
+		echo "  持锁的 make 要么还在编译（全量约 42s，最坏叠重试），要么挂死了。"; \
+		echo "  排查：fuser -v $(BUILD_LOCK) 看谁持锁；确认没有编译在跑后直接重跑。"; \
+		echo "  锁是 flock 的 fd 语义，进程退出自动释放，不用手工删锁文件。"; \
+		exit 1; \
+	fi; \
+	if [ -n "$(FORCE)" ]; then need=1; why='FORCE=1'; \
+	elif [ ! -f $(OUT) ] || [ ! -f $(BUILD_STAMP) ]; then \
+		need=1; why='产物或 stamp 缺失（首次 / clean 后）'; \
+	elif [ "$$conf" != "$$(cat $(BUILD_STAMP).cfg 2>/dev/null)" ]; then \
+		need=1; why='编译档位指纹变了'; \
+	else \
+		newer=$$(find $(BUILD_DEPS) -newer $(BUILD_STAMP) -print -quit 2>/dev/null); \
+		if [ $$? -ne 0 ]; then need=1; why='依赖扫描失败（保守重编）'; \
+		elif [ -n "$$newer" ]; then need=1; why="有更新的依赖: $$newer"; \
+		else need=; fi; \
+	fi; \
+	if [ -n "$$need" ]; then \
+		echo "build: 重编（$$why）"; \
+		CFLAGS="$(AGENT_CFLAGS)" LDFLAGS="$(AGENT_LDFLAGS)" \
+			$(UYA_RETRY) "$(CURDIR)/build/uyacache" build/build.log 4 -- \
+			$(UYA) build $(UYA_JOBS_ARG) $(SRC) -o $(OUT) 9>&- || exit 1; \
+		touch $(BUILD_STAMP); \
+		printf '%s\n' "$$conf" > $(BUILD_STAMP).cfg; \
+	else \
+		echo "build: 无变化，跳过重编（stamp $(BUILD_STAMP)）"; \
+	fi
 ifeq ($(STATIC),1)
 	@$(MAKE) --no-print-directory link-audit
 endif
