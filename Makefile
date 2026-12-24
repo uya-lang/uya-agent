@@ -166,7 +166,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/term/emu.uya src/term/emu_op.uya src/term/emu_vt.uya \
        src/term/oscin.uya src/term/mdview.uya src/term/tasks.uya src/term/tty.uya src/term/pty.uya src/term/pane.uya \
        src/term/tui/style.uya src/term/tui/chip.uya src/term/tui/keys.uya src/term/tui/frame.uya src/term/tui/entry.uya src/term/tui/screen.uya src/term/tui/queue.uya src/term/tui/sel.uya src/term/tui/overlay.uya src/term/tui/tabs.uya src/term/tui/paneblit.uya src/term/tui/panein.uya src/term/tui/status.uya src/term/tui/ask.uya src/term/tui/watch.uya src/term/tui/diff.uya src/term/tui/hook.uya src/term/tui/inp.uya \
-       src/term/view.uya src/term/watch.uya \
+       src/term/view_oc.uya src/term/view.uya src/term/watch.uya \
        src/ui/ui_port.uya src/ui/be_null.uya src/ui/be_tui.uya src/ui/be_events.uya src/ui/ui_reg.uya src/ui/ui_fwd.uya \
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
        src/plugin/mcpcfg.uya src/plugin/mcprun.uya src/plugin/mcp.uya src/plugin/mcptool.uya \
