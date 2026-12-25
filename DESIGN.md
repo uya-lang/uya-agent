@@ -2793,6 +2793,11 @@ git fixture）：建/幂等/认领/闸门 + 监工 `sub-N` 收尾 + **固定验�
 `wtw_leg_section_fixed`（固定验收段：含 `fixed acceptance worker`、不含
 `fresh acceptance worker`），单轮入口 `UYA_SELFTEST_WTW_ONLY=1`。
 
+工人树生命周期的五条不变量（chdir 进自己的树 / 空 ws 不猜仓 / 静默清扫
+留痕 / 两道收口闸门 / 夹具根出仓），连同「一棵工人树的一生」与丢树排障
+手册，见
+[worktree-lifecycle-design.md](docs/worktree-lifecycle-design.md)。
+
 ---
 
 ## 11. 显示层与全屏 TUI
