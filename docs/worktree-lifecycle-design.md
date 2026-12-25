@@ -91,9 +91,13 @@ slug 相同就是同一棵树，自测里挑「错的 sid」时要保证截断�
 4. 分支 != 基分支（基分支按 `wt_detect_base(主工作树)` 现探，不猜历史值）。
 
 另有一条前置：`phase == READY` 时只认「磁盘路径 == 当前工作区」那一份
-—— fork 继承来的父 READY 不许冒充成工人自己的状态。调用点三处：
+—— fork 继承来的父 READY 不许冒充成工人自己的状态。调用点四处：
 `wt_provision` 的第一次尝试、`wt_tool_worktree` 的每个动作之前（老会话
-第一次调用即自愈）、`agent_worktree_begin` 对子代理那一支。
+第一次调用即自愈）、`agent_worktree_begin` 对子代理那一支，以及
+**恢复会话**那一路（`ag_title_prompt.uya` 里读回 meta 之后的
+`wt_adopt(cfg, meta.id, …)`）—— 工作区已经回到 worktree，状态必须在
+**第一句 prompt 之前**认回来：system prompt 的 worktree 段、写闸门、
+finish 都按它求值，晚一步就是「工作区在树里、worktree 段说没有」。
 `wt_foreign_worktree` 是同一套解析少了第 3 条（回答「这是不是**某个**
 会话的树」），P147 的嵌套守卫用的就是它（§2.5）。
 
