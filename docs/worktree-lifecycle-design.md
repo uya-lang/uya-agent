@@ -1,4 +1,4 @@
-# 工人 worktree 的一生：五条不变量、排障手册、监工纪律
+# 工人 worktree 的一生：六条不变量、排障手册、监工纪律
 
 状态：设计说明（事后补写，不是待实施方案）。本文把散在四个文件里的
 worktree 生命周期不变量集中写一次，并为「工人树不见了」这类事故给出
@@ -29,8 +29,9 @@ reflog` 还剩几条、甚至现造诱饵树做实验。根因不是某一处逻
 | `e62838f` | 静默清扫必须留痕 | `src/agent/ag_sweep.uya` |
 | `c8e40f8` | 收口前的两道闸门 | `src/vcs/wtworker.uya` |
 | `8c418ab`/`3c6dc38`/`3d16ed2` | 夹具根必须在 git 仓之外 | 自测与 `Makefile` |
+| 本轮（待落提交） | 工作区被重建过必须让工人知道 | `src/vcs/wtworker.uya` 等 |
 
-下面 §2 把这五条写成不变量，§3 是丢树之后的排查顺序，§4 是给监工的
+下面 §2 把这六条写成不变量，§3 是丢树之后的排查顺序，§4 是给监工的
 三条纪律。
 
 ## 1. 一棵工人树的一生
@@ -57,8 +58,9 @@ reflog` 还剩几条、甚至现造诱饵树做实验。根因不是某一处逻
 * 幂等 —— `wt_worker_find_ws` 说「分支在且已注册」就直接返回；
 * 基 = **调用方工作区当前 HEAD 的提交**，不是 `main`（监工已经提交的
   东西必须在工人的起步树里）；
-* 分支已存在但没有注册（上一次 `worktree add` 半途失败）⇒ 不带 `-b`，
-  把树挂到那条分支上；
+* 分支已存在但没有注册（上一次 `worktree add` 半途失败，或**整棵树被回收
+  之后又续派**）⇒ 不带 `-b`，把树挂到那条分支上；后一种必须留回执，
+  见 §1.7；
 * **失败软退**：非 git 仓 / git 不可用 / `add` 失败 ⇒ 一字节不改，工人
   继续用父的 workspace（`worktree workers` 于是显示「从没建过」）。
 
@@ -193,7 +195,45 @@ cwd（`wt_any_cwd_under`）。判定之外还有一道 `locked`：
 `removed `），上限 8 条 / 600 字节，超出置 `truncated`。`--no-save` 的
 会话没有这条事件 —— 那不是 bug，是「没开日志」。
 
-## 2. 五条不变量
+### 1.7 回收之后又被续派：幂等重建必须留回执
+
+同一个 sid 第二次派下来时，`deleg_worker_ws_provision` 照旧调
+`wt_worker_provision_ws`，而它是幂等的。盘上于是有三种形状，行为**必须**不同；
+判据只用磁盘事实（不新增全局、不读 env、不看进程表），由
+`wt_worker_reclaimed_ws`（`src/vcs/wtworker.uya`）回答：
+
+| 形状 | 含义 | 行为 |
+|---|---|---|
+| 分支不在 | 这个 sid 从没建过独立工作区（连分支一起删的那类由 `session/sweep` 留痕） | 正常新起，**不多话** |
+| 分支在 + 目录在 | 上一轮那棵树还在原处 | 正常续派，不多话 |
+| **分支在 + 目录不在** | 那棵树已被回收（discard / 清扫 / 收口） | 原地新建挂回该分支，**必须给回执** |
+
+第③种为什么危险：新树挂回的是**原分支**，已提交的东西还在，未提交的没了，
+而工人自己以为两样都在 —— 它会按记忆报告路径、行号与「我改过 X」。真机两起
+见 INV-6（§2.6）。
+
+判据必须取在 `wt_worker_provision_ws` **之前**：树一建回来，这个形状在盘上
+就再也读不出来。结果记进 `cfg.wt_reclaimed`（`Config` 的新字段，与
+`parent_workspace` 同一口径：子在建树前记下、不往孙子传）。两处出口：
+
+* **工人的 system 段** —— `wt_section_worker_into(out, manifest, reclaimed)`
+  在 READY 档的标题与 `Worktree:` 行之间插一段事实陈述（`wts_reclaim_into`），
+  说全三件事：上一轮那棵工作树已经没了 / 分支还在、丢的是工作树 / 未提交的
+  改动不在；再给可执行出口：按**原路径原分支**
+  `git -C <parent workspace> worktree add <path> <branch>` 把树重建再继续，
+  别在别的目录上干活。不是警告腔，也不替工人决定「那你别干了」。
+  `reclaimed=false` 时一个字节都不多（默认档的字节形状有基线钉子）；
+* **会话事件** —— `agent_wt_reclaim_log`（`src/agent/ag_wt_worker.uya`）往
+  工人**自己**的会话日志落一条 `session/worktree`，字段
+  `action=worker_rebuilt` / `sid` / `branch` / `worktree_path` /
+  `reclaimed=true`。事件名复用既有的那一族（finish / discard / reclaim 都在
+  它里面），只加字段、不新开近似名。路径与分支按 sid 现算
+  （`wt_worker_names_ws`），**不读 `g_wt`**：续派那条路上工人未必已经把 fork
+  继承来的父状态换成自己的树（认领点在 `agent_worktree_begin` 与 `--resume`
+  两处）。调用点是 `agent_history_begin` 的 `defer`：那时会话刚开着、system
+  prompt 也已经求过值（段里那句比事件先落），落完清标记 ⇒ 每进程恰好一条。
+
+## 2. 六条不变量
 
 每条写四件：**是什么 / 谁守 / 破了会怎样 / 怎么被测住**。
 
@@ -301,6 +341,33 @@ cwd（`wt_any_cwd_under`）。判定之外还有一道 `locked`：
   是一律不建。改成隔离仓之后这条不再被「进程恰好站在一棵真树里」顺带
   命中，所以要显式一条腿钉住。
 
+### 2.6 INV-6：工作区被重建过这件事必须让工人知道
+
+* **是什么**：工人被续派时，如果它上一轮那棵工作树已经不在了（分支在、
+  目录不在），它**一定**能在 system 段读到那句事实陈述，它自己的会话日志里
+  也一定有一条 `session/worktree`（`action=worker_rebuilt`）；而分支也不在
+  （正常新起）或树还在（正常续派）时，这两样都**不许**出现。
+* **谁守**：判据 `wt_worker_reclaimed_ws`（`src/vcs/wtworker.uya`，只看磁盘
+  事实）；置位 `deleg_worker_ws_provision`（`src/agent/deleg_tui.uya`，必须
+  排在 `wt_worker_provision_ws` **之前**，且只在树真建回来之后才置位）；两处
+  出口 `wts_reclaim_into`（`src/vcs/wtworker.uya`）与 `agent_wt_reclaim_log`
+  （`src/agent/ag_wt_worker.uya`，由 `agent_history_begin` 的 defer 驱动）。
+* **破了会怎样**：工人站在一棵刚建出来的空树上，按上一轮的记忆报告路径、
+  行号与「这块我已经改过」，而监工收到的是一份**看起来完整**的交付 —— 比
+  直接崩掉更坏，因为没人知道它在讲旧事。真机两起同一形状：监工过早对验收
+  工人链调了 `worker-discard`（那棵树整条链共用），之后续派同一位工人，它
+  跑到一半才发现脚下没树，只能自己 `git worktree add` 重建，上一轮的取证
+  中间产物全没；另一名单干人自报「树被外部回收，我重建后继续，交付不受
+  影响」—— 那次恰好还没写东西，不能当常态。根会话那条路早就有等价回执
+  （`wt_section_into` 的「the worktree is gone … call action "start"」），
+  缺的一直是工人这一侧。
+* **怎么被测住**：`st_wt_worker` 轮腿⑮⑯⑰，三个方向齐：⑮ 造「分支在 + 目录
+  不在」的形状 ⇒ 判据响、真入口置位、段里三件事与出口那句齐全、事件恰好一条
+  且字段逐项对得上，并钉住「`reclaimed=false` 档从 `Worktree:` 行往后与带回执
+  那一档逐字节相同」（默认档不许被污染）；⑯ 全新 sid（分支也没有）⇒ 不响；
+  ⑰ 分支与树都在 ⇒ 不响、真入口不置位，且共享工作区档（没分到树）绝不插话。
+  负例自证：把 `wt_worker_reclaimed_ws` 临时摆成恒假 ⇒ 腿⑮ 当场红。
+
 ## 3. 排障手册：树不见了怎么查
 
 按这个顺序查，前三步都是只读。
@@ -311,6 +378,13 @@ cwd（`wt_any_cwd_under`）。判定之外还有一道 `locked`：
 「分支 at 路径」；`truncated` 为真时后面还有没记全的。没有 ⇒ 三种可能：
 `--no-save` 的会话（日志本来就关着）、不是清扫干的、或清的是别的仓的
 树（事件落在**那个**仓的会话日志里）。
+
+**第一步之二：被回收的那棵树，有没有又被续派过？** 工人这一侧现在自带答案：
+它的 system 段里若出现「Your previous working tree for this session is gone」
+那句，或它的会话日志里有一条 `session/worktree`（`action=worker_rebuilt`，
+字段 `sid` / `branch` / `worktree_path` / `reclaimed=true`），就说明幂等重建
+**已经发生过** —— 未提交的改动在重建那一刻就不在了。不用再靠目录 mtime 与
+reflog 反推（INV-6，§2.6）。
 
 **第二步：`git worktree list --porcelain`。** 块结构是
 `worktree <path>` / `HEAD <sha>` / `branch refs/heads/<name>` / 可选
@@ -380,6 +454,10 @@ reflog 一起删掉 —— 实测 `.git/logs/refs/heads/<name>` 整个消失。�
 * **工人树收尾与两道闸门** —— `src/vcs/wtworker.uya`：
   `wt_worker_settle_ws`、`wts_live_guard`、`wts_remove_guard`、
   `wts_remove_tree`、`wts_merge_worker`。
+* **续派回执的判据与文案** —— `src/vcs/wtworker.uya`：
+  `wt_worker_reclaimed_ws`、`wt_worker_names_ws`、`wts_reclaim_into`、
+  `wt_section_worker_into`；`src/agent/ag_wt_worker.uya`：
+  `agent_wt_reclaim_log`、`wt_reclaim_field`。
 * **静默清扫与留痕** —— `src/agent/ag_sweep.uya`：
   `ag_sweep_after_verify`、`ag_sweep_on_worker_settle`、`ag_sweep_repo`、
   `ag_sweep_core`、`ag_sweep_log`、`ag_sweep_log_take`、
