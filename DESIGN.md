@@ -47,23 +47,23 @@ uya-agent 是一个**纯 Uya 源码**实现的命令行编程 agent：给它一�
 |---|---|---|
 | `foundation/` | 零依赖底座：字节缓冲、JSON、YAML | 「它能依赖谁？」—— 只依赖 `libc`/`std` |
 | `net/` | 传输与协议：HTTP、流式、SSE、LLM 协议、出站代理与指纹库 | 「它说网络协议吗？」 |
-| `web/` | `--web` 的界面侧：服务端终端解释器、HTTP 收口、页面与泵点（5 个文件，见 §11.8） | 「它只在 web 界面里跑吗？」 |
+| `web/` | `--web` 的界面侧：服务端终端解释器、HTTP 收口、页面与泵点（文件数现数 `git ls-files 'src/web/*.uya' | wc -l`，见 §11.8） | 「它只在 web 界面里跑吗？」 |
 | `term/` | 终端与界面：tty、markdown、转录显示、任务块 | 「它在画屏幕吗？」 |
-| `term/tui/` | 全屏 TUI（按依赖序拆成 11 个文件） | 「它是 TUI 的哪一段？」 |
+| `term/tui/` | 全屏 TUI（按依赖序拆分；文件数现数见 §11） | 「它是 TUI 的哪一段？」 |
 | `tools/` | agent 的工具实现：fs、shell、search、jobs、审批、沙箱 | 「它是模型能调用的一个工具吗？」 |
 | `session/` | 会话与运行时：日志、DSH 配置、统计、进程采样、信号 | 「它是进程/会话的生命周期吗？」 |
-| `agent/` | agent 主体：主循环、prompt、上下文、todo、plan、goal、子代理；`agent.uya` 只留文件头 + `Config` + `main`，实现按段拆成 `ag_*.uya` 9 片 | 「它决定 agent *怎么想*吗？」 |
+| `agent/` | agent 主体：主循环、prompt、上下文、todo、plan、goal、子代理；`agent.uya` 只留文件头 + `Config` + `main`，实现按段拆成 `ag_*.uya`（片数现数 `git ls-files 'src/agent/ag_*.uya' | wc -l`） | 「它决定 agent *怎么想*吗？」 |
 | `pm/` | 项目记忆：项目身份、只追加分片存储、确定性摄取、开工包渲染 | 「它在记这个项目的事吗？」 |
 | `vcs/` | git：只读跑 git、worktree | 「它跑 git 吗？」 |
-| `plugin/` | MCP 插件：配置解析、常驻子进程、公开名归一化、`mcp` 元工具（4 个文件，见 §21） | 「它接的是外部 server 吗？」 |
-| `diff/` | 写工具正文的行级 diff + `/diff` 显示层（5 个文件） | 「它是 diff 的哪一段？」 |
+| `plugin/` | MCP 插件：配置解析、常驻子进程、公开名归一化、`mcp` 元工具（文件数现数 `git ls-files 'src/plugin/*.uya' | wc -l`，见 §21） | 「它接的是外部 server 吗？」 |
+| `diff/` | 写工具正文的行级 diff + `/diff` 显示层（文件数现数） | 「它是 diff 的哪一段？」 |
 | `media/` | 图片附件（`imgx`/`imgz`）、剪贴板三源（`clip` 仲裁 + `clipt` 终端协议 + `clipx` X11 + `cliphelp` 外部工具） | 「它是二进制媒体吗？」 |
-| `selftest/` | 自测轮：`selftest.uya` / `tuiselftest.uya` 只留文件头 + 入口（`selftest_main` / `tui_selftest_all`），轮次按段拆成 `st_*.uya` 17 片与 `tuis_*.uya` 8 片（拆分后又长了新轮，见 §19） | 「它只在 `--selftest` 里跑吗？」 |
+| `selftest/` | 自测轮：`selftest.uya` / `tuiselftest.uya` 只留文件头 + 入口（`selftest_main` / `tui_selftest_all`），轮次按段拆成 `st_*.uya` 与 `tuis_*.uya`（片数现数 `git ls-files 'src/selftest/st_*.uya' 'src/selftest/tuis_*.uya' | wc -l`，拆分后又长了新轮，见 §19） | 「它只在 `--selftest` 里跑吗？」 |
 
 ### 2.2 依赖方向
 
 **依赖是单向的、分层的**。底座不认识上层；`foundation/bufx.uya` 是全仓被依赖最多的文件
-（60 个文件用到它），它自己不依赖任何本仓文件。
+（被依赖次数见下表实测），它自己不依赖任何本仓文件。
 
 ```
                        ┌───────────── foundation/ ─────────────┐
@@ -108,7 +108,7 @@ uya-agent 是一个**纯 Uya 源码**实现的命令行编程 agent：给它一�
 | `session/session.uya` | 13 | 会话日志读写 |
 | `term/tui/hook.uya` | 13 | `tui_poll_tick` 等统一入口 |
 
-> 注意 `agent/agent.uya` 出现在被依赖侧（18 个文件）—— 这是**有意的反向接缝**：工具层与显示层
+> 注意 `agent/agent.uya` 出现在被依赖侧（见上表）—— 这是**有意的反向接缝**：工具层与显示层
 > 需要「泵一次界面」「拿 `Config`」「拿 agent home」，这些**回调**集中在 `agent.uya` 里导出，
 > 于是底层不需要认识主循环，主循环却能驱动它们。改这些接缝签名要全仓 `grep`。
 
@@ -158,7 +158,7 @@ Uya 是「目录即模块」，但本仓实测：**跨目录是合并命名空�
 1. **不许在仓内写 `use <本地域>.xxx;`** —— 本仓所有构建文件之间至今**零本地 `use`**，全靠合并
    命名空间 + 前缀区分。加了本地 `use` 反而把「搬文件」变成「改代码」，并可能引入循环依赖。
 2. **一个域/文件一个前缀**，前缀就是「命名空间」（`buf_`/`jwx_`/`yt_`/`gd_`/`tui_`/`fs_`/`sh_`/
-   `sess_`/`gx_`/`wt_`/`deleg_`/`wf_`/`goal_`/`mdv_`/`llm_`…）。唯一的例外是 `diff/` 的 5 个文件
+   `sess_`/`gx_`/`wt_`/`deleg_`/`wf_`/`goal_`/`mdv_`/`llm_`…）。唯一的例外是 `diff/` 的文件
    共用 `gd_` —— 它们是同一个历史模块的内部拆分，对外是一个整体。
 
 ## 3. 启动与主循环
@@ -2353,7 +2353,7 @@ TUI 那一条另加两道**人的优先权**：`tui_abort_state() != QUIT`（按
 「目标是哪条会话的」—— 换会话之后目标换成了新会话自己那份（多半是「一个都没有」），
 而授权一律收回，两件事各管各的。
 
-**为什么把驱动器收在一个函数里**：本仓顶层函数表的余量是 **0**（CODING.md §6 / §16 坑 87），
+**为什么把驱动器收在一个函数里**：本仓顶层函数表上限是绝对条数、余量要现测（CODING.md §6 / §16 坑 87），
 所以「该不该开」与「记账 + 拼正文」合成一个 `goal_round_admit`，收口那段内联在 `agent_goal_drive`。
 为此删掉了 3 个零调用的死函数（`js_view_to_buf` / `mock_glob_body` / `dg_run2`）
 与一个恒 `false` 的占位（`g_tui_quit_flag_pending`），并内联了 `agent_goal_reload`
@@ -2720,7 +2720,7 @@ subagent / subagent_fork 一棵自己的树 + 自己的分支**，并行才真�
 * 子进程**自己**建：`deleg_headless_child` / `deleg_tui_child` 里已经有一份
   可变 `Config c`（`deleg_clone_cfg`）和自己的 sid，开跑前调
   `wt_worker_provision_ws` 再 `deleg_cfg_set(&c.workspace, …)`。父侧
-  （`deleg_spawn`）拿到的是 `&const Config`，改签名会牵动 3 个文件 5 个调用点，
+  （`deleg_spawn`）拿到的是 `&const Config`，改签名会牵动多处调用点，
   不值得。
 * 路径/分支**确定性**：`<主工作树>/.git/dsh-worktrees/<slug(sid)>` +
   `dsh/<slug(sid)>`（与顶层会话同一套 `wt_slug`）。于是**谁都不必记盘**：
@@ -2803,14 +2803,14 @@ git fixture）：建/幂等/认领/闸门 + 监工 `sub-N` 收尾 + **固定验�
 ## 11. 显示层与全屏 TUI
 
 这一节回答：**屏幕上那一屏是怎么算出来的**，以及为什么是这个形状。
-本域规模现数 `git ls-files 'src/term/**.uya' | xargs wc -l`。
+本域文件数现数 `git ls-files 'src/term/**.uya' | wc -l`；tui 子域换路径；行数换 `xargs wc -l`。
 
 ### 11.1 两套显示层：二选一，不是回退关系
 
 | 层 | 文件 | 形态 |
 |---|---|---|
 | 滚动模式（`--no-tui`） | `term/tty.uya` + `term/view.uya` | 行式输出（每次工具调用**一行**）、思考行、子代理面板块、diff 正文 |
-| 全屏 TUI | `term/tui/` 11 个文件 | 备用屏幕 + 帧 diff |
+| 全屏 TUI | `term/tui/`（文件数现数） | 备用屏幕 + 帧 diff |
 
 **交接点**：`agent_tui_start` 成功后设 `tty_sink_on = true` —— **从这一刻起所有显示字节都进
 转录条目**，不再落终端。`agent_tui_stop` 里 `tty_sink_on = false` → `tty_title_end()` →
@@ -3247,8 +3247,8 @@ bash / node / python 峰值可达 GB 级，不算进来是刻意的）。
 
 > **为什么必须收敛成一个函数**：之前几何在**四份**绘制里各写一遍，全屏要动就得改四处，
 > 漏一处就是「方框右边参差」（踩坑 42 一族）。
-> **为什么是「一个函数 + 四个输出参数」而不是四个小函数**：函数表余量极小（§2.3），
-> 拆成四个直接超容，`make build` 从干净缓存起必红（踩坑 87）。
+> **为什么是「一个函数 + 四个输出参数」而不是四个小函数**：函数表上限是绝对条数、余量要现测（§2.3），
+> 当时拆成四个直接超容，`make build` 从干净缓存起必红（踩坑 87）。
 
 **面板几何**：`panel_top = rows - panel_h - footer_h`；`panel_h` 夹在 `[2, 10]` 且 `≤ rows - 6`；
 `footer_h = 1`。
@@ -4797,7 +4797,7 @@ AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解�
 
 **调用点**：fsx 的 `write` 在 `O_TRUNC` **之前**读旧内容（晚了旧内容就没了）；`edit` 亦然。
 
-### 12.3 `diff/` 其余四个文件
+### 12.3 `diff/` 其余文件
 
 | 文件 | 职责 | 关键不变量 |
 |---|---|---|
@@ -4806,7 +4806,7 @@ AGENT PTY EOF 自动关）、`emu-vt`（32 条序列）、`web-emu`（同一解�
 | `rows.uya` | unified diff → 行表 | 一次增/删块配对上限 `GD_RUN_MAX`（超了放弃配对，但**内容一行不丢**）；行表上限 `GD_MAX_ROWS`（超了置 `g_gd_rowcut`） |
 | `view.uya` | 打开/刷新/查询/滚动/跳转/文本回退 | 任何失败**都不抛错**，落 `g_gd_err` 文本回给界面；失败时**状态不半更新** |
 
-**`gd_` 前缀的归属**：`diff/` 的 5 个文件共用 `gd_` —— 这是 §2.4 说的**唯一例外**
+**`gd_` 前缀的归属**：`diff/` 的文件共用 `gd_` —— 这是 §2.4 说的**唯一例外**
 （同一个历史模块的内部拆分，对外是一个整体）。
 
 | 上限常量 | 值 | 理由 |
@@ -9383,7 +9383,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
   `buf_append` → K2 当场红（「objective 没有走 JSON 转义」）；② 把驱动器的 `g_goal_armed`
   闸门短路（恒 true）→ K1 红；③ 去掉「异常收场收授权」那一段 → 需真机才稳定复现，故只记在
   §9.5 的判据表里（自测那两腿跑的是一条正常路径，不冒充覆盖）。
-  ⚠ **本轮最大的坑不在功能里，在编译器的容量上**：uya 0.10 的顶层**函数表**余量是 **0**
+  ⚠ **本轮最大的坑不在功能里，在编译器的容量上**：uya 0.10 的顶层**函数表**余量当时是 **0**
   —— 实测「删 1 个 + 加 1 个」绿、「加 1 个」红（报 `undefined reference to <某个有调用的函数>`，
   报错点还落在**别的文件**上，看起来像链接脚本坏了）。所以净增声明数压到 **≤0**
   （实测声明数 6826 = 基线，函数净 −1）：收驱动器为单个 `goal_round_admit`、收口内联进
@@ -9419,7 +9419,7 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
   第二个请求里找不到 `SELFTEST-TRUNC-PARTIAL`）；② 截断那一步改回 `keep_calls=true`（日志留下
   `tool_calls`）→ 红（「截断那一步的 assistant/message 里带着 tool_calls」）；③ 收口改回旧文案
   （`error: model output was truncated…`）→ 红（转录里不得出现 `error:` 那一行 / 缺 `warning:` 那两行）。
-  ⚠ **本轮没有净增函数**（uya 0.10 的函数表余量是 0，见踩坑 87/91）：新轮次的证据验收**并进**
+  ⚠ **本轮没有净增函数**（uya 0.10 的函数表上限是绝对条数、余量要现测，见踩坑 87/91）：新轮次的证据验收**并进**
   P54 那个既有函数（`empty_retry_check` → 改名 `stop_shape_check`，一个函数管两种「异常收尾形状」），
   两回合的驱动与三条端到端判据内联进 `selftest_round` 的 `mode == 44` 分支；`agent.uya` 只加了一个
   常量（`AGENT_MAX_TOKENS`）与一个函数入参（`keep_calls`）。实测声明数 **6836 → 6841**
