@@ -37,10 +37,10 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 > 下的工作区（换到空目录会红几条，见 §3）。只想验证「这个二进制在这台机器上能跑」，
 > 用 `--tui-demo`（一屏纯文本渲染，几毫秒、零依赖）。
 
-**顺便，它是用一种没什么人听过的语言写的**：`src/` 下 182 个文件、15.2 万行全是
-[Uya](https://github.com/uya-lang/uya) 源码，**没有一个 `@c_import`**。
-唯一的 C 是 `src/cshim/` 那 840 行 —— 一段 Windows 控制台桥（`make windows` 才用到，
-见 §1.7）和一份给 GCC 15 补的 C 原型头；**Linux 产物不含任何本仓写的 C 逻辑**。
+**顺便，它是用一种没什么人听过的语言写的**：`src/` 下全是
+[Uya](https://github.com/uya-lang/uya) 源码（文件数 / 行数现看 `git ls-files`），
+**没有一个 `@c_import`**。唯一的 C 是 `src/cshim/` 那几百行 —— 一段 Windows
+控制台桥（`make windows` 才用到，见 §1.7）和一份给 GCC 14+ 补的 C 原型头；**Linux 产物不含任何本仓写的 C 逻辑**。
 为什么这不容易、以及这么做的代价，见上面「约束链」。
 
 | 想读什么 | 去哪 |
@@ -63,9 +63,9 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 | | |
 |---|---|
 | **9 MB、静态链接** | 一个文件，无 `PT_INTERP`、无 `NEEDED`（`make link-audit` 每次核） |
-| **自包含工具链** | `uya/` 里带编译器与标准库（2.4 MB），`make build` 不需要先装任何东西 |
+| **自包含工具链** | `uya/` 里带编译器与标准库（`du -sh uya/` 现看体积），`make build` 免预装 |
 | **零外部运行时** | 不引 xterm.js、不走 CDN、不装 zlib —— 浏览器界面的终端解释器与 JPEG 编码器都是本仓自己写的 |
-| **离线可证** | 104 处断言、35 个 `make e2e-*`、内置 mock LLM：`make selftest` 全程不联网 |
+| **离线可证** | 离线断言、`make e2e-*` 目标、内置 mock LLM：`make selftest` 全程不联网 |
 
 > **体积按发布产物说，别只报一个数**：Releases 资产从 v1.3.1 起按 strip
 > 后口径发（流水线必 strip）：`make build STATIC=1` + `strip --strip-all`
@@ -149,7 +149,7 @@ make install        # 装到 ~/.local/bin/uya-agent（装完直接能跑）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 ```
 
-需要一个 Uya 编译器 —— **仓库里已经带了一个**（`uya/bin/uya`，0.11.0），
+需要一个 Uya 编译器 —— **仓库里已经带了一个**（`uya/bin/uya`，版本现看 `--version`），
 `make` 默认就用它；想换别的编译器见 §3 的 `UYA=` / `UYA_ROOT=`。
 
 ### 1.0 常用 make 目标
@@ -859,7 +859,7 @@ make notify-selftest       # 只跑后台完成通知（端到端投递 / 队列
 make UYA_SELFTEST_ONLY=x,y # 只跑指定的几轮
 ```
 
-**逐轮覆盖点**（§19 的轮次表共 **174 行 / 173 个不重名**的轮次 —— `tui-model` 记了两条）
+**逐轮覆盖点**（§19 轮次表的行数 / 不重名数**以该表现有内容为准** —— 同一轮可记多条）
 见 [DESIGN.md §19](DESIGN.md) —— 那里也是**逐阶段的验收记录**
 （P1–P76 的 before/after 命令、真机对照实验、被自测当场抓住的自身缺陷）。
 
@@ -1534,7 +1534,7 @@ OpenRouter 的 `/api/v1` 都得自己写）。`anthropic-messages` 是**显式**
 * 换到 `uya-0.11`：`tls/https.uya`、`std/json/*`、`x509/verify.uya` 与 0.10 逐字节相同，
   但 `libc/syscall.uya`、`std/runtime/runtime.uya`、`tls/ssl/context.uya` 有差异，需要重新验证。
 * **文件数上限 64 与函数表容量**（uya 0.10.1 的两条硬约束）：**都已在 0.10.3 解除**
-  （输入文件表改为可增长、checker 的五张定长表改动态哈希表）；本仓现在是 113 个构建文件、
+  （输入文件表改为可增长、checker 的五张定长表改动态哈希表）；本仓构建文件数现数：`make -s print-src | wc -w`，
   函数可以净增。换/降编译器前先读 [CODING.md §1.2.1 / §6](CODING.md) —— 症状与最小复现都记在那里。
 
 ## 8. 许可证

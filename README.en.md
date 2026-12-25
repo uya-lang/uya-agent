@@ -18,10 +18,10 @@ curl -fsSL https://raw.githubusercontent.com/uya-lang/uya-agent/main/install.sh 
 binary, `chmod` it. It writes no config and never touches `PATH`.
 
 **By the way, it is written in a language hardly anyone has heard of.** All
-152,000 lines under `src/` are [Uya](https://github.com/uya-lang/uya) source,
-with zero `@c_import`. The only C is 840 lines under `src/cshim/` — a Windows
-console bridge (used only by `make windows`) plus a header of C prototypes for
-GCC 15. **The Linux build contains no C logic written by this project.**
+code under `src/` is [Uya](https://github.com/uya-lang/uya) source (counts:
+`git ls-files`), with zero `@c_import`. The only C is a few hundred lines
+under `src/cshim/` — a Windows console bridge (`make windows`) plus C prototype
+headers for GCC 14+. **The Linux build has no C logic written by this project.**
 
 | What you want | Where |
 |---|---|
@@ -36,9 +36,9 @@ GCC 15. **The Linux build contains no C logic written by this project.**
 | | |
 |---|---|
 | **9 MB, statically linked** | one file, no `PT_INTERP`, no `NEEDED` |
-| **Self-contained toolchain** | `uya/` ships the compiler and its stdlib (2.4 MB); `make build` needs nothing pre-installed |
+| **Self-contained toolchain** | `uya/` ships the compiler and its stdlib (size varies — `du -sh uya/`); `make build` needs nothing pre-installed |
 | **Zero external runtime** | No xterm.js, no CDN, no zlib — the browser terminal emulator and the JPEG encoder are both written here |
-| **Provably offline** | 104 assertions, 35 `make e2e-*` targets, a built-in mock LLM: `make selftest` never touches the network |
+| **Provably offline** | offline assertions, `make e2e-*` targets, a built-in mock LLM: `make selftest` never touches the network |
 
 > **State the size the release actually ships — never one lone number**:
 > the asset ships stripped from v1.3.1 on (the pipeline runs strip): a

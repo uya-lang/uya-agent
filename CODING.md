@@ -310,7 +310,7 @@ make selftest                   # 离线端到端（内置 mock LLM，不需要�
 
 ```bash
 make diff-selftest    # src/diff/
-make tui-selftest     # src/term/tui.uya
+make tui-selftest     # src/term/tui/
 make panel-selftest   # 子代理面板
 make shell-selftest   # src/tools/shellx.uya
 make sess-selftest    # /sessions 与大日志
@@ -346,7 +346,7 @@ Makefile 的 `UYA` / `UYA_ROOT` 默认就指向它，`UYA_ROOT=./uya/stdlib/`）
 
 * `uya/bin/uya` —— 启动器脚本：把 `UYA_ROOT` 钉到 `../stdlib`、再 exec `uya-real`。
   它**覆盖**外部传入的 `UYA_ROOT`，所以入口固定走它，别直接调 `uya-real`。
-* `uya/bin/uya-real` —— 0.11.0（+ 回移）的 ELF 静态二进制。
+* `uya/bin/uya-real` —— 随仓携带的 ELF 静态二进制（版本现看 `--version`，含上述回移）。
 * `uya/stdlib/lib/` —— 标准库**源码**（`.uya`），编译器的 C 目标从它生成到
   `build/uyacache/`（见 Makefile 的 `UYA_SPLIT_C_DIR`）。
 * **`uya/lib/` 已删除**（10 月 17 日那版工具链留下的 `.c` + `.o`，70+70 个、3.3 MB，
