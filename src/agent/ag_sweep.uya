@@ -10,11 +10,14 @@
 //   显式的 `worktree reclaim` 动作）；④ 给 `wt_reclaim_scan` 的仓库路径必须是
 //   NUL 结尾的 C 串（它当 `git -C` 的 argv 用，见踩坑 57）；⑤ **空工作区不
 //   定位**（`ag_sweep_repo` 直接返回 false）：`git -C ''` 会问到进程 cwd 所在
-//   的仓，那可能是别人会话的现场 —— 宁可少清，不可误删（见该函数上方）。
+//   的仓，那可能是别人会话的现场 —— 宁可少清，不可误删（见该函数上方）；
+//   ⑥ 真清了东西往会话日志落**一条 `session/sweep` 事件**（明细进日志、
+//   **不进 out**，见 `ag_sweep_log`）—— 静默清扫零留痕是修掉的缺陷本体。
 // 依赖：agent/ag_config（`Config` / `g_sess` / `g_deleg`）、agent/goal
 //   （`GoalLedger` / `goal_ledger_scan`）、agent/deleg（`DELEG_MAX` /
 //   `DELEG_RUNNING`）、vcs/worktreex（`wt_ready` / `wt_state` / `wt_repo_of`）、
 //   vcs/wtreclaim（`wt_reclaim_scan`）、vcs/tmpsweep（`tmp_sweep_run`）、
+//   session/session（`sess_begin` / `sess_end` / `jw_str_into`）、
 //   foundation/bufx（`Buf` / `buf_*` / `ua_now_ms`）。
 // 命名：`ag_sweep_*`、`AG_SWEEP_*`、`g_ag_sweep_*`。
 
@@ -69,15 +72,103 @@ fn ag_sweep_repo(ws: &const byte, wsn: usize, repo: &Buf) bool {
     return true;
 }
 
+// 事件 details 的上限：每个来源最多记这么几条、整串最多这么多字节。静默
+// 清扫一次可能合法清掉很多（孤儿分支 + 一堆 tmp 条目），日志一行必须有限。
+const AG_SWEEP_LOG_MAX: i32 = 8;
+const AG_SWEEP_LOG_BYTES: usize = 600;
+
+// 从一份清扫明细里搬「真清掉」的条目：只收以 `tok` 开头的行（`wt_reclaim_scan`
+// 每条回收行形如 `  reclaimed <分支> at <路径>`，`tmp_sweep_run` 形如
+// `removed <路径>`），去掉 tok 后拼进 d，条目间用 "; " 分隔。超过条数 / 字节
+// 上限就不再收，并把 trunc 置 true —— kept / skipped / 汇总额外行天然不匹配。
+fn ag_sweep_log_take(src: &const Buf, tok: &const byte, d: &Buf,
+                     trunc: &bool) void {
+    const tn: usize = bufx_cstr_len(tok);
+    var cnt: i32 = 0;
+    var pos: usize = 0;
+    while pos < src.len {
+        var nl: usize = src.len;
+        var i: usize = pos;
+        while i < src.len {
+            if src.ptr[i] == 10 as byte {
+                nl = i;
+                break;
+            }
+            i = i + 1;
+        }
+        const ln: usize = nl - pos;
+        if ln > tn && bufx_mem_eq(src.ptr + pos, tok, tn) {
+            const an: usize = ln - tn;
+            if cnt < AG_SWEEP_LOG_MAX && d.len +% an <= AG_SWEEP_LOG_BYTES {
+                if d.len > 0 {
+                    _ = buf_append_cstr(d, "; " as &const byte);
+                }
+                _ = buf_append(d, src.ptr + (pos + tn), an);
+                cnt = cnt +% 1;
+            } else {
+                trunc[0] = true;
+            }
+        }
+        if nl >= src.len {
+            break;
+        }
+        pos = nl + 1;
+    }
+}
+
+// 留痕（缺陷本体：静默清扫零留痕，本会话多起「树连分支消失」只能靠 mtime
+// 和 reflog 反推）：真清掉东西时往会话日志落一条 `session/sweep` 事件。
+// 手法照 `agent_worktree_log_cstr` / `tn_log` 两处先例，不自造机制：先判
+// `g_sess.save`，sess_begin + 逐字段（字符串一律 jw_str_into，别手拼裸串）+
+// sess_end；任何一步失败就静默放弃这条记录（不变量②：不改全局、不碰 out）。
+// 字段：entry（哪个入口）/ n_worktree / n_temp / truncated / details
+// （前若干条被清对象的标识：worktree 是「分支 at 路径」，tmp 是路径）。
+fn ag_sweep_log(entry: &const byte, n_wt: i32, n_tmp: i32,
+                wrep: &const Buf, trep: &const Buf) void {
+    if !g_sess.save {
+        return;
+    }
+    var d: Buf = buf_empty();
+    defer { buf_free(&d); }
+    var trunc: bool = false;
+    ag_sweep_log_take(wrep, "  reclaimed " as &const byte, &d, &trunc);
+    ag_sweep_log_take(trep, "removed " as &const byte, &d, &trunc);
+    var ev: Buf = buf_new(1024);
+    defer { buf_free(&ev); }
+    if sess_begin(&g_sess, "session/sweep", &ev) {
+        _ = buf_append_cstr(&ev, "{\"entry\":");
+        if jw_str_into(&ev, entry, bufx_cstr_len(entry)) {
+            _ = buf_append_cstr(&ev, ",\"n_worktree\":");
+            _ = buf_append_i64(&ev, n_wt as i64);
+            _ = buf_append_cstr(&ev, ",\"n_temp\":");
+            _ = buf_append_i64(&ev, n_tmp as i64);
+            _ = buf_append_cstr(&ev, ",\"truncated\":");
+            if trunc {
+                _ = buf_append_cstr(&ev, "true");
+            } else {
+                _ = buf_append_cstr(&ev, "false");
+            }
+            _ = buf_append_cstr(&ev, ",\"details\":");
+            if jw_str_into(&ev, d.ptr as &const byte, d.len) {
+                _ = buf_append_cstr(&ev, "}");
+                _ = sess_end(&g_sess, &ev);
+            }
+        }
+    }
+}
+
 // 跑一套清扫（worktree 回收 + 临时文件），返回真清掉的条目总数。
-// 两半的明细都进一次性 Buf 丢掉；只有总数 > 0 才往 out 追加一行摘要。
-fn ag_sweep_core(ws: &const byte, wsn: usize, out: &Buf) i32 {
+// 两半的明细各自进一次性 Buf：只有总数 > 0 才往 out 追加一行摘要，并复用
+// 这两份 Buf 把被清对象落一条 `session/sweep` 事件（见 `ag_sweep_log`）。
+// `entry` 区分入口（`after_verify` / `worker_settle`），原样进事件。
+fn ag_sweep_core(ws: &const byte, wsn: usize, entry: &const byte,
+                 out: &Buf) i32 {
     var n_wt: i32 = 0;
     var repo: Buf = buf_empty();
     defer { buf_free(&repo); }
+    var rep: Buf = buf_empty();
+    defer { buf_free(&rep); }
     if ag_sweep_repo(ws, wsn, &repo) {
-        var rep: Buf = buf_empty();
-        defer { buf_free(&rep); }
         n_wt = wt_reclaim_scan(repo.ptr as &const byte, &rep);
     }
     var trep: Buf = buf_empty();
@@ -86,6 +177,9 @@ fn ag_sweep_core(ws: &const byte, wsn: usize, out: &Buf) i32 {
     if n_wt <= 0 && n_tmp <= 0 {
         return 0;
     }
+    // 留痕（不变量⑥）：明细已在这两份 Buf 里，直接搬进事件，不再扫一遍
+    // git / 目录；写失败只是少一条记录，不影响下面这行摘要（不变量②③）。
+    ag_sweep_log(entry, n_wt, n_tmp, &rep, &trep);
     _ = buf_append_cstr(out, "\ncleanup: reclaimed ");
     _ = buf_append_i64(out, n_wt as i64);
     _ = buf_append_cstr(out, " worktree(s)/branch(es), removed ");
@@ -101,12 +195,12 @@ export fn ag_sweep_after_verify(cfg: &const Config, out: &Buf) void {
         return;             // 子代理绝不清扫父的现场
     }
     _ = ag_sweep_core(cfg.workspace.ptr as &const byte, cfg.workspace.len,
-                      out);
+                      "after_verify" as &const byte, out);
 }
 
 // 工人全部停下 + 台账说「最后一次改动之后跑过命令」时的静默清扫（由
-// `deleg_settled` 末尾调用）：与上面的动作同一套，报告写进一次性 Buf 丢掉；
-// 5 分钟节流，重复调用是空操作。
+// `deleg_settled` 末尾调用）：与上面的动作同一套 —— 给用户看的回执丢掉，
+// 但明细会落 `session/sweep` 事件（不变量⑥）。5 分钟节流，重复调用是空操作。
 export fn ag_sweep_on_worker_settle() void {
     if g_sess.deleg_depth > 0 {
         return;             // worker 进程自己不清扫（父的现场归父管）
@@ -132,8 +226,10 @@ export fn ag_sweep_on_worker_settle() void {
         return;             // 节流：同一次验收后 5 分钟内不重复扫
     }
     g_ag_sweep_ms = now;
-    // 报告进一次性 Buf 再丢掉：这条路径静默，不往任何输出写。
+    // 这条路径对用户静默（回执丢掉），但明细不是垃圾：ag_sweep_core 拿它
+    // 落 session/sweep 事件（entry=worker_settle），事后排障有据可查。
     var rpt: Buf = buf_empty();
     defer { buf_free(&rpt); }
-    _ = ag_sweep_core(g_sess.cwd.ptr as &const byte, g_sess.cwd.len, &rpt);
+    _ = ag_sweep_core(g_sess.cwd.ptr as &const byte, g_sess.cwd.len,
+                      "worker_settle" as &const byte, &rpt);
 }
