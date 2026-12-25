@@ -37,7 +37,7 @@
 # 0.10 文档里的 `LINK_MODE=static` 对本路径**无效**（实测产物仍是 PIE 动态，那个变量
 # 是编译器自身构建脚本 compile.sh 用的）。
 
-# 编译器：用本仓的 ./uya/bin/uya（`--version` = v0.11.0，含下面四条「固定表」修复）。
+# 编译器：用本仓的 ./uya/bin/uya（版本现看 `--version`，含下面四条「固定表」修复）。
 # 历史：0.10.3 时它指向 /home/winger/uya/uya；现在工具链随仓走，换机不用再装。
 # 为什么不用 /home/winger/uya-0.10（0.10.1）：
 #   ① 0.10.1 的**显式输入文件数硬上限是 64**（第 65 个报「收集模块依赖失败: <编译器路径>」，
@@ -58,9 +58,9 @@
 # 四条约束的完整表见 DESIGN.md §2.3。
 # 换别的编译器时请先确认这四条都已修，否则 build 会以看不懂的方式失败。
 # 工具链现在就在本仓（`uya/`），**自包含**：`uya/bin/uya` 是启动器脚本（找库、钉版本），
-# `uya/bin/uya-real` 是 0.11.0 + 上面那条回移的真二进制（ELF 静态），标准库源码在
+# `uya/bin/uya-real` 是含上面那条回移的真二进制（ELF 静态，版本看 `--version`），标准库源码在
 # `uya/stdlib/lib/`。
-# UYA_ROOT 指 `uya/stdlib` —— 0.11.0 的编译器按这个布局找库（`$UYA_ROOT/lib/...`），
+# UYA_ROOT 指 `uya/stdlib` —— 随仓编译器按这个布局找库（`$UYA_ROOT/lib/...`），
 # 指 `uya/lib` 那种老布局会报「链接失败」（实测）。
 # 为什么不要 `uya/lib`：那是上一版工具链留下的**生成物**（.c + .o，3.3 MB，无源），
 # 编译器自己会把它从 `uya/stdlib/lib/*.uya` 重新生成到 `build/uyacache`。见 CODING.md §6。
@@ -89,7 +89,7 @@ endif
 # 给「无体 extern "libc" fn」（setsid / sigaction）补 C 原型 —— 编译器**故意**不发射
 # 这类原型（见 ../uya/src/codegen/c99/function.uya），它假设宿主系统头已声明；而 split-C
 # 的每个 .c 只 include uya_*.h，从不 include 系统头，所以调用点在 C 里是隐式声明。
-# GCC 14 起隐式函数声明是**错误**（本机 cc = GCC 15.2），不修就构建不过（踩坑 131）。
+# GCC 14 起隐式函数声明是**错误**（本机 cc 版本以 `cc --version` 为准），不修就构建不过（踩坑 131）。
 #
 # 这也修「implicit declaration」，但与上面 ② 的**原因完全不同**，别混：
 #   上面 ② 是编译器**静默丢函数**（定长表满），修在编译器；
@@ -154,7 +154,7 @@ WIN_UYA    ?= $(UYA)
 #      term/tui/ 与 diff/ 两块是按**依赖序**排的，不是字母序 —— 加文件别打乱。
 #   ③ 显式输入文件数的硬上限是 **64**（uya 0.10.1）：第 65 个开始报「收集模块依赖失败」，
 #      报错完全指不到根因。**这条已在 0.10.3 解除**（输入文件表改为可增长，无数量上限），
-#      本仓现在 90 个文件；加文件只要守 ①② 与 CODING.md §1.3 的粒度。
+#      本仓文件数以现数为准（见下行）；加文件只要守 ①② 与 CODING.md §1.3 的粒度。
 #      数文件：`make -s print-src | wc -w`。
 # 留在 src/ 根的 tools.uya 是 P50 起就不在构建里的已知死代码，故意不列。
 SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya src/foundation/yamlcfg.uya \
@@ -660,7 +660,7 @@ selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-
 # WS 41ms / PROXY 108ms / DNS 7ms / ASYNC 811ms / MCP 826ms / MODEL 1.0s / SESS 1.1s /
 # TLS 0.98s）。
 # 十八轮加起来的**测试时间约 11 s**；整体墙上时间 52 s，其中 42 s 是 `make build`
-# （无改动的重建也是这个数 —— 编译器每次都把 182 个文件重新烘一遍，不走增量）。
+# （无改动的重建也是这个数 —— 编译器每次都把 `SRC` 里的文件重新烘一遍，不走增量）。
 #
 # 为什么必须有一条快档：`--selftest` 全量**两分钟还打不住**（CLIP 一轮 13.4 s —— 它要
 # 等真剪贴板的探测超时；RETRY 7.8 s —— 要等退避窗口）。路人 clone 下来敲 `make selftest`
