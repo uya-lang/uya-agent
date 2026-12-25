@@ -183,6 +183,7 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/selftest/st_sess_clamp_resume.uya \
        src/selftest/st_sess_clamp_auto.uya \
        src/selftest/st_wt_worker.uya \
+       src/selftest/st_wt_reclaim.uya \
        src/selftest/st_redact_bgn.uya \
        src/selftest/tuis_core.uya src/selftest/tuis_title_pty.uya src/selftest/tuis_exit_cmd.uya src/selftest/tuis_diff_scroll.uya src/selftest/tuis_title_ask.uya src/selftest/tuis_sessions_big.uya src/selftest/tuis_tail.uya src/selftest/tuis_tabs.uya src/selftest/tuis_pane.uya src/selftest/tuis_user.uya src/selftest/tuis_panein.uya src/selftest/tuis_ptytab.uya src/selftest/tuis_marquee_row.uya src/selftest/tuis_sel.uya src/selftest/tuis_mem.uya src/selftest/tuis_mem_menu.uya src/selftest/tuis_queue.uya src/selftest/tuis_frame_audit.uya src/selftest/tuis_bad_bytes.uya src/selftest/tuis_input_wrap.uya src/selftest/tuis_imgchip.uya src/selftest/tuis_pane_scroll.uya src/selftest/emu_vt.uya \
        src/selftest/tuis_overlay_wheel.uya \
