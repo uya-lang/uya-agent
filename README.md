@@ -107,6 +107,10 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
   `/stop` 人叫停）；
   会话目标；workflow（`.ush` 脚本编排）；三级访问模式 + bwrap 内核沙箱；Git worktree
   （执行 → 合并 → 删除，连带残留回收）；图片附件与剪贴板粘贴（纯 Uya 的 X11 客户端）。
+* **RSI 自改进**（`--rsi` / `/rsi` / `make rsi`）：带评估闸门的自改进循环 ——
+  模型改本仓、跑闸门、通过的提交、失败的 stash、逐轮记账，跑满轮数预算即停；
+  交互与 headless 都可用，闸门可配 `RSI_SCORE=<整数>` 评分。见
+  [docs/rsi-design.md](docs/rsi-design.md)。
 * **项目记忆**（P66–P68，P107 加动作框与蒸馏）：跨会话记住「这个项目怎么跑、关键文件
   在哪、上次什么还红着」——按**归一化仓库根**归类（worktree 与其主仓同键），只追加分片
   存储（多写者不丢更新），开工包在会话开始时注入**一条独立 user 消息**（不改 system、
@@ -161,6 +165,9 @@ make install        # 装到 ~/.local/bin/uya-agent（BINDIR=~/bin 换目录）
 make link-audit     # 核对产物真是静态链接（无 PT_INTERP / 无 NEEDED）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 make selftest-fast  # 快速档（CI 用）：17 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY
+make rsi            # RSI 自改进 headless 循环（RSI_MAX=20；RSI_GATE/RSI_TASK 可选）
+make rsi-selftest   # 只跑 RSI 自测
+make e2e-rsi        # RSI 端到端验收
 make shot           # 重出文档首屏那张图（docs/tui-demo.svg/.png）
 make mp4-check      # `/mp4` 的真机验收：PTY 里真录一段，再 ffprobe 查产物（要 ffmpeg）
 make tui-selftest   # 只跑 TUI 那几轮（改界面时最快）
@@ -268,6 +275,9 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 切到 build 或 `/chat` 切模式。与 `--plan` 同给时 plan 优先 |
 | `--build` | build 模式启动：跳过默认的 monitor，直接能写文件（其它模式 flag 优先） |
 | `--monitor` | monitor（监工）模式启动；**也是默认起点**。权限说明见下方「会话模式」小节 |
+| `--rsi` | 开 RSI 自改进：进入 build 模式并盖过默认 monitor；带任务则 headless 循环 |
+| `--rsi-max N` | RSI 最大轮数，默认 20、上限 500；`UYA_AGENT_RSI_MAX` 同口径 |
+| `--rsi-gate CMD` | 每轮评估闸门（默认见 §1.8）；可印 `RSI_SCORE=N` 参与评分 |
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
 | `--no-sandbox` | 关掉 bash 的内核沙箱（bwrap）：confined 模式不再套壳、也不再 fail closed（启动打一行警告） |
 | `--bwrap PATH` | 指定 bwrap 可执行文件（默认探测 `/usr/bin/bwrap`、`/bin/bwrap`、`/usr/local/bin/bwrap`） |
@@ -360,6 +370,10 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 （`/proxy`：`on`/`off` 立即生效 —— `on` 用启动时配的代理值重新走代理、`off` 本会话直连但
 **值留着**（`/proxy on` 开得回来）；裸命令看开/关、生效取值与能不能开回来。参数只认
 `on`/`off`，不做 `/proxy <url>`）
+`/rsi [status|on|off|pause|resume|run]`（RSI 自改进：裸命令或 `status` 看状态；
+`on`/`resume`/`run` 武装并切 build 模式，`off`/`pause` 解除武装并暂停，未知参数
+打用法。RSI 回合里按 ESC 暂停（解除武装），下次 `--rsi` / `/rsi on` 接上；
+`/new` 与 `--resume` 不自动续跑，状态留在盘上）
 `/mp4 <提示词>`（**录一段真会话成 mp4**，见 §1.3）。
 
 ### 1.3 `/mp4`：把一次会话录成 mp4
@@ -514,6 +528,9 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 同 `--no-bg-notify` / `--bg-notify`，CLI 优先）、
 `UYA_AGENT_MOUSE`（`0` = 关鼠标上报、可直接拖选复制；CLI 优先）、
 `UYA_AGENT_MCP`（`0` = 不读不连 MCP 插件，等价 `--no-mcp`）、
+`UYA_AGENT_RSI`（非空且不是 `0` 即启用 RSI 自改进，同 `--rsi`；CLI 优先）、
+`UYA_AGENT_RSI_MAX`（RSI 最大轮数，默认 20、上限 500；同 `--rsi-max`）、
+`UYA_AGENT_RSI_GATE`（每轮评估闸门命令；同 `--rsi-gate`）、
 `UYA_AGENT_WEB_TLS_VERIFY` / `UYA_AGENT_WEB_TLS_PIN`（搜索主机的信任策略，默认继承 cfg）、
 `UYA_AGENT_DNS`（**显式指定 DNS 解析器**，`IP` 或 `IP:端口`，例如 `1.1.1.1` 或
 `127.0.0.53:53`；不写时本进程自己**整份**读 `/etc/resolv.conf` 取第一个 IPv4 的
@@ -695,6 +712,38 @@ SKIP / 0 FAIL）。依赖 `fork` / `execve` / `/proc` / 伪终端的 93 轮逐�
 模型 —— 这些路径在 Windows 上会**如实报错**，不会假装成功。真机验收记录（dockur/windows
 的 Win10 客户机、`cap.exe`/`kbd.exe` 真控制台）见 DESIGN.md §19.30；P109 的补桥与
 「Windows 自测 PASS」的判据见 §19.35。
+
+### 1.8 RSI 自改进模式
+
+RSI（Recursive Self-Improvement，递归自改进）是一个**带评估闸门的自改进循环**：
+模型每轮只做一处小的可验证改进（遵守 AGENTS.md / CODING.md），结束回合后由
+驱动器同步跑闸门——通过则 `git add -A` 并提交（`rsi: round N - <hypothesis>`），
+失败则把失败输出尾部留给下一轮并把候选 `git stash push -u`（不硬 reset，不丢
+工作）；每轮记一笔 `ledger.jsonl`，`round >= maxRounds` 即停。交互形态（TUI /
+滚动 REPL 空闲驱动器）与 headless 共用同一套状态；细节见
+[docs/rsi-design.md](docs/rsi-design.md)。
+
+```bash
+make rsi                                   # headless，默认 20 轮
+make rsi RSI_MAX=50 RSI_TASK="修 lint"     # 自定轮数与任务
+make rsi RSI_GATE="make lint-size"         # 自定评估闸门
+./build/uya-agent --rsi --rsi-max 10 \
+  --rsi-gate "make lint-size" "改进自测"     # 等价 CLI（需要模型凭据）
+```
+
+* **闸门与评分**：默认闸门 `make lint-size && make selftest-fast`；闸门 stdout
+  可打印 `RSI_SCORE=<整数>`（越高越好），通过但分数低于 `bestScore` 的候选被拒收
+  （`score-regressed`）。闸门只在模型结束回合后运行。
+* **状态目录**：主 worktree 根（否则当前 workspace）下的
+  `.uya-agent/rsi/`：`state.json`、`ledger.jsonl`、`backlog.md`、
+  `hypothesis.txt`、`last_failure.txt`。
+* **安全**：只在 build 模式下驱动（tab 到 monitor/plan/chat 就让行）；worktree
+  模式下改动隔离在会话 worktree 里；只有闸门通过的候选会被提交；失败候选进
+  stash；子代理不继承 RSI；不 push。`make rsi` 仍需要已配置的模型凭据。
+* **已知限制**：同一仓库同一时刻只应有一个活动 RSI 循环（无跨进程锁）；闸门
+  命令本身被视为可信；只有闸门输出 `RSI_SCORE=` 时才做分数回退比较。
+* **配置自检**：`--print-config` 打印 `rsi = on|off`、`rsi_max = N`、
+  `rsi_gate = <值或 (default)>` 及来源。
 
 ## 2. 工具
 
