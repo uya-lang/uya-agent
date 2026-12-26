@@ -7,8 +7,9 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 → 带着上一轮失败信息进入下一轮，直到用完轮数预算。
 
 **RSI 默认开启**（`cfg.rsi` 默认 `on`）；关掉用 `--no-rsi` 或
-`UYA_AGENT_RSI=0`。RSI 开着且没显式给模式 flag 时，新会话从 **build
-（可写）** 模式起步，好让 RSI 能改本仓；关掉 RSI 后默认模式回到 monitor。
+`UYA_AGENT_RSI=0`。RSI 开着且没显式给模式 flag 时，新会话仍从 **monitor**
+模式起步：监工自己只写文档，空闲驱动器自动派共享工作区工人跑 RSI 轮；
+显式 `--rsi` 仍以 build 模式起步（压过模式 flag）。
 
 ## 1. 背景与目标
 
@@ -37,21 +38,22 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 
 | 入口 | 行为 |
 |---|---|
-| `--rsi` | 显式开启 RSI（默认已开），强制 build 模式 |
-| `--no-rsi` | 关闭 RSI（opt-out）；默认模式回到 monitor |
+| `--rsi` | 显式开启 RSI（默认已开），显式旗标强制 build 模式 |
+| `--no-rsi` | 关闭 RSI（opt-out）；默认模式仍是 monitor |
 | `--rsi-max N` | 最大轮数，默认 20，上限 500 |
 | `--rsi-gate CMD` | 评估闸门，默认见下条 |
 | `UYA_AGENT_RSI` | `0` = 关；其它非空值 = 开；CLI 优先 |
 
 * `--rsi` 仍需模型凭据；带任务时跑 headless 循环；并盖过模式 flag。
-  `--no-rsi` / `UYA_AGENT_RSI=0` 关掉后，默认起点回到 monitor。
+  `--no-rsi` / `UYA_AGENT_RSI=0` 关掉后，默认起点仍是 monitor。
 * `--rsi-max` 同口径 env 为 `UYA_AGENT_RSI_MAX`；`--rsi-gate` 同口径 env
   为 `UYA_AGENT_RSI_GATE`。默认闸门
   `make lint-size && make selftest-fast`，默认轮数 20（上限 500）。
 * **默认开启**：未给任何开关时 `cfg.rsi = on`、`rsi_max = 20`、
-  `rsi_gate` 取默认值。未显式指定模式时新会话默认 **build**；显式
-  `--plan` / `--chat` / `--monitor` / `--build` 仍被遵守；显式 `--rsi`
-  仍强制 build 并盖过模式 flag。
+  `rsi_gate` 取默认值。未显式指定模式时新会话默认 **monitor**（RSI
+  开着也一样；monitor 档的空闲驱动器自动派共享工作区工人跑 RSI 轮）；
+  显式 `--plan` / `--chat` / `--monitor` / `--build` 仍被遵守；显式
+  `--rsi` 仍强制 build 并盖过模式 flag。
 * `--print-config` 默认打印 `rsi = on  (source: default)`、
   `rsi_max = 20  (source: default)`、`rsi_gate = (default)`。
 * `make rsi` 启动 headless RSI，**显式传 `--rsi`**（CLI 压过 recipe 导出
@@ -139,7 +141,8 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 
 * 交互形态由 TUI / 滚动 REPL 的空闲驱动器推进：默认开启时**启动即自动
   武装**，之后在空闲、已武装、处于 build 或 monitor 模式且无脏候选时每个
-  空闲推进一轮（plan / chat 让行）。
+  空闲推进一轮（plan / chat 让行）。新会话默认 monitor，所以默认路径
+  由监工自动派共享工作区工人跑轮。
 * **build 档**：轮次提示注入同一会话，内联跑一整轮（形状与以前相同）。
 * **monitor 档**：空闲驱动器把轮次提示派给一个**共享工作区**的工人
   （`DELEG_KIND_RSI`，不建自己的 git worktree），工人跑的时候驱动器让行；
@@ -174,10 +177,9 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 
 风险与 MVP 已知限制：
 
-* **默认开启 + 默认可写**：默认就是 build 模式，空闲时会自动跑闸门
-  回合、真实编辑仓库。不想让它自动改进就用 `--no-rsi` /
-  `UYA_AGENT_RSI=0`（默认模式随之回到 monitor），或在会话里
-  `/rsi off` / `/rsi pause`。
+* **默认开启 + monitor 自动派工**：新会话默认 monitor，空闲时驱动器自动派
+  共享工作区工人改仓并跑闸门（工人本来就可写）。不想让它自动改进就用
+  `--no-rsi` / `UYA_AGENT_RSI=0`，或在会话里 `/rsi off` / `/rsi pause`。
 * **单循环假设**：同一仓库同一时刻只允许一个活动 RSI 循环，没有跨进程锁。
 * **闸门可信**：闸门命令由使用者配置，其判定结果被直接采信。
 * **分数可选**：仅当闸门输出 `RSI_SCORE=` 时才做分数回退比较；否则只有
