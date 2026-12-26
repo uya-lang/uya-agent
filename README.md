@@ -107,10 +107,12 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
   `/stop` 人叫停）；
   会话目标；workflow（`.ush` 脚本编排）；三级访问模式 + bwrap 内核沙箱；Git worktree
   （执行 → 合并 → 删除，连带残留回收）；图片附件与剪贴板粘贴（纯 Uya 的 X11 客户端）。
-* **RSI 自改进**（`--rsi` / `/rsi` / `make rsi`）：带评估闸门的自改进循环 ——
-  模型改本仓、跑闸门、通过的提交、失败的 stash、逐轮记账，跑满轮数预算即停；
-  交互与 headless 都可用，闸门可配 `RSI_SCORE=<整数>` 评分。见
-  [docs/rsi-design.md](docs/rsi-design.md)。
+* **RSI 自改进**（**默认就开着**；`--no-rsi` / `UYA_AGENT_RSI=0` 关掉；
+  `--rsi` / `/rsi` / `make rsi`）：带评估闸门的自改进循环 —— 模型改本仓、
+  跑闸门、通过的提交、失败的 stash、逐轮记账，跑满轮数预算即停。交互会话
+  启动即自动武装，空闲时按闸门推进一轮；headless 一次性任务跑完初始任务后
+  接上循环。默认开着时新会话从 build（可写）起步。闸门可配
+  `RSI_SCORE=<整数>` 评分。见 [docs/rsi-design.md](docs/rsi-design.md)。
 * **项目记忆**（P66–P68，P107 加动作框与蒸馏）：跨会话记住「这个项目怎么跑、关键文件
   在哪、上次什么还红着」——按**归一化仓库根**归类（worktree 与其主仓同键），只追加分片
   存储（多写者不丢更新），开工包在会话开始时注入**一条独立 user 消息**（不改 system、
@@ -165,9 +167,9 @@ make install        # 装到 ~/.local/bin/uya-agent（BINDIR=~/bin 换目录）
 make link-audit     # 核对产物真是静态链接（无 PT_INTERP / 无 NEEDED）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
 make selftest-fast  # 快速档（CI 用）：17 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY
-make rsi            # RSI 自改进 headless 循环（RSI_MAX=20；RSI_GATE/RSI_TASK 可选）
+make rsi            # RSI 自改进 headless 循环（显式 --rsi；RSI_MAX=20）
 make rsi-selftest   # 只跑 RSI 自测
-make e2e-rsi        # RSI 端到端验收
+make e2e-rsi        # RSI 端到端验收（env -u UYA_AGENT_RSI 验默认开启）
 make shot           # 重出文档首屏那张图（docs/tui-demo.svg/.png）
 make mp4-check      # `/mp4` 的真机验收：PTY 里真录一段，再 ffprobe 查产物（要 ffmpeg）
 make tui-selftest   # 只跑 TUI 那几轮（改界面时最快）
@@ -188,6 +190,12 @@ make probe          # 传输层探针：打真实 https 端点，期望 HTTP 401
 #   e2e-watch / e2e-watch-pick / e2e-portable
 make e2e TASK="..." PIN=<leaf sha256> [STEPS=N]   # 真实调用（需要 DEEPSEEK_API_KEY）
 ```
+
+**RSI 与 make**：RSI 出厂默认开启，但 `make` 的测试 / 快照 recipe 里导出
+`UYA_AGENT_RSI=0` —— 离线自测与快照因此保持确定，不会被自动改进插一脚。
+`make rsi` 显式传 `--rsi`（CLI 压过那个 env），`make e2e-rsi` 用
+`env -u UYA_AGENT_RSI` 验真实的默认开启行为。想手工验证默认行为，就在
+make 之外跑，或先 `env -u UYA_AGENT_RSI`。
 
 **静态链接（默认开）**：`make build` 产出的 `build/uya-agent` 不依赖 `libc.so.6`、没有
 `PT_INTERP`（拷到任何同架构 Linux 上都能跑，不需要目标机有对应的 glibc）。
@@ -234,7 +242,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 **用法**：
 
 ```bash
-./build/uya-agent "任务..."          # 一次性执行
+./build/uya-agent "任务..."          # 一次性执行（RSI 默认开：跑完任务接自改进回合）
+./build/uya-agent --no-rsi "任务..." # 一次性执行且关掉 RSI（默认回到 monitor）
 ./build/uya-agent                    # REPL：逐行输入任务，空行 / exit / Ctrl-D 退出
 ./build/uya-agent --selftest         # 离线自测
 ./build/uya-agent --probe            # 传输层探针
@@ -271,11 +280,12 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--api-retry-max N` | **传输层重试上限**：连接失败 / IO / 超时 / SSE 早断 / HTTP 408·425·429·5xx 会退避 **0.5–3 s 随机**后重发同一请求。**不给 = 不限次数**（直到成功或你 esc/ctrl+c）；`0` = 一次都不重试（逐字节回到旧行为，CI/排障用）；`N>0` = 最多发 N 次。`UYA_AGENT_API_RETRY_MAX` 同口径 |
 | `--turn-retry-max N` | **回合级自动继续的预算**：一回合没跑完（协议错 / 传输错 / 有正文的截断 / 空响应）就自动替人打一句「继续」重开。`0` = 一次都不续（逐字节回到 P94 之前）；`N>0` = 最多 N 次；**不给 = 交互式会话里不限次数**（直到成功或你 esc/ctrl+c）。管道 / CI / 子代理默认不续。`UYA_AGENT_TURN_RETRY_MAX` 同口径 |
 | `--bg-notify` / `--no-bg-notify` | **后台任务/子代理跑完就通知模型**（默认交互式前台开）。通知在下一个 step 边界投递成一条 user 消息；回合结束之后才完成的，就在空闲时自动再开一回合。关掉它，模型只能自己 `job_output(wait=true)` / `sleep` 轮询。`UYA_AGENT_BG_NOTIFY=0` 同效 |
-| `--plan` | plan 模式启动：先出计划、批准后再执行（写工具真拦）。默认起点是 monitor，本 flag 显式覆盖 |
+| `--plan` | plan 模式启动：先出计划、批准后再执行（写工具真拦）。显式覆盖默认起点（RSI 默认开 → build） |
 | `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 切到 build 或 `/chat` 切模式。与 `--plan` 同给时 plan 优先 |
-| `--build` | build 模式启动：跳过默认的 monitor，直接能写文件（其它模式 flag 优先） |
-| `--monitor` | monitor（监工）模式启动；**也是默认起点**。权限说明见下方「会话模式」小节 |
-| `--rsi` | 开 RSI 自改进：进入 build 模式并盖过默认 monitor；带任务则 headless 循环 |
+| `--build` | build 模式启动：直接能写文件；RSI 出厂默认开，无模式 flag 时**这就是默认起点** |
+| `--monitor` | monitor（监工）模式启动：显式覆盖默认起点；权限说明见下方「会话模式」小节 |
+| `--rsi` | 显式开 RSI 自改进（**默认已开**）：强制 build 模式并盖过其它模式 flag；带任务则 headless 循环 |
+| `--no-rsi` | 关掉 RSI（默认开）；`UYA_AGENT_RSI=0` 同效，CLI 优先。默认起点回到 monitor |
 | `--rsi-max N` | RSI 最大轮数，默认 20、上限 500；`UYA_AGENT_RSI_MAX` 同口径 |
 | `--rsi-gate CMD` | 每轮评估闸门（默认见 §1.8）；可印 `RSI_SCORE=N` 参与评分 |
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
@@ -328,22 +338,27 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 
 #### 会话模式表与 `tab` 顺序
 
-新会话**默认 monitor**（此前默认 chat）；显式 `--plan` / `--chat` /
-`--build` / `--monitor` 覆盖默认值；`--resume` 仍跟随会话记录（显式 flag 优先）。
+新会话的默认起点看 RSI：RSI **出厂默认开**，而 RSI 要能改本仓，所以没有
+模式 flag 时默认起点是 **build（可写）**。显式 `--plan` / `--chat` /
+`--build` / `--monitor` 仍然被遵守（`--rsi` 强制 build 并盖过它们）；
+`--no-rsi` / `UYA_AGENT_RSI=0` 关掉 RSI 后，默认起点回到 **monitor**。
+`--resume` 仍跟随会话记录（显式 flag 优先）。
 
 | 模式 | 启动方式 | 写权限 |
 |---|---|---|
-| monitor（默认） | 无 flag / `--monitor` / `/monitor` | 代码不可写，文档放行 |
+| build（RSI 开时默认） | 无 flag / `--build` / `/rsi on` | 可写（受访问模式约束） |
+| monitor（RSI 关时默认） | 无 flag（关 RSI）/ `--monitor` / `/monitor` | 代码不可写，文档放行 |
 | chat | `--chat` / `/chat` | 写工具全拒（问答） |
-| build | `--build` | 可写（受访问模式约束） |
 | plan | `--plan` / `/plan` | 全拒，先出计划再执行 |
 
 * **monitor 权限**：同 build，但**代码文件不可写**（文档 / 设计 / todo 放行，
   代码一律派 worker）；提示词要求独立任务尽量并行、最多 20 个 worker。
   合并与提交只由监工**串行**做，worker 不碰 git。见 [DESIGN.md §9.1](DESIGN.md)。
 * `tab`（输入为空时）轮转：**monitor → chat → build → plan → monitor**
-  （从默认 monitor 起：第 1 下 chat、第 2 下 build、第 3 下 plan、
-  第 4 下回到 monitor）。轮转顺序只在 `tui_mode_next` 定义一次。
+  （默认起点 build 时：第 1 下 plan、第 2 下 monitor、第 3 下 chat、
+  第 4 下回到 build；关掉 RSI 从 monitor 起则是第 1 下 chat、第 2 下
+  build、第 3 下 plan、第 4 下回到 monitor）。轮转顺序只在
+  `tui_mode_next` 定义一次。
 
 ### 1.2 斜杠命令
 
@@ -370,10 +385,12 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 （`/proxy`：`on`/`off` 立即生效 —— `on` 用启动时配的代理值重新走代理、`off` 本会话直连但
 **值留着**（`/proxy on` 开得回来）；裸命令看开/关、生效取值与能不能开回来。参数只认
 `on`/`off`，不做 `/proxy <url>`）
-`/rsi [status|on|off|pause|resume|run]`（RSI 自改进：裸命令或 `status` 看状态；
-`on`/`resume`/`run` 武装并切 build 模式，`off`/`pause` 解除武装并暂停，未知参数
-打用法。RSI 回合里按 ESC 暂停（解除武装），下次 `--rsi` / `/rsi on` 接上；
-`/new` 与 `--resume` 不自动续跑，状态留在盘上）
+`/rsi [status|on|off|pause|resume|run]`（RSI 自改进，**默认开着**：交互会话
+启动即自动武装，空闲且处于 build 模式时按评估闸门自动推进回合。裸命令或
+`status` 看状态，`on`/`resume`/`run` 武装并切 build，`off`/`pause` 解除武装
+并暂停，未知参数打用法。RSI 回合里按 ESC 暂停（解除武装），下次 `--rsi` /
+`/rsi on` 接上；`/new` 与 `--resume` 不自动续跑旧的暂停状态，状态留在盘上。
+彻底不要自动改进用 `--no-rsi` / `UYA_AGENT_RSI=0`）
 `/mp4 <提示词>`（**录一段真会话成 mp4**，见 §1.3）。
 
 ### 1.3 `/mp4`：把一次会话录成 mp4
@@ -528,7 +545,9 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 同 `--no-bg-notify` / `--bg-notify`，CLI 优先）、
 `UYA_AGENT_MOUSE`（`0` = 关鼠标上报、可直接拖选复制；CLI 优先）、
 `UYA_AGENT_MCP`（`0` = 不读不连 MCP 插件，等价 `--no-mcp`）、
-`UYA_AGENT_RSI`（非空且不是 `0` 即启用 RSI 自改进，同 `--rsi`；CLI 优先）、
+`UYA_AGENT_RSI`（RSI 自改进，**出厂默认开**：`0` 关掉（同 `--no-rsi`），
+其它非空值开启（同 `--rsi`）；CLI 优先。`make` 的测试 / 快照 recipe 会
+导出 `UYA_AGENT_RSI=0`，见 §1.0 与 §1.8）、
 `UYA_AGENT_RSI_MAX`（RSI 最大轮数，默认 20、上限 500；同 `--rsi-max`）、
 `UYA_AGENT_RSI_GATE`（每轮评估闸门命令；同 `--rsi-gate`）、
 `UYA_AGENT_WEB_TLS_VERIFY` / `UYA_AGENT_WEB_TLS_PIN`（搜索主机的信任策略，默认继承 cfg）、
@@ -715,13 +734,19 @@ SKIP / 0 FAIL）。依赖 `fork` / `execve` / `/proc` / 伪终端的 93 轮逐�
 
 ### 1.8 RSI 自改进模式
 
-RSI（Recursive Self-Improvement，递归自改进）是一个**带评估闸门的自改进循环**：
-模型每轮只做一处小的可验证改进（遵守 AGENTS.md / CODING.md），结束回合后由
-驱动器同步跑闸门——通过则 `git add -A` 并提交（`rsi: round N - <hypothesis>`），
-失败则把失败输出尾部留给下一轮并把候选 `git stash push -u`（不硬 reset，不丢
-工作）；每轮记一笔 `ledger.jsonl`，`round >= maxRounds` 即停。交互形态（TUI /
-滚动 REPL 空闲驱动器）与 headless 共用同一套状态；细节见
+RSI（Recursive Self-Improvement，递归自改进）是一个**带评估闸门的自改进
+循环**：模型每轮只做一处小的可验证改进（遵守 AGENTS.md / CODING.md），
+结束回合后由驱动器同步跑闸门——通过则 `git add -A` 并提交
+（`rsi: round N - <hypothesis>`），失败则把失败输出尾部留给下一轮并把
+候选 `git stash push -u`（不硬 reset，不丢工作）；每轮记一笔
+`ledger.jsonl`，`round >= maxRounds` 即停。交互形态（TUI / 滚动 REPL
+空闲驱动器）与 headless 共用同一套状态；细节见
 [docs/rsi-design.md](docs/rsi-design.md)。
+
+**默认开启**：`cfg.rsi` 出厂即 `on`。没有模式 flag 的新会话因此从
+**build（可写）**起步；交互会话启动即自动武装，空闲时驱动器按闸门自动
+推进（一个空闲一轮）。一次性任务（headless）跑完初始任务后接上 RSI 循环。
+opt-out 是 `--no-rsi` 或 `UYA_AGENT_RSI=0`，关掉后默认起点回到 monitor。
 
 ```bash
 make rsi                                   # headless，默认 20 轮
@@ -729,21 +754,32 @@ make rsi RSI_MAX=50 RSI_TASK="修 lint"     # 自定轮数与任务
 make rsi RSI_GATE="make lint-size"         # 自定评估闸门
 ./build/uya-agent --rsi --rsi-max 10 \
   --rsi-gate "make lint-size" "改进自测"     # 等价 CLI（需要模型凭据）
+uya-agent --no-rsi "只答不改"              # 关掉默认 RSI（回到 monitor）
+env -u UYA_AGENT_RSI uya-agent --print-config  # 看真实默认（make 钉 0）
 ```
 
-* **闸门与评分**：默认闸门 `make lint-size && make selftest-fast`；闸门 stdout
-  可打印 `RSI_SCORE=<整数>`（越高越好），通过但分数低于 `bestScore` 的候选被拒收
-  （`score-regressed`）。闸门只在模型结束回合后运行。
+* **闸门与评分**：默认闸门 `make lint-size && make selftest-fast`；闸门
+  stdout 可打印 `RSI_SCORE=<整数>`（越高越好），通过但分数低于
+  `bestScore` 的候选被拒收（`score-regressed`）。闸门只在模型结束回合后
+  运行。
+* **命令面**：`/rsi [status|on|off|pause|resume|run]` —— 裸命令或
+  `status` 看状态，`on`/`resume`/`run` 武装并切 build，`off`/`pause`
+  解除武装并暂停；RSI 回合里按 ESC 同样暂停。
 * **状态目录**：主 worktree 根（否则当前 workspace）下的
   `.uya-agent/rsi/`：`state.json`、`ledger.jsonl`、`backlog.md`、
   `hypothesis.txt`、`last_failure.txt`。
-* **安全**：只在 build 模式下驱动（tab 到 monitor/plan/chat 就让行）；worktree
-  模式下改动隔离在会话 worktree 里；只有闸门通过的候选会被提交；失败候选进
-  stash；子代理不继承 RSI；不 push。`make rsi` 仍需要已配置的模型凭据。
-* **已知限制**：同一仓库同一时刻只应有一个活动 RSI 循环（无跨进程锁）；闸门
-  命令本身被视为可信；只有闸门输出 `RSI_SCORE=` 时才做分数回退比较。
-* **配置自检**：`--print-config` 打印 `rsi = on|off`、`rsi_max = N`、
-  `rsi_gate = <值或 (default)>` 及来源。
+* **安全**：只在 build 模式下驱动（tab 到 monitor/plan/chat 就让行）；
+  worktree 模式下改动隔离在会话 worktree 里；只有闸门通过的候选会被
+  提交；失败候选进 stash；会话里有 worker 在跑时 RSI 让行；子代理不继承
+  RSI；不 push。`make rsi` 仍需要已配置的模型凭据。
+* **测试隔离**：`make` 的测试 / 快照 recipe 导出 `UYA_AGENT_RSI=0`（离线
+  自测与快照保持确定）；`make rsi` 显式传 `--rsi`（CLI 压过 env）；
+  `make e2e-rsi` 用 `env -u UYA_AGENT_RSI` 验真实的默认开启行为。手工
+  验证默认行为请在 make 之外跑，或先 `env -u UYA_AGENT_RSI`。
+* **已知限制**：同一仓库同一时刻只应有一个活动 RSI 循环（无跨进程锁）；
+  闸门命令本身被视为可信；只有闸门输出 `RSI_SCORE=` 时才做分数回退比较。
+* **配置自检**：`--print-config` 默认打印 `rsi = on  (source: default)`、
+  `rsi_max = 20  (source: default)`、`rsi_gate = (default)`。
 
 ## 2. 工具
 
@@ -1243,8 +1279,9 @@ OpenRouter 的 `/api/v1` 都得自己写）。`anthropic-messages` 是**显式**
   最后写的会话标题（故意不写空标题）。**会话标题由模型总结**：首次提示词之后、第一个 step
   跑完就在回合里起一次（一条会话只起一次，模型给的结果按 3 词 / ≤45 B = 15 字以内收口），
   首条消息派生的那串「前 3 个词」只在模型起不出来时兜底；`set_title` 工具与 `/title` 手填
-  仍可用满 80 B。**monitor 模式（默认）里已有标题就不自动改**（标题归监工），但**还没有
-  标题**时仍起一次 —— `/sessions` 只列有标题的会话，没标题的会话会永远看不见。
+  仍可用满 80 B。**monitor 模式（切过去之后）里已有标题就不自动改**（标题
+  归监工），但**还没有标题**时仍起一次 —— `/sessions` 只列有标题的会话，
+  没标题的会话会永远看不见。
 * **起标题的三条硬边界**：**首发在回合里**（待办挂在回合入口、第一个 step 跑完的 step 边界发）——
   收尾才发的话，长回合与被打断的回合在 aigw 那边就是**空标题**（踩坑 127）；它是**同步**请求
   （单线程），所以**用户一动键盘就中止自己**（那一轮不更新，待办留给下一次机会），模型一步就

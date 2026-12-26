@@ -6,6 +6,10 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 闸门的自改进循环**：模型改本仓 → 跑闸门 → 通过则提交、失败则 stash 并记账
 → 带着上一轮失败信息进入下一轮，直到用完轮数预算。
 
+**RSI 默认开启**（`cfg.rsi` 默认 `on`）；关掉用 `--no-rsi` 或
+`UYA_AGENT_RSI=0`。RSI 开着且没显式给模式 flag 时，新会话从 **build
+（可写）** 模式起步，好让 RSI 能改本仓；关掉 RSI 后默认模式回到 monitor。
+
 ## 1. 背景与目标
 
 1. **让 agent 改自己**：每轮只做一个小的、可验证的改进（lint、自测、
@@ -15,8 +19,8 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 3. **不丢工作**：失败候选进 git stash，而不是 `reset --hard`；台账逐轮
    记录判定、原因与得分，可复盘。
 4. **交互与 headless 都能跑**：交互形态（TUI / 滚动 REPL 的空闲驱动器）
-   与 headless（`uya-agent --rsi ... "task"` / `make rsi`）共用同一套状态
-   与轮次协议。
+   与 headless（`uya-agent --rsi ... "task"` / `make rsi` / 默认开启的
+   一次性任务）共用同一套状态与轮次协议。
 
 ## 2. 非目标
 
@@ -24,7 +28,8 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 * 不实现闸门之外的评分来源；闸门命令本身被视为可信配置。
 * 不推远端（无 `git push`），也不自动合并到主分支。
 * 子代理不继承 RSI；RSI 只在 build 模式下驱动。
-* 不做跨进程自动续跑：`/new`、`--resume` 之后状态仍在盘上，但不自动武装。
+* 不做跨进程自动续跑：`/new`、`--resume` 不自动续跑上一段暂停状态，状态
+  仍在盘上；默认开启时新的启动路径按默认武装。
 
 ## 3. 模式、CLI 与命令
 
@@ -32,17 +37,30 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 
 | 入口 | 行为 |
 |---|---|
-| `--rsi` | 开 RSI，起点为 build（可写）模式并盖过默认 monitor；仍需模型凭据；带任务时跑 headless 循环 |
+| `--rsi` | 显式开启 RSI（默认已开），强制 build 模式 |
+| `--no-rsi` | 关闭 RSI（opt-out）；默认模式回到 monitor |
 | `--rsi-max N` | 最大轮数，默认 20，上限 500 |
-| `--rsi-gate CMD` | 评估闸门，默认 `make lint-size && make selftest-fast` |
-| `UYA_AGENT_RSI` | 值非空且不是 `0` 时启用 RSI |
+| `--rsi-gate CMD` | 评估闸门，默认见下条 |
+| `UYA_AGENT_RSI` | `0` = 关；其它非空值 = 开；CLI 优先 |
 
+* `--rsi` 仍需模型凭据；带任务时跑 headless 循环；并盖过模式 flag。
+  `--no-rsi` / `UYA_AGENT_RSI=0` 关掉后，默认起点回到 monitor。
 * `--rsi-max` 同口径 env 为 `UYA_AGENT_RSI_MAX`；`--rsi-gate` 同口径 env
-  为 `UYA_AGENT_RSI_GATE`。
-* `--print-config` 打印 `rsi = on|off  (source: ...)`、
-  `rsi_max = N  (source: ...)`、`rsi_gate = <值或 (default)>`。
-* `make rsi` 启动 headless RSI，变量：`RSI_MAX`（默认 20）、`RSI_GATE`
-  （可选，不给用默认闸门）、`RSI_TASK`（默认改进任务）。
+  为 `UYA_AGENT_RSI_GATE`。默认闸门
+  `make lint-size && make selftest-fast`，默认轮数 20（上限 500）。
+* **默认开启**：未给任何开关时 `cfg.rsi = on`、`rsi_max = 20`、
+  `rsi_gate` 取默认值。未显式指定模式时新会话默认 **build**；显式
+  `--plan` / `--chat` / `--monitor` / `--build` 仍被遵守；显式 `--rsi`
+  仍强制 build 并盖过模式 flag。
+* `--print-config` 默认打印 `rsi = on  (source: default)`、
+  `rsi_max = 20  (source: default)`、`rsi_gate = (default)`。
+* `make rsi` 启动 headless RSI，**显式传 `--rsi`**（CLI 压过 recipe 导出
+  的 `UYA_AGENT_RSI=0`），变量：`RSI_MAX`（默认 20）、`RSI_GATE`（可选，
+  不给用默认闸门）、`RSI_TASK`（默认改进任务）。
+* **测试隔离**：`make` 的测试 / 快照 recipe 导出 `UYA_AGENT_RSI=0`，让
+  离线自测与快照保持确定；`make e2e-rsi` 用 `env -u UYA_AGENT_RSI` 验
+  真实的默认开启行为。要手工验证默认行为，在 make 之外运行，或先
+  `env -u UYA_AGENT_RSI`。
 * `make rsi-selftest` 与 `make e2e-rsi` 是专项检查入口。
 
 ### 3.2 斜杠命令与键盘
@@ -52,9 +70,11 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 * `/rsi off` / `/rsi pause`：解除武装并暂停。
 * 未知参数：打印用法。
 * `/rsi` 行同时进入 `/help` 与 TUI 命令面板。
-* RSI 回合中按 ESC：暂停（解除武装），同 goal 自动续跑；下一次 `--rsi`
-  或 `/rsi on` 恢复。
-* `/new` / `--resume`：不自动恢复运行，状态保留在盘上。
+* **默认开启时的武装时机**：交互 TUI / 滚动会话在启动时自动武装；之后
+  每个空闲（已武装且处于 build 模式、无脏候选）由驱动器推进一轮闸门
+  回合；`/rsi status` 可看当下是 armed / paused 哪一态。
+* RSI 回合中按 ESC：暂停（解除武装），下一次 `--rsi` 或 `/rsi on` 恢复。
+* `/new` / `--resume`：不自动续跑旧的暂停状态，状态保留在盘上。
 
 ## 4. 状态文件与目录布局
 
@@ -116,16 +136,19 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 
 ## 7. 驱动器 / 空闲 / 会话语义
 
-* 交互形态由 TUI / 滚动 REPL 的空闲驱动器推进；headless 形态由
-  `--rsi` 带任务或 `make rsi` 的循环推进。两者都在空闲且无脏候选时
-  启动下一轮。
+* 交互形态由 TUI / 滚动 REPL 的空闲驱动器推进：默认开启时**启动即自动
+  武装**，之后在空闲、已武装、build 模式且无脏候选时每个空闲推进一轮。
+* headless 形态由 `--rsi` 带任务、`make rsi`、或默认开启的一次性任务
+  推进：先跑完初始任务，再在同一会话里进入 RSI 回合循环。两者都在空闲
+  且无脏候选时启动下一轮。
 * 每轮注入的是**同一条会话**的 `<rsi_round>` 用户消息，不 fork、不新开
   agent。
-* 会话切换：`/new` 与 `--resume` 不自动续跑（状态仍在盘上）；回合被
-  中断或出错时暂停/阻塞并解除武装；RSI 需要 build 模式，用户 tab 到
+* 会话切换：`/new` 与 `--resume` 不自动续跑旧的暂停状态（状态仍在盘上）；
+  回合被中断或出错时暂停/阻塞并解除武装；RSI 需要 build 模式，用户 tab 到
   monitor / plan / chat 时驱动器让行。
-* 会话里有 worker 在跑时，RSI 让行（不抢轮次）。
-* 子代理永不继承 RSI。
+* 会话里有 worker 在跑时，RSI 让行（不抢轮次）；worker 自己在跑 RSI 时
+  同样让行。
+* 子代理永不继承 RSI；不 push。
 
 ## 8. 安全、风险与已知限制
 
@@ -137,15 +160,22 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
   reset），不丢工作。
 * 闸门只在模型结束回合后运行；模型不直接跑 git 结算。
 * RSI 要求 build 模式；切到其他模式时驱动器让行。
-* 子代理不继承 RSI；不 push。
+* 子代理不继承 RSI；不 push；worker 在跑时让行。
+* 测试隔离：`make` 的测试 / 快照 recipe 固定导出 `UYA_AGENT_RSI=0`，
+  默认开启的 RSI 不会在离线自测与快照里产生副作用。
 
 风险与 MVP 已知限制：
 
+* **默认开启 + 默认可写**：默认就是 build 模式，空闲时会自动跑闸门
+  回合、真实编辑仓库。不想让它自动改进就用 `--no-rsi` /
+  `UYA_AGENT_RSI=0`（默认模式随之回到 monitor），或在会话里
+  `/rsi off` / `/rsi pause`。
 * **单循环假设**：同一仓库同一时刻只允许一个活动 RSI 循环，没有跨进程锁。
 * **闸门可信**：闸门命令由使用者配置，其判定结果被直接采信。
 * **分数可选**：仅当闸门输出 `RSI_SCORE=` 时才做分数回退比较；否则只有
   退出码通过/失败。
-* **凭据依赖**：`make rsi` 仍需要已配置的模型 API 凭据。
+* **凭据依赖**：`make rsi` 与默认开启的 headless RSI 都需要已配置的
+  模型 API 凭据；没配凭据时循环跑不起来。
 * **历史增长**：轮次消息注入同一会话，历史会增长，依赖既有压缩机制。
 * **stash 堆积**：失败轮次会留下 `rsi-failed-round-N` 的 stash，需要时由
   人清理。
@@ -164,6 +194,6 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 make build
 make lint-size
 make rsi-selftest   # 或 UYA_SELFTEST_RSI_ONLY=1 ./build/uya-agent --selftest
-make e2e-rsi
+make e2e-rsi        # 内部用 env -u UYA_AGENT_RSI 验真实默认开启
 make selftest-fast
 ```
