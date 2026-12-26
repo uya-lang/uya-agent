@@ -983,6 +983,8 @@ def clean_env(home):
         'TERM': 'xterm-256color',
         'LANG': 'C.UTF-8',
         'LC_ALL': 'C.UTF-8',
+        # RSI 出厂默认已开：离线网格判据要老默认（make 里也是 export 0）
+        'UYA_AGENT_RSI': '0',
     }
     return env
 

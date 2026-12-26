@@ -513,6 +513,10 @@ def base_env(tmp):
                 "UYA_AGENT_OPENCODE_ORG_ID", "UYA_AGENT_OPENCODE_PROJECT",
                 "DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
         env.pop(key, None)
+    # RSI 出厂默认已经翻成开。这 27 条腿钉的是**线上报文形状**，起点必须是老
+    # 默认（monitor、不驱动改仓循环），否则 G 腿那种「默认模式回归」判据读的
+    # 就不是默认。走 make 时这值是导出的，脚本单独跑也要自己钉一次。
+    env["UYA_AGENT_RSI"] = "0"
     env["HOME"] = tmp
     env["UYA_AGENT_HOME"] = os.path.join(tmp, "agent-home")
     env["DSH_HOME"] = os.path.join(tmp, "dsh-home")

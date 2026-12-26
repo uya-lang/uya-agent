@@ -137,6 +137,9 @@ def main():
     for k in ("UYA_AGENT_BASE_URL", "UYA_AGENT_MODEL", "UYA_AGENT_API",
               "UYA_AGENT_API_KEY"):
         env.pop(k, None)
+    # RSI 出厂默认已经开着：这一腿要的是老默认（monitor 起点、不跑改仓
+    # 循环）。走 make 时环境里已 export UYA_AGENT_RSI=0，脚本单独跑也钉一次。
+    env["UYA_AGENT_RSI"] = "0"
     proc = subprocess.Popen([binary, "--dsh-web", f"127.0.0.1:{port}"], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             cwd=root)

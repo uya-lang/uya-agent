@@ -67,7 +67,7 @@ avail_has() {
 
 # run <参数…>：干净环境 + 临时 HOME 调一次二进制（别把宿主环境漏进去）。
 run() {
-    env -i PATH=/usr/bin:/bin HOME="$fake_home" ALPHA_KEY=alpha-key-1234 \
+    env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" ALPHA_KEY=alpha-key-1234 \
         "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
         --agent-home "$fake_home/agent" "$@"
 }
@@ -208,7 +208,7 @@ want 'model = a-plain' '⑦ 嵌套形状下模型不对'
 # --- ⑧ --no-dsh-config：连 DSH home 都不存在也照样工作 ----------------
 # 与 run() 的差别只有一条：HOME / --agent-home 指到一个**不存在**的目录。
 nohome=$tmp/nohome
-if ! out=$(env -i PATH=/usr/bin:/bin HOME="$nohome" \
+if ! out=$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$nohome" \
     "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
     --agent-home "$nohome/agent" --provider-config "$cfg_default" \
     --provider alpha --print-config 2>&1); then
@@ -227,7 +227,7 @@ for bad in "$tmp/nope.yaml" "$cfg_empty"; do
 done
 
 # --- ⑪ env 通道 UYA_AGENT_PROVIDER_CONFIG（cli 压过它）----------------
-if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+if ! out=$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" \
     ALPHA_KEY=alpha-key-1234 UYA_AGENT_PROVIDER_CONFIG="$cfg_default" \
     "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
     --agent-home "$fake_home/agent" --provider alpha \
@@ -238,7 +238,7 @@ want 'provider = alpha' '⑪ env 通道下提供方没选中'
 want 'base_url = https://alpha.example/v1' '⑪ env 通道下端点不对'
 # env 指 default.yaml（只有 alpha 有 a-plain），cli 指 two.yaml 的 beta：
 # 若 cli 没压过 env，这腿会印 alpha 的端点。
-if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+if ! out=$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" \
     ALPHA_KEY=alpha-key-1234 UYA_AGENT_PROVIDER_CONFIG="$cfg_default" \
     "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
     --agent-home "$fake_home/agent" --provider-config "$cfg_two" \
@@ -255,7 +255,7 @@ if ! out=$(python3 - "$BIN_ABS" "$cfg_two" "$fake_home" 2>&1 <<'PY'
 import os, pty, select, sys, time
 
 binp, cfg, home = sys.argv[1], sys.argv[2], sys.argv[3]
-env = {"PATH": "/usr/bin:/bin", "HOME": home}
+env = {"PATH": "/usr/bin:/bin", "HOME": home, "UYA_AGENT_RSI": "0"}
 args = [binp, "--no-dsh-config", "--no-dsh-writeback", "--agent-home",
         os.path.join(home, "agent"), "--provider-config", cfg,
         "--print-config"]
@@ -321,7 +321,7 @@ want 'proxy = http://127.0.0.1:2334  (source: provider-config)' \
 # --- ⑭ 空串 = 显式直连，且压过继承来的 UYA_AGENT_PROXY ---------------
 # 抓的假绿：只在「没别的来源」时才承认文件的空串 —— 那时 env 那条会漏出来，
 # 值印成 127.0.0.1:9999、来源印成 env。这里绕过 run()，显式塞 env（照 ⑧/⑪）。
-if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+if ! out=$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" \
     ALPHA_KEY=alpha-key-1234 UYA_AGENT_PROXY=127.0.0.1:9999 \
     "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
     --agent-home "$fake_home/agent" --provider-config "$cfg_proxy_direct" \
@@ -336,7 +336,7 @@ nowant '9999' '⑭ 继承来的 UYA_AGENT_PROXY 漏出来了（空串没压过 e
 # --- ⑮ 文件没写 proxy: ⇒ 环境变量照旧生效（⑬⑭ 不是恒真的反例）------
 # 抓的假绿：把文件那一档写成了无条件覆盖 —— 文件没意见时却把 env 顶掉，
 # 这里会印 (none)。
-if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+if ! out=$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" \
     ALPHA_KEY=alpha-key-1234 UYA_AGENT_PROXY=127.0.0.1:9999 \
     "$BIN_ABS" --no-dsh-config --no-dsh-writeback \
     --agent-home "$fake_home/agent" --provider-config "$cfg_single" \

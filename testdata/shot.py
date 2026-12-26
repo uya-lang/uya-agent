@@ -299,6 +299,8 @@ def shot_env(home):
         'SHELL': '/bin/sh',
         'TERM': 'xterm-256color',
         'UYA_AGENT_CONTEXT_WINDOW': '1000000',
+        # RSI 出厂默认已开：截图要的是老默认那一屏（make 里也 export 0）
+        'UYA_AGENT_RSI': '0',
     }
 
 
