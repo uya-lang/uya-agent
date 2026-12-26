@@ -215,6 +215,13 @@ TASK ?= 创建 hello.uya，编译并运行它
 export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
+# RSI 出厂默认**开着**（`g_cfg_rsi_default`）。离线/自测类目标要的是可复现的
+# 老默认，所以整份 Makefile 把它钉成关：`--selftest` 那层另有 main 与
+# selftest_main 的显式复位兜底；`env -i` 那批目标靠各自补的 `UYA_AGENT_RSI=0`
+# （环境被清空，这条 export 传不进去）。`make rsi` 在 CLI 上给 `--rsi`（cli
+# 压过 env），默认开的那几条腿在 `e2e-rsi` 里用 `env -u UYA_AGENT_RSI` 现摘。
+export UYA_AGENT_RSI := 0
+
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
 .PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-rsi e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check rsi rsi-selftest install uninstall
 
@@ -851,14 +858,49 @@ e2e-goal: build
 rsi-selftest: build
 	UYA_SELFTEST_RSI_ONLY=1 $(OUT) --selftest
 
-# RSI：--print-config（模式/值/来源）+ 行式 REPL 的 /rsi 命令面 + state.json 落盘（离线）
+# RSI：--print-config 的默认开 / 两条显式关 / 显式 --rsi 旗标，加行式 REPL 的
+# /rsi 命令面与 state.json 落盘（离线，不联网）。
+# ⚠ 本文件顶部 export 了 UYA_AGENT_RSI=0（离线目标要可复现的老默认），所以
+#   「默认开」那几条腿一律 `env -u UYA_AGENT_RSI` 现摘，否则读到的总是 env。
 e2e-rsi: build
 	@set -e; \
 	base=build/selftest_rsi_e2e; rm -rf $$base; \
-	mkdir -p $$base/home $$base/ws; \
+	mkdir -p $$base/home $$base/ws $$base/ws_off; \
 	ws=$$(cd $$base/ws && pwd); \
+	wsoff=$$(cd $$base/ws_off && pwd); \
 	home=$$(cd $$base/home && pwd); \
-	cfg=$$($(OUT) --no-dsh-config --rsi --rsi-max 7 --rsi-gate true --print-config 2>&1); \
+	pc="$(OUT) --no-dsh-config --print-config"; \
+	rp="$(OUT) --no-dsh-config --no-tui --api-key dummy-key --quiet"; \
+	: "① 什么都不给 ⇒ 出厂默认开、起点 build、值与来源都是 default"; \
+	cfg=$$(env -u UYA_AGENT_RSI $$pc 2>&1); \
+	echo "$$cfg" | grep -qF "mode = build" \
+		|| { echo "FAIL: 默认没从 build 起步"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi = on  (source: default)" \
+		|| { echo "FAIL: 默认 rsi 行不对"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi_max = 20  (source: default)" \
+		|| { echo "FAIL: 默认 rsi_max 行不对"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi_gate = (default)" \
+		|| { echo "FAIL: 默认 rsi_gate 行不对"; echo "$$cfg"; exit 1; }; \
+	: "② --no-rsi ⇒ 显式关（cli）：起点回 monitor"; \
+	cfg=$$(env -u UYA_AGENT_RSI $$pc --no-rsi 2>&1); \
+	echo "$$cfg" | grep -qF "mode = monitor" \
+		|| { echo "FAIL: --no-rsi 没回到 monitor"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi = off  (source: cli)" \
+		|| { echo "FAIL: --no-rsi 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
+	: "③ env=0 ⇒ 显式关（修的是「0 不算说话」那个老口径）"; \
+	cfg=$$(env -u UYA_AGENT_RSI UYA_AGENT_RSI=0 $$pc 2>&1); \
+	echo "$$cfg" | grep -qF "mode = monitor" \
+		|| { echo "FAIL: env=0 没回到 monitor"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi = off  (source: env)" \
+		|| { echo "FAIL: env=0 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
+	: "④ env=1 ⇒ 开，来源记 env，起点 build"; \
+	cfg=$$(env -u UYA_AGENT_RSI UYA_AGENT_RSI=1 $$pc 2>&1); \
+	echo "$$cfg" | grep -qF "mode = build" \
+		|| { echo "FAIL: env=1 没从 build 起步"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi = on  (source: env)" \
+		|| { echo "FAIL: env=1 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
+	: "⑤ 显式 --rsi 旗标压过 env=0：值与来源照旗标（老判据原样）"; \
+	cfg=$$(env UYA_AGENT_RSI=0 $$pc --rsi --rsi-max 7 --rsi-gate true 2>&1); \
 	echo "$$cfg" | grep -qF "mode = build" \
 		|| { echo "FAIL: --rsi 没有切到 build 模式"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = on  (source: cli)" \
@@ -867,20 +909,41 @@ e2e-rsi: build
 		|| { echo "FAIL: rsi_max 行不对"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi_gate = true" \
 		|| { echo "FAIL: rsi_gate 行不对"; echo "$$cfg"; exit 1; }; \
+	: "⑥ 默认开的 REPL：裸 /rsi 报 on → off/paused → on/enabled → on"; \
+	out=$$(printf '/rsi\n/rsi off\n/rsi\n/rsi on\n/rsi\n/help\n/exit\n' | \
+		env -u UYA_AGENT_RSI UYA_AGENT_HOME=$$home $$rp \
+		--workspace $$ws 2>&1); \
+	echo "$$out" | grep -qF "[rsi] status: on" \
+		|| { echo "FAIL: 默认开的裸 /rsi 没报 on"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "[rsi] paused" \
+		|| { echo "FAIL: /rsi off 没有 paused 回执"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "[rsi] status: off" \
+		|| { echo "FAIL: /rsi off 之后没报 off"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "[rsi] enabled" \
+		|| { echo "FAIL: /rsi on 没有 enabled 回执"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "/rsi" \
+		|| { echo "FAIL: /help 里没有 /rsi"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "$$ws/.uya-agent/rsi/state.json" \
+		|| { echo "FAIL: 回执没指向工作区里的 state.json"; \
+			echo "$$out"; exit 1; }; \
+	[ -f "$$ws/.uya-agent/rsi/state.json" ] \
+		|| { echo "FAIL: 默认开的启动路径没写出 state.json"; exit 1; }; \
+	: "⑦ env=0 的 REPL（老默认）：裸 /rsi 报 off，开回来才 enabled"; \
 	out=$$(printf '/rsi\n/rsi on\n/rsi\n/rsi off\n/rsi\n/help\n/exit\n' | \
-		UYA_AGENT_HOME=$$home $(OUT) --no-dsh-config --no-tui \
-		--api-key dummy-key --quiet --workspace $$ws 2>&1); \
+		env UYA_AGENT_RSI=0 UYA_AGENT_HOME=$$home $$rp \
+		--workspace $$wsoff 2>&1); \
 	echo "$$out" | grep -qF "[rsi] status:" \
 		|| { echo "FAIL: 没有 [rsi] status 回执"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "[rsi] status: off" \
+		|| { echo "FAIL: env=0 时裸 /rsi 没报 off"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "[rsi] enabled" \
 		|| { echo "FAIL: /rsi on 没有 enabled 回执"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "[rsi] paused" \
 		|| { echo "FAIL: /rsi off 没有 paused 回执"; echo "$$out"; exit 1; }; \
-	echo "$$out" | grep -qF "/rsi" \
-		|| { echo "FAIL: /help 里没有 /rsi"; echo "$$out"; exit 1; }; \
-	[ -f "$$ws/.uya-agent/rsi/state.json" ] \
-		|| { echo "FAIL: state.json 没落在工作区 .uya-agent/rsi 下"; exit 1; }; \
-	echo "e2e-rsi: 通过（print-config / /rsi 命令面 / state.json）"
+	[ -f "$$wsoff/.uya-agent/rsi/state.json" ] \
+		|| { echo "FAIL: state.json 没落在工作区 .uya-agent/rsi 下"; \
+			exit 1; }; \
+	echo "e2e-rsi: 通过（默认开 / --no-rsi / env 两档 / --rsi 旗标 / 两条 REPL）"
 
 # `make rsi`：真实 RSI 自改进运行。需要真实 API 凭据，沿用配置的 agent home（不注入 env -i）。
 # 例：make rsi RSI_MAX=5 RSI_GATE="make lint-size" RSI_TASK="继续自改进"
@@ -1154,7 +1217,7 @@ e2e-provider: build
 	bin=$(CURDIR)/$(OUT); \
 	cfg="--dsh-home $$home --agent-home $$home/agent --no-dsh-writeback"; \
 	: "e = 「干净环境 + 两个假凭据」的包装：所有腿都从它走，别的变量一个都不许漏进来"; \
-	e() { env -i PATH=/usr/bin:/bin HOME=$$HOME ALPHA_KEY=alpha-key-1234 BETA_KEY=beta-key-5678 "$$@"; }; \
+	e() { env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME ALPHA_KEY=alpha-key-1234 BETA_KEY=beta-key-5678 "$$@"; }; \
 	: "⑥ 反腿：没给 env ⇒ provider / 端点 / 凭据还是设置里那一条"; \
 	out=$$(e $$bin $$cfg --print-config 2>&1); \
 	echo "$$out" | grep -q "^provider = alpha  (source: dsh-settings)" || { echo "FAIL: 没给 env 时 provider 应当还是设置里的 alpha"; echo "$$out" | head -12; exit 1; }; \
@@ -1230,7 +1293,7 @@ e2e-ctxwindow: build
 	@set -e; \
 	home=build/selftest_p80_e2e; rm -rf $$home; mkdir -p $$home; \
 	printf 'llm-pi-ai:\n  providers:\n    {\n      alpha:\n        {\n          api: openai-responses,\n          baseURL: https://alpha.example/v1,\n          apiKeyEnv: ALPHA_KEY,\n          models:\n            [\n              { id: w-one, contextWindow: 111000 },\n              { id: w-two },\n              { id: w-five, contextWindow: 222000 },\n              { id: w-six }\n            ]\n        }\n    }\nagent-default-model:\n  provider: alpha\n  model: w-one\nui-theme:\n  preference: dark\nuya-agent:\n  contextWindows:\n    w-one: 555000\n    alpha/w-two: 666000\n    bad-one: 256K\n' > $$home/settings.yaml; \
-	run() { env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config "$$@"; }; \
+	run() { env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config "$$@"; }; \
 	: "① 映射没写、目录条目写了 ⇒ dsh-settings"; \
 	out=$$(run --model w-five 2>&1); \
 	echo "$$out" | grep -q "context_window = 222000  (source: dsh-settings)" || { echo "FAIL: 目录条目的 contextWindow 没生效"; echo "$$out"; exit 1; }; \
@@ -1241,14 +1304,14 @@ e2e-ctxwindow: build
 	out=$$(run --model w-two 2>&1); \
 	echo "$$out" | grep -q "context_window = 666000  (source: uya-agent)" || { echo "FAIL: \`提供方/名字\` 那条映射没查到（目录条目里 w-two 没有窗口）"; echo "$$out"; exit 1; }; \
 	: "③ env 压过映射；④ cli 压过 env"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=123456 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=123456 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two 2>&1); \
 	echo "$$out" | grep -q "context_window = 123456  (source: env)" || { echo "FAIL: UYA_AGENT_CONTEXT_WINDOW 没压过映射"; echo "$$out"; exit 1; }; \
 	: "③b env 的 K/M/G 单位（十进制进位：K=1000 / M=1e6 / G=1e9）"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=256K $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=256K $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two 2>&1); \
 	echo "$$out" | grep -q "context_window = 256000  (source: env)" || { echo "FAIL: UYA_AGENT_CONTEXT_WINDOW=256K 应当是 256000（十进制，不是 256）"; echo "$$out"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=1G $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=1G $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two 2>&1); \
 	echo "$$out" | grep -q "context_window = 1000000000  (source: env)" || { echo "FAIL: UYA_AGENT_CONTEXT_WINDOW=1G 应当是 1000000000"; echo "$$out"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=123456 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two --context-window 99999 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=123456 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model w-two --context-window 99999 2>&1); \
 	echo "$$out" | grep -q "context_window = 99999  (source: cli)" || { echo "FAIL: --context-window 没压过 env"; echo "$$out"; exit 1; }; \
 	: "⑤ 顺序无关：同一对参数、两种顺序，整份 --print-config 逐字节相同"; \
 	run --model w-two --context-window 99999 > $$home/order-a.txt 2>&1; \
@@ -1259,17 +1322,17 @@ e2e-ctxwindow: build
 	if run --context-window abc >/dev/null 2>&1; then \
 		echo "FAIL: --context-window abc 应当报错退出"; exit 1; \
 	fi; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=256KB $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME UYA_AGENT_CONTEXT_WINDOW=256KB $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
 	echo "$$out" | grep -q "warning: UYA_AGENT_CONTEXT_WINDOW 不是正整数" || { echo "FAIL: 非法 env 值没有告警"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "context_window = 555000  (source: uya-agent)" || { echo "FAIL: 非法 env 值被忽略之后应当回落到映射"; echo "$$out"; exit 1; }; \
 	: "⑦ --no-dsh-config：映射不读；一次都没人给过就是 -1 (unknown)"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --no-dsh-config --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --no-dsh-config --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
 	echo "$$out" | grep -q "context_window = -1 (unknown)  (source: default)" || { echo "FAIL: 没有来源时窗口应当印成 -1 (unknown)（不许把 -1 当 usize 印成天文数字）"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "context_window_map = 0 model(s)  (--no-dsh-config: settings not read)" || { echo "FAIL: --no-dsh-config 时不该读 contextWindows（且要说明）"; echo "$$out"; exit 1; }; \
 	: "⑧ 人这一侧的出口：/model 报告的 ctx 行带来源，沿用要说出来"; \
-	out=$$(printf '/model\n/exit\n' | env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --no-tui --quiet 2>&1); \
+	out=$$(printf '/model\n/exit\n' | env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "ctx        555000  (source: uya-agent)" || { echo "FAIL: /model 报告没有印出窗口与来源"; echo "$$out"; exit 1; }; \
-	out=$$(printf '/model w-six\n/model\n/exit\n' | env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --no-tui --quiet 2>&1); \
+	out=$$(printf '/model w-six\n/model\n/exit\n' | env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "ctx        555000  (source: default，沿用上一个模型的值)" || { echo "FAIL: 切到没有窗口的模型之后应当说清是「沿用」，不许照抄上一个模型的来源"; echo "$$out"; exit 1; }; \
 	echo "e2e-ctxwindow: 通过（目录条目 < 映射 < env < cli；env 认 K/M/G 十进制单位；顺序无关；非法值 CLI 拒·env 忽略·设置跳过并计数；--no-dsh-config 不读映射；-1 (unknown) 口径；/model 报告的 ctx 行）"
 
@@ -1305,7 +1368,7 @@ e2e-inputimage: build
 	printf 'llm-pi-ai:\n  providers:\n    {\n      alpha:\n        {\n          api: openai-responses,\n          baseURL: https://alpha.example/v1,\n          apiKeyEnv: ALPHA_KEY,\n          models:\n            [\n              { id: a-vision, input: [ text, image ] },\n              { id: a-plain, input: [ text ] },\n              { id: a-none }\n            ]\n        }\n    }\nagent-default-model:\n  provider: alpha\n  model: a-vision\n' > $$home/settings.yaml; \
 	printf '\211PNG\015\012\032\012\000\000\000\015IHDR\000\000\000\001\000\000\000\001\010\002\000\000\000\220wS\336\000\000\000\000IEND\256B\140\202' > $$home/att/one.png; \
 	printf '\211PNG\015\012\032\012\000\000\000\015IHDR\000\000\012\000\000\000\006\100\000\000\000\000\000\000\000\000\000' > $$home/att/twok.png; \
-	run() { env -i PATH=/usr/bin:/bin HOME=$$root $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key "$$@"; }; \
+	run() { env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key "$$@"; }; \
 	: "① 目录条目：含 image ⇒ 开；存在但不含 ⇒ 关；整键没写 ⇒ 沿用（默认支持）"; \
 	out=$$(run --print-config 2>&1); \
 	echo "$$out" | grep -q "^input_image = true  (source: dsh-settings)" || { echo "FAIL: \`input: [text, image]\` 没被认成支持"; echo "$$out"; exit 1; }; \
@@ -1314,32 +1377,32 @@ e2e-inputimage: build
 	out=$$(run --print-config --model a-none 2>&1); \
 	echo "$$out" | grep -q "^input_image = true  (source: default；没有声明过 ⇒ 默认支持)" || { echo "FAIL: 整键没写 \`input:\` 时应当沿用「默认支持」，且来源不许冒称 dsh-settings"; echo "$$out"; exit 1; }; \
 	: "② 纯 env 路线**零配置**就能挂图（本轮的正题：以前这里必被拒）"; \
-	out=$$(printf '/image %s\n/exit\n' "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent2 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	out=$$(printf '/image %s\n/exit\n' "$$home/att/one.png" | env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent2 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "已挂上：" || { echo "FAIL: 纯 env 路线（默认支持）应当能挂上图，实际被拒了"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "图片 image/png" || { echo "FAIL: 挂上的图没有逐项元数据行"; echo "$$out"; exit 1; }; \
 	: "②b 2K 屏截图（2560×1600）必须收下（踩坑 167：修前被像素预算当场拒）"; \
-	out=$$(printf '/image %s\n/exit\n' "$$home/att/twok.png" | env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent4 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	out=$$(printf '/image %s\n/exit\n' "$$home/att/twok.png" | env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent4 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "已挂上：" || { echo "FAIL: 2K 截图被拒了（缺省像素上限还是 640000？）"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "2560×1600" || { echo "FAIL: 2K 图挂上后占位行没有真尺寸"; echo "$$out"; exit 1; }; \
 	: "②c P161：/image clear 清掉**还没发出去**的待发图（只丢引用，盘上字节还在）"; \
-	out=$$(printf '/image %s\n/image\n/image clear\n/image\n/image %s\n/image clear\n/image clear\n/exit\n' "$$home/att/one.png" "$$home/att/one.png" | env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent3 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
+	out=$$(printf '/image %s\n/image\n/image clear\n/image\n/image %s\n/image clear\n/image clear\n/exit\n' "$$home/att/one.png" "$$home/att/one.png" | env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_MODEL=my-vlm $(CURDIR)/$(OUT) --no-dsh-config --agent-home $$home/agent3 --no-dsh-writeback --api-key k --base-url http://127.0.0.1:1/v1 --no-tui --quiet 2>&1); \
 	echo "$$out" | grep -q "待发图片 1 张" || { echo "FAIL: 挂上一张后裸 /image 应报待发图片 1 张"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "待发图片 0 张" || { echo "FAIL: /image clear 之后裸 /image 应报待发图片 0 张"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c "已挂上：")" = "2" ] || { echo "FAIL: 清掉后同一张图应还能再挂上（盘上字节不许删）"; echo "$$out"; exit 1; }; \
 	[ "$$(echo "$$out" | grep -c "已清掉 1 张待发图片")" = "2" ] || { echo "FAIL: /image clear 的回执张数不对或漏报"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "没有待发图片可清" || { echo "FAIL: 空表再 /image clear 必须明确说没得清（不许静默）"; echo "$$out"; exit 1; }; \
 	: "③ 钉子：env=0 压过目录的「支持」；cli 压过 env；--no-input-image 压过目录"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: env)" || { echo "FAIL: UYA_AGENT_INPUT_IMAGE=0 没压过目录条目里的「支持」"; echo "$$out"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --input-image 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --input-image 2>&1); \
 	echo "$$out" | grep -q "^input_image = true  (source: cli)" || { echo "FAIL: --input-image 没压过 env"; echo "$$out"; exit 1; }; \
 	out=$$(run --print-config --no-input-image 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: cli)" || { echo "FAIL: --no-input-image 没压过目录里的「支持」"; echo "$$out"; exit 1; }; \
 	: "③b 钉子切模型也不动（显式优先）"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-vision 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=0 $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-vision 2>&1); \
 	echo "$$out" | grep -q "^input_image = false  (source: env)" || { echo "FAIL: env 给的钉子被 --model 的目录条目覆盖了"; echo "$$out"; exit 1; }; \
 	: "④ 非法值只告警并忽略（绝不静默当开）」"; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=maybe $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-plain 2>&1); \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root UYA_AGENT_INPUT_IMAGE=maybe $(CURDIR)/$(OUT) --dsh-home $$home --agent-home $$home/agent --no-dsh-writeback --api-key dummy-key --print-config --model a-plain 2>&1); \
 	echo "$$out" | grep -q "warning: UYA_AGENT_INPUT_IMAGE 取值须为" || { echo "FAIL: 非法 env 值没有告警"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -q "^input_image = false  (source: dsh-settings)" || { echo "FAIL: 非法 env 值被忽略之后应当回落到目录条目"; echo "$$out"; exit 1; }; \
 	: "⑤ 人这一侧的出口：/model 报告的 image 行（含「要收图」的出口名）」"; \
@@ -1521,7 +1584,7 @@ e2e-model-switch: build
 	    '    }' \
 	    >> $$home/settings.yaml; \
 	cp $$home/settings.yaml $$home/settings.before; \
-	env -i PATH=/usr/bin:/bin HOME="$$HOME" \
+	env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$$HOME" \
 	    SWITCH_KEY_A=key-of-prov-a SWITCH_KEY_B=key-of-prov-b \
 	    $(CURDIR)/$(OUT) --dsh-home $$home \
 	    --agent-home $$home/agent --workspace $$ws/ws \
@@ -1895,11 +1958,11 @@ e2e-mode-restore: build
 		"{\"type\":\"session\",\"version\":0,\"id\":\"$$sid3\",\"createdAt\":1790993000000,\"cwd\":\"$$ws\",\"delegationDepth\":0,\"agentPreset\":\"standard\",\"model\":\"selftest-model\",\"provider\":\"uya-agent\"}" \
 		"{\"type\":\"plan/mode\",\"seq\":0,\"time\":1790993000001,\"data\":{\"active\":false,\"mode\":\"chat\"}}" \
 		> $$log3; \
-	pc() { env -i PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) \
+	pc() { env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(CURDIR)/$(OUT) \
 		--no-dsh-config --no-tui --no-dsh-writeback --no-worktree \
 		--workspace $$ws --agent-home $$home/agent --api-key dummy-key \
 		--print-config "$$@"; }; \
-	resume() { printf '/exit\n' | env -i PATH=/usr/bin:/bin HOME=$$HOME \
+	resume() { printf '/exit\n' | env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME \
 		$(CURDIR)/$(OUT) --no-dsh-config --no-tui --quiet \
 		--no-dsh-writeback --no-worktree --workspace $$ws \
 		--agent-home $$home/agent --api-key dummy-key "$$@" 2>&1 || true; }; \
@@ -2275,7 +2338,7 @@ e2e-opencode-free: build
 	home=$$(mktemp -d); \
 	cleanup() { rm -rf $$home; }; \
 	trap cleanup EXIT; \
-	env -i PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
+	env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$home TMPDIR=$$home \
 		PYTHONUTF8=1 PYTHONIOENCODING=utf-8 \
 		python3 $(CURDIR)/testdata/opencode_native_selftest.py; \
 	echo "e2e-opencode-free: 通过（头序逐字节 · 身份 env · 缺会话头门 · 默认不切表 + 429 反应式降级 · 入站映射）"
@@ -2298,11 +2361,11 @@ e2e-config-flags: build
 	root=$$(mktemp -d /tmp/uya-e2e-cfgflags.XXXXXX); \
 	cleanup() { rm -rf $$root; }; \
 	trap cleanup EXIT; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
 		--no-dsh-config --print-config 2>&1); \
 	echo "$$out" | grep -q "base_url = https://api.deepseek.com/v1  (source: default)" \
 		|| { echo "FAIL: --no-dsh-config 没有生效（仍在读 DSH 设置）"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
 		--dsh-home /nonexistent --print-config 2>&1); \
 	echo "$$out" | grep -q "dsh_home = /nonexistent  (loaded: no)" \
 		|| { echo "FAIL: --dsh-home 没有生效"; exit 1; }; \
@@ -2312,14 +2375,14 @@ e2e-config-flags: build
 		|| { echo "FAIL: P92 的学习开关默认应当开且来源是 default"; exit 1; }; \
 	echo "$$out" | grep -q "ca_bundle = (auto:" \
 		|| { echo "FAIL: P92 没打印系统 CA 库的落点（默认自动找）"; exit 1; }; \
-	if env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+	if env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
 		--strict-dsh-config --dsh-home /nonexistent \
 		--print-config >/dev/null 2>&1; then \
 		echo "FAIL: --strict-dsh-config 读不到设置却没有报错退出"; exit 1; \
 	fi; \
 	nh=$$root/nokey_home; \
 	mkdir -p $$nh; \
-	if env -i PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) "hi" >$$nh/out.txt 2>&1; then \
+	if env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) "hi" >$$nh/out.txt 2>&1; then \
 		echo "FAIL: 一个凭据都没配却退出 0"; exit 1; \
 	fi; \
 	grep -q "^error: no API key. set UYA_AGENT_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY$$" $$nh/out.txt \
@@ -2330,19 +2393,19 @@ e2e-config-flags: build
 		|| { echo "FAIL: 提示没给出可粘贴的 UYA_AGENT_* 配方"; exit 1; }; \
 	grep -q "uya-agent --print-config" $$nh/out.txt \
 		|| { echo "FAIL: 提示没指向 --print-config（没见过生效值就没法自查）"; exit 1; }; \
-	env -i PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) --no-dsh-config "hi" >$$nh/out2.txt 2>&1 || true; \
+	env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) --no-dsh-config "hi" >$$nh/out2.txt 2>&1 || true; \
 	grep -q "DSH 设置：按 --no-dsh-config 没读" $$nh/out2.txt \
 		|| { echo "FAIL: --no-dsh-config 时提示还在教人配 DSH 设置"; exit 1; }; \
-	env -i PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) --strict-dsh-config --dsh-home /nonexistent --print-config >$$nh/out3.txt 2>&1 || true; \
+	env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$nh $(CURDIR)/$(OUT) --strict-dsh-config --dsh-home /nonexistent --print-config >$$nh/out3.txt 2>&1 || true; \
 	grep -q "hint: 找的是 /nonexistent/settings.yaml" $$nh/out3.txt \
 		|| { echo "FAIL: --strict-dsh-config 的提示没指名找的是哪个 settings.yaml"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
 		--dsh-root testdata/preset-root --print-config 2>&1); \
 	echo "$$out" | grep -q "knobs (source: preset)" \
 		|| { echo "FAIL: --dsh-root 没有生效（旋钮仍来自内置默认）"; exit 1; }; \
 	echo "$$out" | grep -q "readLimit=1777" \
 		|| { echo "FAIL: --dsh-root 指到的 preset 树没被读到（夹具 readLimit=1777 没出现）"; exit 1; }; \
-	out=$$(env -i PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
+	out=$$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$HOME $(OUT) \
 		--print-config 2>&1); \
 	echo "$$out" | grep -q "readLimit=1777" \
 		&& { echo "FAIL: 没给 --dsh-root 却读到了夹具的值"; exit 1; }; \
@@ -3306,7 +3369,7 @@ e2e-sessions: build
 	  printf '%s\n' "{\"id\":\"$$idw\",\"cwd\":\"$$ws_w/.git/dsh-worktrees/session-eeee5555-5555-4555-8555-555555555555\",\"lastActiveAt\":8000,\"title\":\"WTTITLE-工作树里的会话\",\"model\":\"m\",\"delegationDepth\":0,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	  printf '%s\n' "{\"id\":\"$$idk\",\"cwd\":\"$$ws_a\",\"lastActiveAt\":10000,\"title\":\"WORKERTITLE-工人会话\",\"model\":\"m\",\"delegationDepth\":1,\"turns\":0,\"events\":0,\"path\":\"/x\"}"; \
 	} > $$home/index.jsonl; \
-	ei() { env -i PATH=/usr/bin:/bin HOME=$$root "$$@"; }; \
+	ei() { env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME=$$root "$$@"; }; \
 	run() { printf '%s\n' "$$1" '/exit' | ei $(OUT) --no-dsh-config \
 			--no-tui --quiet --api-key dummy-key --agent-home $$home \
 			--workspace "$$2" 2>&1; }; \

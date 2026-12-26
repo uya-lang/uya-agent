@@ -74,6 +74,8 @@ def drive(binary, port, work, line_text, budget_s):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ['TERM'] = 'xterm-256color'
+        # RSI 出厂默认已开：录屏这一腿要老默认
+        os.environ['UYA_AGENT_RSI'] = '0'
         for k in ('UYA_AGENT_MODEL', 'UYA_AGENT_BASE_URL', 'UYA_AGENT_API_KEY',
                   'UYA_AGENT_API', 'UYA_AGENT_PROVIDER', 'UYA_AGENT_WEB',
                   'UYA_AGENT_MP4'):

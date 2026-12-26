@@ -544,6 +544,9 @@ def launch(port, workspace, extra=None):
     """
     env = dict(os.environ)
     env["UYA_AGENT_API_KEY"] = "dummy"
+    # RSI 出厂默认已经开着：这一腿要的是老默认（monitor 起点、不跑改仓
+    # 循环）。走 make 时环境里已 export UYA_AGENT_RSI=0，脚本单独跑也钉一次。
+    env["UYA_AGENT_RSI"] = "0"
     env.pop("DEEPSEEK_API_KEY", None)
     env.pop("OPENAI_API_KEY", None)
     argv = [BIN, "--no-dsh-config",

@@ -44,7 +44,7 @@ fail() {
 # run <参数…>：干净环境调一次二进制。HOME 指向临时目录，所以 ~/.dsh 与
 # ~/.uya-agent 都不会被读到；要换 DSH 根就显式给 --dsh-home。
 run() {
-    env -i PATH=/usr/bin:/bin HOME="$fake_home" "$BIN_ABS" "$@"
+    env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" "$BIN_ABS" "$@"
 }
 
 # need <文件> <子串> <用例标签>：文件里必须出现这个子串。
@@ -174,14 +174,14 @@ mkdir -p "$tmp/bin"
 cp -- "$BIN_ABS" "$tmp/bin/uya-agent" && chmod +x "$tmp/bin/uya-agent"
 copy=$tmp/bin/uya-agent
 comp_copy=$tmp/comp.copy.bash
-if ! env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+if ! env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" \
     "$copy" --completion bash >"$comp_copy" 2>"$tmp/err.copy"; then
     out=$(cat "$tmp/err.copy")
     fail '⑧ 复制品 --completion bash 应当退出 0'
 fi
 
 # 复制品自己的 --completion-values shells：恰好 bash、zsh 两行。
-if ! out=$(env -i PATH=/usr/bin:/bin HOME="$fake_home" \
+if ! out=$(env -i UYA_AGENT_RSI=0 PATH=/usr/bin:/bin HOME="$fake_home" \
     "$copy" --completion-values shells 2>&1); then
     fail '⑧ 复制品 --completion-values shells 应当退出 0'
 fi
@@ -192,7 +192,7 @@ fi
 ln -sfn "$dsh" "$fake_home/.dsh"
 # 非交互 shell 里 `complete` 可能抱怨，忽略该告警（函数定义成功就够了）。
 smoke() {
-    env -i PATH="$tmp/bin:/usr/bin:/bin" HOME="$fake_home" \
+    env -i UYA_AGENT_RSI=0 PATH="$tmp/bin:/usr/bin:/bin" HOME="$fake_home" \
         DSH_HOME="$dsh" COMP_SCRIPT="$comp_copy" BIN="$copy" \
         bash -c "$1" 2>/dev/null
 }
