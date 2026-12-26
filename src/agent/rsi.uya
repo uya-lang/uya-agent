@@ -4,7 +4,8 @@
 //   账本追加（`rsi_ledger_append`）、初始 backlog（`rsi_backlog_seed`）、
 //   轮次提示（`rsi_round_prompt_into`）、门控执行（`rsi_run_gate`）、
 //   落账（`rsi_settle` keep/reject）、人类命令面（`rsi_cmd_run`）、
-//   空闲驱动器（`rsi_drive`）与一次性任务循环（`rsi_headless_loop`）。
+//   monitor 派工（`rsi_dispatch_round`）、空闲驱动器（`rsi_drive`）与
+//   一次性任务循环（`rsi_headless_loop`）。
 // 不变量：① 状态目录固定在 `<主工作区>/.uya-agent/rsi/`（`pm_main_worktree_into`
 //   只折 linked worktree，任意工作区目录保持隔离）；② 只有通过门控、分数不退化
 //   且提交成功的候选才进 `kept`；失败候选写 `last_failure.txt` 后 stash，状态
@@ -12,7 +13,8 @@
 //   `g_rsi_armed` 不跨会话（`agent_session_scoped_reset` 清它，盘上状态保留）；
 //   ⑤ 子代理永不跑 RSI（`deleg_clone_cfg` 清零相关字段）。
 // 依赖：libc（syscall / unistd）；本仓 foundation/bufx、foundation/jsonx、
-//   tools/fsx、tools/shellx、vcs/gitx、pm/pm_repo、agent/plan、session/session。
+//   tools/fsx、tools/shellx、vcs/gitx、pm/pm_repo、agent/plan、agent/deleg、
+//   session/session。
 // 命名：`rsi_*`、`RsiState`、`RSI_*`、`rsis_*`（自测辅助在 st_rsi.uya）。
 
 use libc.syscall;
@@ -1061,6 +1063,56 @@ fn rsi_begin_round(cfg: &const Config, h: &const History,
     return true;
 }
 
+// rsi_dispatch_round：monitor 档派一个共享工作区的工人跑这一轮。
+// 轮号与 pending 在 spawn 之前落盘；spawn 失败回滚，下个空闲再试。
+// 工人不建自己的 worktree（见 deleg_worker_wt_want），改动直接落在会话
+// 工作区，等工人退出后由 rsi_drive 的 pending / rsi_dirty 结算路径门控。
+fn rsi_dispatch_round(cfg: &const Config, s: &RsiState,
+    out: &Buf) bool {
+    buf_reset(out);
+    rsi_hypothesis_reset(cfg);
+    const round0: i32 = s.round;
+    s.round = s.round +% 1;
+    s.pending = true;
+    if !rsi_state_save(cfg, s) {
+        s.round = round0;
+        s.pending = false;
+        _ = buf_append_cstr(out,
+            "[rsi] failed to persist state; dispatch aborted\n");
+        return false;
+    }
+    var gate: Buf = buf_new(512);
+    defer { buf_free(&gate); }
+    rsi_effective_gate(cfg, s, &gate);
+    var prompt: Buf = buf_new(4096);
+    defer { buf_free(&prompt); }
+    rsi_round_prompt_into(cfg, s, &prompt);
+    var label: Buf = buf_new(64);
+    defer { buf_free(&label); }
+    _ = buf_append_cstr(&label, "rsi round ");
+    _ = buf_append_i64(&label, s.round as i64);
+    const slot: isize = deleg_spawn(cfg, &g_deleg, &prompt, &label,
+        DELEG_KIND_RSI, 1, false);
+    if slot < 0 {
+        s.round = round0;
+        s.pending = false;
+        _ = rsi_state_save(cfg, s);
+        _ = buf_append_cstr(out,
+            "[rsi] round worker spawn failed; retry next idle\n");
+        return false;
+    }
+    _ = buf_append_cstr(out, "[rsi] round ");
+    _ = buf_append_i64(out, s.round as i64);
+    _ = buf_append_byte(out, 47);
+    _ = buf_append_i64(out, s.max_rounds as i64);
+    _ = buf_append_cstr(out, " start (gate: ");
+    _ = buf_append(out, gate.ptr, gate.len);
+    _ = buf_append_cstr(out, ") via worker sub-");
+    _ = buf_append_i64(out, g_deleg.items[slot as usize].id as i64);
+    _ = buf_append_byte(out, 10);
+    return true;
+}
+
 // rsi_after_turn：按回合退出码暂停/阻塞/留 pending。
 fn rsi_after_turn(cfg: &const Config, s: &RsiState, rc: i32,
     out: &Buf) void {
@@ -1348,6 +1400,13 @@ export fn rsi_cmd_run(cfg: &Config, line: &const Buf, out: &Buf) i32 {
 // ------------------------------------------------------------
 // 空闲驱动器（交互 / TUI）
 // ------------------------------------------------------------
+// rsi_mode_allows：哪些会话模式允许驱动器推进轮次（build 内联、
+// monitor 派共享工作区工人；plan / chat 让行）。
+export fn rsi_mode_allows(mode: u8) bool {
+    return mode == MODE_BUILD || mode == MODE_MONITOR;
+}
+
+// rsi_any_worker_running：有 worker 在跑（驱动器让行）。
 fn rsi_any_worker_running() bool {
     var wi: usize = 0;
     while wi < DELEG_MAX {
@@ -1363,7 +1422,7 @@ fn rsi_any_worker_running() bool {
 // rsi_drive：交互/TUI 空闲时的单步驱动器。
 export fn rsi_drive(cfg: &const Config, h: &const History) bool {
     if !cfg.rsi || !g_rsi_armed || cfg.is_subagent || !g_interactive
-        || g_plan.mode != MODE_BUILD || g_goal_armed {
+        || !rsi_mode_allows(g_plan.mode) || g_goal_armed {
         return false;
     }
     const ab: i32 = tui_abort_state();
@@ -1424,6 +1483,12 @@ export fn rsi_drive(cfg: &const Config, h: &const History) bool {
         rsi_enforce_limit(cfg, &s, &out);
         rsi_flush(&out);
         return false;
+    }
+    // monitor 档：派共享工作区的工人跑这一轮，监工自己不跑回合提示。
+    if g_plan.mode == MODE_MONITOR {
+        const okd: bool = rsi_dispatch_round(cfg, &s, &out);
+        rsi_flush(&out);
+        return okd;
     }
     if !rsi_begin_round(cfg, h, &s, &out) {
         rsi_flush(&out);

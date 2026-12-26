@@ -27,7 +27,7 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 * 不做跨进程锁：同一仓库同一时刻只应有一个 RSI 循环（见 §8）。
 * 不实现闸门之外的评分来源；闸门命令本身被视为可信配置。
 * 不推远端（无 `git push`），也不自动合并到主分支。
-* 子代理不继承 RSI；RSI 只在 build 模式下驱动。
+* 子代理不继承 RSI；RSI 只在 build 与 monitor 模式下驱动。
 * 不做跨进程自动续跑：`/new`、`--resume` 不自动续跑上一段暂停状态，状态
   仍在盘上；默认开启时新的启动路径按默认武装。
 
@@ -66,13 +66,14 @@ RSI（Recursive Self-Improvement，递归自改进）把 uya-agent 变成一个*
 ### 3.2 斜杠命令与键盘
 
 * `/rsi` 或 `/rsi status`：显示当前状态。
-* `/rsi on` / `/rsi resume` / `/rsi run`：武装（arm）并切到 build 模式。
+* `/rsi on` / `/rsi resume` / `/rsi run`：武装（arm）；在 plan / chat 档顺手切到
+  build 模式，在 monitor 档保持 monitor（由驱动器派工人跑轮）。
 * `/rsi off` / `/rsi pause`：解除武装并暂停。
 * 未知参数：打印用法。
 * `/rsi` 行同时进入 `/help` 与 TUI 命令面板。
 * **默认开启时的武装时机**：交互 TUI / 滚动会话在启动时自动武装；之后
-  每个空闲（已武装且处于 build 模式、无脏候选）由驱动器推进一轮闸门
-  回合；`/rsi status` 可看当下是 armed / paused 哪一态。
+  每个空闲（已武装且处于 build 或 monitor 模式、无脏候选）由驱动器推进
+  一轮闸门回合；`/rsi status` 可看当下是 armed / paused 哪一态。
 * RSI 回合中按 ESC：暂停（解除武装），下一次 `--rsi` 或 `/rsi on` 恢复。
 * `/new` / `--resume`：不自动续跑旧的暂停状态，状态保留在盘上。
 
@@ -137,15 +138,22 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 ## 7. 驱动器 / 空闲 / 会话语义
 
 * 交互形态由 TUI / 滚动 REPL 的空闲驱动器推进：默认开启时**启动即自动
-  武装**，之后在空闲、已武装、build 模式且无脏候选时每个空闲推进一轮。
+  武装**，之后在空闲、已武装、处于 build 或 monitor 模式且无脏候选时每个
+  空闲推进一轮（plan / chat 让行）。
+* **build 档**：轮次提示注入同一会话，内联跑一整轮（形状与以前相同）。
+* **monitor 档**：空闲驱动器把轮次提示派给一个**共享工作区**的工人
+  （`DELEG_KIND_RSI`，不建自己的 git worktree），工人跑的时候驱动器让行；
+  工人退出后，驱动器在现有 `pending` / `rsi_dirty` 结算路径上对工作区里
+  未提交的改动跑闸门并提交或 stash —— 与 build 档同一套规则。监工自己的
+  历史里不压轮次提示。
 * headless 形态由 `--rsi` 带任务、`make rsi`、或默认开启的一次性任务
   推进：先跑完初始任务，再在同一会话里进入 RSI 回合循环。两者都在空闲
   且无脏候选时启动下一轮。
-* 每轮注入的是**同一条会话**的 `<rsi_round>` 用户消息，不 fork、不新开
-  agent。
+* build 档每轮注入的是**同一条会话**的 `<rsi_round>` 用户消息，不 fork、
+  不新开 agent；monitor 档则派共享工作区工人（见上）。
 * 会话切换：`/new` 与 `--resume` 不自动续跑旧的暂停状态（状态仍在盘上）；
-  回合被中断或出错时暂停/阻塞并解除武装；RSI 需要 build 模式，用户 tab 到
-  monitor / plan / chat 时驱动器让行。
+  回合被中断或出错时暂停/阻塞并解除武装；RSI 需要 build 或 monitor 模式，
+  用户 tab 到 plan / chat 时驱动器让行。
 * 会话里有 worker 在跑时，RSI 让行（不抢轮次）；worker 自己在跑 RSI 时
   同样让行。
 * 子代理永不继承 RSI；不 push。
@@ -159,7 +167,7 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 * 只有闸门通过的候选才会被驱动器提交；失败的候选进 stash（不是硬
   reset），不丢工作。
 * 闸门只在模型结束回合后运行；模型不直接跑 git 结算。
-* RSI 要求 build 模式；切到其他模式时驱动器让行。
+* RSI 要求 build 或 monitor 模式；切到 plan / chat 时驱动器让行。
 * 子代理不继承 RSI；不 push；worker 在跑时让行。
 * 测试隔离：`make` 的测试 / 快照 recipe 固定导出 `UYA_AGENT_RSI=0`，
   默认开启的 RSI 不会在离线自测与快照里产生副作用。
@@ -184,7 +192,7 @@ workspace；目录为 `<root>/.uya-agent/rsi/`：
 
 | 文件 | 职责 |
 |---|---|
-| `src/agent/rsi.uya` | 新增：RSI 状态、台账、轮次协议、闸门与 git 结算、驱动器 |
+| `src/agent/rsi.uya` | 新增：RSI 状态、台账、轮次协议、闸门与 git 结算、驱动器（monitor 档派共享工作区工人） |
 | `src/selftest/st_rsi.uya` | 新增：RSI 自测（`make rsi-selftest`，见 §10） |
 | 接线文件 | CLI / 配置与 env、`--print-config`、斜杠命令与 `/help`、空闲驱动器、Makefile 目标 |
 
