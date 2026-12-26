@@ -170,6 +170,11 @@ milliseconds, zero dependencies.
   (P167), so the worker's own TUI scrolls its own transcript (5 lines per
   notch, all the way to the first line); user `tty-N` shells do not get it
   (they never enabled mouse reporting, so it would be garbage input).
+* **RSI self-improvement** (`--rsi` / `/rsi` / `make rsi`): an
+  evaluation-gated loop that edits this repository itself, runs a gate,
+  commits passing candidates, stashes failing ones, records a ledger, and
+  iterates to a round budget. Works interactively (TUI / scroll REPL idle
+  driver) and headless; see [docs/rsi-design.md](docs/rsi-design.md).
 * **Safety**: three permission tiers plus a bwrap kernel sandbox; Git worktree
   sessions (execute → merge → delete, with leftover reclamation).
 * **Project memory**: remembers across sessions how a project is built, where
@@ -201,6 +206,51 @@ milliseconds, zero dependencies.
 The exhaustive list, with the reason for every item, is in
 [README.md §7](README.md) (Chinese).
 
+### 1.4 RSI self-improvement mode
+
+RSI (Recursive Self-Improvement) turns uya-agent into an evaluation-gated
+self-improvement loop: the model makes one small verifiable improvement per
+round (following AGENTS.md / CODING.md), the driver runs the gate after the
+turn ends, and a passing candidate is committed (`rsi: round N - <hypothesis>`)
+while a failing candidate is `git stash push -u`d (never hard-reset). Every
+round appends to `ledger.jsonl`, and the loop stops once `round >= maxRounds`.
+Details: [docs/rsi-design.md](docs/rsi-design.md).
+
+CLI / env:
+
+* `--rsi` — enable RSI and start in build (writable) mode, winning over the
+  default monitor; credentials are still required. With a task it runs the
+  headless loop. `UYA_AGENT_RSI` (any non-empty value other than `0`) enables
+  RSI too.
+* `--rsi-max N` / `UYA_AGENT_RSI_MAX` — max rounds, default 20, cap 500.
+* `--rsi-gate CMD` / `UYA_AGENT_RSI_GATE` — per-round gate, default
+  `make lint-size && make selftest-fast`; gate stdout may print
+  `RSI_SCORE=<integer>` (higher is better; a passing gate whose score drops
+  below `bestScore` is rejected as `score-regressed`).
+* `--print-config` prints `rsi = on|off`, `rsi_max = N` and `rsi_gate = ...`
+  with their sources.
+* `make rsi` runs headless (variables `RSI_MAX`, `RSI_GATE` optional,
+  `RSI_TASK`); `make rsi-selftest` and `make e2e-rsi` are focused checks.
+
+Slash command: `/rsi [status|on|off|pause|resume|run]` — `/rsi` or
+`/rsi status` shows status; `on` / `resume` / `run` arms and switches to
+build; `off` / `pause` disarms and pauses; unknown arguments print usage.
+`ESC` during an RSI turn pauses (disarms); the next `--rsi` or `/rsi on`
+resumes. `/new` and `--resume` do not auto-resume; state stays on disk.
+
+State lives under `<root>/.uya-agent/rsi/` (the main worktree root for linked
+worktrees, else the workspace): `state.json`, `ledger.jsonl`, `backlog.md`,
+`hypothesis.txt`, `last_failure.txt`.
+
+Safety: changes stay in the session worktree when worktree mode is on; only
+passing candidates are committed; failing candidates are stashed (not
+hard-reset); the gate runs only after the model ends its turn; RSI requires
+build mode and yields if you tab to monitor/plan/chat; subagents never
+inherit RSI; no push. Known MVP limits: one active RSI loop per repo (no
+cross-process lock), the gate itself is trusted, scores are compared only
+when the gate emits `RSI_SCORE=`, and `make rsi` needs configured API
+credentials.
+
 ## 2. Testing
 
 ```bash
@@ -211,6 +261,9 @@ make selftest       # the full suite: offline, no API key, no network
 make doc-audit      # no merge-conflict markers anywhere
 make codegen-audit  # assert the codegen never casts slice headers to pointers
 make lint-size      # the three hard limits, on this diff only
+make rsi            # headless RSI loop (RSI_MAX=20; RSI_GATE/RSI_TASK optional)
+make rsi-selftest   # RSI self-test only
+make e2e-rsi        # end-to-end RSI acceptance
 make shot           # regenerate docs/tui-demo.svg + .png
 ```
 
