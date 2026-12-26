@@ -871,10 +871,10 @@ e2e-rsi: build
 	home=$$(cd $$base/home && pwd); \
 	pc="$(OUT) --no-dsh-config --print-config"; \
 	rp="$(OUT) --no-dsh-config --no-tui --api-key dummy-key --quiet"; \
-	: "① 什么都不给 ⇒ 出厂默认开、起点 build、值与来源都是 default"; \
+	: "① 什么都不给 ⇒ 出厂默认开、起点 monitor、值与来源都是 default"; \
 	cfg=$$(env -u UYA_AGENT_RSI $$pc 2>&1); \
-	echo "$$cfg" | grep -qF "mode = build" \
-		|| { echo "FAIL: 默认没从 build 起步"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "mode = monitor" \
+		|| { echo "FAIL: 默认没从 monitor 起步"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = on  (source: default)" \
 		|| { echo "FAIL: 默认 rsi 行不对"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi_max = 20  (source: default)" \
@@ -893,10 +893,10 @@ e2e-rsi: build
 		|| { echo "FAIL: env=0 没回到 monitor"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = off  (source: env)" \
 		|| { echo "FAIL: env=0 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
-	: "④ env=1 ⇒ 开，来源记 env，起点 build"; \
+	: "④ env=1 ⇒ 开，来源记 env，起点 monitor"; \
 	cfg=$$(env -u UYA_AGENT_RSI UYA_AGENT_RSI=1 $$pc 2>&1); \
-	echo "$$cfg" | grep -qF "mode = build" \
-		|| { echo "FAIL: env=1 没从 build 起步"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "mode = monitor" \
+		|| { echo "FAIL: env=1 没从 monitor 起步"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = on  (source: env)" \
 		|| { echo "FAIL: env=1 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
 	: "⑤ 显式 --rsi 旗标压过 env=0：值与来源照旗标（老判据原样）"; \
