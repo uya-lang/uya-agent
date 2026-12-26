@@ -1,0 +1,1532 @@
+// src/agent/rsi.uya — RSI（递归自改进）评估门控自改进循环
+//
+// 本文件：状态持久化（`rsi_state_path`/`rsi_state_load`/`rsi_state_save`）、
+//   账本追加（`rsi_ledger_append`）、初始 backlog（`rsi_backlog_seed`）、
+//   轮次提示（`rsi_round_prompt_into`）、门控执行（`rsi_run_gate`）、
+//   落账（`rsi_settle` keep/reject）、人类命令面（`rsi_cmd_run`）、
+//   空闲驱动器（`rsi_drive`）与一次性任务循环（`rsi_headless_loop`）。
+// 不变量：① 状态目录固定在 `<主工作区>/.uya-agent/rsi/`（`pm_main_worktree_into`
+//   只折 linked worktree，任意工作区目录保持隔离）；② 只有通过门控、分数不退化
+//   且提交成功的候选才进 `kept`；失败候选写 `last_failure.txt` 后 stash，状态
+//   变 rejected；③ 提交失败 / stash 失败立刻 blocked 并停循环；④ 进程本地的
+//   `g_rsi_armed` 不跨会话（`agent_session_scoped_reset` 清它，盘上状态保留）；
+//   ⑤ 子代理永不跑 RSI（`deleg_clone_cfg` 清零相关字段）。
+// 依赖：libc（syscall / unistd）；本仓 foundation/bufx、foundation/jsonx、
+//   tools/fsx、tools/shellx、vcs/gitx、pm/pm_repo、agent/plan、session/session。
+// 命名：`rsi_*`、`RsiState`、`RSI_*`、`rsis_*`（自测辅助在 st_rsi.uya）。
+
+use libc.syscall;
+use libc.unistd;
+
+export var g_rsi_armed: bool = false;
+
+export const RSI_DEFAULT_MAX_ROUNDS: i32 = 20;
+export const RSI_MAX_ROUNDS_CAP: i32 = 500;
+export const RSI_DEFAULT_GATE: &const byte =
+    "make lint-size && make selftest-fast" as &const byte;
+
+export const RSI_VERDICT_KEEP: i32 = 0;
+export const RSI_VERDICT_REJECT: i32 = 1;
+
+export struct RsiState {
+    active: bool,
+    armed: bool,
+    pending: bool,
+    phase: Buf,
+    round: i32,
+    max_rounds: i32,
+    kept: i32,
+    rejected: i32,
+    best_score: i64,
+    last_verdict: Buf,
+    last_note: Buf,
+    gate: Buf,
+    hypothesis: Buf,
+}
+
+// rsi_state_empty：零值状态（各 Buf 为空、max_rounds 默认 20）。
+export fn rsi_state_empty() RsiState {
+    return RsiState{
+        active: false,
+        armed: false,
+        pending: false,
+        phase: buf_empty(),
+        round: 0,
+        max_rounds: RSI_DEFAULT_MAX_ROUNDS,
+        kept: 0,
+        rejected: 0,
+        best_score: 0,
+        last_verdict: buf_empty(),
+        last_note: buf_empty(),
+        gate: buf_empty(),
+        hypothesis: buf_empty(),
+    };
+}
+
+// rsi_state_free：释放 state 里的五个 Buf 字段（幂等）。
+export fn rsi_state_free(s: &RsiState) void {
+    buf_free(&s.phase);
+    buf_free(&s.last_verdict);
+    buf_free(&s.last_note);
+    buf_free(&s.gate);
+    buf_free(&s.hypothesis);
+}
+
+// rsi_put：用切片覆盖 dst（空切片只 reset）。
+fn rsi_put(dst: &Buf, p: &const byte, n: usize) void {
+    buf_reset(dst);
+    if n > 0 {
+        _ = buf_append(dst, p, n);
+    }
+}
+
+// rsi_put_lit：用 C 字符串字面量覆盖 dst。
+fn rsi_put_lit(dst: &Buf, lit: &const byte) void {
+    rsi_put(dst, lit, bufx_cstr_len(lit));
+}
+
+// rsi_set_unescaped：JSON 字符串视图先反转义再写入 dst。
+fn rsi_set_unescaped(dst: &Buf, sv: &const JsonStrView) void {
+    var tmp: Buf = buf_empty();
+    defer { buf_free(&tmp); }
+    if sv_unescape_to_buf(sv, &tmp) && buf_valid(&tmp) {
+        buf_reset(dst);
+        _ = buf_append(dst, tmp.ptr, tmp.len);
+        return;
+    }
+    rsi_put(dst, sv.ptr as &const byte, sv.len);
+}
+
+// rsi_bool_of：只认 JSON 布尔值，其余一律 false。
+fn rsi_bool_of(v: &const JsonValue) bool {
+    const val: JsonValue = v[0];
+    match val {
+        .bool_val(x) => {
+            return x;
+        },
+        else => {
+            return false;
+        },
+    }
+}
+
+// rsi_clamp_max：把轮次上限夹到 1..500。
+fn rsi_clamp_max(v: i32) i32 {
+    if v < 1 {
+        return 1;
+    }
+    if v > RSI_MAX_ROUNDS_CAP {
+        return RSI_MAX_ROUNDS_CAP;
+    }
+    return v;
+}
+
+// rsi_phase_is：当前 phase 是否等于给定字面量。
+fn rsi_phase_is(s: &const RsiState, lit: &const byte) bool {
+    const ln: usize = bufx_cstr_len(lit);
+    return s.phase.len == ln
+        && bufx_eq_cstr(s.phase.ptr as &const byte, ln, lit);
+}
+
+// 状态目录：`<pm_main_worktree_into(workspace)>/.uya-agent/rsi`。
+// 不用 `pm_repo_root`：那会把 `build/` 下的自测工作区折进真实仓库根。
+fn rsi_dir_into(cfg: &const Config, out: &Buf) bool {
+    buf_reset(out);
+    if !pm_main_worktree_into(cfg.workspace.ptr as &const byte,
+            cfg.workspace.len, out) {
+        return false;
+    }
+    if out.len == 0 {
+        return false;
+    }
+    return buf_append_cstr(out, "/.uya-agent/rsi");
+}
+
+// 拼一个 RSI 目录下的文件路径（如 "/state.json"），并顺手确保目录存在。
+export fn rsi_state_path(cfg: &const Config, tail: &const byte,
+    out: &Buf) bool {
+    buf_reset(out);
+    if !rsi_dir_into(cfg, out) {
+        return false;
+    }
+    const dn: usize = out.len;
+    _ = pm_ensure_dir(out.ptr as &const byte, dn);
+    return buf_append_cstr(out, tail);
+}
+
+// rsi_read_path：读一个 Buf 路径（内部补 NUL）。
+fn rsi_read_path(path: &const Buf, out: &Buf, limit: usize) bool {
+    buf_reset(out);
+    var z: Buf = buf_new(path.len + 1);
+    defer { buf_free(&z); }
+    if !buf_append(&z, path.ptr, path.len) || !buf_append_byte(&z, 0) {
+        return false;
+    }
+    return fs_read_file_all(z.ptr as &const byte, out, limit);
+}
+
+// rsi_write_text：把字节写进 RSI 目录下的文件（截断重建）。
+fn rsi_write_text(cfg: &const Config, tail: &const byte,
+    p: &const byte, n: usize) bool {
+    var path: Buf = buf_new(1200);
+    defer { buf_free(&path); }
+    if !rsi_state_path(cfg, tail, &path) || !buf_append_byte(&path, 0) {
+        return false;
+    }
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(path.ptr as *const byte, flags, 420) catch {
+        return false;
+    };
+    var ok: bool = true;
+    if n > 0 {
+        ok = write_all_fd(fd, p, n);
+    }
+    _ = sys_close(fd) catch {};
+    return ok;
+}
+
+// rsi_state_load：读 state.json 并填字段（失败 false）。
+export fn rsi_state_load(cfg: &const Config, s: &RsiState) bool {
+    rsi_state_free(s);
+    s[0] = rsi_state_empty();
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !rsi_state_path(cfg, "/state.json" as &const byte, &p) {
+        return false;
+    }
+    var text: Buf = buf_new(4096);
+    defer { buf_free(&text); }
+    if !rsi_read_path(&p, &text, 65536) || text.len == 0 {
+        return false;
+    }
+    var arena_raw: &void = malloc(65536);
+    defer { free(arena_raw); }
+    if ((arena_raw as &byte) as usize) == 0 {
+        return false;
+    }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, arena_raw as &byte, 65536);
+    var root: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, text.ptr, text.len, &root) {
+        return false;
+    }
+    var iv: JsonValue = JsonValue.json_null();
+    var n: i64 = 0;
+    if js_obj_get(&root, "active" as &const byte, 6, &iv) {
+        s.active = rsi_bool_of(&iv);
+    }
+    if js_obj_get(&root, "armed" as &const byte, 5, &iv) {
+        s.armed = rsi_bool_of(&iv);
+    }
+    if js_obj_get(&root, "pending" as &const byte, 7, &iv) {
+        s.pending = rsi_bool_of(&iv);
+    }
+    var sv: JsonStrView = JsonStrView{ ptr: null, len: 0 };
+    if js_obj_get_str(&root, "phase" as &const byte, 5, &sv) {
+        rsi_set_unescaped(&s.phase, &sv);
+    }
+    if js_obj_get(&root, "round" as &const byte, 5, &iv)
+            && js_i64_of(&iv, &n) {
+        s.round = n as i32;
+    }
+    if js_obj_get(&root, "maxRounds" as &const byte, 9, &iv)
+            && js_i64_of(&iv, &n) {
+        s.max_rounds = rsi_clamp_max(n as i32);
+    }
+    if js_obj_get(&root, "kept" as &const byte, 4, &iv)
+            && js_i64_of(&iv, &n) {
+        s.kept = n as i32;
+    }
+    if js_obj_get(&root, "rejected" as &const byte, 8, &iv)
+            && js_i64_of(&iv, &n) {
+        s.rejected = n as i32;
+    }
+    if js_obj_get(&root, "bestScore" as &const byte, 9, &iv)
+            && js_i64_of(&iv, &n) {
+        s.best_score = n;
+    }
+    if js_obj_get_str(&root, "lastVerdict" as &const byte, 11, &sv) {
+        rsi_set_unescaped(&s.last_verdict, &sv);
+    }
+    if js_obj_get_str(&root, "lastNote" as &const byte, 8, &sv) {
+        rsi_set_unescaped(&s.last_note, &sv);
+    }
+    if js_obj_get_str(&root, "gate" as &const byte, 4, &sv) {
+        rsi_set_unescaped(&s.gate, &sv);
+    }
+    if js_obj_get_str(&root, "hypothesis" as &const byte, 10, &sv) {
+        rsi_set_unescaped(&s.hypothesis, &sv);
+    }
+    if s.last_verdict.len == 0 {
+        rsi_put_lit(&s.last_verdict, "none" as &const byte);
+    }
+    return true;
+}
+
+// rsi_state_save：手写 state.json（固定键序）。
+export fn rsi_state_save(cfg: &const Config, s: &const RsiState) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !rsi_state_path(cfg, "/state.json" as &const byte, &p) {
+        return false;
+    }
+    if !buf_append_byte(&p, 0) {
+        return false;
+    }
+    var j: Buf = buf_new(4096);
+    defer { buf_free(&j); }
+    _ = buf_append_cstr(&j, "{\"active\":");
+    if s.active {
+        _ = buf_append_cstr(&j, "true");
+    } else {
+        _ = buf_append_cstr(&j, "false");
+    }
+    _ = buf_append_cstr(&j, ",\"armed\":");
+    if s.armed {
+        _ = buf_append_cstr(&j, "true");
+    } else {
+        _ = buf_append_cstr(&j, "false");
+    }
+    _ = buf_append_cstr(&j, ",\"pending\":");
+    if s.pending {
+        _ = buf_append_cstr(&j, "true");
+    } else {
+        _ = buf_append_cstr(&j, "false");
+    }
+    _ = buf_append_cstr(&j, ",\"phase\":");
+    _ = jw_str_into(&j, s.phase.ptr as &const byte, s.phase.len);
+    _ = buf_append_cstr(&j, ",\"round\":");
+    _ = buf_append_i64(&j, s.round as i64);
+    _ = buf_append_cstr(&j, ",\"maxRounds\":");
+    _ = buf_append_i64(&j, s.max_rounds as i64);
+    _ = buf_append_cstr(&j, ",\"kept\":");
+    _ = buf_append_i64(&j, s.kept as i64);
+    _ = buf_append_cstr(&j, ",\"rejected\":");
+    _ = buf_append_i64(&j, s.rejected as i64);
+    _ = buf_append_cstr(&j, ",\"bestScore\":");
+    _ = buf_append_i64(&j, s.best_score);
+    _ = buf_append_cstr(&j, ",\"lastVerdict\":");
+    _ = jw_str_into(&j, s.last_verdict.ptr as &const byte,
+        s.last_verdict.len);
+    _ = buf_append_cstr(&j, ",\"lastNote\":");
+    _ = jw_str_into(&j, s.last_note.ptr as &const byte, s.last_note.len);
+    _ = buf_append_cstr(&j, ",\"gate\":");
+    _ = jw_str_into(&j, s.gate.ptr as &const byte, s.gate.len);
+    _ = buf_append_cstr(&j, ",\"hypothesis\":");
+    _ = jw_str_into(&j, s.hypothesis.ptr as &const byte, s.hypothesis.len);
+    _ = buf_append_cstr(&j, "}\n");
+    const flags: i32 = (O_WRONLY | O_CREAT | O_TRUNC) as i32;
+    const fd: i32 = sys_open(p.ptr as *const byte, flags, 420) catch {
+        return false;
+    };
+    var ok: bool = true;
+    if j.len > 0 {
+        ok = write_all_fd(fd, j.ptr as &const byte, j.len);
+    }
+    _ = sys_close(fd) catch {};
+    return ok;
+}
+
+// rsi_effective_gate：cfg 门控 > 状态门控 > 默认门控。
+export fn rsi_effective_gate(cfg: &const Config, s: &const RsiState,
+    out: &Buf) void {
+    buf_reset(out);
+    if cfg.rsi_gate.len > 0 {
+        _ = buf_append(out, cfg.rsi_gate.ptr, cfg.rsi_gate.len);
+        return;
+    }
+    if s.gate.len > 0 {
+        _ = buf_append(out, s.gate.ptr, s.gate.len);
+        return;
+    }
+    _ = buf_append_cstr(out, RSI_DEFAULT_GATE);
+}
+
+// ------------------------------------------------------------
+// backlog 初始内容与种子
+// ------------------------------------------------------------
+fn rsi_backlog_text(out: &Buf) void {
+    buf_reset(out);
+    _ = buf_append_cstr(out, "# RSI backlog\n\n");
+    _ = buf_append_cstr(out,
+        "One improvement idea per line, highest priority first. ");
+    _ = buf_append_cstr(out,
+        "Check off with [x].\n\n");
+    _ = buf_append_cstr(out,
+        "- [ ] Run make lint-size-all and reduce one lint-size ");
+    _ = buf_append_cstr(out,
+        "violation (file/function/line).\n");
+    _ = buf_append_cstr(out,
+        "- [ ] Run make selftest-fast and fix one failure or ");
+    _ = buf_append_cstr(out, "slow/flaky test.\n");
+    _ = buf_append_cstr(out,
+        "- [ ] Find a TODO/FIXME in src/ and resolve one with tests.\n");
+    _ = buf_append_cstr(out,
+        "- [ ] Add one missing self-test for an untested edge in src/.\n");
+    _ = buf_append_cstr(out,
+        "- [ ] Read README.md known limitations and fix one ");
+    _ = buf_append_cstr(out, "self-contained limitation.\n\n");
+    _ = buf_append_cstr(out,
+        "Self-critique: after each round add follow-up findings.\n");
+}
+
+// rsi_backlog_seed：backlog.md 不存在/为空时写入种子。
+export fn rsi_backlog_seed(cfg: &const Config) bool {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !rsi_state_path(cfg, "/backlog.md" as &const byte, &p) {
+        return false;
+    }
+    var probe: Buf = buf_new(128);
+    defer { buf_free(&probe); }
+    if rsi_read_path(&p, &probe, 64) && probe.len > 0 {
+        return true;
+    }
+    var text: Buf = buf_new(1024);
+    defer { buf_free(&text); }
+    rsi_backlog_text(&text);
+    return rsi_write_text(cfg, "/backlog.md" as &const byte,
+        text.ptr as &const byte, text.len);
+}
+
+// ------------------------------------------------------------
+// 账本（append-only JSONL）
+// ------------------------------------------------------------
+fn rsi_ledger_append(cfg: &const Config, round: i32,
+    verdict: &const byte, reason: &const byte, score: i64,
+    commit: &const Buf, hypothesis: &const Buf, gate: &const Buf) void {
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    if !rsi_state_path(cfg, "/ledger.jsonl" as &const byte, &p) {
+        return;
+    }
+    if !buf_append_byte(&p, 0) {
+        return;
+    }
+    var j: Buf = buf_new(2048);
+    defer { buf_free(&j); }
+    _ = buf_append_cstr(&j, "{\"round\":");
+    _ = buf_append_i64(&j, round as i64);
+    _ = buf_append_cstr(&j, ",\"verdict\":");
+    _ = jw_str_into(&j, verdict, bufx_cstr_len(verdict));
+    _ = buf_append_cstr(&j, ",\"reason\":");
+    _ = jw_str_into(&j, reason, bufx_cstr_len(reason));
+    _ = buf_append_cstr(&j, ",\"score\":");
+    _ = buf_append_i64(&j, score);
+    _ = buf_append_cstr(&j, ",\"commit\":");
+    _ = jw_str_into(&j, commit.ptr as &const byte, commit.len);
+    _ = buf_append_cstr(&j, ",\"hypothesis\":");
+    _ = jw_str_into(&j, hypothesis.ptr as &const byte, hypothesis.len);
+    _ = buf_append_cstr(&j, ",\"gate\":");
+    _ = jw_str_into(&j, gate.ptr as &const byte, gate.len);
+    _ = buf_append_cstr(&j, "}\n");
+    _ = pm_append_file(p.ptr as &const byte, j.ptr as &const byte, j.len);
+}
+
+// ------------------------------------------------------------
+// 分数解析 / 判定
+// ------------------------------------------------------------
+export fn rsi_score_parse(text: &const Buf, out: &i64) bool {
+    if text.len < 10 {
+        return false;
+    }
+    const pat: &[byte] = &"RSI_SCORE="[0: 10];
+    const at: isize = find_sub(text.ptr[0: text.len], pat, 0);
+    if at < 0 {
+        return false;
+    }
+    var i: usize = (at as usize) + 10;
+    if i >= text.len {
+        return false;
+    }
+    var neg: bool = false;
+    if text.ptr[i] == 45 as byte {
+        neg = true;
+        i = i + 1;
+    }
+    const start: usize = i;
+    var v: i64 = 0;
+    while i < text.len {
+        const c: byte = text.ptr[i];
+        if c < 48 as byte || c > 57 as byte {
+            break;
+        }
+        const v10: i64 = v *% 10;
+        v = v10 +% ((c as i64) - 48);
+        i = i + 1;
+    }
+    if i == start {
+        return false;
+    }
+    if neg {
+        v = 0 -% v;
+    }
+    out[0] = v;
+    return true;
+}
+
+// rsi_verdict_for：门控失败或分数退化 -> reject，否则 keep。
+export fn rsi_verdict_for(exit_code: i32, has_score: bool, score: i64,
+    best: i64) i32 {
+    if exit_code != 0 {
+        return RSI_VERDICT_REJECT;
+    }
+    if has_score && best > 0 && score < best {
+        return RSI_VERDICT_REJECT;
+    }
+    return RSI_VERDICT_KEEP;
+}
+
+// rsi_verdict_reason：判定对应的账本原因串。
+export fn rsi_verdict_reason(exit_code: i32, has_score: bool, score: i64,
+    best: i64) &const byte {
+    if exit_code != 0 {
+        return "gate-fail" as &const byte;
+    }
+    if has_score && best > 0 && score < best {
+        return "score-regressed" as &const byte;
+    }
+    return "pass" as &const byte;
+}
+
+// rsi_gate_fail_reason：超时/中止都归成 gate-fail。
+export fn rsi_gate_fail_reason(code: i32, timed_out: bool,
+    aborted: bool) &const byte {
+    if code != 0 || timed_out || aborted {
+        return "gate-fail" as &const byte;
+    }
+    return "pass" as &const byte;
+}
+
+// ------------------------------------------------------------
+// hypothesis / last_failure
+// ------------------------------------------------------------
+fn rsi_is_space(c: byte) bool {
+    return c == 32 as byte || c == 9 as byte || c == 10 as byte
+        || c == 13 as byte;
+}
+
+// rsi_trim_bounds：去掉首尾空白，回写出 [s, e) 下标。
+fn rsi_trim_bounds(p: &const byte, n: usize, s_out: &usize,
+    e_out: &usize) void {
+    var s: usize = 0;
+    while s < n && rsi_is_space(p[s]) {
+        s = s + 1;
+    }
+    var e: usize = n;
+    while e > s && rsi_is_space(p[e - 1]) {
+        e = e - 1;
+    }
+    s_out[0] = s;
+    e_out[0] = e;
+}
+
+// rsi_hypothesis_reset：清空 hypothesis.txt（开轮前）。
+fn rsi_hypothesis_reset(cfg: &const Config) void {
+    _ = rsi_write_text(cfg, "/hypothesis.txt" as &const byte,
+        "" as &const byte, 0);
+}
+
+// rsi_hypothesis_read：读首行假设并截断到 200 字节，空则兜底。
+fn rsi_hypothesis_read(cfg: &const Config, s: &const RsiState,
+    out: &Buf) void {
+    buf_reset(out);
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    var tmp: Buf = buf_new(512);
+    defer { buf_free(&tmp); }
+    var have: bool = false;
+    if rsi_state_path(cfg, "/hypothesis.txt" as &const byte, &p)
+        && rsi_read_path(&p, &tmp, 4096) && tmp.len > 0 {
+        const raw: &const byte = tmp.ptr as &const byte;
+        var ss: usize = 0;
+        var ee: usize = 0;
+        rsi_trim_bounds(raw, tmp.len, &ss, &ee);
+        var i: usize = ss;
+        while i < ee {
+            if raw[i] == 10 as byte || raw[i] == 13 as byte {
+                ee = i;
+                break;
+            }
+            i = i + 1;
+        }
+        var e2: usize = ee;
+        while e2 > ss && rsi_is_space(raw[e2 - 1]) {
+            e2 = e2 - 1;
+        }
+        var len: usize = e2 - ss;
+        if len > 200 {
+            len = 200;
+            while len > 0 && (raw[ss + len] & 192 as byte) == 128 as byte {
+                len = len - 1;
+            }
+        }
+        if len > 0 {
+            _ = buf_append_span(out, raw, ss, len);
+            have = true;
+        }
+    }
+    if !have {
+        _ = buf_append_cstr(out, "self-improvement round ");
+        _ = buf_append_i64(out, s.round as i64);
+    }
+}
+
+// rsi_tail_into：合并 stdout/stderr 的尾部（最多 cap 字节）。
+fn rsi_tail_into(out: &Buf, out_s: &const Buf, err_s: &const Buf,
+    cap: usize) void {
+    var comb: Buf = buf_new(2048);
+    defer { buf_free(&comb); }
+    if out_s.len > 0 {
+        _ = buf_append(&comb, out_s.ptr, out_s.len);
+    }
+    if err_s.len > 0 {
+        if comb.len > 0 && comb.ptr[comb.len - 1] != 10 as byte {
+            _ = buf_append_byte(&comb, 10);
+        }
+        _ = buf_append(&comb, err_s.ptr, err_s.len);
+    }
+    if comb.len == 0 {
+        return;
+    }
+    var from: usize = 0;
+    if comb.len > cap {
+        from = comb.len - cap;
+    }
+    _ = buf_append_span(out, comb.ptr as &const byte, from,
+        comb.len - from);
+}
+
+// rsi_write_failure：写 last_failure.txt（原因 + 输出尾）。
+fn rsi_write_failure(cfg: &const Config, reason: &const byte,
+    out_s: &const Buf, err_s: &const Buf) void {
+    var full: Buf = buf_new(1536);
+    defer { buf_free(&full); }
+    _ = buf_append_cstr(&full, "reason: ");
+    _ = buf_append_cstr(&full, reason);
+    _ = buf_append_byte(&full, 10);
+    rsi_tail_into(&full, out_s, err_s, 1200);
+    if full.len > 0 && full.ptr[full.len - 1] != 10 as byte {
+        _ = buf_append_byte(&full, 10);
+    }
+    _ = rsi_write_text(cfg, "/last_failure.txt" as &const byte,
+        full.ptr as &const byte, full.len);
+}
+
+// ------------------------------------------------------------
+// git 操作（仅 driver 调用；模型侧被禁止）
+// ------------------------------------------------------------
+fn rsi_git(cfg: &const Config, argv: &(&const byte), out: &Buf,
+    err: &Buf, cap: usize) i32 {
+    var wd: Buf = buf_new(cfg.workspace.len + 1);
+    defer { buf_free(&wd); }
+    if !buf_append(&wd, cfg.workspace.ptr, cfg.workspace.len)
+        || !buf_append_byte(&wd, 0) {
+        return -1;
+    }
+    return gitx_run(wd.ptr as &const byte, argv, out, err, cap);
+}
+
+// rsi_git_trim_nl：去掉输出尾部换行/空白。
+fn rsi_git_trim_nl(out: &Buf) void {
+    while out.len > 0 {
+        const c: byte = out.ptr[out.len - 1];
+        if c != 10 as byte && c != 13 as byte && c != 32 as byte
+            && c != 9 as byte {
+            break;
+        }
+        out.len = out.len - 1;
+    }
+}
+
+// rsi_dirty：git status --porcelain 非空表示有改动。
+fn rsi_dirty(cfg: &const Config) bool {
+    var av: [&const byte: 4] = [null as &const byte: 4];
+    av[0] = "git" as &const byte;
+    av[1] = "status" as &const byte;
+    av[2] = "--porcelain" as &const byte;
+    var out: Buf = buf_new(1024);
+    defer { buf_free(&out); }
+    var err: Buf = buf_new(256);
+    defer { buf_free(&err); }
+    const rc: i32 = rsi_git(cfg, &av[0], &out, &err, 4096);
+    return rc == 0 && out.len > 0;
+}
+
+// rsi_stash：把失败候选 stash 成 rsi-failed-round-N。
+fn rsi_stash(cfg: &const Config, round: i32) bool {
+    var msg: Buf = buf_new(64);
+    defer { buf_free(&msg); }
+    _ = buf_append_cstr(&msg, "rsi-failed-round-");
+    _ = buf_append_i64(&msg, round as i64);
+    if !buf_append_byte(&msg, 0) {
+        return false;
+    }
+    var av: [&const byte: 7] = [null as &const byte: 7];
+    av[0] = "git" as &const byte;
+    av[1] = "stash" as &const byte;
+    av[2] = "push" as &const byte;
+    av[3] = "-u" as &const byte;
+    av[4] = "-m" as &const byte;
+    av[5] = msg.ptr as &const byte;
+    var out: Buf = buf_new(1024);
+    defer { buf_free(&out); }
+    var err: Buf = buf_new(1024);
+    defer { buf_free(&err); }
+    return rsi_git(cfg, &av[0], &out, &err, 4096) == 0;
+}
+
+// rsi_commit：git add -A、提交并取短 hash。
+fn rsi_commit(cfg: &const Config, s: &const RsiState,
+    commit_out: &Buf) bool {
+    buf_reset(commit_out);
+    var hyp: Buf = buf_new(512);
+    defer { buf_free(&hyp); }
+    rsi_hypothesis_read(cfg, s, &hyp);
+    var aout: Buf = buf_new(512);
+    defer { buf_free(&aout); }
+    var aerr: Buf = buf_new(512);
+    defer { buf_free(&aerr); }
+    var aav: [&const byte: 4] = [null as &const byte: 4];
+    aav[0] = "git" as &const byte;
+    aav[1] = "add" as &const byte;
+    aav[2] = "-A" as &const byte;
+    if rsi_git(cfg, &aav[0], &aout, &aerr, 4096) != 0 {
+        return false;
+    }
+    var msg: Buf = buf_new(512);
+    defer { buf_free(&msg); }
+    _ = buf_append_cstr(&msg, "rsi: round ");
+    _ = buf_append_i64(&msg, s.round as i64);
+    _ = buf_append_cstr(&msg, " - ");
+    _ = buf_append(&msg, hyp.ptr, hyp.len);
+    if !buf_append_byte(&msg, 0) {
+        return false;
+    }
+    var cout: Buf = buf_new(1024);
+    defer { buf_free(&cout); }
+    var cerr: Buf = buf_new(1024);
+    defer { buf_free(&cerr); }
+    var cav: [&const byte: 9] = [null as &const byte: 9];
+    cav[0] = "git" as &const byte;
+    cav[1] = "-c" as &const byte;
+    cav[2] = "user.name=uya-agent" as &const byte;
+    cav[3] = "-c" as &const byte;
+    cav[4] = "user.email=uya-agent@localhost" as &const byte;
+    cav[5] = "commit" as &const byte;
+    cav[6] = "-m" as &const byte;
+    cav[7] = msg.ptr as &const byte;
+    if rsi_git(cfg, &cav[0], &cout, &cerr, 4096) != 0 {
+        return false;
+    }
+    var rout: Buf = buf_new(256);
+    defer { buf_free(&rout); }
+    var rerr: Buf = buf_new(256);
+    defer { buf_free(&rerr); }
+    var rav: [&const byte: 5] = [null as &const byte: 5];
+    rav[0] = "git" as &const byte;
+    rav[1] = "rev-parse" as &const byte;
+    rav[2] = "--short" as &const byte;
+    rav[3] = "HEAD" as &const byte;
+    if rsi_git(cfg, &rav[0], &rout, &rerr, 256) != 0 {
+        return false;
+    }
+    rsi_git_trim_nl(&rout);
+    if rout.len == 0 {
+        return false;
+    }
+    return buf_append(commit_out, rout.ptr, rout.len);
+}
+
+// ------------------------------------------------------------
+// 门控执行
+// ------------------------------------------------------------
+fn rsi_run_gate(cfg: &const Config, s: &const RsiState, out_s: &Buf,
+    err_s: &Buf, timed_out: &bool, aborted: &bool) i32 {
+    buf_reset(out_s);
+    buf_reset(err_s);
+    var cmd: Buf = buf_new(512);
+    defer { buf_free(&cmd); }
+    rsi_effective_gate(cfg, s, &cmd);
+    if cmd.len == 0 {
+        _ = buf_append_cstr(&cmd, RSI_DEFAULT_GATE);
+    }
+    if !buf_append_byte(&cmd, 0) {
+        return -1;
+    }
+    var wd: Buf = buf_new(cfg.workspace.len + 1);
+    defer { buf_free(&wd); }
+    if !buf_append(&wd, cfg.workspace.ptr, cfg.workspace.len)
+        || !buf_append_byte(&wd, 0) {
+        return -1;
+    }
+    var sess_id: Buf = buf_empty();
+    if g_sess.id.len > 0 {
+        sess_id = g_sess.id;
+    }
+    var sess_path: Buf = buf_empty();
+    if g_sess.path.len > 0 {
+        sess_path = g_sess.path;
+    }
+    sh_env_prepare(agent_dsh_home(), sess_id.ptr[0: sess_id.len],
+        sess_path.ptr[0: sess_path.len]);
+    // 纯普通执行：不经过 sh_prepare_exec（批准/沙箱都留给模型工具那一层）。
+    g_sh_exec = 0;
+    var killed_by: i32 = 0;
+    var stopped_by: i32 = 0;
+    var yld: i32 = 0;
+    return sh_run_foreground_ex(cfg, cmd.ptr as &const byte,
+        wd.ptr as &const byte, 1800000 as u32, "" as &const byte, 0,
+        out_s, err_s, timed_out, &killed_by, aborted, &stopped_by, &yld);
+}
+
+// ------------------------------------------------------------
+// 轮次提示
+// ------------------------------------------------------------
+export fn rsi_round_prompt_into(cfg: &const Config, s: &const RsiState,
+    out: &Buf) void {
+    buf_reset(out);
+    var gate: Buf = buf_new(512);
+    defer { buf_free(&gate); }
+    rsi_effective_gate(cfg, s, &gate);
+    var bp: Buf = buf_new(1200);
+    defer { buf_free(&bp); }
+    if !rsi_state_path(cfg, "/backlog.md" as &const byte, &bp) {
+        _ = buf_append_cstr(&bp, ".uya-agent/rsi/backlog.md");
+    }
+    var hp: Buf = buf_new(1200);
+    defer { buf_free(&hp); }
+    if !rsi_state_path(cfg, "/hypothesis.txt" as &const byte, &hp) {
+        _ = buf_append_cstr(&hp, ".uya-agent/rsi/hypothesis.txt");
+    }
+    _ = buf_append_cstr(out, "<rsi_round>\nRSI self-improvement round ");
+    _ = buf_append_i64(out, s.round as i64);
+    _ = buf_append_byte(out, 47);
+    _ = buf_append_i64(out, s.max_rounds as i64);
+    _ = buf_append_cstr(out, "\nGate: ");
+    _ = buf_append(out, gate.ptr, gate.len);
+    _ = buf_append_cstr(out, "\nBacklog: ");
+    _ = buf_append(out, bp.ptr, bp.len);
+    _ = buf_append_cstr(out, "\nHypothesis file: ");
+    _ = buf_append(out, hp.ptr, hp.len);
+    _ = buf_append_cstr(out, "\nState: kept=");
+    _ = buf_append_i64(out, s.kept as i64);
+    _ = buf_append_cstr(out, " rejected=");
+    _ = buf_append_i64(out, s.rejected as i64);
+    _ = buf_append_cstr(out, " bestScore=");
+    _ = buf_append_i64(out, s.best_score);
+    _ = buf_append_cstr(out, "\nLast failure:\n");
+    var lf: Buf = buf_new(1400);
+    defer { buf_free(&lf); }
+    var fp: Buf = buf_new(1200);
+    defer { buf_free(&fp); }
+    var have_lf: bool = false;
+    if rsi_state_path(cfg, "/last_failure.txt" as &const byte, &fp)
+        && rsi_read_path(&fp, &lf, 1200) && lf.len > 0 {
+        _ = buf_append(out, lf.ptr, lf.len);
+        if out.ptr[out.len - 1] != 10 as byte {
+            _ = buf_append_byte(out, 10);
+        }
+        have_lf = true;
+    }
+    if !have_lf {
+        _ = buf_append_cstr(out, "none\n");
+    }
+    _ = buf_append_cstr(out, "Rules:\n");
+    _ = buf_append_cstr(out,
+        "- Make one small verifiable improvement in this repository.\n");
+    _ = buf_append_cstr(out,
+        "- Read .uya-agent/rsi/backlog.md and keep it current.\n");
+    _ = buf_append_cstr(out,
+        "- Before editing, write a one-line hypothesis to ");
+    _ = buf_append_cstr(out, ".uya-agent/rsi/hypothesis.txt.\n");
+    _ = buf_append_cstr(out,
+        "- Obey AGENTS.md and CODING.md, including make lint-size ");
+    _ = buf_append_cstr(out,
+        "(file <=2000, function <=100, line <=80).\n");
+    _ = buf_append_cstr(out,
+        "- Never invoke git commit/stash/reset/merge/push yourself; ");
+    _ = buf_append_cstr(out,
+        "the RSI driver commits or stashes your change.\n");
+    _ = buf_append_cstr(out,
+        "- Do not edit .uya-agent/rsi/state.json or ");
+    _ = buf_append_cstr(out, ".uya-agent/rsi/ledger.jsonl.\n");
+    _ = buf_append_cstr(out,
+        "- Do not weaken or skip tests or lint checks.\n");
+    _ = buf_append_cstr(out,
+        "- End your turn with a concise summary.\n");
+    _ = buf_append_cstr(out, "</rsi_round>\n");
+}
+
+// ------------------------------------------------------------
+// 状态迁移 helper
+// ------------------------------------------------------------
+fn rsi_enforce_limit(cfg: &const Config, s: &RsiState,
+    out: &Buf) void {
+    if rsi_phase_is(s, "active" as &const byte)
+        && s.round >= s.max_rounds {
+        rsi_put_lit(&s.phase, "complete" as &const byte);
+        s.armed = false;
+        g_rsi_armed = false;
+        rsi_put_lit(&s.last_note, "round-limit" as &const byte);
+        _ = rsi_state_save(cfg, s);
+        _ = buf_append_cstr(out, "[rsi] max rounds reached; RSI complete\n");
+    }
+}
+
+// rsi_settle_keep：通过候选的提交/记账/收尾。
+fn rsi_settle_keep(cfg: &const Config, s: &RsiState,
+    hyp: &const Buf, gate: &const Buf, has_score: bool, score: i64,
+    out: &Buf) void {
+    var commit: Buf = buf_new(128);
+    defer { buf_free(&commit); }
+    var empty: Buf = buf_empty();
+    if !rsi_commit(cfg, s, &commit) {
+        s.pending = false;
+        rsi_put_lit(&s.last_verdict, "rejected" as &const byte);
+        rsi_put_lit(&s.last_note, "commit-fail" as &const byte);
+        rsi_put_lit(&s.phase, "blocked" as &const byte);
+        s.armed = false;
+        g_rsi_armed = false;
+        rsi_ledger_append(cfg, s.round, "rejected" as &const byte,
+            "commit-fail" as &const byte, score, &empty, hyp, gate);
+        _ = rsi_state_save(cfg, s);
+        _ = buf_append_cstr(out, "[rsi] commit failed; RSI blocked\n");
+        return;
+    }
+    if has_score && (s.best_score == 0 || score > s.best_score) {
+        s.best_score = score;
+    }
+    s.kept = s.kept +% 1;
+    s.pending = false;
+    rsi_put_lit(&s.last_verdict, "kept" as &const byte);
+    rsi_put_lit(&s.last_note, "pass" as &const byte);
+    rsi_ledger_append(cfg, s.round, "kept" as &const byte,
+        "pass" as &const byte, score, &commit, hyp, gate);
+    _ = rsi_state_save(cfg, s);
+    _ = buf_append_cstr(out, "[rsi] round ");
+    _ = buf_append_i64(out, s.round as i64);
+    _ = buf_append_cstr(out, " kept; committed ");
+    _ = buf_append(out, commit.ptr, commit.len);
+    _ = buf_append_byte(out, 10);
+    rsi_enforce_limit(cfg, s, out);
+}
+
+// rsi_settle_reject：失败候选的失败档/stash/记账/收尾。
+fn rsi_settle_reject(cfg: &const Config, s: &RsiState,
+    hyp: &const Buf, gate: &const Buf, reason: &const byte,
+    code: i32, score: i64, out_s: &const Buf, err_s: &const Buf,
+    out: &Buf) void {
+    rsi_write_failure(cfg, reason, out_s, err_s);
+    var empty: Buf = buf_empty();
+    if !rsi_stash(cfg, s.round) {
+        s.pending = false;
+        rsi_put_lit(&s.last_verdict, "rejected" as &const byte);
+        rsi_put_lit(&s.last_note, "stash-fail" as &const byte);
+        rsi_put_lit(&s.phase, "blocked" as &const byte);
+        s.armed = false;
+        g_rsi_armed = false;
+        rsi_ledger_append(cfg, s.round, "rejected" as &const byte,
+            "stash-fail" as &const byte, score, &empty, hyp, gate);
+        _ = rsi_state_save(cfg, s);
+        _ = buf_append_cstr(out, "[rsi] stash failed; RSI blocked\n");
+        return;
+    }
+    s.rejected = s.rejected +% 1;
+    s.pending = false;
+    rsi_put_lit(&s.last_verdict, "rejected" as &const byte);
+    rsi_put_lit(&s.last_note, reason);
+    rsi_ledger_append(cfg, s.round, "rejected" as &const byte,
+        reason, score, &empty, hyp, gate);
+    _ = rsi_state_save(cfg, s);
+    if bufx_eq_cstr(reason, bufx_cstr_len(reason),
+            "gate-fail" as &const byte) {
+        _ = buf_append_cstr(out, "[rsi] gate failed (exit ");
+        _ = buf_append_i64(out, code as i64);
+        _ = buf_append_cstr(out, "); changes stashed as rsi-failed-round-");
+        _ = buf_append_i64(out, s.round as i64);
+        _ = buf_append_cstr(out, "\n");
+    } else {
+        _ = buf_append_cstr(out,
+            "[rsi] rejected (score-regressed); changes stashed as ");
+        _ = buf_append_cstr(out, "rsi-failed-round-");
+        _ = buf_append_i64(out, s.round as i64);
+        _ = buf_append_cstr(out, "\n");
+    }
+    rsi_enforce_limit(cfg, s, out);
+}
+
+// rsi_settle：跑门控、判分、按 verdict 分流。
+fn rsi_settle(cfg: &const Config, s: &RsiState, out: &Buf) void {
+    buf_reset(out);
+    var gate: Buf = buf_new(512);
+    defer { buf_free(&gate); }
+    rsi_effective_gate(cfg, s, &gate);
+    var out_s: Buf = buf_new(8192);
+    defer { buf_free(&out_s); }
+    var err_s: Buf = buf_new(8192);
+    defer { buf_free(&err_s); }
+    var timed: bool = false;
+    var aborted: bool = false;
+    var code: i32 = rsi_run_gate(cfg, s, &out_s, &err_s, &timed,
+        &aborted);
+    if timed && code == 0 {
+        code = 124;
+    }
+    if aborted && code == 0 {
+        code = 130;
+    }
+    var has_score: bool = false;
+    var score: i64 = 0;
+    has_score = rsi_score_parse(&out_s, &score);
+    const verdict: i32 = rsi_verdict_for(code, has_score, score,
+        s.best_score);
+    const reason: &const byte = rsi_verdict_reason(code, has_score,
+        score, s.best_score);
+    var hyp: Buf = buf_new(512);
+    defer { buf_free(&hyp); }
+    rsi_hypothesis_read(cfg, s, &hyp);
+    if verdict == RSI_VERDICT_KEEP {
+        rsi_settle_keep(cfg, s, &hyp, &gate, has_score, score, out);
+        return;
+    }
+    rsi_settle_reject(cfg, s, &hyp, &gate, reason, code, score,
+        &out_s, &err_s, out);
+}
+
+// rsi_no_change：pending 轮无改动 -> rejected no-change。
+fn rsi_no_change(cfg: &const Config, s: &RsiState,
+    out: &Buf) void {
+    buf_reset(out);
+    s.pending = false;
+    s.rejected = s.rejected +% 1;
+    rsi_put_lit(&s.last_verdict, "rejected" as &const byte);
+    rsi_put_lit(&s.last_note, "no-change" as &const byte);
+    var gate: Buf = buf_new(512);
+    defer { buf_free(&gate); }
+    rsi_effective_gate(cfg, s, &gate);
+    var hyp: Buf = buf_new(512);
+    defer { buf_free(&hyp); }
+    rsi_hypothesis_read(cfg, s, &hyp);
+    var empty: Buf = buf_empty();
+    rsi_ledger_append(cfg, s.round, "rejected" as &const byte,
+        "no-change" as &const byte, 0, &empty, &hyp, &gate);
+    _ = rsi_state_save(cfg, s);
+    _ = buf_append_cstr(out, "[rsi] round ");
+    _ = buf_append_i64(out, s.round as i64);
+    _ = buf_append_cstr(out, " produced no changes (rejected)\n");
+    rsi_enforce_limit(cfg, s, out);
+}
+
+// rsi_begin_round：开新轮（重置假设、落盘、投递提示）。
+fn rsi_begin_round(cfg: &const Config, h: &const History,
+    s: &RsiState, out: &Buf) bool {
+    buf_reset(out);
+    rsi_hypothesis_reset(cfg);
+    s.round = s.round +% 1;
+    s.pending = true;
+    if !rsi_state_save(cfg, s) {
+        _ = buf_append_cstr(out,
+            "[rsi] failed to persist state; round aborted\n");
+        return false;
+    }
+    var gate: Buf = buf_new(512);
+    defer { buf_free(&gate); }
+    rsi_effective_gate(cfg, s, &gate);
+    var prompt: Buf = buf_new(4096);
+    defer { buf_free(&prompt); }
+    rsi_round_prompt_into(cfg, s, &prompt);
+    var pushed: bool = hist_push(h, ROLE_USER, prompt.ptr as &const byte,
+        prompt.len);
+    while !pushed {
+        if !hist_drop_oldest(h) {
+            break;
+        }
+        pushed = hist_push(h, ROLE_USER, prompt.ptr as &const byte,
+            prompt.len);
+    }
+    if !pushed {
+        _ = buf_append_cstr(out,
+            "[rsi] failed to push round prompt to history\n");
+        return false;
+    }
+    agent_log_user(prompt.ptr as &const byte, prompt.len, false);
+    _ = buf_append_cstr(out, "[rsi] round ");
+    _ = buf_append_i64(out, s.round as i64);
+    _ = buf_append_byte(out, 47);
+    _ = buf_append_i64(out, s.max_rounds as i64);
+    _ = buf_append_cstr(out, " start (gate: ");
+    _ = buf_append(out, gate.ptr, gate.len);
+    _ = buf_append_cstr(out, ")\n");
+    return true;
+}
+
+// rsi_after_turn：按回合退出码暂停/阻塞/留 pending。
+fn rsi_after_turn(cfg: &const Config, s: &RsiState, rc: i32,
+    out: &Buf) void {
+    buf_reset(out);
+    if rc == AGENT_INTERRUPTED {
+        rsi_put_lit(&s.phase, "paused" as &const byte);
+        s.armed = false;
+        g_rsi_armed = false;
+        rsi_put_lit(&s.last_note, "interrupted" as &const byte);
+        _ = rsi_state_save(cfg, s);
+        _ = buf_append_cstr(out,
+            "[rsi] paused (interrupted); state kept on disk\n");
+        return;
+    }
+    if rc != AGENT_OK && rc != AGENT_MAX_TOKENS {
+        rsi_put_lit(&s.phase, "blocked" as &const byte);
+        s.armed = false;
+        g_rsi_armed = false;
+        rsi_put_lit(&s.last_note, "turn-error" as &const byte);
+        _ = rsi_state_save(cfg, s);
+        _ = buf_append_cstr(out,
+            "[rsi] blocked (turn error); state kept on disk\n");
+    }
+}
+
+// rsi_flush：把回执缓冲写到 stderr。
+fn rsi_flush(out: &const Buf) void {
+    if out.len > 0 {
+        out_err_bytes(out.ptr as &const byte, out.len);
+    }
+}
+
+// rsi_set_active_state：写 active/armed 并应用 max/gate。
+fn rsi_set_active_state(cfg: &const Config, s: &RsiState) void {
+    s.active = true;
+    rsi_put_lit(&s.phase, "active" as &const byte);
+    s.armed = true;
+    if cfg.rsi_max_src != 0 {
+        s.max_rounds = rsi_clamp_max(cfg.rsi_max);
+    } else if s.max_rounds <= 0 {
+        s.max_rounds = RSI_DEFAULT_MAX_ROUNDS;
+    } else {
+        s.max_rounds = rsi_clamp_max(s.max_rounds);
+    }
+    if cfg.rsi_gate.len > 0 {
+        rsi_put(&s.gate, cfg.rsi_gate.ptr as &const byte,
+            cfg.rsi_gate.len);
+    } else if s.gate.len == 0 {
+        _ = buf_append_cstr(&s.gate, RSI_DEFAULT_GATE);
+    }
+}
+
+// rsi_state_reset_progress：清零轮号与计数（新周期）。
+fn rsi_state_reset_progress(s: &RsiState) void {
+    s.round = 0;
+    s.kept = 0;
+    s.rejected = 0;
+    s.best_score = 0;
+    s.pending = false;
+    rsi_put_lit(&s.last_verdict, "none" as &const byte);
+    buf_reset(&s.last_note);
+}
+
+// ------------------------------------------------------------
+// 初始化（会话入口）
+// ------------------------------------------------------------
+export fn rsi_cli_prepare(cfg: &const Config) void {
+    if !cfg.rsi {
+        return;
+    }
+    var s: RsiState = rsi_state_empty();
+    defer { rsi_state_free(&s); }
+    const loaded: bool = rsi_state_load(cfg, &s);
+    var reset: bool = !loaded;
+    if loaded {
+        if rsi_phase_is(&s, "complete" as &const byte)
+            || rsi_phase_is(&s, "blocked" as &const byte)
+            || (s.max_rounds > 0 && s.round >= s.max_rounds) {
+            reset = true;
+        }
+    }
+    if reset {
+        rsi_state_reset_progress(&s);
+    }
+    rsi_set_active_state(cfg, &s);
+    s.active = true;
+    rsi_put_lit(&s.phase, "active" as &const byte);
+    s.armed = true;
+    _ = rsi_backlog_seed(cfg);
+    _ = rsi_state_save(cfg, &s);
+    g_rsi_armed = true;
+}
+
+// ------------------------------------------------------------
+// 人类命令面
+// ------------------------------------------------------------
+fn rsi_trim_cmd(p: &const byte, from: usize, n: usize, s_out: &usize,
+    e_out: &usize) void {
+    var s: usize = from;
+    while s < n && rsi_is_space(p[s]) {
+        s = s + 1;
+    }
+    var e: usize = n;
+    while e > s && rsi_is_space(p[e - 1]) {
+        e = e - 1;
+    }
+    s_out[0] = s;
+    e_out[0] = e;
+}
+
+// rsi_word_eq：大小写不敏感地比较命令词。
+fn rsi_word_eq(p: &const byte, s: usize, e: usize,
+    lit: &const byte) bool {
+    const ln: usize = bufx_cstr_len(lit);
+    if e - s != ln {
+        return false;
+    }
+    var i: usize = 0;
+    while i < ln {
+        if byte_lower(p[s + i]) != byte_lower(lit[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// rsi_cmd_status：报告 /rsi 状态与路径。
+fn rsi_cmd_status(cfg: &const Config, out: &Buf) i32 {
+    buf_reset(out);
+    _ = buf_append_cstr(out, "[rsi] status: ");
+    if cfg.rsi {
+        _ = buf_append_cstr(out, "on\n");
+    } else {
+        _ = buf_append_cstr(out, "off\n");
+    }
+    var s: RsiState = rsi_state_empty();
+    defer { rsi_state_free(&s); }
+    const loaded: bool = rsi_state_load(cfg, &s);
+    if !loaded {
+        _ = buf_append_cstr(out, "phase = (none)\nround = 0 / ");
+        var m: i32 = RSI_DEFAULT_MAX_ROUNDS;
+        if cfg.rsi_max_src != 0 {
+            m = rsi_clamp_max(cfg.rsi_max);
+        }
+        _ = buf_append_i64(out, m as i64);
+        _ = buf_append_cstr(out, "\n");
+        _ = buf_append_cstr(out, "kept = 0  rejected = 0\n");
+        _ = buf_append_cstr(out, "bestScore = 0\n");
+    } else {
+        _ = buf_append_cstr(out, "phase = ");
+        if s.phase.len > 0 {
+            _ = buf_append(out, s.phase.ptr, s.phase.len);
+        } else {
+            _ = buf_append_cstr(out, "(none)");
+        }
+        _ = buf_append_cstr(out, "\nround = ");
+        _ = buf_append_i64(out, s.round as i64);
+        _ = buf_append_cstr(out, " / ");
+        _ = buf_append_i64(out, s.max_rounds as i64);
+        _ = buf_append_cstr(out, "\nkept = ");
+        _ = buf_append_i64(out, s.kept as i64);
+        _ = buf_append_cstr(out, "  rejected = ");
+        _ = buf_append_i64(out, s.rejected as i64);
+        _ = buf_append_cstr(out, "\nbestScore = ");
+        _ = buf_append_i64(out, s.best_score);
+        _ = buf_append_byte(out, 10);
+    }
+    var gate: Buf = buf_new(512);
+    defer { buf_free(&gate); }
+    rsi_effective_gate(cfg, &s, &gate);
+    _ = buf_append_cstr(out, "gate = ");
+    _ = buf_append(out, gate.ptr, gate.len);
+    _ = buf_append_byte(out, 10);
+    var p: Buf = buf_new(1200);
+    defer { buf_free(&p); }
+    _ = buf_append_cstr(out, "state = ");
+    if rsi_state_path(cfg, "/state.json" as &const byte, &p) {
+        _ = buf_append(out, p.ptr, p.len);
+    } else {
+        _ = buf_append_cstr(out, "(unavailable)");
+    }
+    _ = buf_append_byte(out, 10);
+    _ = buf_append_cstr(out, "ledger = ");
+    if rsi_state_path(cfg, "/ledger.jsonl" as &const byte, &p) {
+        _ = buf_append(out, p.ptr, p.len);
+    } else {
+        _ = buf_append_cstr(out, "(unavailable)");
+    }
+    _ = buf_append_byte(out, 10);
+    _ = buf_append_cstr(out, "backlog = ");
+    if rsi_state_path(cfg, "/backlog.md" as &const byte, &p) {
+        _ = buf_append(out, p.ptr, p.len);
+    } else {
+        _ = buf_append_cstr(out, "(unavailable)");
+    }
+    _ = buf_append_byte(out, 10);
+    return 0;
+}
+
+// rsi_cmd_on：/rsi on|resume|run —— 激活并写盘。
+fn rsi_cmd_on(cfg: &Config, out: &Buf) i32 {
+    buf_reset(out);
+    cfg.rsi = true;
+    cfg.rsi_src = 3;
+    var s: RsiState = rsi_state_empty();
+    defer { rsi_state_free(&s); }
+    const loaded: bool = rsi_state_load(cfg, &s);
+    var reset: bool = !loaded;
+    if loaded {
+        if rsi_phase_is(&s, "complete" as &const byte)
+            || rsi_phase_is(&s, "blocked" as &const byte)
+            || (s.max_rounds > 0 && s.round >= s.max_rounds) {
+            reset = true;
+        }
+    }
+    if reset {
+        rsi_state_reset_progress(&s);
+    }
+    rsi_set_active_state(cfg, &s);
+    s.active = true;
+    rsi_put_lit(&s.phase, "active" as &const byte);
+    s.armed = true;
+    _ = rsi_backlog_seed(cfg);
+    _ = rsi_state_save(cfg, &s);
+    g_rsi_armed = true;
+    _ = buf_append_cstr(out,
+        "[rsi] enabled (phase active, armed; round ");
+    _ = buf_append_i64(out, s.round as i64);
+    _ = buf_append_byte(out, 47);
+    _ = buf_append_i64(out, s.max_rounds as i64);
+    _ = buf_append_cstr(out, ")\n");
+    return 0;
+}
+
+// rsi_cmd_off：/rsi off|pause —— 收授权并暂停。
+fn rsi_cmd_off(cfg: &Config, out: &Buf) i32 {
+    buf_reset(out);
+    cfg.rsi = false;
+    g_rsi_armed = false;
+    var s: RsiState = rsi_state_empty();
+    defer { rsi_state_free(&s); }
+    if rsi_state_load(cfg, &s) {
+        s.armed = false;
+        if rsi_phase_is(&s, "active" as &const byte) {
+            rsi_put_lit(&s.phase, "paused" as &const byte);
+        }
+        _ = rsi_state_save(cfg, &s);
+    }
+    _ = buf_append_cstr(out,
+        "[rsi] paused (disarmed; state kept on disk)\n");
+    return 0;
+}
+
+// rsi_cmd_run：解析并执行一条 /rsi 命令。
+export fn rsi_cmd_run(cfg: &Config, line: &const Buf, out: &Buf) i32 {
+    buf_reset(out);
+    const p: &const byte = line.ptr as &const byte;
+    const n: usize = line.len;
+    if n < 4 {
+        _ = buf_append_cstr(out,
+            "[rsi] usage: /rsi [status|on|off|pause|resume|run]\n");
+        return 0;
+    }
+    var s: usize = 0;
+    var e: usize = 0;
+    rsi_trim_cmd(p, 4, n, &s, &e);
+    if e == s || rsi_word_eq(p, s, e, "status" as &const byte) {
+        return rsi_cmd_status(cfg, out);
+    }
+    if rsi_word_eq(p, s, e, "on" as &const byte)
+        || rsi_word_eq(p, s, e, "resume" as &const byte)
+        || rsi_word_eq(p, s, e, "run" as &const byte) {
+        return rsi_cmd_on(cfg, out);
+    }
+    if rsi_word_eq(p, s, e, "off" as &const byte)
+        || rsi_word_eq(p, s, e, "pause" as &const byte) {
+        return rsi_cmd_off(cfg, out);
+    }
+    _ = buf_append_cstr(out,
+        "[rsi] usage: /rsi [status|on|off|pause|resume|run]\n");
+    return 0;
+}
+
+// ------------------------------------------------------------
+// 空闲驱动器（交互 / TUI）
+// ------------------------------------------------------------
+fn rsi_any_worker_running() bool {
+    var wi: usize = 0;
+    while wi < DELEG_MAX {
+        if g_deleg.items[wi].used
+            && g_deleg.items[wi].status == DELEG_RUNNING {
+            return true;
+        }
+        wi = wi + 1;
+    }
+    return false;
+}
+
+// rsi_drive：交互/TUI 空闲时的单步驱动器。
+export fn rsi_drive(cfg: &const Config, h: &const History) bool {
+    if !cfg.rsi || !g_rsi_armed || cfg.is_subagent || !g_interactive
+        || g_plan.mode != MODE_BUILD || g_goal_armed {
+        return false;
+    }
+    const ab: i32 = tui_abort_state();
+    if ab == TUI_ABORT_QUIT {
+        return false;
+    }
+    if agent_bg_input_pending() {
+        return false;
+    }
+    var s: RsiState = rsi_state_empty();
+    defer { rsi_state_free(&s); }
+    if ab == TUI_ABORT_TURN {
+        if rsi_state_load(cfg, &s) {
+            s.armed = false;
+            if rsi_phase_is(&s, "active" as &const byte) {
+                rsi_put_lit(&s.phase, "paused" as &const byte);
+            }
+            _ = rsi_state_save(cfg, &s);
+        }
+        g_rsi_armed = false;
+        out_err("[rsi] paused (esc); state kept on disk\n");
+        tui_interrupt_clear();
+        return false;
+    }
+    if rsi_any_worker_running() {
+        return false;
+    }
+    if !rsi_state_load(cfg, &s) {
+        rsi_cli_prepare(cfg);
+        if !rsi_state_load(cfg, &s) {
+            return false;
+        }
+    }
+    if !s.active || !s.armed
+        || !rsi_phase_is(&s, "active" as &const byte) {
+        g_rsi_armed = false;
+        return false;
+    }
+    var out: Buf = buf_new(4096);
+    defer { buf_free(&out); }
+    if s.pending {
+        if rsi_dirty(cfg) {
+            rsi_settle(cfg, &s, &out);
+        } else {
+            rsi_no_change(cfg, &s, &out);
+        }
+        rsi_flush(&out);
+        return true;
+    }
+    if rsi_dirty(cfg) {
+        s.round = s.round +% 1;
+        _ = rsi_state_save(cfg, &s);
+        rsi_settle(cfg, &s, &out);
+        rsi_flush(&out);
+        return true;
+    }
+    if s.round >= s.max_rounds {
+        rsi_enforce_limit(cfg, &s, &out);
+        rsi_flush(&out);
+        return false;
+    }
+    if !rsi_begin_round(cfg, h, &s, &out) {
+        rsi_flush(&out);
+        return false;
+    }
+    rsi_flush(&out);
+    if cfg.tui && tui_active() {
+        tui_set_run(TUI_RUN_THINK, "" as &const byte, 0);
+    }
+    tui_interrupt_clear();
+    const rc: i32 = agent_turn_loop(cfg, h);
+    if cfg.tui && tui_active() {
+        agent_tui_turn_done();
+    }
+    rsi_after_turn(cfg, &s, rc, &out);
+    rsi_flush(&out);
+    return true;
+}
+
+// ------------------------------------------------------------
+// 一次性任务（headless）循环
+// ------------------------------------------------------------
+fn rsi_loop_done_line(cfg: &const Config, s: &const RsiState) void {
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    _ = buf_append_cstr(&out, "[rsi] loop done: round ");
+    _ = buf_append_i64(&out, s.round as i64);
+    _ = buf_append_byte(&out, 47);
+    _ = buf_append_i64(&out, s.max_rounds as i64);
+    _ = buf_append_cstr(&out, " kept ");
+    _ = buf_append_i64(&out, s.kept as i64);
+    _ = buf_append_cstr(&out, " rejected ");
+    _ = buf_append_i64(&out, s.rejected as i64);
+    _ = buf_append_byte(&out, 10);
+    _ = cfg;
+    rsi_flush(&out);
+}
+
+// rsi_headless_loop：一次性任务里的自动循环。
+export fn rsi_headless_loop(cfg: &const Config, h: &const History,
+    rc0: i32) i32 {
+    var s: RsiState = rsi_state_empty();
+    defer { rsi_state_free(&s); }
+    if !rsi_state_load(cfg, &s) {
+        rsi_cli_prepare(cfg);
+        if !rsi_state_load(cfg, &s) {
+            return rc0;
+        }
+    }
+    var out: Buf = buf_new(8192);
+    defer { buf_free(&out); }
+    const b1: i32 = s.max_rounds *% 2;
+    const bound: i32 = b1 +% 4;
+    var guard: i32 = 0;
+    var ret: i32 = AGENT_OK;
+    while guard < bound {
+        guard = guard +% 1;
+        if !s.active || !s.armed
+            || !rsi_phase_is(&s, "active" as &const byte) {
+            break;
+        }
+        if s.pending {
+            if rsi_dirty(cfg) {
+                rsi_settle(cfg, &s, &out);
+            } else {
+                rsi_no_change(cfg, &s, &out);
+            }
+            rsi_flush(&out);
+            continue;
+        }
+        if rsi_dirty(cfg) {
+            s.round = s.round +% 1;
+            _ = rsi_state_save(cfg, &s);
+            rsi_settle(cfg, &s, &out);
+            rsi_flush(&out);
+            continue;
+        }
+        if s.round >= s.max_rounds {
+            rsi_enforce_limit(cfg, &s, &out);
+            rsi_flush(&out);
+            break;
+        }
+        if !rsi_begin_round(cfg, h, &s, &out) {
+            rsi_flush(&out);
+            ret = AGENT_PROTO;
+            break;
+        }
+        rsi_flush(&out);
+        if cfg.tui && tui_active() {
+            tui_set_run(TUI_RUN_THINK, "" as &const byte, 0);
+        }
+        tui_interrupt_clear();
+        const rc: i32 = agent_turn_loop(cfg, h);
+        if cfg.tui && tui_active() {
+            agent_tui_turn_done();
+        }
+        rsi_after_turn(cfg, &s, rc, &out);
+        rsi_flush(&out);
+        if rc != AGENT_OK && rc != AGENT_MAX_TOKENS {
+            ret = rc;
+            break;
+        }
+    }
+    rsi_loop_done_line(cfg, &s);
+    return ret;
+}
