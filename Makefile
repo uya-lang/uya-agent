@@ -15,6 +15,8 @@
 #   make e2e-tasks  # /tasks：报告头 / 空态串 / open / toggle / 非法参数（离线）
 #   make e2e-tasks-resume # 清单跨进程恢复：一个进程写、另一个进程 --resume 还看得到（离线）
 #   make e2e-goal   # /goal：看状态 / 创建 / 拒绝顶掉 / edit / pause / resume / clear（离线）
+#   make e2e-rsi    # /rsi：print-config / 命令面 / state.json（离线）
+#   make rsi        # RSI 自改进真实运行（需要 API 凭据；沿用配置的 agent home）
 #   make e2e-sessions  # /sessions 默认只看当前工作区 / all 看全部 / 搬家会话只属于新目录（离线）
 #   make e2e-resume-big # ~3 MiB 会话日志 --resume 不段错误 + 最后一条 workspace 取到（离线）
 #   make e2e TASK="..." PIN=<leaf sha256> [STEPS=N]   # 真实调用（需要 DEEPSEEK_API_KEY；STEPS 不给就不限步数）
@@ -171,14 +173,14 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
        src/tools/askuser.uya src/tools/fsx.uya src/tools/jobs.uya src/tools/perm.uya src/tools/sandboxx.uya src/tools/search.uya src/tools/shxwait.uya src/tools/shellx.uya src/tools/redact.uya \
        src/plugin/mcpcfg.uya src/plugin/mcprun.uya src/plugin/mcp.uya src/plugin/mcptool.uya \
        src/session/dshcfg.uya src/session/dshcred.uya src/session/dshdoc.uya src/session/dshfile.uya src/session/dshsave.uya src/session/dshsess.uya src/session/inbox.uya src/session/provcfg.uya src/session/modelx.uya src/session/procx.uya src/session/sessred.uya src/session/session.uya src/session/sessidx.uya src/session/sigx.uya src/session/stats.uya src/session/resprobe.uya \
-       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_anth_req.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
+       src/agent/agent.uya src/agent/ag_completion.uya src/agent/ag_config.uya src/agent/ag_proxy_cmd.uya src/agent/ag_title_prompt.uya src/agent/ag_oc_route.uya src/agent/ag_tools_schema.uya src/agent/ag_anth_req.uya src/agent/ag_stream_async.uya src/agent/ag_request_stream.uya src/agent/ag_turn_retry.uya src/agent/ag_turn_nudge.uya src/agent/ag_workspace_model.uya src/agent/ag_wt_worker.uya src/agent/ag_worktree.uya src/agent/ag_bg_notes.uya src/agent/ag_interactive_tasks.uya src/agent/ag_tui_sessions.uya src/agent/ag_tabs.uya src/agent/ag_tabs_pty.uya src/agent/ag_user.uya src/agent/ag_plan_pump.uya src/agent/ag_tui_replay.uya src/agent/ag_pm.uya src/agent/ag_memory_tui.uya src/agent/compact.uya src/agent/deleg_paths.uya src/agent/deleg.uya src/agent/deleg_tui.uya src/agent/deleg_persist.uya src/agent/deleg_tokens.uya src/agent/goal.uya src/agent/rsi.uya src/agent/instr.uya src/agent/plan.uya src/agent/prompt.uya src/agent/skill.uya src/agent/todo.uya src/agent/workflow.uya src/agent/ag_sweep.uya src/agent/par_cap.uya \
        src/pm/pm_repo.uya src/pm/pm_store.uya src/pm/pm_ingest.uya src/pm/pm_seed.uya src/pm/pm_digest.uya \
        src/vcs/gitx.uya src/vcs/worktreex.uya src/vcs/wtworker.uya src/vcs/wtproc.uya src/vcs/wtreclaim.uya src/vcs/tmpsweep.uya \
        src/web/dshauth.uya src/web/dshget.uya src/web/webui.uya src/web/wsess.uya src/web/dwhchild.uya src/web/dwhmodel.uya src/web/dwhschema.uya src/web/dwhset.uya src/web/whost.uya src/web/websrv.uya src/web/webhttp.uya src/web/webpump.uya \
        src/media/clipx.uya src/media/clipw.uya src/media/clipt.uya src/media/cliphelp.uya src/media/clipwin.uya src/media/clip.uya src/media/imgx.uya src/media/imgz.uya src/media/clipkind.uya \
        src/term/tui/mp4svg.uya src/term/tui/mp4.uya \
        src/selftest/selftest.uya src/selftest/shellselftest.uya src/selftest/sigselftest.uya src/selftest/tuiselftest.uya src/selftest/st_par_cap.uya src/selftest/st_resprobe.uya \
-       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_imgwire.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_read_bin.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_anthropic.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_model_switch.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_goal.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
+       src/selftest/st_async_rt.uya src/selftest/st_async_io.uya src/selftest/st_async_keys.uya src/selftest/st_async_net.uya src/selftest/st_async_turn.uya src/selftest/st_async_conc.uya src/selftest/st_mem_leak.uya src/selftest/st_core.uya src/selftest/st_mock_server.uya src/selftest/st_round_driver.uya src/selftest/st_turn_retry.uya src/selftest/st_bg_notify.uya src/selftest/st_bg_wake.uya src/selftest/st_resume_auto.uya src/selftest/st_turn_nudge.uya src/selftest/st_tty_sse.uya src/selftest/st_imgwire.uya src/selftest/st_sessions.uya src/selftest/st_read_window.uya src/selftest/st_read_bin.uya src/selftest/st_view_watch.uya src/selftest/tuis_watch_since.uya src/selftest/st_live_cfg.uya src/selftest/st_responses.uya src/selftest/st_anthropic.uya src/selftest/st_stats_ctx.uya src/selftest/st_deleg_usage.uya src/selftest/st_deleg_paths.uya src/selftest/st_deleg_inbox.uya src/selftest/st_prune_report.uya src/selftest/st_ctxfit.uya src/selftest/st_prompt_budget.uya src/selftest/st_title.uya src/selftest/st_tasks_ws.uya src/selftest/st_model_switch.uya src/selftest/st_workspace_own.uya src/selftest/st_vision.uya src/selftest/st_goal_worktree.uya src/selftest/st_sweep.uya src/selftest/st_goal_sess.uya src/selftest/st_goal_idle.uya src/selftest/st_goal.uya src/selftest/st_rsi.uya src/selftest/st_todo_resume.uya src/selftest/st_mode_resume.uya src/selftest/st_cstrz.uya src/selftest/st_pm.uya src/selftest/st_pm2.uya src/selftest/st_mcp.uya \
        src/selftest/st_sess_compact.uya src/selftest/st_sess_prefix.uya \
        src/selftest/st_sess_clamp_resume.uya \
        src/selftest/st_sess_clamp_auto.uya \
@@ -214,7 +216,7 @@ export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
-.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check install uninstall
+.PHONY: all check wire-schema wire-probe wire-probe-real dsh-web-check dsh-settings-check print-src print-cflags build link-audit selftest codegen-audit doc-audit lint-size lint-size-all doc-cover macos macos-arm64 macos-check ui-audit probe e2e e2e-config e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-version e2e-user-agent e2e-opencode-free e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-rsi e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-watch e2e-watch-pick e2e-sub-esc e2e-sub-detach e2e-dsh e2e-portable e2e-proxy p30-check tui-demo tui-selftest web-selftest sess-selftest diff-selftest model-selftest panel-selftest clean shell-selftest pm-selftest mcp-selftest proxy-selftest notify-selftest windows win-check mp4-check rsi rsi-selftest install uninstall
 
 all: build
 
@@ -651,7 +653,7 @@ lint-size-all:
 #   因此「净增函数按 0 处理」那条纪律作废。这段留下的用处只有一个：**换/降编译器时认得出症状**
 #   （报错点落在标准库、`make check` 全绿、只有清缓存重编才炸）。
 # 行宽豁免：`selftest` 是一整份全仓聚合清单，拆行反而看不清哪条丢了（同 .PHONY）
-selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
+selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-agent e2e-opencode-free e2e-exec e2e-accept-nudge e2e-accept-note e2e-retry e2e-config-flags e2e-title e2e-title-cmd e2e-title-auto e2e-mouse e2e-api e2e-anthropic e2e-steps e2e-maxtokens e2e-permission e2e-sandbox e2e-tasks e2e-tasks-resume e2e-goal e2e-rsi e2e-memory e2e-memory-live e2e-sessions e2e-resume-big e2e-diff e2e-ws e2e-mode-restore e2e-model e2e-model-save e2e-model-route e2e-model-switch e2e-provider e2e-provider-config e2e-completion e2e-ctxwindow e2e-inputimage e2e-worktree e2e-portable e2e-dns e2e-proxy p30-check
 	UYA_BIN=$(UYA) $(OUT) --selftest
 
 # **快速档**：给 CI 与「只想确认没把地基踩塌」的人用。它不是全量的一个子集那么简单 ——
@@ -676,7 +678,7 @@ selftest: build codegen-audit doc-audit doc-cover ui-audit e2e-version e2e-user-
 #   * CLIP —— 要真 X11 / 剪贴板，无头机器上本来就是跳过态，还慢 13 s；
 #   * RETRY —— 要等退避窗口，改一行文档时它零信息量。
 # NET 传输层重试那几条腿（n0..n5）也不在这里：它们要等退避，由 `make e2e-retry` 单独覆盖。
-FAST_ROUNDS := TITLE DIFF TASKS SHELL SESS PANEL MODEL PM PERM GOAL EMPTY \
+FAST_ROUNDS := TITLE DIFF TASKS SHELL SESS PANEL MODEL PM PERM GOAL RSI EMPTY \
                PROXY DNS MCP NOTIFY ASYNC WS TLS PROMBUDGET
 
 selftest-fast: build codegen-audit doc-audit doc-cover ui-audit e2e-version
@@ -845,6 +847,49 @@ e2e-goal: build
 	echo "$$out" | grep -qF "/goal [<objective>|edit <objective>|pause|resume|clear]" \
 		|| { echo "FAIL: /help 里没有 /goal"; exit 1; }; \
 	echo "e2e-goal: 通过（用法 / 创建 / 拒绝顶掉 / edit / pause·resume / clear 幂等 / 字面目标 / /help）"
+
+rsi-selftest: build
+	UYA_SELFTEST_RSI_ONLY=1 $(OUT) --selftest
+
+# RSI：--print-config（模式/值/来源）+ 行式 REPL 的 /rsi 命令面 + state.json 落盘（离线）
+e2e-rsi: build
+	@set -e; \
+	base=build/selftest_rsi_e2e; rm -rf $$base; \
+	mkdir -p $$base/home $$base/ws; \
+	ws=$$(cd $$base/ws && pwd); \
+	home=$$(cd $$base/home && pwd); \
+	cfg=$$($(OUT) --no-dsh-config --rsi --rsi-max 7 --rsi-gate true --print-config 2>&1); \
+	echo "$$cfg" | grep -qF "mode = build" \
+		|| { echo "FAIL: --rsi 没有切到 build 模式"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi = on  (source: cli)" \
+		|| { echo "FAIL: rsi 行不对"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi_max = 7" \
+		|| { echo "FAIL: rsi_max 行不对"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi_gate = true" \
+		|| { echo "FAIL: rsi_gate 行不对"; echo "$$cfg"; exit 1; }; \
+	out=$$(printf '/rsi\n/rsi on\n/rsi\n/rsi off\n/rsi\n/help\n/exit\n' | \
+		UYA_AGENT_HOME=$$home $(OUT) --no-dsh-config --no-tui \
+		--api-key dummy-key --quiet --workspace $$ws 2>&1); \
+	echo "$$out" | grep -qF "[rsi] status:" \
+		|| { echo "FAIL: 没有 [rsi] status 回执"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "[rsi] enabled" \
+		|| { echo "FAIL: /rsi on 没有 enabled 回执"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "[rsi] paused" \
+		|| { echo "FAIL: /rsi off 没有 paused 回执"; echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "/rsi" \
+		|| { echo "FAIL: /help 里没有 /rsi"; echo "$$out"; exit 1; }; \
+	[ -f "$$ws/.uya-agent/rsi/state.json" ] \
+		|| { echo "FAIL: state.json 没落在工作区 .uya-agent/rsi 下"; exit 1; }; \
+	echo "e2e-rsi: 通过（print-config / /rsi 命令面 / state.json）"
+
+# `make rsi`：真实 RSI 自改进运行。需要真实 API 凭据，沿用配置的 agent home（不注入 env -i）。
+# 例：make rsi RSI_MAX=5 RSI_GATE="make lint-size" RSI_TASK="继续自改进"
+RSI_MAX ?= 20
+RSI_GATE ?=
+RSI_TASK ?= Continue the RSI loop: improve this repository with one evaluation-gated change.
+
+rsi: build
+	$(OUT) --rsi --rsi-max $(RSI_MAX) $(if $(RSI_GATE),--rsi-gate "$(RSI_GATE)",) "$(RSI_TASK)"
 
 # P68：项目记忆的人类命令面（离线）：/memory 报告 / off / forget + --no-memory 的 print-config。
 # 开工包的**内容与注入**由 selftest 的 pm-e2e 轮断言（那边才拿得到历史）。
