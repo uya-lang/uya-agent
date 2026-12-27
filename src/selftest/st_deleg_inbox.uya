@@ -4,15 +4,22 @@
 //   记录：正文里的每个换行落成 0x1E、末尾补 '\n'（把原始文件读回来逐字节
 //   比对）；② RUNNING 槽位的 `send_message`（模型工具）回排队回执，而不是
 //   老的「still working; wait」，且正文真的进了 inbox；③ `deleg_inbox_unescape`
-//   把 0x1E 还原成 '\n'，其它字节（0x00 / 0x0A / 高位字节）原样。
-// 不变量：只在 `/tmp/uya_dib_*` 的临时目录里写盘，不 fork、不联网、不碰真实
-//   home；槽位表用**局部** `DelegTable`（不碰 `g_deleg`），收尾删 inbox 与
-//   目录本身 —— 任何一条腿失败都不留全局态给后面的轮次。
-// 依赖：agent/deleg（`deleg_init`/`deleg_free`/`deleg_tool_send`）、
-//   agent/deleg_persist（`deleg_inbox_push`/`deleg_inbox_unescape`）、
-//   foundation/bufx（`bufx_mem_eq`/`bufx_contains`）、libc（`sys_*`）、
-//   selftest/st_stats_ctx 的 `stx_num_eq`、selftest/st_tty_sse 的 `ty_fail`
-//   （合并命名空间，无本地 use）。
+//   把 0x1E 还原成 '\n'，其它字节（0x00 / 0x0A / 高位字节）原样；④ 复用
+//   worker 时的标签刷新：显式 label 原地替换、无 label 从消息首条非空行派生
+//   （去空白、截到 48 码点补 …）、idle 续跑的新槽位（send_message 与 /msg
+//   两条入口）用新标签而不是旧标签 + " (continued)"。
+// 不变量：只在 `/tmp/uya_dib_*` 的临时目录里写盘，不联网、不碰真实 home；
+//   槽位表用**局部** `DelegTable`（不碰 `g_deleg`；只有 `/msg` 那一腿因为
+//   命令本身操作全局表，跑完 `deleg_free` + `deleg_init` 复位）；idle 续跑
+//   会 fork 一个无 API key 的子进程，它立刻退出并被 `deleg_free` 收干净；
+//   收尾删临时目录并复位 g_sess / live cfg 登记 —— 任何一条腿失败都不留
+//   全局态给后面的轮次。
+// 依赖：agent/deleg（`deleg_init`/`deleg_free`/`deleg_tool_send`/
+//   `deleg_msg_cmd`）、agent/ag_config（`g_sess`）、term/view
+//   （`deleg_live_reset`/`view_init`）、agent/deleg_persist
+//   （`deleg_inbox_push`/`deleg_inbox_unescape`）、foundation/bufx
+//   （`bufx_mem_eq`/`bufx_contains`）、libc（`sys_*`）、selftest/st_stats_ctx
+//   的 `stx_num_eq`、selftest/st_tty_sse 的 `ty_fail`（合并命名空间，无本地 use）。
 // 命名：夹具辅助 `dib_*`；轮名 `deleg_inbox_round`。
 
 // 临时目录前缀：跟别的轮次分开，收尾只删自己建的这一层。
@@ -86,6 +93,124 @@ fn dib_table(t: &DelegTable, dir: &const Buf) void {
     d.status = DELEG_RUNNING;
     d.dir = buf_new(dir.len + 1);
     _ = buf_append(&d.dir, dir.ptr, dir.len);
+    // 旧任务标签：复用 worker 之后必须被新标签原地替换。
+    d.label = buf_new(32);
+    _ = buf_append_cstr(&d.label, "rsi round 5" as &const byte);
+}
+
+// 用一份 JSON 参数串跑一次 `deleg_tool_send`（arena 由本函数分配/归还）。
+// 返回 false = fixture 解析失败（ty_fail 已记红）。
+fn dib_tool_send(tag: &const byte, ok: &bool, c: &const Config,
+        t: &DelegTable, json: &const Buf, out: &Buf) bool {
+    var raw: &void = malloc(65536);
+    if ((raw as &byte) as usize) == 0 {
+        ty_fail(tag, "分配不了 JSON arena", ok);
+        return false;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 65536);
+    var av: JsonValue = JsonValue.json_null();
+    if !js_parse(&arena, json.ptr as &const byte, json.len, &av) {
+        ty_fail(tag, "fixture 的 JSON 没解析成功", ok);
+        return false;
+    }
+    buf_reset(out);
+    deleg_tool_send(c, t, &av, out);
+    return true;
+}
+
+// 断言槽位标签逐字节等于 want[0:wl]。
+fn dib_label_eq(tag: &const byte, what: &const byte, d: &const Deleg,
+        want: &const byte, wl: usize, ok: &bool) void {
+    if d.label.len != wl {
+        ty_fail(tag, what, ok);
+        return;
+    }
+    if wl > 0 && !bufx_mem_eq(d.label.ptr as &const byte, want, wl) {
+        ty_fail(tag, what, ok);
+    }
+}
+
+// 同上，want 是 C 字符串（测试里的短期望值）。
+fn dib_label_is(tag: &const byte, what: &const byte, d: &const Deleg,
+        want: &const byte, ok: &bool) void {
+    dib_label_eq(tag, what, d, want, bufx_cstr_len(want), ok);
+}
+
+// 暂存 g_sess.path/save 并清空：idle 续跑的 deleg_spawn 会按 g_sess.path
+// 算 worker 目录、按 save 落 subagent/start 事件；测试里改走临时 home。
+fn dib_gess_detach(oldpath: &Buf, oldsave: &bool) void {
+    oldsave[0] = g_sess.save;
+    oldpath[0] = buf_empty();
+    if g_sess.path.len > 0 {
+        oldpath[0] = buf_new(g_sess.path.len + 1);
+        _ = buf_append(&oldpath[0], g_sess.path.ptr, g_sess.path.len);
+    }
+    buf_free(&g_sess.path);
+    g_sess.save = false;
+}
+
+// 还原 g_sess.path/save（所有权交还给 g_sess.path）。
+fn dib_gess_restore(oldpath: &Buf, oldsave: bool) void {
+    buf_free(&g_sess.path);
+    g_sess.path = oldpath[0];
+    oldpath[0] = buf_empty();
+    g_sess.save = oldsave;
+}
+
+// 删掉 idle 续跑留下的临时 home：worker 的 result(.tmp)、worker 目录、
+// workers、home 逐层清掉（尽力而为，不存在不算错）。
+fn dib_rm_tree(home: &const Buf, wdir: &const Buf) void {
+    var p: Buf = buf_new(home.len + 64);
+    defer { buf_free(&p); }
+    if wdir.len > 0 {
+        buf_reset(&p);
+        _ = buf_append(&p, wdir.ptr, wdir.len);
+        _ = buf_append_cstr(&p, "/result.tmp");
+        _ = buf_append_byte(&p, 0);
+        _ = sys_unlink(&p.ptr[0] as *const byte) catch {};
+        buf_reset(&p);
+        _ = buf_append(&p, wdir.ptr, wdir.len);
+        _ = buf_append_cstr(&p, "/result");
+        _ = buf_append_byte(&p, 0);
+        _ = sys_unlink(&p.ptr[0] as *const byte) catch {};
+        buf_reset(&p);
+        _ = buf_append(&p, wdir.ptr, wdir.len);
+        _ = buf_append_byte(&p, 0);
+        _ = sys_rmdir(&p.ptr[0] as *const byte) catch {};
+    }
+    buf_reset(&p);
+    _ = buf_append(&p, home.ptr, home.len);
+    _ = buf_append_cstr(&p, "/workers");
+    _ = buf_append_byte(&p, 0);
+    _ = sys_rmdir(&p.ptr[0] as *const byte) catch {};
+    buf_reset(&p);
+    _ = buf_append(&p, home.ptr, home.len);
+    _ = buf_append_byte(&p, 0);
+    _ = sys_rmdir(&p.ptr[0] as *const byte) catch {};
+}
+
+// 造一个空闲可续跑的槽位：sub-1 = DONE、有 sid 与旧标签，next_id=2 让续跑
+// 落成 sub-2；dir 指向临时 home。
+fn dib_idle_table(t: &DelegTable, home: &const Buf,
+        sid: &const byte) void {
+    deleg_init(t);
+    t.next_id = 2;
+    const d: &Deleg = &t.items[0];
+    d.used = true;
+    d.id = 1;
+    d.kind = DELEG_KIND_SUB;
+    d.pid = 0;
+    d.fd = -1;
+    d.reaped = true;
+    d.status = DELEG_DONE;
+    d.dir = buf_new(home.len + 1);
+    _ = buf_append(&d.dir, home.ptr, home.len);
+    d.sid = buf_new(bufx_cstr_len(sid) + 1);
+    _ = buf_append_cstr(&d.sid, sid);
+    d.label = buf_new(32);
+    _ = buf_append_cstr(&d.label, "rsi round 5" as &const byte);
 }
 
 // ① push 一条多行正文：inbox 里只应当有一条记录，正文里的 '\n' 落成 0x1E。
@@ -155,24 +280,13 @@ fn dib_send_case(tag: &const byte, ok: &bool) void {
     defer { buf_free(&args); }
     _ = buf_append_cstr(&args,
         "{\"subagent_id\":\"sub-1\",\"message\":\"结构体 tag 撞车，别追\"}");
-    var raw: &void = malloc(65536);
-    if ((raw as &byte) as usize) == 0 {
-        ty_fail(tag, "分配不了 JSON arena", ok);
-        return;
-    }
-    defer { free(raw); }
-    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
-    arena_init(&arena, raw as &byte, 65536);
-    var av: JsonValue = JsonValue.json_null();
-    if !js_parse(&arena, args.ptr as &const byte, args.len, &av) {
-        ty_fail(tag, "fixture 的 JSON 没解析成功", ok);
-        return;
-    }
     var c: Config = cfg_default();
     defer { cfg_free(&c); }
     var out: Buf = buf_new(256);
     defer { buf_free(&out); }
-    deleg_tool_send(&c, &t, &av, &out);
+    if !dib_tool_send(tag, ok, &c, &t, &args, &out) {
+        return;
+    }
     if !bufx_contains(&out, "queued for sub-1" as &const byte) {
         ty_fail(tag, "RUNNING 槽位没回排队回执", ok);
         out_err("[deleg-inbox] ");
@@ -182,6 +296,9 @@ fn dib_send_case(tag: &const byte, ok: &bool) void {
     if bufx_contains(&out, "still working; wait" as &const byte) {
         ty_fail(tag, "RUNNING 槽位还在报「still working; wait」", ok);
     }
+    // 无 label：新标签从消息首行派生（旧标签 "rsi round 5" 被换掉）
+    dib_label_is(tag, "无 label 的 send_message 没派生新标签",
+        &t.items[0], "结构体 tag 撞车，别追" as &const byte, ok);
     var got: Buf = buf_new(256);
     defer { buf_free(&got); }
     if !dib_read_inbox(&path, &got) {
@@ -199,6 +316,185 @@ fn dib_send_case(tag: &const byte, ok: &bool) void {
             want.ptr as &const byte, want.len) {
         ty_fail(tag, "inbox 里的消息正文不对", ok);
     }
+}
+
+// ④a RUNNING 槽位带显式 label：旧标签被原地换成新标签。
+fn dib_label_explicit_case(tag: &const byte, ok: &bool) void {
+    var path: Buf = buf_new(96);
+    defer { buf_free(&path); }
+    var z: Buf = buf_new(100);
+    defer { buf_free(&z); }
+    _ = dib_mkdir("c" as &const byte, &path, &z);
+    defer { dib_cleanup(&path); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    defer { deleg_free(&t); }
+    dib_table(&t, &path);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    var args: Buf = buf_new(256);
+    defer { buf_free(&args); }
+    _ = buf_append_cstr(&args,
+        "{\"subagent_id\":\"sub-1\",\"message\":\"继续跑\",");
+    _ = buf_append_cstr(&args, "\"label\":\"新任务标签\"}");
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    if !dib_tool_send(tag, ok, &c, &t, &args, &out) {
+        return;
+    }
+    if !bufx_contains(&out, "queued for sub-1" as &const byte) {
+        ty_fail(tag, "带 label 的 RUNNING 没回排队回执", ok);
+    }
+    dib_label_is(tag, "显式 label 没有替换旧标签", &t.items[0],
+        "新任务标签" as &const byte, ok);
+}
+
+// ④b RUNNING 槽位不给 label：从消息首条非空行派生（去首尾空白；超 48
+// 个码点按完整码点截断并补 "…"）。
+fn dib_label_derived_case(tag: &const byte, ok: &bool) void {
+    var path: Buf = buf_new(96);
+    defer { buf_free(&path); }
+    var z: Buf = buf_new(100);
+    defer { buf_free(&z); }
+    _ = dib_mkdir("d" as &const byte, &path, &z);
+    defer { dib_cleanup(&path); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    defer { deleg_free(&t); }
+    dib_table(&t, &path);
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    var args: Buf = buf_new(512);
+    defer { buf_free(&args); }
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    // 首行前有空行与空白、后面还有第二行：标签只取首条非空行
+    _ = buf_append_cstr(&args,
+        "{\"subagent_id\":\"sub-1\",\"message\":\"\\n  派生首行  ");
+    _ = buf_append_cstr(&args, "\\n第二行\"}");
+    if !dib_tool_send(tag, ok, &c, &t, &args, &out) {
+        return;
+    }
+    if !bufx_contains(&out, "queued for sub-1" as &const byte) {
+        ty_fail(tag, "派生标签的 RUNNING 没回排队回执", ok);
+    }
+    dib_label_is(tag, "没有按首条非空行派生标签", &t.items[0],
+        "派生首行" as &const byte, ok);
+    // 49 个汉字：保留前 48 个完整码点 + "…"
+    buf_reset(&args);
+    _ = buf_append_cstr(&args, "{\"subagent_id\":\"sub-1\",\"message\":\"");
+    var i: usize = 0;
+    while i < 49 {
+        _ = buf_append_cstr(&args, "任" as &const byte);
+        i = i + 1;
+    }
+    _ = buf_append_cstr(&args, "\"}");
+    if !dib_tool_send(tag, ok, &c, &t, &args, &out) {
+        return;
+    }
+    var want: Buf = buf_new(256);
+    defer { buf_free(&want); }
+    i = 0;
+    while i < 48 {
+        _ = buf_append_cstr(&want, "任" as &const byte);
+        i = i + 1;
+    }
+    _ = buf_append_cstr(&want, "…" as &const byte);
+    dib_label_eq(tag, "超长首行标签没截到 48 码点加 …", &t.items[0],
+        want.ptr as &const byte, want.len, ok);
+}
+
+// ④c idle 续跑（send_message）：新槽位用显式 label，回执格式不变。
+fn dib_idle_send_case(tag: &const byte, ok: &bool) void {
+    var home: Buf = buf_new(96);
+    defer { buf_free(&home); }
+    var z: Buf = buf_new(100);
+    defer { buf_free(&z); }
+    _ = dib_mkdir("e" as &const byte, &home, &z);
+    var ndir: Buf = buf_empty();
+    defer { buf_free(&ndir); }
+    defer { dib_rm_tree(&home, &ndir); }
+    var t: DelegTable = DelegTable{ items: [], next_id: 1 };
+    defer { deleg_free(&t); }
+    dib_idle_table(&t, &home, "selftest-idle-sid" as &const byte);
+    var oldpath: Buf = buf_empty();
+    var oldsave: bool = false;
+    dib_gess_detach(&oldpath, &oldsave);
+    defer { dib_gess_restore(&oldpath, oldsave); }
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    c.agent_home = buf_new(home.len + 1);
+    _ = buf_append(&c.agent_home, home.ptr, home.len);
+    var args: Buf = buf_new(256);
+    defer { buf_free(&args); }
+    _ = buf_append_cstr(&args,
+        "{\"subagent_id\":\"sub-1\",\"message\":\"继续做新任务\",");
+    _ = buf_append_cstr(&args, "\"label\":\"续跑标签\"}");
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    if !dib_tool_send(tag, ok, &c, &t, &args, &out) {
+        return;
+    }
+    if !bufx_contains(&out, "delivered message to sub-1" as &const byte)
+        || !bufx_contains(&out, "; continuing as sub-2" as &const byte) {
+        ty_fail(tag, "idle send_message 的续跑回执变了", ok);
+    }
+    dib_label_is(tag, "idle 续跑的新槽位没用显式 label",
+        &t.items[1], "续跑标签" as &const byte, ok);
+    if t.items[1].dir.len > 0 {
+        ndir = buf_new(t.items[1].dir.len + 1);
+        _ = buf_append(&ndir, t.items[1].dir.ptr, t.items[1].dir.len);
+    }
+    deleg_free(&t);
+    dib_rm_tree(&home, &ndir);
+    deleg_live_reset();
+}
+
+// ④d idle 续跑（/msg）：没有 label 参数，新槽位标签从消息首行派生。
+// /msg 操作全局 g_deleg，跑完 deleg_free + deleg_init 复位。
+fn dib_idle_msg_case(tag: &const byte, ok: &bool) void {
+    var home: Buf = buf_new(96);
+    defer { buf_free(&home); }
+    var z: Buf = buf_new(100);
+    defer { buf_free(&z); }
+    _ = dib_mkdir("f" as &const byte, &home, &z);
+    var ndir: Buf = buf_empty();
+    defer { buf_free(&ndir); }
+    defer { dib_rm_tree(&home, &ndir); }
+    deleg_free(&g_deleg);
+    dib_idle_table(&g_deleg, &home,
+        "selftest-idle-msg-sid" as &const byte);
+    defer { deleg_free(&g_deleg); }
+    var oldpath: Buf = buf_empty();
+    var oldsave: bool = false;
+    dib_gess_detach(&oldpath, &oldsave);
+    defer { dib_gess_restore(&oldpath, oldsave); }
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    c.agent_home = buf_new(home.len + 1);
+    _ = buf_append(&c.agent_home, home.ptr, home.len);
+    var arg: Buf = buf_empty();
+    defer { buf_free(&arg); }
+    _ = buf_append_cstr(&arg, " sub-1 派生续跑");
+    _ = buf_append_byte(&arg, 10);
+    _ = buf_append_cstr(&arg, "第二行");
+    var out: Buf = buf_new(256);
+    defer { buf_free(&out); }
+    const rc: i32 = deleg_msg_cmd(&c, &arg, &out);
+    if rc != 0
+        || !bufx_contains(&out, "delivered message to sub-1" as &const byte)
+        || !bufx_contains(&out, "; continuing as sub-2" as &const byte) {
+        ty_fail(tag, "idle /msg 的续跑回执变了", ok);
+    }
+    dib_label_is(tag, "idle /msg 的新槽位没从首行派生标签",
+        &g_deleg.items[1], "派生续跑" as &const byte, ok);
+    if g_deleg.items[1].dir.len > 0 {
+        ndir = buf_new(g_deleg.items[1].dir.len + 1);
+        _ = buf_append(&ndir, g_deleg.items[1].dir.ptr,
+            g_deleg.items[1].dir.len);
+    }
+    deleg_free(&g_deleg);
+    dib_rm_tree(&home, &ndir);
+    deleg_init(&g_deleg);
+    deleg_live_reset();
 }
 
 // ③ unescape：只换 0x1E → '\n'，0x00 / 0x0A / 高位字节原样。
@@ -230,11 +526,16 @@ fn dib_unescape_case(tag: &const byte, ok: &bool) void {
     }
 }
 
-// 轮入口：三条腿都跑（一条红不停，尽量多报几条），全绿才返回 true。
+// 轮入口：各条腿都跑（一条红不停，尽量多报几条），全绿才返回 true。
 fn deleg_inbox_round(tag: &const byte) bool {
+    view_init(false, 6);   // 面板刷新在测试里不该真往显示层推块
     var ok: bool = true;
     dib_push_case(tag, &ok);
     dib_send_case(tag, &ok);
+    dib_label_explicit_case(tag, &ok);
+    dib_label_derived_case(tag, &ok);
+    dib_idle_send_case(tag, &ok);
+    dib_idle_msg_case(tag, &ok);
     dib_unescape_case(tag, &ok);
     return ok;
 }
