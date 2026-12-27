@@ -7,6 +7,10 @@
 全屏 TUI 里挂图片附件（`ctrl+v` / `/paste` / `/image <路径>`）成功后，除了现有的
 notice，还要在**输入行光标处**插入一颗标签（chip），带反差底色，形如
 `[img a1b2c3d4 x]`；鼠标点那个 `x` 就把这张待发图撤掉（chip 同时消失）。
+提交后转录区 `▎ 你` 按原插入位置显示 `[img <8hex>]`（不带 `x`、不可点删），
+例如输入 `hi [img a1b2c3d4 x] 尾` 转录成 `hi [img a1b2c3d4] 尾`；纯图提交转录只画
+`[img <8hex>]`。标记只用于屏幕与会话日志的可选 `display` 字段，不进历史 / 模型正文 /
+请求，纯图提交的占位「（图片）」与 `⎿ 图片 ...` NOTICE 不变。
 
 边界（明确不做）：
 * 滚动模式（非 TUI 的 `src/term/tty.uya` 编辑器）**不加 chip** —— 它保持「只有 notice」
@@ -41,10 +45,10 @@ notice，还要在**输入行光标处**插入一颗标签（chip），带反差
 
 | 层 | 文件 | 职责 |
 |---|---|---|
-| TUI 字节层 | `src/term/tui/chip.uya` | **只认字节，不认识 imgx/agent**（沿用 `keys.uya` 的分工纪律：TUI 层不 include 媒体层）。编解码 / 识别 / 插入 / 剥离 / 编辑原子化 / 帧内命中表 / 待撤图 FIFO |
+| TUI 字节层 | `src/term/tui/chip.uya` | **只认字节，不认识 imgx/agent**（沿用 `keys.uya` 的分工纪律：TUI 层不 include 媒体层）。编解码 / 识别 / 插入 / 剥离 / 转录区标记 `tui_chip_mark` / 编辑原子化 / 帧内命中表 / 待撤图 FIFO |
 | TUI 样式与绘制 | `style.uya` / `screen.uya` | 表尾追加 `TUI_ST_CHIP` / `TUI_ST_CHIP_X`；`tui_draw_input_text_runs` 按 token 切 run 分段绘制，`x` 那格登记命中 |
 | 键层 | `keys.uya` / `hook.uya` | 退格/Del/←→/ctrl+w 按整颗原子化（ctrl+w 与 token 相交时扩到 token 头）；`tui_in_erase` 内部先登记被完整覆盖的 token；鼠标点击 `tui_chip_click`；提交进历史前先 strip token |
-| 提交与附件 | `queue.uya` / `ag_plan_pump.uya` / `llm.uya` / `ag_tools_schema.uya` / `ag_interactive_tasks.uya` / `imgx.uya` | 入队前 strip + 纯图提交口径（空闲：`agent_submit_skip` 就地填占位 `AGENT_USER_IMG_PLACEHOLDER`「（图片）」再走普通带图路径；运行中：`llm.uya` 明确拒绝并提示）；回放兜底（`ag_tui_replay` / `ag_tui_seed_history` 对旧空 text + 附件按占位回放）；挂图去重 + 插 chip；点 × 的待撤 FIFO 由 agent 侧消费撤附件；`/image clear` 同步清输入行 token 并按相对位置前移光标 |
+| 提交与附件 | `queue.uya` / `ag_plan_pump.uya` / `llm.uya` / `ag_tools_schema.uya` / `ag_interactive_tasks.uya` / `imgx.uya` | 入队同时存 clean（剥完 token）与 marked（`[img <8hex>]`）；空闲主循环取 clean+marked，干净文本进历史/模型，marked 给转录与日志可选 `display`（`ag_tui_replay` 优先用它回放）；纯图提交口径（空闲：`agent_submit_skip` 就地填占位 `AGENT_USER_IMG_PLACEHOLDER`「（图片）」再走普通带图路径；运行中：`llm.uya` 明确拒绝并提示）；回放兜底（`ag_tui_replay` / `ag_tui_seed_history` 对旧空 text + 附件按占位回放）；挂图去重 + 插 chip；点 × 的待撤 FIFO 由 agent 侧消费撤附件；`/image clear` 同步清输入行 token 并按相对位置前移光标 |
 | 泵点 | `ag_plan_pump.uya` | 回合运行中与空闲主循环两头消费 `tui_take_chip_detach` |
 
 **为什么不把 chip 当普通文本画**：普通文本走 `tui_in_display`（`tui_clean_into`），
@@ -69,8 +73,9 @@ notice，还要在**输入行光标处**插入一颗标签（chip），带反差
 3. 命中表**不跨帧信任**（仿 `g_tui_in_vis_*`）：每帧开头 `tui_chip_hits_reset()`，
    没画出来的 `x` 格不登记。
 4. 入队与进历史的都是剥完的文本（`tui_submit_push` 与 `tui_do_submit` 的
-   `tui_hist_push` 前都先 `tui_chip_strip`）—— 历史 / 队列块 / 发给模型的字节里
-   永远不出现 `\x01\x02`，↑ 回填不会出现「幽灵 chip」。
+   `tui_hist_push` 前都先 `tui_chip_strip`）—— 历史 / 发给模型的字节里永远不出现
+   `\x01\x02`，↑ 回填不会出现「幽灵 chip」；提交槽另存一份 marked 副本（`tui_chip_mark`）
+   供待发块与转录显示，clean 契约不变。
 5. 老样式编码一个字节都不能变：新样式 `TUI_ST_CHIP = 24` / `TUI_ST_CHIP_X = 25`
    排在表尾，`TUI_ST_COUNT = 26`，表长 208。
 6. 鼠标坐标在 `tui_handle_one` 入口统一消费一次，分支里绝不再调 `tui_mouse_xy`；
@@ -96,6 +101,10 @@ notice，还要在**输入行光标处**插入一颗标签（chip），带反差
    一轮的 `▎ 你` 静默消失。
 10. `tui_chip_insert` 预检 `g_tui_in.len + 16 <= TUI_IN_MAX`：装不下整颗就不插、返回
     false（否则 `tui_in_insert` 截成半截非法 token）。
+11. 转录区 `▎ 你` 的显示由 `tui_chip_mark` 按原插入位置把合法 token 换成
+    `[img <8hex>]`（不带 `x`、不可点删）；会话日志 `user/message` 只在 marked 与
+    clean 不同时写可选 `"display"`，`ag_tui_replay` 优先用它回放，老日志无 `display`
+    仍走原 text / 占位兜底；标记不进历史 / 模型正文 / 请求，纯图占位「（图片）」不变。
 
 ## 5. 踩坑
 
@@ -147,6 +156,10 @@ notice，还要在**输入行光标处**插入一颗标签（chip），带反差
 8. `/image clear` 之后 chip 与 pending 同时归零；
 9. 同图重复挂 → pending 仍 1、只有 1 颗 chip；
 10. 非法 token（`\x01zzzzzzzzzzzz\x02`、截断 `\x01img 1234`）当普通文本、不剥、不崩；
-11. 无 chip 的普通文本行里没有 chip 的背景码。
+11. 无 chip 的普通文本行里没有 chip 的背景码；
+12. `tui_chip_mark` 按位置替换 `[img <8hex>]` / 多颗 / 非法截断原样保留；提交槽
+    clean 与 marked 两条取用口；纯图 marked 为 `[img <8hex>]`；
+13. 转录 live 与日志 `display` 回放：`hi <chip> 尾` 变 `hi [img <8hex>] 尾`，历史 /
+    chat+responses 请求里没有 `[img `，日志带 `display` 且回放同标记，老日志占位兜底仍绿。
 
 断言只读**帧文本 + 公开口径 + `g_pending_imgs`**，不读本轮新加的记账变量。
