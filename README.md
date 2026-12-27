@@ -107,15 +107,13 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
   `/stop` 人叫停）；
   会话目标；workflow（`.ush` 脚本编排）；三级访问模式 + bwrap 内核沙箱；Git worktree
   （执行 → 合并 → 删除，连带残留回收）；图片附件与剪贴板粘贴（纯 Uya 的 X11 客户端）。
-* **RSI 自改进**（**默认自动执行只限 uya-agent 源仓**：主 worktree 根同时
-  含 `src/agent/rsi.uya` 与 `Makefile` 两个普通文件才算；其它工作区默认
-  关闭，`--rsi` / `UYA_AGENT_RSI=1` / `/rsi on` 显式开启仍可用；
-  `--no-rsi` / `UYA_AGENT_RSI=0` 关掉；`make rsi`）：带评估闸门的自改进
-  循环 —— 模型改本仓、跑闸门、通过的提交、失败的 stash、逐轮记账，跑满
-  轮数预算即停。交互会话在 RSI 开启时启动即自动武装，空闲时按闸门推进
-  一轮；headless 一次性任务跑完初始任务后接上循环。新会话默认起点是
-  monitor（不因 RSI 改变）；显式 `--rsi` 强制 build。闸门可配
-  `RSI_SCORE=<整数>` 评分。见 [docs/rsi-design.md](docs/rsi-design.md)。
+* **RSI 自改进**（**默认关闭**，任何工作区都如此；`--rsi` / `UYA_AGENT_RSI=1` /
+  `/rsi on` 显式开启，`--no-rsi` / `UYA_AGENT_RSI=0` / `/rsi off` 显式关掉；
+  `make rsi`）：带评估闸门的自改进循环 —— 模型改本仓、跑闸门、通过的提交、
+  失败的 stash、逐轮记账，跑满轮数预算即停。交互会话在 RSI 开启时启动即
+  自动武装，空闲时按闸门推进一轮；headless 一次性任务跑完初始任务后接上
+  循环。新会话默认起点是 monitor（不因 RSI 改变）；显式 `--rsi` 强制 build。
+  闸门可配 `RSI_SCORE=<整数>` 评分。见 [docs/rsi-design.md](docs/rsi-design.md)。
 * **项目记忆**（P66–P68，P107 加动作框与蒸馏）：跨会话记住「这个项目怎么跑、关键文件
   在哪、上次什么还红着」——按**归一化仓库根**归类（worktree 与其主仓同键），只追加分片
   存储（多写者不丢更新），开工包在会话开始时注入**一条独立 user 消息**（不改 system、
@@ -172,7 +170,7 @@ make selftest       # 离线端到端自测（内置 mock LLM，不需要网络�
 make selftest-fast  # 快速档（CI 用）：17 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY
 make rsi            # RSI 自改进 headless 循环（显式 --rsi；RSI_MAX=20）
 make rsi-selftest   # 只跑 RSI 自测
-make e2e-rsi        # RSI 端到端验收（源仓默认开 / 非源仓默认关 / 显式开关）
+make e2e-rsi        # RSI 端到端验收（默认关 / 显式开 / 显式关）
 make shot           # 重出文档首屏那张图（docs/tui-demo.svg/.png）
 make mp4-check      # `/mp4` 的真机验收：PTY 里真录一段，再 ffprobe 查产物（要 ffmpeg）
 make tui-selftest   # 只跑 TUI 那几轮（改界面时最快）
@@ -194,12 +192,13 @@ make probe          # 传输层探针：打真实 https 端点，期望 HTTP 401
 make e2e TASK="..." PIN=<leaf sha256> [STEPS=N]   # 真实调用（需要 DEEPSEEK_API_KEY）
 ```
 
-**RSI 与 make**：RSI 只在 uya-agent 源仓默认开启（其它工作区默认关闭），
-但 `make` 的测试 / 快照 recipe 里导出 `UYA_AGENT_RSI=0` —— 离线自测与
-快照因此保持确定，不会被自动改进插一脚。`make rsi` 显式传 `--rsi`
-（CLI 压过那个 env），`make e2e-rsi` 覆盖源仓根默认开、非源仓夹具工作区
-默认关、源仓形状夹具默认开 REPL、以及显式开/关腿。想手工验证默认行为，
-就在 make 之外跑，或先 `env -u UYA_AGENT_RSI`（非源仓工作区默认就是 off）。
+**RSI 与 make**：RSI 出厂默认关闭（任何工作区都一样），但 `make` 的测试 /
+快照 recipe 仍导出 `UYA_AGENT_RSI=0`，挡住调用者 shell 继承来的开关，让
+离线自测与快照保持确定。`make rsi` 显式传 `--rsi`（CLI 压过那个 env），
+`make e2e-rsi` 覆盖仓库根 / 非源仓夹具 / 源仓形状夹具默认关，以及
+`--rsi`、`UYA_AGENT_RSI=1`、`/rsi on`、`--no-rsi`、`UYA_AGENT_RSI=0`
+各条腿。想手工验证默认行为，就在 make 之外跑，或先
+`env -u UYA_AGENT_RSI`（默认就是 off）。
 
 **静态链接（默认开）**：`make build` 产出的 `build/uya-agent` 不依赖 `libc.so.6`、没有
 `PT_INTERP`（拷到任何同架构 Linux 上都能跑，不需要目标机有对应的 glibc）。
@@ -246,8 +245,9 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 **用法**：
 
 ```bash
-./build/uya-agent "任务..."          # 一次性执行（源仓默认开：跑完接自改进回合）
-./build/uya-agent --no-rsi "任务..." # 一次性执行且关掉 RSI（其它工作区默认即关）
+./build/uya-agent "任务..."          # 一次性执行（默认关 RSI）
+./build/uya-agent --rsi "任务..."    # 一次性执行并开启 RSI 自改进
+./build/uya-agent --no-rsi "任务..." # 显式关 RSI（默认即关）
 ./build/uya-agent                    # REPL：逐行输入任务，空行 / exit / Ctrl-D 退出
 ./build/uya-agent --selftest         # 离线自测
 ./build/uya-agent --probe            # 传输层探针
@@ -288,8 +288,8 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--chat` | 以 **chat（问答）模式**启动：只答问题、不动文件（写工具硬拒），没有审阅出口 —— 想动手就 `tab` 切到 build 或 `/chat` 切模式。与 `--plan` 同给时 plan 优先 |
 | `--build` | build 模式启动：直接能写文件；显式覆盖默认起点（不写模式 flag 时默认是 monitor） |
 | `--monitor` | monitor（监工）模式启动：显式覆盖默认起点；权限说明见下方「会话模式」小节 |
-| `--rsi` | 显式开 RSI（任意工作区可用；源仓默认已开）：强制 build 模式并盖过其它模式 flag；带任务则 headless 循环 |
-| `--no-rsi` | 关掉 RSI（源仓默认开、其它工作区默认关）；`UYA_AGENT_RSI=0` 同效，CLI 优先。起点仍是 monitor |
+| `--rsi` | 显式开 RSI（默认关；任意工作区可用）：强制 build 模式并盖过其它模式 flag；带任务则 headless 循环 |
+| `--no-rsi` | 显式关掉 RSI（默认即关）；`UYA_AGENT_RSI=0` 同效，CLI 优先。起点仍是 monitor |
 | `--rsi-max N` | RSI 最大轮数，默认 20、上限 500；`UYA_AGENT_RSI_MAX` 同口径 |
 | `--rsi-gate CMD` | 每轮评估闸门（默认见 §1.8）；可印 `RSI_SCORE=N` 参与评分 |
 | `--permission MODE` | **访问模式**：`read-only` / `workspace-write` / `danger-full-access`（默认）。也收 `--permission=<MODE>`；非法值**报错退出**。来源优先级 CLI > `UYA_AGENT_PERMISSION` > DSH `permission.defaultPreset` |
@@ -386,16 +386,15 @@ build 并盖过它们）；`--no-rsi` / `UYA_AGENT_RSI=0` 只是关掉 RSI。
 （`/proxy`：`on`/`off` 立即生效 —— `on` 用启动时配的代理值重新走代理、`off` 本会话直连但
 **值留着**（`/proxy on` 开得回来）；裸命令看开/关、生效取值与能不能开回来。参数只认
 `on`/`off`，不做 `/proxy <url>`）
-`/rsi [status|on|off|pause|resume|run]`（RSI 自改进：**源仓默认开、其它
-工作区默认关**；`--rsi` / `UYA_AGENT_RSI=1` / `/rsi on` 可显式开启。RSI
-开启时交互会话启动即自动武装，空闲且处于 build 或 monitor 时按评估闸门
-自动推进回合，monitor 档派共享工作区工人跑轮；裸命令或 `status` 看状态，
-`on`/`resume`/`run` 武装（plan/chat 切 build，monitor 保持 monitor），
-`off`/`pause` 解除武装并暂停，未知参数打用法。RSI 回合里按 ESC 暂停
-（解除武装），下次 `--rsi` / `/rsi on` 接上；`/new` 与 `--resume` 不自动
-续跑旧的暂停状态，状态留在盘上。非源仓默认关闭时 `status` 显示
-`[rsi] status: off` 与自动 RSI 仅在源仓运行的提示，`/rsi on` 可强制开。
-彻底不要自动改进用 `--no-rsi` / `UYA_AGENT_RSI=0`）
+`/rsi [status|on|off|pause|resume|run]`（RSI 自改进：**默认关**；`--rsi` /
+`UYA_AGENT_RSI=1` / `/rsi on` 可显式开启。RSI 开启时交互会话启动即自动
+武装，空闲且处于 build 或 monitor 时按评估闸门自动推进回合，monitor 档派
+共享工作区工人跑轮；裸命令或 `status` 看状态，`on`/`resume`/`run` 武装
+（plan/chat 切 build，monitor 保持 monitor），`off`/`pause` 解除武装并
+暂停，未知参数打用法。RSI 回合里按 ESC 暂停（解除武装），下次 `--rsi` /
+`/rsi on` 接上；`/new` 与 `--resume` 不自动续跑旧的暂停状态，状态留在盘
+上。默认关闭时 `status` 显示 `[rsi] status: off` 与默认关提示，`/rsi on`
+可开启。彻底不要自动改进用 `--no-rsi` / `UYA_AGENT_RSI=0`）
 `/mp4 <提示词>`（**录一段真会话成 mp4**，见 §1.3）。
 
 ### 1.3 `/mp4`：把一次会话录成 mp4
@@ -550,9 +549,10 @@ uya-agent --dsh-assets ~/dsh-assets --dsh-web        # 之后都指这份
 同 `--no-bg-notify` / `--bg-notify`，CLI 优先）、
 `UYA_AGENT_MOUSE`（`0` = 关鼠标上报、可直接拖选复制；CLI 优先）、
 `UYA_AGENT_MCP`（`0` = 不读不连 MCP 插件，等价 `--no-mcp`）、
-`UYA_AGENT_RSI`（RSI 自改进：`0` 关掉（同 `--no-rsi`），其它非空值开启
-（同 `--rsi`，默认起点仍 monitor）；CLI 优先。源仓默认开、其它工作区默认
-关；`make` 的测试 / 快照 recipe 会导出 `UYA_AGENT_RSI=0`，见 §1.0 与 §1.8）、
+`UYA_AGENT_RSI`（RSI 自改进：`0` 显式关掉（同 `--no-rsi`），其它非空值
+显式开启（同 `--rsi`，默认起点仍 monitor）；CLI 优先。默认关闭，任何
+工作区都不自动开启；`make` 的测试 / 快照 recipe 会导出 `UYA_AGENT_RSI=0`，
+见 §1.0 与 §1.8）、
 `UYA_AGENT_RSI_MAX`（RSI 最大轮数，默认 20、上限 500；同 `--rsi-max`）、
 `UYA_AGENT_RSI_GATE`（每轮评估闸门命令；同 `--rsi-gate`）、
 `UYA_AGENT_WEB_TLS_VERIFY` / `UYA_AGENT_WEB_TLS_PIN`（搜索主机的信任策略，默认继承 cfg）、
@@ -748,29 +748,26 @@ RSI（Recursive Self-Improvement，递归自改进）是一个**带评估闸门�
 空闲驱动器）与 headless 共用同一套状态；细节见
 [docs/rsi-design.md](docs/rsi-design.md)。
 
-**默认自动执行只限 uya-agent 源仓**：主 worktree 根同时含
-`src/agent/rsi.uya` 与 `Makefile` 两个普通文件才算源仓（链式 git worktree
-解析回主仓，所以也算；`build/` 里的夹具不算）。源仓里 `cfg.rsi` 默认
-`on`（`--print-config` 印 `rsi = on  (source: default)`），默认起点仍是
-**monitor**，交互会话启动即自动武装，空闲时由驱动器派共享工作区工人按
-闸门自动推进（一个空闲一轮）；源仓的一次性任务（headless）跑完初始任务
-后接上 RSI 循环。其它工作区/项目默认关闭（`rsi = off  (source: default)`）：
-启动不自动武装、不写 `.uya-agent/rsi/state.json`、不派轮，`/rsi status`
-显示 `[rsi] status: off` 及一行提示：
-`note = auto RSI only runs in the uya-agent source repo; /rsi on forces it`。
+**默认关闭，任何工作区都不自动启动**（包括 uya-agent 源仓本身）：未给
+任何开关时 `cfg.rsi` 为 off（`--print-config` 印
+`rsi = off  (source: default)`），启动不自动武装、不写
+`.uya-agent/rsi/state.json`、不派轮；`/rsi status` 显示
+`[rsi] status: off` 及一行提示：
+`note = RSI is off by default; enable via --rsi / UYA_AGENT_RSI=1 / /rsi on`。
 
 **显式开启在任何工作区都有效**：`--rsi`（`source: cli`，强制 build 模式）、
 `UYA_AGENT_RSI=1`（`source: env`，默认起点仍 monitor）、`/rsi on`（设
-`cfg.rsi` 并置 `src=3`）。显式关闭 `--no-rsi` / `UYA_AGENT_RSI=0` 不变。
+`cfg.rsi` 并置 `src=3`）。显式关闭：`--no-rsi` / `UYA_AGENT_RSI=0` /
+`/rsi off`。
 
 ```bash
-make rsi                                   # headless，默认 20 轮
+make rsi                                   # headless，默认 20 轮（显式 --rsi）
 make rsi RSI_MAX=50 RSI_TASK="修 lint"     # 自定轮数与任务
 make rsi RSI_GATE="make lint-size"         # 自定评估闸门
 ./build/uya-agent --rsi --rsi-max 10 \
   --rsi-gate "make lint-size" "改进自测"     # 等价 CLI（需要模型凭据）
-uya-agent --no-rsi "只答不改"              # 显式关闭 RSI（任意工作区可用）
-env -u UYA_AGENT_RSI uya-agent --print-config  # 看真实默认（源仓 on/其它 off）
+uya-agent --no-rsi "只答不改"              # 显式关闭 RSI（默认即关）
+env -u UYA_AGENT_RSI uya-agent --print-config  # 看真实默认（off / default）
 ```
 
 * **闸门与评分**：默认闸门 `make lint-size && make selftest-fast`；闸门
@@ -780,28 +777,30 @@ env -u UYA_AGENT_RSI uya-agent --print-config  # 看真实默认（源仓 on/其
 * **命令面**：`/rsi [status|on|off|pause|resume|run]` —— 裸命令或
   `status` 看状态，`on`/`resume`/`run` 武装（plan/chat 切 build，
   monitor 保持 monitor），`off`/`pause` 解除武装并暂停；RSI 回合里按 ESC
-  同样暂停。非源仓默认关闭时 `status` 报 `[rsi] status: off` 并提示自动
-  RSI 只在源仓跑，`/rsi on` 可强制开。
+  同样暂停。默认关闭时 `status` 报 `[rsi] status: off` 并提示默认关，
+  `/rsi on` 可开启。
 * **状态目录**：主 worktree 根（否则当前 workspace）下的
   `.uya-agent/rsi/`：`state.json`、`ledger.jsonl`、`backlog.md`、
-  `hypothesis.txt`、`last_failure.txt`（非源仓默认关闭时不创建）。
+  `hypothesis.txt`、`last_failure.txt`（RSI 关闭时不创建）。
 * **安全**：只在 build 或 monitor 模式下驱动（monitor 档派共享工作区
   工人；tab 到 plan/chat 就让行）；worktree 模式下改动隔离在会话
   worktree 里；只有闸门通过的候选会被提交；失败候选进 stash；会话里有
   worker 在跑时 RSI 让行；子代理不继承 RSI；不 push。`make rsi` 仍需要
   已配置的模型凭据。
-* **测试隔离**：`make` 的测试 / 快照 recipe 导出 `UYA_AGENT_RSI=0`（离线
-  自测与快照保持确定）；`make rsi` 显式传 `--rsi`（CLI 压过 env）；
-  `make e2e-rsi` 覆盖源仓根默认开、非源仓夹具工作区默认关、源仓形状夹具
-  默认开 REPL、以及显式开/关腿。手工验证默认行为请在 make 之外跑，或先
-  `env -u UYA_AGENT_RSI`。
-* **已知限制**：默认自动执行只在 uya-agent 源仓；其它工作区必须显式
-  开启。同一仓库同一时刻只应有一个活动 RSI 循环（无跨进程锁）；闸门命令
-  本身被视为可信；只有闸门输出 `RSI_SCORE=` 时才做分数回退比较。
-* **配置自检**：`--print-config` 在源仓默认打印
-  `rsi = on  (source: default)`，在其它工作区默认打印
-  `rsi = off  (source: default)`；两者都打印
+* **测试隔离**：`make` 的测试 / 快照 recipe 仍导出 `UYA_AGENT_RSI=0`
+  （挡住调用者 shell 继承来的开关，离线自测与快照保持确定）；`make rsi`
+  显式传 `--rsi`（CLI 压过 env）；`make e2e-rsi` 覆盖仓库根 / 非源仓夹具 /
+  源仓形状夹具默认关，以及 `--rsi`、`UYA_AGENT_RSI=1`、`/rsi on`、
+  `--no-rsi`、`UYA_AGENT_RSI=0` 各条腿。手工验证默认行为请在 make 之外
+  跑，或先 `env -u UYA_AGENT_RSI`。
+* **已知限制**：默认关闭（任何工作区都一样），必须显式开启。同一仓库同
+  一时刻只应有一个活动 RSI 循环（无跨进程锁）；闸门命令本身被视为可信；
+  只有闸门输出 `RSI_SCORE=` 时才做分数回退比较。
+* **配置自检**：`--print-config` 在任何工作区默认打印
+  `rsi = off  (source: default)`；同时打印
   `rsi_max = 20  (source: default)`、`rsi_gate = (default)`。
+  `--rsi` / `UYA_AGENT_RSI=1` 后分别打印
+  `rsi = on  (source: cli)` / `rsi = on  (source: env)`。
 
 ## 2. 工具
 

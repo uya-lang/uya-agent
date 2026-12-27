@@ -87,7 +87,7 @@ given machine, use `--tui-demo` instead: one screen of plain text, a few
 milliseconds, zero dependencies.
 
 ```bash
-./build/uya-agent "task..."  # one-shot; RSI rounds follow in this source repo
+./build/uya-agent "task..."  # one-shot (RSI off by default)
 ./build/uya-agent            # REPL (blank line / exit / Ctrl-D to quit)
 ./build/uya-agent --selftest # offline end-to-end suite
 ./build/uya-agent --probe    # transport probe (expects HTTP 401)
@@ -106,12 +106,12 @@ milliseconds, zero dependencies.
 * **Four session modes, cycled with `tab`**: monitor → chat → build → plan →
   monitor (monitor is the worker-supervision mode: same permissions as
   build, but code files are not writable — see DESIGN §9.1). A new session
-  starts in **monitor**; RSI's default-on auto-execution is limited to the
-  uya-agent source repo. Explicit `--plan` / `--chat` / `--build` /
-  `--monitor` are still honoured, `/plan` / `/chat` / `/monitor` switch too,
-  and explicit `--rsi` forces build over any mode flag. **The mode
-  follows the session** across `--resume` / `--continue` / `/resume` (P146);
-  an explicit start flag still wins.
+  starts in **monitor**; RSI is off by default everywhere (opt in with
+  `--rsi` / `UYA_AGENT_RSI=1` / `/rsi on`). Explicit `--plan` / `--chat` /
+  `--build` / `--monitor` are still honoured, `/plan` / `/chat` / `/monitor`
+  switch too, and explicit `--rsi` forces build over any mode flag. **The
+  mode follows the session** across `--resume` / `--continue` / `/resume`
+  (P146); an explicit start flag still wins.
 * **Scrolling mode** (`--no-tui`) falls back to a plain-text transcript, for
   pipes and CI.
 
@@ -173,10 +173,9 @@ milliseconds, zero dependencies.
   (P167), so the worker's own TUI scrolls its own transcript (5 lines per
   notch, all the way to the first line); user `tty-N` shells do not get it
   (they never enabled mouse reporting, so it would be garbage input).
-* **RSI self-improvement** (**auto-execution on by default only in the
-  uya-agent source repo**; off by default in other workspaces, with explicit
-  opt-in via `--rsi` / `UYA_AGENT_RSI=1` / `/rsi on` and opt-out via
-  `--no-rsi` / `UYA_AGENT_RSI=0`): an evaluation-gated loop that edits this
+* **RSI self-improvement** (**off by default everywhere**; opt in with
+  `--rsi` / `UYA_AGENT_RSI=1` / `/rsi on`, opt out with `--no-rsi` /
+  `UYA_AGENT_RSI=0` / `/rsi off`): an evaluation-gated loop that edits this
   repository itself, runs a gate, commits passing candidates, stashes
   failing ones, records a ledger, and iterates to a round budget.
   Interactive sessions arm at startup when RSI is on and the idle driver
@@ -226,53 +225,42 @@ turn ends, and a passing candidate is committed
 `ledger.jsonl`, and the loop stops once `round >= maxRounds`. Details:
 [docs/rsi-design.md](docs/rsi-design.md).
 
-**On by default only in the uya-agent source repository**: the resolved
-main worktree root contains both `src/agent/rsi.uya` and `Makefile` as
-regular files (linked git worktrees resolve back to the main repo and
-count as the source repo; `build/` fixtures do not). There `cfg.rsi`
-ships as `on` (`--print-config`: `rsi = on  (source: default)`), the
-default start mode stays **monitor**, interactive TUI / scroll sessions
-arm at startup, and at idle the driver dispatches shared-workspace RSI
-round workers in monitor mode (or runs inline rounds in build mode).
-Headless runs in the source repo continue into the RSI loop after the
-initial task.
+**Off by default everywhere**: with no explicit switch, `cfg.rsi` is off
+(`--print-config`: `rsi = off  (source: default)`), in every workspace —
+including the uya-agent source repo itself. Startup does not auto-arm,
+does not write `.uya-agent/rsi/state.json`, does not dispatch RSI rounds,
+and `/rsi status` shows `[rsi] status: off` plus a note:
+`note = RSI is off by default; enable via --rsi / UYA_AGENT_RSI=1 / /rsi on`
 
-In any other workspace / project the default settles to off
-(`--print-config`: `rsi = off  (source: default)`): startup does not
-auto-arm, does not write `.uya-agent/rsi/state.json`, does not dispatch
-RSI rounds, and `/rsi status` shows `[rsi] status: off` plus a note:
-`note = auto RSI only runs in the uya-agent source repo; /rsi on forces it`
-
-Explicit opt-in still works in any workspace: `--rsi` (`source: cli`,
-forces build mode and the headless loop when given a task),
-`UYA_AGENT_RSI=1` (`source: env`, default start still monitor), and
-`/rsi on` (sets `cfg.rsi` and `src=3`). Explicit `--no-rsi` /
-`UYA_AGENT_RSI=0` are unchanged. Workers running make RSI yield;
-subagents never inherit RSI; no push.
+Explicit opt-in works in any workspace: `--rsi` (`source: cli`, forces
+build mode and the headless loop when given a task), `UYA_AGENT_RSI=1`
+(`source: env`, default start still monitor), and `/rsi on` (sets
+`cfg.rsi` and `src=3`). Explicit opt-out: `--no-rsi`, `UYA_AGENT_RSI=0`,
+`/rsi off`. Workers running make RSI yield; subagents never inherit RSI;
+no push.
 
 CLI / env:
 
-* `--no-rsi` / `UYA_AGENT_RSI=0` — opt out: RSI off. Explicit `--rsi`
-  and `/rsi on` still force RSI on (CLI wins over env).
+* `--rsi` — explicit opt-in in any workspace: forces build mode (winning
+  over `--plan` / `--chat` / `--monitor`) and runs the headless loop when
+  given a task; model credentials are required.
+* `--no-rsi` / `UYA_AGENT_RSI=0` — explicit opt-out; default start mode
+  stays **monitor**. CLI wins over env.
 * `UYA_AGENT_RSI=1` (or any non-empty value other than `0`) enables RSI
   in any workspace; the default start mode stays **monitor**. CLI wins.
-* `--rsi` — explicit in any workspace: forces build mode (winning over
-  `--plan` / `--chat` / `--monitor`) and runs the headless loop when
-  given a task; model credentials are required.
 * `--rsi-max N` / `UYA_AGENT_RSI_MAX` — max rounds, default 20, cap 500.
 * `--rsi-gate CMD` / `UYA_AGENT_RSI_GATE` — per-round gate, default
   `make lint-size && make selftest-fast`; gate stdout may print
   `RSI_SCORE=<integer>` (higher is better; a passing gate whose score drops
   below `bestScore` is rejected as `score-regressed`).
-* `--print-config` shows `rsi = on  (source: default)` in the source
-  repo and `rsi = off  (source: default)` elsewhere, plus
-  `rsi_max = 20  (source: default)`, `rsi_gate = (default)`.
+* `--print-config` shows `rsi = off  (source: default)` by default in any
+  workspace, plus `rsi_max = 20  (source: default)`, `rsi_gate = (default)`.
 * `make rsi` passes `--rsi` explicitly (CLI overrides the env the other
   recipes pin); variables `RSI_MAX`, `RSI_GATE` optional, `RSI_TASK`.
-* **Test isolation**: `make` recipes export `UYA_AGENT_RSI=0` for
-  deterministic offline tests and snapshots; `make e2e-rsi` covers the
-  default on in the repo root, off in a non-source fixture workspace,
-  default-on REPL in a source-like fixture, and explicit on/off legs. To
+* **Test isolation**: `make` recipes export `UYA_AGENT_RSI=0` (blocking
+  any inherited opt-in) for deterministic offline tests and snapshots;
+  `make e2e-rsi` covers default off at the repo root, in a non-source
+  fixture, and in a source-like fixture, plus explicit on/off legs. To
   check the default by hand, run outside make or run
   `env -u UYA_AGENT_RSI uya-agent --print-config`.
 * `make rsi-selftest` and `make e2e-rsi` are the focused checks.
@@ -280,29 +268,28 @@ CLI / env:
 Slash command: `/rsi [status|on|off|pause|resume|run]` — `/rsi` or
 `/rsi status` shows state; `on` / `resume` / `run` re-arms (switches to
 build from plan / chat, keeps monitor in monitor); `off` / `pause`
-disarms and pauses; unknown arguments print usage. When RSI is off by
-default, `status` shows `[rsi] status: off` and the source-repo-only
-note, and `/rsi on` forces it on. `ESC` during an RSI turn pauses
-(disarms); the next `--rsi` or `/rsi on` resumes. `/new` and `--resume`
-do not auto-resume an older paused run; state stays on disk.
+disarms and pauses; unknown arguments print usage. When RSI is off,
+`status` shows `[rsi] status: off` and the default-off note, and
+`/rsi on` turns it on. `ESC` during an RSI turn pauses (disarms); the
+next `--rsi` or `/rsi on` resumes. `/new` and `--resume` do not
+auto-resume an older paused run; state stays on disk.
 
 State lives under `<root>/.uya-agent/rsi/` (the main worktree root for
-linked worktrees, else the workspace) and is not created when RSI is off
-by default in a non-source workspace: `state.json`, `ledger.jsonl`,
-`backlog.md`, `hypothesis.txt`, `last_failure.txt`.
+linked worktrees, else the workspace) and is not created while RSI is
+off: `state.json`, `ledger.jsonl`, `backlog.md`, `hypothesis.txt`,
+`last_failure.txt`.
 
 Safety: changes stay in the session worktree when worktree mode is on;
 only passing candidates are committed; failing candidates are stashed (not
 hard-reset); the gate runs only after the model ends its turn; RSI
 requires build or monitor mode (monitor dispatches a shared-workspace
 worker) and yields if you tab to plan/chat or while a worker is running;
-subagents never inherit RSI; no push. Known MVP limits: default-on
-auto-execution is limited to the uya-agent source repo; in the source repo
-gated rounds can edit the repo on their own at idle — use `--no-rsi` /
-`UYA_AGENT_RSI=0` (or `/rsi off` / `/rsi pause`) when that is not what you
-want; explicit opt-in has the same effect elsewhere; one active RSI loop
-per repo (no cross-process lock), the gate itself is trusted, scores are
-compared only when the gate emits `RSI_SCORE=`, and headless RSI needs
+subagents never inherit RSI; no push. Known MVP limits: RSI is off by
+default everywhere; once explicitly enabled, gated rounds can edit the
+repo on their own at idle — use `--no-rsi` / `UYA_AGENT_RSI=0` (or
+`/rsi off` / `/rsi pause`) when that is not what you want; one active RSI
+loop per repo (no cross-process lock), the gate itself is trusted, scores
+are compared only when the gate emits `RSI_SCORE=`, and headless RSI needs
 configured API credentials.
 
 ## 2. Testing
@@ -317,18 +304,18 @@ make codegen-audit  # assert the codegen never casts slice headers to pointers
 make lint-size      # the three hard limits, on this diff only
 make rsi            # headless RSI loop (explicit --rsi; RSI_MAX=20)
 make rsi-selftest   # RSI self-test only
-make e2e-rsi        # RSI e2e (source default-on / non-source default-off)
+make e2e-rsi        # RSI e2e (default off everywhere / explicit on/off)
 make shot           # regenerate docs/tui-demo.svg + .png
 ```
 
 Every one of these runs offline. The suite uses a mock LLM that speaks both
 wire protocols and asserts on the request bodies it receives — so "it works"
 means the wire format is right, not that a model happened to agree. The
-test and snapshot recipes also export `UYA_AGENT_RSI=0`, so the default-on
-RSI loop cannot edit the repository during them; `make rsi` re-enables it by
-passing `--rsi` on the command line, which beats that env. Default-on
-auto-execution is limited to the uya-agent source repository; in any other
-workspace RSI defaults to off and explicit opt-in still works.
+test and snapshot recipes also export `UYA_AGENT_RSI=0` (blocking any
+inherited opt-in), so the loop cannot edit the repository during them;
+`make rsi` re-enables it by passing `--rsi` on the command line, which
+beats that env. RSI is off by default everywhere, including the uya-agent
+source repository; explicit opt-in still works in any workspace.
 
 ## 3. License
 
