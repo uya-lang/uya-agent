@@ -49,6 +49,8 @@ extern "libc" fn setsid() i32;
 
 export const DELEG_MAX: usize = 20;
 const DELEG_BUF_MAX: usize = 262144;
+// 派生标签的码点上限：超过就按完整码点截断并补 "…"（见 deleg_label_derive）。
+const DELEG_LABEL_MAX_CPS: usize = 48;
 
 export const DELEG_RUNNING: u8 = 0;
 export const DELEG_DONE: u8 = 1;
@@ -648,6 +650,81 @@ export fn deleg_inbox_claim(h: &History) void {
     }
 }
 
+// 标签里的空白：行首尾要裁掉的几种（不含 '\n'，那是行分隔符）。
+fn deleg_label_ws(c: byte) bool {
+    return c == 32 as byte || c == 9 as byte || c == 13 as byte;
+}
+
+// 从消息正文派生单行标签：取**第一条非空行**，去首尾空白；超过 48 个
+// 码点就按完整码点截断并补 "…"（不切坏 UTF-8，也不把多行拼进标签）。
+fn deleg_label_derive(msg: &const Buf, out: &Buf) void {
+    buf_reset(out);
+    var i: usize = 0;
+    while i < msg.len {
+        var end: usize = i;
+        while end < msg.len && msg.ptr[end] != 10 as byte {
+            end = end + 1;
+        }
+        var a: usize = i;
+        var b: usize = end;
+        while a < b && deleg_label_ws(msg.ptr[a]) {
+            a = a + 1;
+        }
+        while b > a && deleg_label_ws(msg.ptr[b - 1]) {
+            b = b - 1;
+        }
+        if b > a {
+            const p: &const byte = @ptr_from_usize(
+                @usize_from_ptr(msg.ptr as &const void) + a) as &const byte;
+            const n: usize = b - a;
+            if bufx_utf8_count(p, n) > DELEG_LABEL_MAX_CPS {
+                const keep: usize = bufx_utf8_prefix_bytes(
+                    p, n, DELEG_LABEL_MAX_CPS);
+                _ = buf_append(out, p, keep);
+                _ = buf_append_cstr(out, "…" as &const byte);
+            } else {
+                _ = buf_append(out, p, n);
+            }
+            return;
+        }
+        i = end + 1;
+    }
+}
+
+// 选续跑后的新标签：显式非空优先；否则从消息首行派生；两者都空（消息
+// 全是空白）才退回旧标签 + " (continued)"，保留原来的兜底形状。
+fn deleg_label_choose(old: &const Buf, explicit: &const Buf,
+        msg: &const Buf, out: &Buf) void {
+    buf_reset(out);
+    if explicit.len > 0 {
+        _ = buf_append(out, explicit.ptr, explicit.len);
+        return;
+    }
+    deleg_label_derive(msg, out);
+    if out.len == 0 {
+        _ = buf_append(out, old.ptr, old.len);
+        _ = buf_append_cstr(out, " (continued)");
+    }
+}
+
+// 原地换掉槽位显示标签：先分配并拷好新标签，再释放旧缓冲；分配失败保留
+// 旧标签（绝不把空指针挂到 d.label 上）。
+fn deleg_label_replace(d: &Deleg, label: &const Buf) void {
+    if label.len == 0 {
+        return;
+    }
+    var nb: Buf = buf_new(label.len + 8);
+    if !buf_valid(&nb) {
+        return;
+    }
+    if !buf_append(&nb, label.ptr, label.len) {
+        buf_free(&nb);
+        return;
+    }
+    buf_free(&d.label);
+    d.label = nb;
+}
+
 // `/msg`：裸命令列 worker；`/msg sub-N <text>` 运行中排队到 inbox，
 // 空闲（DONE / FAILED）用同一个 sid 续跑。返回 0 成功 / 1 用法或状态错。
 // 不拆：列清单 / 排队 / 续跑三段共用同一份参数解析与 id 校验，拆开会把
@@ -735,11 +812,16 @@ export fn deleg_msg_cmd(cfg: &const Config, arg: &const Buf, out: &Buf) i32 {
             "Error: worker has no directory (old slot)\n");
         return 1;
     }
+    var label_copy: Buf = buf_empty();
+    defer { buf_free(&label_copy); }
+    deleg_label_derive(&mtext, &label_copy);
     if d.status == DELEG_RUNNING {
         if !deleg_inbox_push(d, &mtext) {
             _ = buf_append_cstr(out, "Error: cannot open the worker inbox\n");
             return 1;
         }
+        deleg_label_replace(&g_deleg.items[si], &label_copy);
+        deleg_agents_refresh();
         _ = buf_append_cstr(out, "queued for sub-");
         _ = buf_append_i64(out, id as i64);
         _ = buf_append_cstr(out,
@@ -756,10 +838,10 @@ export fn deleg_msg_cmd(cfg: &const Config, arg: &const Buf, out: &Buf) i32 {
     var prompt_copy: Buf = buf_new(mtext.len + 8);
     defer { buf_free(&prompt_copy); }
     _ = buf_append(&prompt_copy, mtext.ptr, mtext.len);
-    var label_copy: Buf = buf_new(d.label.len + 16);
-    defer { buf_free(&label_copy); }
-    _ = buf_append(&label_copy, d.label.ptr, d.label.len);
-    _ = buf_append_cstr(&label_copy, " (continued)");
+    if label_copy.len == 0 {
+        _ = buf_append(&label_copy, d.label.ptr, d.label.len);
+        _ = buf_append_cstr(&label_copy, " (continued)");
+    }
     var sid_copy: Buf = buf_new(d.sid.len + 8);
     defer { buf_free(&sid_copy); }
     _ = buf_append(&sid_copy, d.sid.ptr, d.sid.len);
@@ -1922,6 +2004,12 @@ export fn deleg_tool_send(cfg: &const Config, t: &DelegTable, args: &const JsonV
     if si >= DELEG_MAX {
         return;
     }
+    var label: Buf = buf_empty();
+    defer { buf_free(&label); }
+    _ = js_obj_get_str_unescaped(args, "label", 5, &label);
+    var new_label: Buf = buf_empty();
+    defer { buf_free(&new_label); }
+    deleg_label_choose(&t.items[si].label, &label, &msg, &new_label);
     // RUNNING：排队进 `<dir>/inbox`（同 `/msg`），子进程下一个 step 边界领取。
     if t.items[si].status == DELEG_RUNNING {
         if t.items[si].dir.len == 0 {
@@ -1933,6 +2021,8 @@ export fn deleg_tool_send(cfg: &const Config, t: &DelegTable, args: &const JsonV
             _ = buf_append_cstr(out, "Error: cannot open the worker inbox");
             return;
         }
+        deleg_label_replace(&t.items[si], &new_label);
+        deleg_agents_refresh();
         _ = buf_append_cstr(out, "queued for sub-");
         _ = buf_append_u64(out, id as u64);
         _ = buf_append_cstr(out,
@@ -1950,14 +2040,11 @@ export fn deleg_tool_send(cfg: &const Config, t: &DelegTable, args: &const JsonV
     var prompt_copy: Buf = buf_new(msg.len + 8);
     defer { buf_free(&prompt_copy); }
     _ = buf_append(&prompt_copy, msg.ptr, msg.len);
-    var label_copy: Buf = buf_new(t.items[si].label.len + 16);
-    defer { buf_free(&label_copy); }
-    _ = buf_append(&label_copy, t.items[si].label.ptr, t.items[si].label.len);
-    _ = buf_append_cstr(&label_copy, " (continued)");
     var sub_cfg: Config = cfg_default();
-    deleg_clone_cfg(cfg, &sub_cfg, &prompt_copy, &label_copy);
+    deleg_clone_cfg(cfg, &sub_cfg, &prompt_copy, &new_label);
     deleg_cfg_set(&sub_cfg.force_session_id, &t.items[si].sid);
-    const new_slot: isize = deleg_spawn(&sub_cfg, t, &prompt_copy, &label_copy, DELEG_KIND_SUB, 1, false);
+    const new_slot: isize = deleg_spawn(&sub_cfg, t, &prompt_copy,
+        &new_label, DELEG_KIND_SUB, 1, false);
     cfg_free(&sub_cfg);
     if new_slot < 0 {
         _ = buf_append_cstr(out, "Error: cannot continue the subagent (too many running)");
