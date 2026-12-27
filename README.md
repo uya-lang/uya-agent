@@ -68,11 +68,12 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 | **离线可证** | 离线断言、`make e2e-*` 目标、内置 mock LLM：`make selftest` 全程不联网 |
 
 > **体积按发布产物说，别只报一个数**：Releases 资产从 v1.3.1 起按 strip
-> 后口径发（流水线必 strip）：`make build STATIC=1` + `strip --strip-all`
-> 本机实测 8,095,808 字节（8.10 MB，2026-12-22）；上一版 v1.3.0 的资产
-> 未 strip，是 10,580,944 字节（10.58 MB）。未 strip 的本机构建是
-> 8,974,144 字节（8.97 MB），它拷到没有编译器的机器上照样能跑；
-> 发布产物大小随 runner 工具链浮动。
+> 后口径发（流水线必 strip）。当前 v1.3.2 的 GitHub Release 资产
+> `uya-agent-linux-x86_64` 是 10,085,584 字节（10.09 MB，2026-12-27）；
+> 本机 `make build STATIC=1` + `strip --strip-all` 实测 8,416,064 字节
+> （8.42 MB），未 strip 的本机构建是 9,315,664 字节（9.32 MB，拷到没有
+> 编译器的机器上照样能跑）。更早的 v1.3.0 资产未 strip，是 10,580,944
+> 字节（10.58 MB）；发布产物大小随 runner 工具链浮动。
 
 **约束链**（这不是炫技，是三个约束一路推下来的结果）：
 
