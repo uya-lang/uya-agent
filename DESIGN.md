@@ -13719,7 +13719,10 @@ JSON；leaf SHA256、JA4 一致。05:2xZ Console key+时间编码 sid 官方头/
 挂图（`/image` / `ctrl+v` / `/paste`）成功后在输入行光标处插入 16 字节 token
 （`\x01 + "img " + 8 hex + " x" + \x02`，字节数 == 显示列数），绘制成带反差底色的
 `[img a1b2c3d4 x]`；点 `x` / 退格 / Del / ctrl+w / ctrl+k 整颗删 chip 即撤对应待发图，
-`/image clear` 同步清输入行 token，提交入队前 `tui_submit_push` 剥离 token。
+`/image clear` 同步清输入行 token，提交入队前 `tui_submit_push` 剥离 token（同时留一份
+marked）。提交后转录区 `▎ 你` 按原插入位置显示 `[img <8hex>]` 标记（不带 `x`、不可点删）；
+标记只进屏幕与会话日志的可选 `display` 字段（回放优先用它），不进历史 / 模型正文 / 请求，
+纯图提交的占位「（图片）」与 `⎿ 图片 ...` NOTICE 不变。
 滚动模式不加 chip（只有 notice）；web 端靠帧 SGR 自动生效。详情见
 `docs/tui-image-chip-design.md`。
 
