@@ -215,11 +215,11 @@ TASK ?= 创建 hello.uya，编译并运行它
 export UYA_ROOT
 export UYA_SPLIT_C_DIR := $(CURDIR)/build/uyacache
 
-# RSI 出厂默认**开着**（`g_cfg_rsi_default`）。离线/自测类目标要的是可复现的
-# 老默认，所以整份 Makefile 把它钉成关：`--selftest` 那层另有 main 与
-# selftest_main 的显式复位兜底；`env -i` 那批目标靠各自补的 `UYA_AGENT_RSI=0`
-# （环境被清空，这条 export 传不进去）。`make rsi` 在 CLI 上给 `--rsi`（cli
-# 压过 env），默认开的那几条腿在 `e2e-rsi` 里用 `env -u UYA_AGENT_RSI` 现摘。
+# RSI 出厂默认**关**（`g_cfg_rsi_default`）。离线/自测类目标仍整份钉成
+# `UYA_AGENT_RSI=0`：挡的是调用者 shell 继承来的 `UYA_AGENT_RSI=1`，让
+# `--selftest` 与离线目标拿到确定初值（`env -i` 那批目标环境被清空，
+# 这条 export 传不进去）。`make rsi` 在 CLI 上给 `--rsi`（cli 压过 env）；
+# `e2e-rsi` 用 `env -u UYA_AGENT_RSI` 验默认关与各条显式开关腿。
 export UYA_AGENT_RSI := 0
 
 # 行宽豁免：一条 .PHONY 就是一张全仓目标清单，拆行反而看不清哪条丢了
@@ -858,10 +858,11 @@ e2e-goal: build
 rsi-selftest: build
 	UYA_SELFTEST_RSI_ONLY=1 $(OUT) --selftest
 
-# RSI：--print-config 的默认开（仅源码仓）/ 非源码默认关 / 两条显式关 /
-# 显式 --rsi 旗标，加行式 REPL 的 /rsi 命令面与 state.json 落盘（离线，不联网）。
-# ⚠ 本文件顶部 export 了 UYA_AGENT_RSI=0（离线目标要可复现的老默认），所以
-#   「默认开」那几条腿一律 `env -u UYA_AGENT_RSI` 现摘，否则读到的总是 env。
+# RSI：默认关（仓库根 / 非源仓夹具 / 源仓形状夹具）/ --rsi / UYA_AGENT_RSI=1 /
+# /rsi on 显式开 / --no-rsi / UYA_AGENT_RSI=0 显式关，加行式 REPL 的 /rsi
+# 命令面与 state.json 落盘（离线，不联网）。
+# ⚠ 本文件顶部 export 了 UYA_AGENT_RSI=0（挡调用者 shell 继承来的开关），所以
+#   「默认关」与 env=1 那几条腿一律 `env -u UYA_AGENT_RSI` 现摘，否则读到的总是 env。
 e2e-rsi: build
 	@set -e; \
 	base=build/selftest_rsi_e2e; rm -rf $$base; \
@@ -873,40 +874,45 @@ e2e-rsi: build
 	home=$$(cd $$base/home && pwd); \
 	pc="$(OUT) --no-dsh-config --print-config"; \
 	rp="$(OUT) --no-dsh-config --no-tui --api-key dummy-key --quiet"; \
-	: "① 什么都不给 ⇒ 出厂默认开、起点 monitor、值与来源都是 default"; \
+	: "① 仓库根什么都不给 ⇒ 默认关、起点 monitor、值与来源都是 default"; \
 	cfg=$$(env -u UYA_AGENT_RSI $$pc 2>&1); \
 	echo "$$cfg" | grep -qF "mode = monitor" \
 		|| { echo "FAIL: 默认没从 monitor 起步"; echo "$$cfg"; exit 1; }; \
-	echo "$$cfg" | grep -qF "rsi = on  (source: default)" \
-		|| { echo "FAIL: 默认 rsi 行不对"; echo "$$cfg"; exit 1; }; \
+	echo "$$cfg" | grep -qF "rsi = off  (source: default)" \
+		|| { echo "FAIL: 仓库根默认 rsi 不是 off"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi_max = 20  (source: default)" \
 		|| { echo "FAIL: 默认 rsi_max 行不对"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi_gate = (default)" \
 		|| { echo "FAIL: 默认 rsi_gate 行不对"; echo "$$cfg"; exit 1; }; \
-	: "①b 默认来源 + 非源码工作区 ⇒ rsi=off（范围门）"; \
+	: "①b 非源仓夹具默认关"; \
 	cfg=$$(env -u UYA_AGENT_RSI $$pc --workspace $$ws 2>&1); \
 	echo "$$cfg" | grep -qF "rsi = off  (source: default)" \
-		|| { echo "FAIL: 非源码工作区默认 rsi 不是 off"; \
+		|| { echo "FAIL: 非源仓夹具默认 rsi 不是 off"; \
 			echo "$$cfg"; exit 1; }; \
-	: "② --no-rsi ⇒ 显式关（cli）：起点回 monitor"; \
+	: "①c 源仓形状夹具（Makefile + src/agent/rsi.uya）默认也关"; \
+	cfg=$$(env -u UYA_AGENT_RSI $$pc --workspace $$wssrc 2>&1); \
+	echo "$$cfg" | grep -qF "rsi = off  (source: default)" \
+		|| { echo "FAIL: 源仓形状夹具默认 rsi 不是 off"; \
+			echo "$$cfg"; exit 1; }; \
+	: "② --no-rsi ⇒ 显式关（cli）：起点仍 monitor"; \
 	cfg=$$(env -u UYA_AGENT_RSI $$pc --no-rsi 2>&1); \
 	echo "$$cfg" | grep -qF "mode = monitor" \
 		|| { echo "FAIL: --no-rsi 没回到 monitor"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = off  (source: cli)" \
 		|| { echo "FAIL: --no-rsi 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
-	: "③ env=0 ⇒ 显式关（修的是「0 不算说话」那个老口径）"; \
+	: "③ env=0 ⇒ 显式关（env）"; \
 	cfg=$$(env -u UYA_AGENT_RSI UYA_AGENT_RSI=0 $$pc 2>&1); \
 	echo "$$cfg" | grep -qF "mode = monitor" \
 		|| { echo "FAIL: env=0 没回到 monitor"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = off  (source: env)" \
 		|| { echo "FAIL: env=0 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
-	: "④ env=1 ⇒ 开，来源记 env，起点 monitor"; \
+	: "④ env=1 ⇒ 显式开，来源 env，起点仍 monitor"; \
 	cfg=$$(env -u UYA_AGENT_RSI UYA_AGENT_RSI=1 $$pc 2>&1); \
 	echo "$$cfg" | grep -qF "mode = monitor" \
 		|| { echo "FAIL: env=1 没从 monitor 起步"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi = on  (source: env)" \
 		|| { echo "FAIL: env=1 的 rsi 行不对"; echo "$$cfg"; exit 1; }; \
-	: "⑤ 显式 --rsi 旗标压过 env=0：值与来源照旗标（老判据原样）"; \
+	: "⑤ --rsi 压过 env=0：来源 cli，起点 build，max/gate 照旗标"; \
 	cfg=$$(env UYA_AGENT_RSI=0 $$pc --rsi --rsi-max 7 --rsi-gate true 2>&1); \
 	echo "$$cfg" | grep -qF "mode = build" \
 		|| { echo "FAIL: --rsi 没有切到 build 模式"; echo "$$cfg"; exit 1; }; \
@@ -916,16 +922,18 @@ e2e-rsi: build
 		|| { echo "FAIL: rsi_max 行不对"; echo "$$cfg"; exit 1; }; \
 	echo "$$cfg" | grep -qF "rsi_gate = true" \
 		|| { echo "FAIL: rsi_gate 行不对"; echo "$$cfg"; exit 1; }; \
-	: "⑥ 非源码工作区默认不开 RSI：裸 /rsi 报 off、不写 state.json"; \
+	: "⑥ 默认关的 REPL（非源仓夹具）：裸 /rsi 报 off + 默认关提示、不写状态"; \
 	out=$$(printf '/rsi\n/exit\n' | \
 		env -u UYA_AGENT_RSI UYA_AGENT_HOME=$$home $$rp \
 		--workspace $$ws 2>&1); \
 	echo "$$out" | grep -qF "[rsi] status: off" \
-		|| { echo "FAIL: 非源码默认裸 /rsi 没报 off"; \
+		|| { echo "FAIL: 非源仓默认裸 /rsi 没报 off"; \
 			echo "$$out"; exit 1; }; \
+	echo "$$out" | grep -qF "note = RSI is off by default" \
+		|| { echo "FAIL: 默认关提示不对"; echo "$$out"; exit 1; }; \
 	[ ! -f "$$ws/.uya-agent/rsi/state.json" ] \
-		|| { echo "FAIL: 非源码默认启动不该写出 state.json"; exit 1; }; \
-	: "⑥b 非源码工作区显式 /rsi on 仍可用：enabled → paused → off"; \
+		|| { echo "FAIL: 默认关启动不该写出 state.json"; exit 1; }; \
+	: "⑥b 非源仓夹具显式 /rsi on 仍可用：enabled → on → paused → off"; \
 	out=$$(printf '/rsi on\n/rsi\n/rsi off\n/rsi\n/help\n/exit\n' | \
 		env -u UYA_AGENT_RSI UYA_AGENT_HOME=$$home $$rp \
 		--workspace $$ws 2>&1); \
@@ -944,17 +952,28 @@ e2e-rsi: build
 			echo "$$out"; exit 1; }; \
 	[ -f "$$ws/.uya-agent/rsi/state.json" ] \
 		|| { echo "FAIL: /rsi on 没写出 state.json"; exit 1; }; \
-	: "⑥c 源码形状工作区（Makefile + src/agent/rsi.uya）默认自动开"; \
+	: "⑥c 源仓形状夹具默认也关：裸 /rsi 报 off、不写 state.json"; \
 	out=$$(printf '/rsi\n/exit\n' | \
 		env -u UYA_AGENT_RSI UYA_AGENT_HOME=$$home $$rp \
 		--workspace $$wssrc 2>&1); \
+	echo "$$out" | grep -qF "[rsi] status: off" \
+		|| { echo "FAIL: 源仓形状夹具默认裸 /rsi 没报 off"; \
+			echo "$$out"; exit 1; }; \
+	[ ! -f "$$wssrc/.uya-agent/rsi/state.json" ] \
+		|| { echo "FAIL: 源仓形状夹具默认启动不该写出 state.json"; \
+			exit 1; }; \
+	: "⑥d 源仓形状夹具显式 /rsi on 可用：enabled 且写出 state.json"; \
+	out=$$(printf '/rsi on\n/rsi\n/exit\n' | \
+		env -u UYA_AGENT_RSI UYA_AGENT_HOME=$$home $$rp \
+		--workspace $$wssrc 2>&1); \
+	echo "$$out" | grep -qF "[rsi] enabled" \
+		|| { echo "FAIL: 源仓夹具 /rsi on 没 enabled"; echo "$$out"; exit 1; }; \
 	echo "$$out" | grep -qF "[rsi] status: on" \
-		|| { echo "FAIL: 源码形状工作区默认裸 /rsi 没报 on"; \
+		|| { echo "FAIL: 源仓夹具 /rsi on 后状态不是 on"; \
 			echo "$$out"; exit 1; }; \
 	[ -f "$$wssrc/.uya-agent/rsi/state.json" ] \
-		|| { echo "FAIL: 源码形状工作区默认没写出 state.json"; \
-			exit 1; }; \
-	: "⑦ env=0 的 REPL（老默认）：裸 /rsi 报 off，开回来才 enabled"; \
+		|| { echo "FAIL: 源仓夹具 /rsi on 没写出 state.json"; exit 1; }; \
+	: "⑦ env=0 的 REPL：裸 /rsi 报 off，/rsi on 才 enabled"; \
 	out=$$(printf '/rsi\n/rsi on\n/rsi\n/rsi off\n/rsi\n/help\n/exit\n' | \
 		env UYA_AGENT_RSI=0 UYA_AGENT_HOME=$$home $$rp \
 		--workspace $$wsoff 2>&1); \
@@ -969,7 +988,8 @@ e2e-rsi: build
 	[ -f "$$wsoff/.uya-agent/rsi/state.json" ] \
 		|| { echo "FAIL: state.json 没落在工作区 .uya-agent/rsi 下"; \
 			exit 1; }; \
-	echo "e2e-rsi: 通过（源码默认开 / 非源码默认关 / --no-rsi / env 两档 / --rsi 旗标 / 三条 REPL）"
+	echo "e2e-rsi: 通过（默认关：仓库根/非源仓/源仓形状 / --no-rsi / " \
+		"env 两档 / --rsi / REPL 默认与 /rsi on）"
 
 # `make rsi`：真实 RSI 自改进运行。需要真实 API 凭据，沿用配置的 agent home（不注入 env -i）。
 # 例：make rsi RSI_MAX=5 RSI_GATE="make lint-size" RSI_TASK="继续自改进"
