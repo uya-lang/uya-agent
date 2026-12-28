@@ -83,6 +83,8 @@ fn agent_title_system_into(cfg: &const Config, out: &Buf) bool {
 // 不可能撑破结构分隔符 —— 这也是我们照抄这个形状（而不是拼自由文本）的原因。
 //
 // 没有任何人类消息时返回 false（调用方据此不发这次请求：DSH 也是「至少一条」才发）。
+// 旧形状的纯图消息（空正文 + attachments）按占位「（图片）」进 JSON 数组，
+// 不再因为 text_len == 0 被跳过；纯文本路径逐字节不变。
 fn agent_title_user_into(h: &const History, out: &Buf) bool {
     buf_reset(out);
     if !buf_append_cstr(out, "Generate the session title from this JSON array of human messages:\n") {
@@ -98,7 +100,8 @@ fn agent_title_user_into(h: &const History, out: &Buf) bool {
         const m: &const Msg = msg_at(h, i);
         // 只收真人类消息：注入的运行时快照 / system-reminder / goal 块都不是「人打的字」
         // （与 TUI 回放同一条判据）。
-        if m.role == ROLE_USER && m.text_len > 0 && !agent_tui_is_injected(m) {
+        const human: bool = m.role == ROLE_USER && !agent_tui_is_injected(m);
+        if human && (m.text_len > 0 || agent_msg_is_pure_image(m)) {
             if n > 0 && !buf_append_byte(out, 44) {
                 return false;
             }
@@ -111,7 +114,11 @@ fn agent_title_user_into(h: &const History, out: &Buf) bool {
             if !buf_append_cstr(out, ",\"text\":") {
                 return false;
             }
-            if !jw_str_into(out, m.text as &const byte, m.text_len) {
+            if m.text_len > 0 {
+                if !jw_str_into(out, m.text as &const byte, m.text_len) {
+                    return false;
+                }
+            } else if !agent_pure_image_placeholder_json_into(out) {
                 return false;
             }
             if !buf_append_byte(out, 125) {
@@ -126,6 +133,86 @@ fn agent_title_user_into(h: &const History, out: &Buf) bool {
         return false;
     }
     return buf_append_byte(out, 93);
+}
+
+// 历史里第一条人类消息（收录口径与 agent_title_user_into 同源）若为纯图，
+// 把它的下标写进 idx 并返回 true；纯文本或「文字+图片」直接返回 false。
+fn agent_title_first_pure_image(h: &const History, idx: &usize) bool {
+    var i: usize = 0;
+    while i < h.len {
+        const m: &const Msg = msg_at(h, i);
+        if m.role == ROLE_USER && !agent_tui_is_injected(m)
+            && (m.text_len > 0 || agent_msg_is_pure_image(m)) {
+            if agent_msg_is_pure_image(m) {
+                idx[0] = i;
+                return true;
+            }
+            return false;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 纯图消息之后第一条非空 assistant 正文（ROLE_ASSISTANT / CALLS，text_len > 0）
+// 经统一的标题清洗写进 out（上限 512 B），作标题的识别上下文；没有返回 0。
+fn agent_title_img_context_into(h: &const History, from: usize,
+                                out: &Buf) usize {
+    buf_reset(out);
+    var i: usize = from + 1;
+    while i < h.len {
+        const m: &const Msg = msg_at(h, i);
+        if (m.role == ROLE_ASSISTANT || m.role == ROLE_ASSISTANT_CALLS)
+            && m.text_len > 0 {
+            return tty_title_clean_into(out,
+                m.text as &const byte, m.text_len, 512);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// 组装标题侧路请求的临时历史（system + 一条 user）。纯图第一条人类消息时
+// 把它的 attachments JSON 挂到同一条 user 上（三协议构造器会自动展开图片），
+// 并在 JSON 数组后追加带图指示与已有识别上下文；主历史一个字节不改。
+fn agent_title_tmp_into(cfg: &const Config, h: &const History,
+                        tmp: &History) bool {
+    var sysp: Buf = buf_new(512);
+    defer { buf_free(&sysp); }
+    if !agent_title_system_into(cfg, &sysp)
+        || !hist_push(tmp, ROLE_SYSTEM,
+            sysp.ptr as &const byte, sysp.len) {
+        return false;
+    }
+    var prompt: Buf = buf_new(4096);
+    defer { buf_free(&prompt); }
+    if !agent_title_user_into(h, &prompt) {
+        return false;
+    }
+    var img_at: usize = 0;
+    if !agent_title_first_pure_image(h, &img_at) {
+        return hist_push(tmp, ROLE_USER,
+            prompt.ptr as &const byte, prompt.len);
+    }
+    if !buf_append_cstr(&prompt,
+            "\nThe human message is an image with no text. ")
+        || !buf_append_cstr(&prompt,
+            "Base the title on the attached image's visual content.") {
+        return false;
+    }
+    var ctx: Buf = buf_new(520);
+    defer { buf_free(&ctx); }
+    if agent_title_img_context_into(h, img_at, &ctx) > 0 {
+        if !buf_append_cstr(&prompt,
+                "\nAssistant reply about the image: ")
+            || !buf_append(&prompt, ctx.ptr as &const byte, ctx.len) {
+            return false;
+        }
+    }
+    const cm: &const Msg = msg_at(h, img_at);
+    return hist_push_msg(tmp, ROLE_USER,
+        prompt.ptr as &const byte, prompt.len,
+        cm.extra as &const byte, cm.extra_len);
 }
 
 // 让模型给一个候选标题（成功 = 建议值写进 out，返回 true）。
@@ -150,23 +237,10 @@ fn agent_title_generate(
     // 两段提示词（DSH 形状）：system 段 + 一条 user 段。**不再复制整段历史** ——
     // DSH 的标题请求只带 system + 一条 user（人类消息的 JSON 数组），主历史一个字节都不发。
     // 这既省 token，也让网关看到的形状与 DSH 逐字一致（前缀 + JSON 数组）。
+    // 纯图第一条人类消息时，agent_title_tmp_into 会把附件挂到同一条 user 上。
     var tmp: History = hist_init();
     defer { hist_free(&tmp); }
-    var sysp: Buf = buf_new(512);
-    defer { buf_free(&sysp); }
-    if !agent_title_system_into(cfg, &sysp) {
-        return false;
-    }
-    if !hist_push(&tmp, ROLE_SYSTEM, sysp.ptr as &const byte, sysp.len) {
-        return false;
-    }
-    var prompt: Buf = buf_new(2048);
-    defer { buf_free(&prompt); }
-    // 没有任何人类消息（只剩注入快照）就不发：DSH 同样要求至少一条源消息。
-    if !agent_title_user_into(h, &prompt) {
-        return false;
-    }
-    if !hist_push(&tmp, ROLE_USER, prompt.ptr as &const byte, prompt.len) {
+    if !agent_title_tmp_into(cfg, h, &tmp) {
         return false;
     }
     var req: Buf = buf_new(request_bytes_needed(&tmp, cfg));

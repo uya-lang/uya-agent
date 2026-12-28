@@ -1305,7 +1305,10 @@ OpenRouter 的 `/api/v1` 都得自己写）。`anthropic-messages` 是**显式**
   首条消息派生的那串「前 3 个词」只在模型起不出来时兜底；`set_title` 工具与 `/title` 手填
   仍可用满 80 B。**monitor 模式（切过去之后）里已有标题就不自动改**（标题
   归监工），但**还没有标题**时仍起一次 —— `/sessions` 只列有标题的会话，
-  没标题的会话会永远看不见。
+  没标题的会话会永远看不见。**纯图消息**（正文为空或占位「（图片）」+ attachments）
+  起标题时会把附件图挂进标题请求（chat / responses / anthropic 各自展开成图片项，并在
+  人类消息 JSON 数组后追加英文指示）；主模型已有识别回复时，把其后第一条非空 assistant
+  正文清洗到 ≤512 B 作为识别上下文附在末尾；纯文本与「文字+图片」消息的标题请求不变。
 * **起标题的三条硬边界**：**首发在回合里**（待办挂在回合入口、第一个 step 跑完的 step 边界发）——
   收尾才发的话，长回合与被打断的回合在 aigw 那边就是**空标题**（踩坑 127）；它是**同步**请求
   （单线程），所以**用户一动键盘就中止自己**（那一轮不更新，待办留给下一次机会），模型一步就
@@ -1548,7 +1551,8 @@ OpenRouter 的 `/api/v1` 都得自己写）。`anthropic-messages` 是**显式**
 * **起标题的提示词与 DSH 逐字同形**（唯一偏离是词数句「15 字以内」）：system 段以 `Create a concise title for an AI
   coding-assistant session` 开头，user 段以 `Generate the session title from this JSON array
   of human messages:` 开头（后跟人类消息的 JSON 数组），且带**同一个**会话 id —— 网关按
-  这两个前缀识别标题行并抓标题。
+  这两个前缀识别标题行并抓标题。纯图人类消息只额外把附件挂到同一条 user 上（JSON 数组
+  后附英文指示与可选识别上下文），前缀与纯文本形状不变。
 * **工作区**：「会话现在在哪」= 日志里最后一条 `session/workspace`（append-only、**权威**）；
   header 的 `cwd` 是创建时在哪（不再改写），索引里的 `cwd` 是「最后已知」缓存。恢复时定序
   `--workspace`/env > 最后一条 `session/workspace` > header `cwd` > 当前目录；记录的工作区不存在
