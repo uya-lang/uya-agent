@@ -1355,9 +1355,9 @@ class Out(object):
 def run_once(bin_path, sc, rep, out_dir, opts, out):
     """起网关 + 起 TUI + 驱动 + 量。返回结果 dict（失败时 ok=False）。"""
     name = sc['name']
-    # 工作区路径**必须短且跨 rep 一致**：脚注最左边画的是 cwd，超过
-    # TUI_FOOT_WIN(30) 列就交给跑马灯滚 —— 那一条会自己动，判据就少了半行；
-    # 而且路径里带 rep 号的话，两次 rep 的脚注天然不同（跨 rep 比对就没意义）。
+    # 脚注最左边画的是 cwd 的末级目录名（这里就是 `ws`，2 列，大于
+    # TUI_FOOT_WIN(30) 才会交给跑马灯滚）；工作区仍要跨 rep 一致：两次 rep
+    # 的脚注必须相同，跨 rep 比对才有意义。
     base = os.path.join(opts['work_root'], 'run')
     ws = os.path.join(base, 'ws')
     home = os.path.join(base, 'home')

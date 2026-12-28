@@ -3134,7 +3134,7 @@ Home/End 仍按**逻辑行**。
 | 转录 | `g_tui_entries` ← `tui_sink_bytes`（**唯一入口**，来自 `tty_write` / `tty_reason_write`） | 每帧按需折行（宽度变了才重折） |
 | 常驻状态区（1–2 行） | `g_tui_run` / `g_tui_run_label` / `g_tui_run_since_ms` / `g_tui_think` | 每次 `tui_tick`；`tui_set_run` 置脏 |
 | 思考实时行 | `view_think_live()` → `tui_think_live()` | 每次收到 reasoning 增量 |
-| 脚注左半 | `g_tui_cwd` / `g_tui_home` / `g_tui_branch` / `g_tui_ctx_pct` / `g_tui_cpu_pct` / `g_tui_mem_kb` | `procx_tick`（每 tick）；变了才置脏 |
+| 脚注左半 | `g_tui_cwd`（只显示末级目录名）/ `g_tui_branch` / `g_tui_ctx_pct` / `g_tui_cpu_pct` / `g_tui_mem_kb`（`g_tui_home` 仅保留入参兼容） | `procx_tick`（每 tick）；变了才置脏 |
 | 脚注右半 | `g_tui_stats`（agent 侧**成品文本**）/ `g_tui_version` | `tui_set_stats` 逐字节比 |
 | 信息行 | `g_tui_plan` / `g_tui_access` / `g_tui_model` / `g_tui_provider` / `g_tui_effort` | 各 setter 逐字节比 |
 | 常驻任务块 | `tasks_latest()`（**只 memcpy**） | `tui_tasks_refresh()`（每帧拉文本） |
