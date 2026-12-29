@@ -1,7 +1,7 @@
 #!/bin/sh
 # 用途：作为 Uya 的 CC_DRIVER 使用，包装 zig cc 以便交叉编译 macOS 目标。
 #
-# 五件事，都在**生成物**上做，源码与编译器一字不动，然后把参数原样交给 zig cc：
+# 六件事，都在**生成物**上做，源码与编译器一字不动，然后把参数原样交给 zig cc：
 #
 # ① Mach-O 的下划线前缀。uya 生成的头文件 uya_part1_types.h 里，libc 桥接符号写成
 #    __asm__("write")，这会绕过 Mach-O 的自动下划线前缀，链接时找不到 _write。
@@ -32,6 +32,13 @@
 #    mprotect / unlink / mkdir / rmdir / rename / dup），macOS 目标编译报
 #    「call to undeclared function」。由 fix_darwin_headers.py --macos-wrappers
 #    按上游原文补齐；按函数存在判断幂等，独立于 ③ 的 rename 守卫每次运行。
+#
+# ⑥ 随仓编译器还早于上游 e2368089：macOS 目标上它把 stdlib.uya 里带函数体的
+#    opendir / readdir / closedir / stat 当成裸 hosted libc 符号、跳过 Uya 实现，
+#    生成的 stdlib.c 里没有这 4 个定义，调用方直接链到 Darwin libc ⇒
+#    struct dirent 布局错位（踩坑 184 / README §4.1），tui-paste 红。由
+#    fix_darwin_headers.py --macos-dirent 在 stdlib.c 末尾补回（走头文件里的
+#    uya_macos_host_* 与 sys_stat 桥接），按标记判断幂等，独立于 ③ 与 ⑤。
 #
 # 用法：CC_DRIVER="$PWD/testdata/macos/zig-darwin-cc.sh" TARGET_TRIPLE=x86_64-macos …
 set -e
@@ -88,6 +95,13 @@ if [ -n "$CACHE" ]; then
         "$CACHE/uya_part1_types.h"; then
         python3 "$ROOT/testdata/macos/fix_darwin_headers.py" \
             --macos-wrappers "$CACHE" >/dev/null
+    fi
+    # ⑥ 旧编译器的 macOS dirent/stat 函数体（缺上游 e2368089）。独立于 ③/⑤：
+    # 生成的 stdlib.c 里没有 opendir/readdir/closedir/stat 定义；按标记判幂等。
+    if ! grep -q 'UYA_DARWIN_MACOS_DIRENT_BODIES' \
+        "$CACHE/uya/stdlib/lib/libc/stdlib.c" 2>/dev/null; then
+        python3 "$ROOT/testdata/macos/fix_darwin_headers.py" \
+            --macos-dirent "$CACHE" >/dev/null
     fi
     # ② 本次的 .c 里的常量拆半左移（只认编译步：argv 里有 -c 才动手）
     is_compile=0

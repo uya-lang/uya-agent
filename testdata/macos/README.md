@@ -65,6 +65,16 @@ Linux 的 `build/uyacache`、另一个 arch 的缓存混用，增量 make 会拿
    按「函数是否已存在」判幂等；`--macos-wrappers` 只做这一段，独立于
    §1 里 `UYA_DARWIN_HOST_RENAME` 的守卫，由 `zig-darwin-cc.sh` 在 flock
    内每次调用。
+4. **旧编译器缺的 `opendir` / `readdir` / `closedir` / `stat` 函数体**。随仓
+   编译器还早于上游 `e2368089`：macOS 目标上它把 `stdlib.uya` 里带函数体的
+   `opendir` / `readdir` / `closedir` / `stat` 当成裸 hosted libc 符号、跳过
+   Uya 实现，生成头只留 `extern` 声明、生成的 `stdlib.c` 没有定义，调用方
+   直接链到 Darwin libc ⇒ `struct dirent` 布局错位（§4.1），`tui-paste` 在
+   x86_64 / arm64 上都红。`fix_darwin_headers.py --macos-dirent` 在
+   `stdlib.c` 末尾补回 4 个定义（前三个走头文件里的 `uya_macos_host_*` 桥接，
+   `stat` 走 `sys_stat`），签名对齐新头文件的 `extern` 声明；按
+   `UYA_DARWIN_MACOS_DIRENT_BODIES` 标记判幂等，独立于第 3 条与
+   `UYA_DARWIN_HOST_RENAME` 的守卫，由 `zig-darwin-cc.sh` 在 flock 内调用。
 
 ## 2. 跑：macOS 上的自测判据
 
