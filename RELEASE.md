@@ -17,15 +17,15 @@ git tag -l           # 打标之前：版本号对不对
 ```
 
 **版本号只有一处**：`src/foundation/verx.uya` 的 `VER_SEMVER`（另有一个开发阶段串
-`AGENT_VERSION` 并列，P114 起是空串，**不随发版动**）。打 `v1.3.2` 之前先确认两件事
+`AGENT_VERSION` 并列，P114 起是空串，**不随发版动**）。打 `v1.4.0` 之前先确认两件事
 逐字节相符：
 
 ```bash
-grep -n 'VER_SEMVER' src/foundation/verx.uya     # 印出 1.3.2
-./build/uya-agent --version                      # 印出 uya-agent 1.3.2
+grep -n 'VER_SEMVER' src/foundation/verx.uya     # 印出 1.4.0
+./build/uya-agent --version                      # 印出 uya-agent 1.4.0
 ```
 
-`--version` 里那个语义版本同时是 `User-Agent: uya-agent/1.3.2 (...)` 的身份段与
+`--version` 里那个语义版本同时是 `User-Agent: uya-agent/1.4.0 (...)` 的身份段与
 `--dsh-web` 的 `host.describe.version`。**改了 `VER_SEMVER` 却忘了发版**的代价不是
 好看与否：用户按 UA 里的版本去找对应的 release，会找到一个不存在的号。
 
@@ -82,9 +82,9 @@ terminal-ui  sandbox  openai  anthropic-alternative  uya
 工作流已经写好了（`.github/workflows/release.yml`）：推一个 `v*` 标签即可。
 
 ```bash
-git tag -a v1.3.2 -m "uya-agent v1.3.2：RSI 默认关并显式开启、
-  send_message 续派更新标签、空正文截断自动降档"
-git push origin v1.3.2
+git tag -a v1.4.0 -m "uya-agent v1.4.0：出站请求体统一脱敏（出口E）、
+  纯图标题、转录区图片标记、max_tokens 上限自学习重发、脚注只显示 cwd 末级目录"
+git push origin v1.4.0
 ```
 
 它做四件事：构建 Linux 静态二进制 → `make link-audit` → 跑 `selftest-fast`
@@ -105,8 +105,8 @@ strip --strip-all uya-agent-linux-x86_64   # 8.92 MB→8.05 MB（实测 2026-12-
 #   字节就是漏了它）；对外写体积一律按 strip 后的数说，并带上未 strip
 #   的那份 —— 发布产物大小随 runner 工具链浮动，只报一个小数会被打脸。
 sha256sum uya-agent-linux-x86_64 > SHA256SUMS
-gh release create v1.3.2 uya-agent-linux-x86_64 SHA256SUMS \
-   --title "uya-agent v1.3.2" --generate-notes
+gh release create v1.4.0 uya-agent-linux-x86_64 SHA256SUMS \
+   --title "uya-agent v1.4.0" --generate-notes
 ```
 
 产物名**必须是** `uya-agent-linux-x86_64`：`install.sh` 按 `uya-agent-${ARCH}` 拼 URL，

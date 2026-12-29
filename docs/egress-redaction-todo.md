@@ -14,7 +14,9 @@
   新增 `src/selftest/st_redact_egress.uya`。
 - [x] W3 web_search 出站脱敏：`src/net/webx.uya` 发请求体前过
   `redact_json_buf`，失败回错误文本不发请求。
-- [ ] 验收：在生产树跑 `make lint-size && make build` + 指定 selftest 轮次；
-  `worktree worker-finish` 合并生产者。
-- [x] 文档同步：DESIGN.md 自测轮表补 `redact-egress` 行；README 无脱敏章节
-  （不新增）；`docs/egress-redaction-design.md` / 本 todo 与实现对齐。
+- [x] 验收：在生产者树跑 `make lint-size && make build` + 指定 selftest 轮次
+  （REDACT / REDACTLOG / REDACTJOBS / REDACTBGN / RDELEG / REDEGR / ANTHROPIC /
+  TITLE、doc-cover、doc-audit）；已合入 main（4cffd9e）。
+- [x] 文档同步：本设计稿 / 本 todo 与实现对齐；DESIGN.md 的自测轮表曾补
+  `redact-egress` 行，但收尾合并时因共享 checkout 的 DESIGN.md 有其他未提交改动
+  被让出（避免覆盖他人工作），该行待后续在 DESIGN.md 补回。

@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/uya-lang/uya-agent/main/install.sh 
 | `--version` 钉的 tag 不存在 | 把**现有的** release 列出来，让你挑一个 |
 | API 连不上 | 让你查网络/代理（区别于「没发布」——这两件事的下一步完全不同） |
 
-`--version v1.3.2` 钉一个发布，`--dir ~/bin` 装到别处，`--local` 从 `build/uya-agent` 装。
+`--version v1.4.0` 钉一个发布，`--dir ~/bin` 装到别处，`--local` 从 `build/uya-agent` 装。
 想手工装也行：
 
 ```bash
@@ -68,7 +68,8 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 | **离线可证** | 离线断言、`make e2e-*` 目标、内置 mock LLM：`make selftest` 全程不联网 |
 
 > **体积按发布产物说，别只报一个数**：Releases 资产从 v1.3.1 起按 strip
-> 后口径发（流水线必 strip）。当前 v1.3.2 的 GitHub Release 资产
+> 后口径发（流水线必 strip）。当前发布版本 v1.4.0 的 GitHub Release
+> 资产待发布后按实测更新；上一版 v1.3.2 的 Release 资产
 > `uya-agent-linux-x86_64` 是 10,085,584 字节（10.09 MB，2026-12-27）；
 > 本机 `make build STATIC=1` + `strip --strip-all` 实测 8,416,064 字节
 > （8.42 MB），未 strip 的本机构建是 9,315,664 字节（9.32 MB，拷到没有
@@ -129,7 +130,7 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
   `/memory search <词>` 检索、`/memory off` 关、`/memory forget` 清空；
   `--no-memory` / `--memory-budget N`。
 
-**版本**：`uya-agent --version` 印一行 `uya-agent 1.3.2` —— 那就是**语义版本**
+**版本**：`uya-agent --version` 印一行 `uya-agent 1.4.0` —— 那就是**语义版本**
 （与 release 的 tag 同口径）。程序名与版本号都在 `src/foundation/verx.uya` 里各写一次，
 `/status`、TUI 脚注、`User-Agent`、`--dsh-web` 对前端报的版本**全从那里取**（以前是
 三个地方三个数，见 DESIGN §19.32 的 P112）。
@@ -137,7 +138,7 @@ chmod +x uya-agent-linux-x86_64 && mv uya-agent-linux-x86_64 uya-agent
 **开发阶段记法**：本仓的提交与 DESIGN 按 `P0`–`P120` 记（每一节末尾有验收记录，
 见 [DESIGN.md §19](DESIGN.md)）。`verx` 里另有一个开发阶段串 `AGENT_VERSION`，
 **P114 起是空串** —— 它只服务于本仓内部的开发线记法，对拿到二进制的人没有意义：
-问「这是哪个版本」，答案就是 `1.3.2`（理由见 DESIGN §19.34）。
+问「这是哪个版本」，答案就是 `1.4.0`（理由见 DESIGN §19.34）。
 
 ---
 
@@ -168,7 +169,7 @@ make build          # 产出 build/uya-agent（**静态链接**，见下）
 make install        # 装到 ~/.local/bin/uya-agent（BINDIR=~/bin 换目录）
 make link-audit     # 核对产物真是静态链接（无 PT_INTERP / 无 NEEDED）
 make selftest       # 离线端到端自测（内置 mock LLM，不需要网络也不需要 key）
-make selftest-fast  # 快速档（CI 用）：17 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY
+make selftest-fast  # 快速档（CI 用）：20 个域各跑一轮，测试时间约 10 s；不跑 CLIP/RETRY
 make rsi            # RSI 自改进 headless 循环（显式 --rsi；RSI_MAX=20）
 make rsi-selftest   # 只跑 RSI 自测
 make e2e-rsi        # RSI 端到端验收（默认关 / 显式开 / 显式关）
@@ -319,7 +320,7 @@ readelf -lW build/uya-agent | grep -c INTERP    # 0 = 真静态
 | `--no-dsh-writeback` | `/model`、`/effort` 切完**不写回** `settings.yaml`（`UYA_AGENT_DSH_WRITEBACK=0` 同口径）。注意这与 `--no-dsh-config` 不同：那个连模型路线与权限预设都不读 |
 | `--strict-dsh-config` | 读不到 DSH 设置就报错退出 |
 | `--dsh-root DIR` | packaged preset 根（读 persona / plan 段文案） |
-| `-V` / `--version` | 打印**一行**版本后退出（`uya-agent 1.3.2`：程序名 + 语义版本）。**不读设置、不联网、不依赖 `$HOME`** —— 换机/装完之后认版本就用它（`/status` 的 `version` 字段与它逐字节相同，`User-Agent` 与 `--dsh-web` 对前端报的版本也从同一处取）。`--strict-dsh-config` 配一个不存在的 `--dsh-home` 也照样印得出来 |
+| `-V` / `--version` | 打印**一行**版本后退出（`uya-agent 1.4.0`：程序名 + 语义版本）。**不读设置、不联网、不依赖 `$HOME`** —— 换机/装完之后认版本就用它（`/status` 的 `version` 字段与它逐字节相同，`User-Agent` 与 `--dsh-web` 对前端报的版本也从同一处取）。`--strict-dsh-config` 配一个不存在的 `--dsh-home` 也照样印得出来 |
 | `--print-config` | 打印生效配置、preset 旋钮与**来源**后退出（含 `tls_verify` / `tls_pin`）。带 `--resume` 时还会印 `session_workspace` / `session_mode` —— 「这次会落在哪个工作区、哪种模式」必须可证 |
 | `--list-dsh-sessions` | 列出 DSH 自己的会话（`<DSH_HOME>/sessions`，含 zstd） |
 | `--resume-dsh ID` | 导入 DSH 会话并继续（id 前缀 ≥8 字符即可） |
