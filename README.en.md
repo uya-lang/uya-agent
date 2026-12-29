@@ -42,14 +42,14 @@ headers for GCC 14+. **The Linux build has no C logic written by this project.**
 
 > **State the size the release actually ships — never one lone number**:
 > the asset ships stripped from v1.3.1 on (the pipeline runs strip). The
-> current release is v1.4.0; its GitHub Release asset will be updated
-> from measurement after publish. The previous v1.3.2 GitHub Release
-> asset `uya-agent-linux-x86_64` is 10,085,584 bytes (10.09 MB,
-> 2026-12-27); a local `make build STATIC=1` + `strip --strip-all`
-> measures 8,416,064 bytes (8.42 MB), and a local unstripped build is
-> 9,315,664 bytes (9.32 MB), still runnable on a machine with no
-> compiler. The older v1.3.0 asset shipped unstripped at 10,580,944 bytes
-> (10.58 MB); the published size drifts with the runner toolchain.
+> current v1.4.0 GitHub Release asset `uya-agent-linux-x86_64` is
+> 10,180,048 bytes (10.18 MB, 2026-12-29); the previous v1.3.2 GitHub
+> Release asset was 10,085,584 bytes (10.09 MB, 2026-12-27); a local
+> `make build STATIC=1` + `strip --strip-all` measures 8,416,064 bytes
+> (8.42 MB), and a local unstripped build is 9,315,664 bytes (9.32 MB),
+> still runnable on a machine with no compiler. The older v1.3.0 asset
+> shipped unstripped at 10,580,944 bytes (10.58 MB); the published size
+> drifts with the runner toolchain.
 
 **The constraint chain** — not showing off, just three constraints pushing
 downhill:

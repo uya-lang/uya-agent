@@ -1,8 +1,9 @@
 # 9 MB，一个文件，一个编程 Agent：连 TUI、沙箱和 TLS 都塞进去了
 
 > 给它一句话，它自己读文件、改文件、跑命令，循环到给出结论。
-> 而它本身只有一个静态二进制（上一版 v1.3.2 strip 后 10.09 MB /
-> 更早 v1.3.0 资产未 strip 10.58 MB）：拷到任何 x86-64 Linux 上就能跑，
+> 而它本身只有一个静态二进制（v1.4.0 strip 后 10.18 MB /
+> 上一版 v1.3.2 10.09 MB / 更早 v1.3.0 资产未 strip 10.58 MB）：
+> 拷到任何 x86-64 Linux 上就能跑，
 > **不要 node、不要 python、不要 glibc、不要容器**。
 
 官网：https://uya-lang.github.io/uya-agent/
@@ -42,18 +43,18 @@ uya-agent "把 hello.uya 的问候语改成 Hello, uya!"
 
 | | 常见做法 | uya-agent |
 |---|---|---|
-| 交付物 | 依赖树 + 入口脚本 | 单个 ELF（上一版 strip 后 10.09 MB，见下） |
+| 交付物 | 依赖树 + 入口脚本 | 单个 ELF（strip 后 10.18 MB，见下） |
 | 动态依赖 | 一堆 `.so` | `PT_INTERP` 0 条、`NEEDED` 0 条 |
 | 安装 | `npm i` / `pip install` / `docker pull` | `curl \| sh`，或手工 `curl -LO` + `chmod` |
 | 运行时 | 用户自己装 node / python | 编译器与标准库就在仓库的 `uya/` 里 |
 
 体积的口径（按发布产物说，不给单一小数）：GitHub Releases 上的
 `uya-agent-linux-x86_64` 从 v1.3.1 起按 strip 后口径发（流水线必 strip）。
-当前 v1.4.0 发布资产待发布后按实测更新；上一版 v1.3.2 发布资产是
-10,085,584 字节（10.09 MB，2026-12-27）；本机 `strip --strip-all` 实测
-8,416,064 字节（8.42 MB），未 strip 的本机构建是 9,315,664 字节。
-更早的 v1.3.0 的资产没 strip，是 10,580,944 字节（10.58 MB）；发布产物
-大小随 runner 工具链浮动。
+当前 v1.4.0 发布资产是 10,180,048 字节（10.18 MB，2026-12-29）；上一版
+v1.3.2 发布资产是 10,085,584 字节（10.09 MB，2026-12-27）；本机
+`strip --strip-all` 实测 8,416,064 字节（8.42 MB），未 strip 的本机构建
+是 9,315,664 字节。更早的 v1.3.0 的资产没 strip，是 10,580,944 字节
+（10.58 MB）；发布产物大小随 runner 工具链浮动。
 
 `make link-audit` 每次构建都核对「真的没有动态依赖」，不是文档里嘴上说说。
 `file` 看到的是 `statically linked`；`Dockerfile` 是 `FROM scratch`，
