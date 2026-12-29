@@ -42,6 +42,15 @@ ELF 里未定义的 weak 声明解析为 0，代码也照 0 判断，所以 Linu
 
 编译器 0.11.0 已经为 `__APPLE__` 生成了 `dlsym(RTLD_DEFAULT, …)` 版本，旧版没有，
 所以这里对旧版生成的产物做文本替换，换成同样的 dlsym 版本。
+
+## 另一处：macOS libSystem 桥接（mmap / unlink 族）
+
+随仓编译器是上游 v0.11.0（2026-10-23），早于上游 76e0b307 / 00d0cd67，生成的
+`uya_part1_types.h` 缺 8 个 Darwin libSystem 桥接：
+`uya_macos_mmap` / `munmap` / `mprotect` / `unlink` / `mkdir` / `rmdir` /
+`rename` / `dup`。macOS 目标生成的 C 会调用它们，交叉编译直接报
+「call to undeclared function」。本脚本按上游原文补上（dlsym 解析 libSystem），
+按函数是否存在判断幂等；`--macos-wrappers` 只做这一段、只改头文件。
 """
 
 import re
@@ -138,14 +147,186 @@ def fix_pipeline_hook(root: Path) -> int:
     return 1
 
 
+WRAPPER_MARKER = "UYA_DARWIN_MACOS_SYSCALL_WRAPPERS"
+WRAPPER_NAMES = [
+    "uya_macos_unlink",
+    "uya_macos_mkdir",
+    "uya_macos_rmdir",
+    "uya_macos_rename",
+    "uya_macos_dup",
+    "uya_macos_mmap",
+    "uya_macos_munmap",
+    "uya_macos_mprotect",
+]
+WRAPPER_ANCHOR = (
+    "#endif\n#if defined(_WIN32) || defined(UYA_TARGET_WINDOWS)\n"
+)
+
+# 上游 76e0b307 / 00d0cd67 的 typedef 原文。off_t 在生成头文件的 APPLE 守卫块
+# 里由 <sys/stat.h> 提供（锚点在该 include 之后），与上游原文保持一致。
+WRAPPER_TYPEDEFS = [
+    "typedef void *(*uya_macos_mmap_fn)(void *, size_t, int, int, int, off_t);",
+    "typedef int (*uya_macos_munmap_fn)(void *, size_t);",
+    "typedef int (*uya_macos_mprotect_fn)(void *, size_t, int);",
+    "typedef int (*uya_macos_path2_i_fn)(const char *, const char *);",
+    "typedef int (*uya_macos_path_mode_i_fn)(const char *, int);",
+]
+
+# 上游 76e0b307 / 00d0cd67 的 8 个桥接函数原文（逐字照抄）。
+# 行宽豁免：下面每行都是上游生成的 C 原文（静态字符串），拆行会改变生成代码
+# 的字节内容；本仓 lint-size 只量 .uya，这里仅为记录口径。
+WRAPPER_BODIES = {
+    "uya_macos_unlink": """\
+static struct err_union_int32_t uya_macos_unlink(const char *pathname) {
+    static uya_macos_path_i_fn real_unlink = (uya_macos_path_i_fn)0;
+    if (real_unlink == (uya_macos_path_i_fn)0) real_unlink = (uya_macos_path_i_fn)dlsym((void *)-1, "unlink");
+    if (real_unlink == (uya_macos_path_i_fn)0) return uya_macos_err_i32(78);
+    int ret = real_unlink(pathname);
+    if (ret == -1) return uya_macos_err_i32(uya_macos_errno_value());
+    return uya_macos_ok_i32(ret);
+}
+""",
+    "uya_macos_mkdir": """\
+static struct err_union_int32_t uya_macos_mkdir(const char *pathname, int32_t mode) {
+    static uya_macos_path_mode_i_fn real_mkdir = (uya_macos_path_mode_i_fn)0;
+    if (real_mkdir == (uya_macos_path_mode_i_fn)0) real_mkdir = (uya_macos_path_mode_i_fn)dlsym((void *)-1, "mkdir");
+    if (real_mkdir == (uya_macos_path_mode_i_fn)0) return uya_macos_err_i32(78);
+    int ret = real_mkdir(pathname, (int)mode);
+    if (ret == -1) return uya_macos_err_i32(uya_macos_errno_value());
+    return uya_macos_ok_i32(ret);
+}
+""",
+    "uya_macos_rmdir": """\
+static struct err_union_int32_t uya_macos_rmdir(const char *pathname) {
+    static uya_macos_path_i_fn real_rmdir = (uya_macos_path_i_fn)0;
+    if (real_rmdir == (uya_macos_path_i_fn)0) real_rmdir = (uya_macos_path_i_fn)dlsym((void *)-1, "rmdir");
+    if (real_rmdir == (uya_macos_path_i_fn)0) return uya_macos_err_i32(78);
+    int ret = real_rmdir(pathname);
+    if (ret == -1) return uya_macos_err_i32(uya_macos_errno_value());
+    return uya_macos_ok_i32(ret);
+}
+""",
+    "uya_macos_rename": """\
+static struct err_union_int32_t uya_macos_rename(const char *oldpath, const char *newpath) {
+    static uya_macos_path2_i_fn real_rename = (uya_macos_path2_i_fn)0;
+    if (real_rename == (uya_macos_path2_i_fn)0) real_rename = (uya_macos_path2_i_fn)dlsym((void *)-1, "rename");
+    if (real_rename == (uya_macos_path2_i_fn)0) return uya_macos_err_i32(78);
+    int ret = real_rename(oldpath, newpath);
+    if (ret == -1) return uya_macos_err_i32(uya_macos_errno_value());
+    return uya_macos_ok_i32(ret);
+}
+""",
+    "uya_macos_dup": """\
+static struct err_union_int32_t uya_macos_dup(int32_t oldfd) {
+    static uya_macos_sig_i_fn real_dup = (uya_macos_sig_i_fn)0;
+    if (real_dup == (uya_macos_sig_i_fn)0) real_dup = (uya_macos_sig_i_fn)dlsym((void *)-1, "dup");
+    if (real_dup == (uya_macos_sig_i_fn)0) return uya_macos_err_i32(78);
+    int ret = real_dup((int)oldfd);
+    if (ret == -1) return uya_macos_err_i32(uya_macos_errno_value());
+    return uya_macos_ok_i32(ret);
+}
+""",
+    "uya_macos_mmap": """\
+static void *uya_macos_mmap(void *addr, size_t length, int32_t prot, int32_t flags, int32_t fd, int64_t offset) {
+    static uya_macos_mmap_fn real_mmap = (uya_macos_mmap_fn)0;
+    if (real_mmap == (uya_macos_mmap_fn)0) real_mmap = (uya_macos_mmap_fn)dlsym((void *)-1, "mmap");
+    if (real_mmap == (uya_macos_mmap_fn)0) return (void *)-1;
+    return real_mmap(addr, (size_t)length, (int)prot, (int)flags, (int)fd, (off_t)offset);
+}
+""",
+    "uya_macos_munmap": """\
+static int32_t uya_macos_munmap(void *addr, size_t length) {
+    static uya_macos_munmap_fn real_munmap = (uya_macos_munmap_fn)0;
+    if (real_munmap == (uya_macos_munmap_fn)0) real_munmap = (uya_macos_munmap_fn)dlsym((void *)-1, "munmap");
+    if (real_munmap == (uya_macos_munmap_fn)0) return -1;
+    return (int32_t)real_munmap(addr, (size_t)length);
+}
+""",
+    "uya_macos_mprotect": """\
+static int32_t uya_macos_mprotect(void *addr, size_t length, int32_t prot) {
+    static uya_macos_mprotect_fn real_mprotect = (uya_macos_mprotect_fn)0;
+    if (real_mprotect == (uya_macos_mprotect_fn)0) real_mprotect = (uya_macos_mprotect_fn)dlsym((void *)-1, "mprotect");
+    if (real_mprotect == (uya_macos_mprotect_fn)0) return -1;
+    return (int32_t)real_mprotect(addr, (size_t)length, (int)prot);
+}
+""",
+}
+
+
+def has_wrapper(text: str, name: str) -> bool:
+    """头文件里是否已经有该桥接函数的 static 定义。"""
+    pat = r"static [^\n]*\b" + re.escape(name) + r"\("
+    return re.search(pat, text) is not None
+
+
+def add_macos_wrappers(root: Path) -> int:
+    """给旧编译器生成的 uya_part1_types.h 补 8 个 Darwin libSystem 桥接。
+
+    返回新增的函数个数；已齐（幂等）返回 0；找不到锚点或自检失败退出码 3。
+    """
+    path = root / "uya_part1_types.h"
+    if not path.is_file():
+        return 0
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    missing = [n for n in WRAPPER_NAMES if not has_wrapper(text, n)]
+    if not missing:
+        return 0
+    if text.count(WRAPPER_ANCHOR) != 1:
+        sys.stderr.write(
+            "fix_darwin_headers: uya_part1_types.h 缺唯一的 "
+            "WIN 守卫锚点，无法补 macOS 桥接\n"
+        )
+        sys.exit(3)
+    # 先检查前置 typedef 是否齐全（path_i / sig_i 由编译器老版本已有）。
+    for pre in ("uya_macos_path_i_fn", "uya_macos_sig_i_fn"):
+        if f"(*{pre})" not in text:
+            sys.stderr.write(
+                f"fix_darwin_headers: 缺前置 typedef {pre}，"
+                "无法补 macOS 桥接\n"
+            )
+            sys.exit(3)
+    block = [
+        f"/* {WRAPPER_MARKER}: 见 "
+        "testdata/macos/fix_darwin_headers.py */\n"
+    ]
+    for line in WRAPPER_TYPEDEFS:
+        name = line.split("(*")[1].split(")")[0]
+        if f"(*{name})" not in text:
+            block.append(line + "\n")
+    for name in WRAPPER_NAMES:
+        if name in missing:
+            block.append(WRAPPER_BODIES[name])
+    new_text = text.replace(WRAPPER_ANCHOR, "".join(block) + WRAPPER_ANCHOR, 1)
+    still = [n for n in WRAPPER_NAMES if not has_wrapper(new_text, n)]
+    if still:
+        sys.stderr.write(
+            "fix_darwin_headers: macOS 桥接自检失败，缺: "
+            + ", ".join(still) + "\n"
+        )
+        sys.exit(3)
+    path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
+    return len(missing)
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        sys.stderr.write("用法: fix_darwin_headers.py <生成物目录>\n")
+    args = list(argv[1:])
+    only_wrappers = False
+    if args and args[0] == "--macos-wrappers":
+        only_wrappers = True
+        args = args[1:]
+    if len(args) != 1:
+        sys.stderr.write(
+            "用法: fix_darwin_headers.py [--macos-wrappers] <生成物目录>\n"
+        )
         return 2
-    root = Path(argv[1])
+    root = Path(args[0])
     if not root.is_dir():
         sys.stderr.write(f"fix_darwin_headers: 目录不存在: {root}\n")
         return 2
+    if only_wrappers:
+        added = add_macos_wrappers(root)
+        print(f"fix_darwin_headers: macOS 桥接 +{added}（{root}）")
+        return 0
     touched = 0
     for path in sorted(root.rglob("*")):
         if path.suffix not in (".h", ".c") or not path.is_file():
@@ -163,7 +344,11 @@ def main(argv: list[str]) -> int:
         )
         touched += 1
     hook = fix_pipeline_hook(root)
-    print(f"fix_darwin_headers: 处理 {touched} 个文件（{root}）, 钩子 {hook}")
+    wrappers = add_macos_wrappers(root)
+    print(
+        f"fix_darwin_headers: 处理 {touched} 个文件（{root}）, "
+        f"钩子 {hook}, 桥接 +{wrappers}"
+    )
     return 0
 
 
