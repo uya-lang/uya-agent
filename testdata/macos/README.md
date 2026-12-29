@@ -36,10 +36,10 @@ build/macos/uya-agent: Mach-O 64-bit x86_64 executable, flags:<NOUNDEFS|DYLDLINK
 Linux 的 `build/uyacache`、另一个 arch 的缓存混用，增量 make 会拿错平台的 `.o` 去
 链接 —— 两个 arch 的 struct 布局大多一致，链接期一声不响，跑到运行期才炸。
 
-### 1.1 `zig-darwin-cc.sh` 干的两件事
+### 1.1 `zig-darwin-cc.sh` 干的几件事
 
 它被当作 `CC_DRIVER` 交给编译器（`resolve_cc_driver()` 优先看 `CC_DRIVER`），
-每次 cc 调用前做两处幂等修补，然后 `exec zig cc "$@"`：
+每次 cc 调用前做几处幂等修补，然后 `exec zig cc "$@"`：
 
 1. **Mach-O 的符号下划线前缀**。uya 生成的头文件 `uya_part1_types.h` 里，libc 桥
    接写成 `extern … fn uya_host_write(…) __asm__("write");`。Mach-O 的 C 符号自带
@@ -56,6 +56,15 @@ Linux 的 `build/uyacache`、另一个 arch 的缓存混用，增量 make 会拿
    `Abort trap: 6`（见 §3）。脚本对「本次要编译的那个 `.c`」跑现成的
    `testdata/win_fix_shift_ub.py`（Windows 目标早就踩过同一条），生成物可重复
    生成，改它不动源码语义。
+3. **旧编译器缺的 macOS libSystem 桥接**。随仓编译器是上游 **v0.11.0**
+   （2026-10-23），早于上游 `76e0b307`（mmap 族）与 `00d0cd67`（unlink /
+   mkdir / rmdir / rename / dup），生成的 `uya_part1_types.h` 不含这 8 个
+   `uya_macos_*` 静态包装 ⇒ macOS 目标报 `call to undeclared function`。
+   `fix_darwin_headers.py` 在 WIN 守卫前按上游原文补齐 typedef 与函数体
+   （dlsym 解析 libSystem，失败返回 `MAP_FAILED` / `-1` / `ENOSYS(78)`），
+   按「函数是否已存在」判幂等；`--macos-wrappers` 只做这一段，独立于
+   §1 里 `UYA_DARWIN_HOST_RENAME` 的守卫，由 `zig-darwin-cc.sh` 在 flock
+   内每次调用。
 
 ## 2. 跑：macOS 上的自测判据
 
@@ -402,6 +411,11 @@ Apple Silicon（arm64）真机，`macos-13` 是 Intel（x86_64）。
 * **版本必须钉 0.16.0**：本机 PATH 上的 `zig` 是 0.17.0-dev，`make macos` 直接
   构建失败 —— 这不是 CI 特有毛病，是「换 zig 版本 = 换一套 C 前端」，见 Makefile
   注释 ④。
+* **旧编译器缺 8 个 macOS 桥接**：随仓 `uya/bin/uya-real` 是 v0.11.0，不含上游
+  `76e0b307` / `00d0cd67` 生成的 `uya_macos_mmap` 族包装，ubuntu 上的交叉编译
+  会红在 `call to undeclared function`。构建时由 `zig-darwin-cc.sh` 在 flock 内
+  调 `fix_darwin_headers.py`（`--macos-wrappers` 或整份）把 8 个包装补进生成头
+  文件，详见 §1.1 第 3 条；不需要改编译器二进制。
 * **Intel 档换过镜像**：原来写 `macos-13`，但 run #5–#8 里它**排了半小时没分到
   runner**（同一时刻 `macos-14` 8 秒就分到了）—— macOS 13 那批确实在退役，
   改成 Intel 的接班镜像 `macos-15-intel`。它同样只是把 §4 那份 x86_64 证据变成

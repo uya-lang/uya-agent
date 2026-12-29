@@ -1,7 +1,7 @@
 #!/bin/sh
 # 用途：作为 Uya 的 CC_DRIVER 使用，包装 zig cc 以便交叉编译 macOS 目标。
 #
-# 四件事，都在**生成物**上做，源码与编译器一字不动，然后把参数原样交给 zig cc：
+# 五件事，都在**生成物**上做，源码与编译器一字不动，然后把参数原样交给 zig cc：
 #
 # ① Mach-O 的下划线前缀。uya 生成的头文件 uya_part1_types.h 里，libc 桥接符号写成
 #    __asm__("write")，这会绕过 Mach-O 的自动下划线前缀，链接时找不到 _write。
@@ -26,6 +26,12 @@
 #    错位（CI 上 <home> 列出来是 `f:emory` / `f:?4`，sessions/ 直接不出现）。
 #    arm64 上两种符号都是 64 位布局，所以只有 intel 中招。见
 #    testdata/macos/fix_readdir_inode64.py（先取 INODE64，取不到再退回老符号）。
+#
+# ⑤ 随仓编译器是上游 v0.11.0（2026-10-23），早于上游 76e0b307 / 00d0cd67，生成的
+#    uya_part1_types.h 缺 8 个 Darwin libSystem 桥接（uya_macos_mmap / munmap /
+#    mprotect / unlink / mkdir / rmdir / rename / dup），macOS 目标编译报
+#    「call to undeclared function」。由 fix_darwin_headers.py --macos-wrappers
+#    按上游原文补齐；按函数存在判断幂等，独立于 ③ 的 rename 守卫每次运行。
 #
 # 用法：CC_DRIVER="$PWD/testdata/macos/zig-darwin-cc.sh" TARGET_TRIPLE=x86_64-macos …
 set -e
@@ -75,6 +81,13 @@ if [ -n "$CACHE" ]; then
     # 生成整份产物，所以不能靠哨兵文件，否则第二次构建会跳过修补。
     if ! grep -q UYA_DARWIN_HOST_RENAME "$CACHE/uya_part1_types.h"; then
         python3 "$ROOT/testdata/macos/fix_darwin_headers.py" "$CACHE" >/dev/null
+    fi
+    # ⑤ 旧编译器的 macOS libSystem 桥接（mmap/unlink 族）。独立于 ③ 的守卫：
+    # 即使 rename 已补过也可能还缺桥接；脚本按函数存在判断幂等。
+    if ! grep -q 'static void \*uya_macos_mmap(' \
+        "$CACHE/uya_part1_types.h"; then
+        python3 "$ROOT/testdata/macos/fix_darwin_headers.py" \
+            --macos-wrappers "$CACHE" >/dev/null
     fi
     # ② 本次的 .c 里的常量拆半左移（只认编译步：argv 里有 -c 才动手）
     is_compile=0
