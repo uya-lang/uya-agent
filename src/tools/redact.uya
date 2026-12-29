@@ -1,12 +1,16 @@
-// src/tools/redact.uya — 工具输出里的环境变量脱敏（按变量名）
+// src/tools/redact.uya — 输出脱敏的唯一规则层（环境变量 + token + JSON）
 //
-// 本文件：`redact_buf`（就地脱敏一段输出）、`redact_text`（脱敏写进另一个
-//   Buf）、`redact_name_is_secret`（这个变量名的值该不该藏）。bash 工具的
-//   stdout/stderr 在拼进工具结果（于是进会话记录与日志）之前过一遍这里。
-// 不变量：① 只认行首的 `[export |declare -x ]NAME=VALUE`：NAME 敏感且 VALUE
-//   非空时，`=` 之后到行尾**整段**换成 `***`（值里再有 `=` 也一并盖掉，
-//   不留尾巴）；其余行逐字节原样；② 申请不到内存时**不放行**原文：整段换成
-//   一行说明（fail closed）；③ 纯函数，不读环境、不碰全局状态。
+// 本文件：`redact_buf` / `redact_text`（按逻辑行脱敏文本）、`redact_json_text`
+//   （只改 JSON 字符串字面量内部的脱敏）、`redact_json_buf`（同上的就地版）、
+//   `redact_name_is_secret`（这个变量名的值该不该藏）。bash 工具的 stdout/stderr、
+//   会话日志与出站请求体都过这里。
+// 不变量：① 行首 `[export |declare -x ]NAME=VALUE` 且 NAME 敏感、VALUE 非空时，
+//   `=` 之后到行尾**整段**换成 `***`（最高优先级）；否则逐段盖字面量 token
+//   （sk- / gh*_ / github_pat_ / AKIA / Bearer / 私钥块，见 rd_emit_line）；
+//   其余字节逐字节原样；② 一切替换都是固定 `***` 且规则幂等（`***` 不匹配任何
+//   前缀）；③ 申请不到内存时**不放行**原文（fail closed）；④ JSON 版只在字符串
+//   字面量内部改字节、不切开转义对、结果仍是合法 JSON；⑤ 纯函数，不读环境、
+//   不碰全局状态。
 // 依赖：foundation/bufx（`Buf`、`buf_append*`、`bufx_*`）。
 // 命名：对外 `redact_*`；私有 `rd_*`；常量 `RD_*`。
 
@@ -14,6 +18,26 @@
 const RD_MASK: &const byte = "***";
 // 申请不到内存时代替整段输出的说明
 const RD_FAILED: &const byte = "[output withheld: out of memory]\n";
+
+// 字面量 token 前缀（`sk-` 与 GitHub 系）：后接至少 8 个 token 字符
+const RD_TOK_MIN: usize = 8;
+const RD_TOK_PRE_N: usize = 7;
+const RD_TOK_PRE: [&const byte: 7] = [
+    "sk-" as &const byte,
+    "ghp_" as &const byte,
+    "gho_" as &const byte,
+    "ghu_" as &const byte,
+    "ghs_" as &const byte,
+    "ghr_" as &const byte,
+    "github_pat_" as &const byte,
+];
+// AWS access key id：`AKIA` + 16 位大写字母/数字；私钥块起止标记
+const RD_AKIA_MIN: usize = 16;
+const RD_PK_BEGIN: &const byte = "-----BEGIN ";
+const RD_PK_END: &const byte = "-----END ";
+const RD_PK_KEY: &const byte = "PRIVATE KEY-----";
+// JSON 字符串里的换行在序列化后就是这两个字节
+const RD_JSON_NL: &const byte = "\\n";
 
 // 可以「粘在别的字母后面」的敏感词（全大写；GITHUBTOKEN / OAUTH / OPENAIAPIKEY）。
 // KEY 不在这里：它只认整段（见 rd_seg_secret），否则 MONKEY / TURKEY 要被误伤。
@@ -184,22 +208,211 @@ fn rd_copy(out: &Buf, t: &const byte, from: usize, len: usize) bool {
     return buf_append(out, &t[from] as &const byte, len);
 }
 
+// token 字符：字母 / 数字 / 下划线 / 连字符（`sk-FAKE-0000` 这类要整体吞吐）
+fn rd_is_tok_char(c: byte) bool {
+    if rd_is_name_char(c) {
+        return true;
+    }
+    return c == 45 as byte;
+}
+
+// 大写字母或数字（AWS key id 的字符集）
+fn rd_is_upper_alnum(c: byte) bool {
+    if c >= 65 as byte && c <= 90 as byte {
+        return true;
+    }
+    return c >= 48 as byte && c <= 57 as byte;
+}
+
+// 左边界：前缀前一个字节不能是字母/数字/下划线（行首也算干净）
+fn rd_left_ok(t: &const byte, s: usize, p: usize) bool {
+    if p <= s {
+        return true;
+    }
+    return !rd_is_name_char(t[p - 1]);
+}
+
+// t[s..e) 里是否有字面量 lit；找到返回首偏移，找不到 -1
+fn rd_find_lit(t: &const byte, s: usize, e: usize, lit: &const byte) isize {
+    const k: usize = bufx_cstr_len(lit);
+    if k == 0 || e < s || e - s < k {
+        return -1;
+    }
+    var i: usize = s;
+    while i + k <= e {
+        if rd_starts(t, i, e, lit) {
+            return i as isize;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// 行内有 `-----BEGIN ... PRIVATE KEY-----`（起止在同一行）
+fn rd_pk_begin(t: &const byte, s: usize, e: usize) bool {
+    const at: isize = rd_find_lit(t, s, e, RD_PK_BEGIN);
+    if at < 0 {
+        return false;
+    }
+    const from: usize = (at as usize) + bufx_cstr_len(RD_PK_BEGIN);
+    return rd_find_lit(t, from, e, RD_PK_KEY) >= 0;
+}
+
+// 行内有 `-----END ... PRIVATE KEY-----`
+fn rd_pk_end(t: &const byte, s: usize, e: usize) bool {
+    const at: isize = rd_find_lit(t, s, e, RD_PK_END);
+    if at < 0 {
+        return false;
+    }
+    const from: usize = (at as usize) + bufx_cstr_len(RD_PK_END);
+    return rd_find_lit(t, from, e, RD_PK_KEY) >= 0;
+}
+
+// t[p..e) 若以 pre 开头且后接 >= minrun 个 token 字符（左边界干净）
+// → 返回整个 span 的终点；否则 0
+fn rd_pre_span(t: &const byte, s: usize, p: usize, e: usize,
+               pre: &const byte, minrun: usize) usize {
+    if !rd_left_ok(t, s, p) || !rd_starts(t, p, e, pre) {
+        return 0;
+    }
+    const from: usize = p + bufx_cstr_len(pre);
+    var q: usize = from;
+    while q < e && rd_is_tok_char(t[q]) {
+        q = q + 1;
+    }
+    if q - from < minrun {
+        return 0;
+    }
+    return q;
+}
+
+// t[p..e) 命中 sk-/gh*_/github_pat_ 前缀之一 → 整个 span 的终点；否则 0
+fn rd_pre_tok_span(t: &const byte, s: usize, p: usize, e: usize) usize {
+    var i: usize = 0;
+    while i < RD_TOK_PRE_N {
+        const q: usize = rd_pre_span(t, s, p, e, RD_TOK_PRE[i], RD_TOK_MIN);
+        if q > 0 {
+            return q;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// t[p..e) 是 `AKIA` + >=16 位 [A-Z0-9]（左边界干净）→ 整个 span 的终点
+fn rd_akia_span(t: &const byte, s: usize, p: usize, e: usize) usize {
+    if !rd_left_ok(t, s, p)
+        || !rd_starts(t, p, e, "AKIA" as &const byte) {
+        return 0;
+    }
+    const from: usize = p + 4;
+    var q: usize = from;
+    while q < e && rd_is_upper_alnum(t[q]) {
+        q = q + 1;
+    }
+    if q - from < RD_AKIA_MIN {
+        return 0;
+    }
+    return q;
+}
+
+// t[p..e) 是 `Bearer `（忽略大小写）+ >=8 个 token 字符 → 整个 span 的终点
+fn rd_bearer_span(t: &const byte, s: usize, p: usize, e: usize) usize {
+    const w: &const byte = "BEARER " as &const byte;
+    const k: usize = bufx_cstr_len(w);
+    if e < p || e - p < k {
+        return 0;
+    }
+    var i: usize = 0;
+    while i < k {
+        if rd_up(t[p + i]) != w[i] {
+            return 0;
+        }
+        i = i + 1;
+    }
+    const from: usize = p + k;
+    var q: usize = from;
+    while q < e && rd_is_tok_char(t[q]) {
+        q = q + 1;
+    }
+    if q - from < RD_TOK_MIN {
+        return 0;
+    }
+    return q;
+}
+
+// 一行 t[s..e) 的字面量 token 脱敏：命中段换 `***`，其余逐字节原样。
+// 返回 false = 内存不够（out 不可信）。
+fn rd_line_tokens(t: &const byte, s: usize, e: usize, out: &Buf) bool {
+    var i: usize = s;
+    var q: usize = s;
+    while i < e {
+        var end: usize = rd_pre_tok_span(t, s, i, e);
+        if end == 0 {
+            end = rd_akia_span(t, s, i, e);
+        }
+        if end == 0 {
+            end = rd_bearer_span(t, s, i, e);
+        }
+        if end > 0 {
+            if !rd_copy(out, t, q, i - q)
+                || !buf_append_cstr(out, RD_MASK) {
+                return false;
+            }
+            i = end;
+            q = end;
+            continue;
+        }
+        i = i + 1;
+    }
+    return rd_copy(out, t, q, e - q);
+}
+
+// 一行 t[s..e) 的输出：私钥块整行盖；否则行首敏感赋值盖值；否则盖 token。
+// `in_pk` 跨行保留私钥块状态（begin 进入、end 退出；同一行都有就当场退）。
+fn rd_emit_line(t: &const byte, s: usize, e: usize, out: &Buf,
+                in_pk: &bool) bool {
+    if in_pk[0] {
+        if !buf_append_cstr(out, RD_MASK) {
+            return false;
+        }
+        if rd_pk_end(t, s, e) {
+            in_pk[0] = false;
+        }
+        return true;
+    }
+    const v: usize = rd_secret_value_at(t, s, e);
+    if v > 0 {
+        // 行首敏感赋值优先级最高：`NAME=` 保留，值整段换成 `***`。
+        // 若值里开始了一个私钥块（少见），仍把跨行状态接上。
+        if rd_pk_begin(t, s, e) && !rd_pk_end(t, s, e) {
+            in_pk[0] = true;
+        }
+        return rd_copy(out, t, s, v - s)
+            && buf_append_cstr(out, RD_MASK);
+    }
+    if rd_pk_begin(t, s, e) {
+        if !buf_append_cstr(out, RD_MASK) {
+            return false;
+        }
+        if !rd_pk_end(t, s, e) {
+            in_pk[0] = true;
+        }
+        return true;
+    }
+    return rd_line_tokens(t, s, e, out);
+}
+
 // 把 t[0..n) 逐行脱敏后写进 out；返回 false = 内存不够（out 不可信）
 export fn redact_text(t: &const byte, n: usize, out: &Buf) bool {
+    var in_pk: bool = false;
     var s: usize = 0;
     while s < n {
         var e: usize = s;
         while e < n && t[e] != 10 as byte {
             e = e + 1;
         }
-        const v: usize = rd_secret_value_at(t, s, e);
-        var good: bool = false;
-        if v > 0 {
-            good = rd_copy(out, t, s, v - s) && buf_append_cstr(out, RD_MASK);
-        } else {
-            good = rd_copy(out, t, s, e - s);
-        }
-        if !good {
+        if !rd_emit_line(t, s, e, out, &in_pk) {
             return false;
         }
         if e < n && !buf_append_byte(out, 10) {
@@ -227,4 +440,120 @@ export fn redact_buf(b: &Buf) void {
     } else {
         _ = buf_append_cstr(b, RD_FAILED);
     }
+}
+
+// 串内：从 i 起这一「逻辑行」的终点（不含终止符，终止符由调用方原样写）。
+// 终止符 = 未转义的收尾引号 / `\n` 转义对 / 裸换行 / 记录末尾；
+// 其余转义对（`\"` `\\` `\u0001` …）整对跨过。
+fn rd_json_line_end(t: &const byte, n: usize, i: usize) usize {
+    var p: usize = i;
+    while p < n {
+        const c: byte = t[p];
+        if c == 34 as byte || c == 10 as byte {
+            return p;
+        }
+        if c == 92 as byte {
+            if p + 1 >= n {
+                return n;
+            }
+            if t[p + 1] == 110 as byte {
+                return p;
+            }
+            p = p + 2;
+            continue;
+        }
+        p = p + 1;
+    }
+    return n;
+}
+
+// 串内：逐个逻辑行过规则写进 out；停在收尾引号上（引号交回调用方写）。
+// `in_pk` 跨逻辑行保留私钥块状态（一个 JSON 字符串里可能有多行块）。
+fn rd_json_string(t: &const byte, n: usize, i: &usize, out: &Buf,
+                  in_pk: &bool) bool {
+    in_pk[0] = false;               // 每个 JSON 字符串各算一份独立文本
+    while i[0] < n {
+        const c: byte = t[i[0]];
+        if c == 34 as byte {
+            return true;
+        }
+        const e: usize = rd_json_line_end(t, n, i[0]);
+        if !rd_emit_line(t, i[0], e, out, in_pk) {
+            return false;
+        }
+        i[0] = e;
+        if i[0] >= n || t[i[0]] == 34 as byte {
+            continue;
+        }
+        if t[i[0]] == 92 as byte {
+            // 逻辑行终止符：`\n` 转义对（原样写回，不参与规则匹配）
+            if !buf_append_cstr(out, RD_JSON_NL) {
+                return false;
+            }
+            i[0] = i[0] + 2;
+            continue;
+        }
+        // 裸换行（输入不是合法 JSON 时的容错路径）：原样写回
+        if !buf_append_byte(out, 10) {
+            return false;
+        }
+        i[0] = i[0] + 1;
+    }
+    return true;
+}
+
+// JSON 文档 t[0..n) → 脱敏后的同文档写进 out（out 由调用方备）。只在 JSON
+// 字符串字面量内部改字节；串外结构字节逐字节原样。返回 false = 内存不够
+// （out 不可信，调用方必须丢弃）。
+export fn redact_json_text(t: &const byte, n: usize, out: &Buf) bool {
+    var i: usize = 0;
+    var in_pk: bool = false;
+    while i < n {
+        const c: byte = t[i];
+        if c != 34 as byte {
+            if !buf_append_byte(out, c) {
+                return false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if !buf_append_byte(out, 34) {
+            return false;
+        }
+        i = i + 1;
+        if !rd_json_string(t, n, &i, out, &in_pk) {
+            return false;
+        }
+        if i < n && t[i] == 34 as byte {
+            if !buf_append_byte(out, 34) {
+                return false;
+            }
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+// 就地脱敏 JSON：b 的内容换成 redact_json_text 的结果（成功才换）；失败则清空
+// b（fail closed：不留原文给粗心的调用方）并返回 false。空缓冲视为成功。
+export fn redact_json_buf(b: &Buf) bool {
+    if b.len == 0 {
+        return true;
+    }
+    var tmp: Buf = buf_new(b.len + 16);
+    defer { buf_free(&tmp); }
+    if !buf_valid(&tmp)
+        || !redact_json_text(b.ptr as &const byte, b.len, &tmp) {
+        buf_reset(b);               // fail closed：不留原文给粗心的调用方
+        return false;
+    }
+    const op: &byte = b.ptr;
+    const oc: usize = b.cap;
+    b.ptr = tmp.ptr;
+    b.len = tmp.len;
+    b.cap = tmp.cap;
+    tmp.ptr = op;
+    tmp.len = 0;
+    tmp.cap = oc;
+    return true;
 }

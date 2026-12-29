@@ -1,0 +1,397 @@
+// src/selftest/st_redact_egress.uya — 出站脱敏（出口E）的自测轮
+//
+// 本文件：`redact_egress_round` —— 五条腿：① 三协议（chat / responses /
+//   anthropic）请求体过闸：敏感赋值、裸 token、私钥块都盖掉，PATH 原样，
+//   结果仍是合法 JSON；② 干净请求过闸前后字节不变 + 幂等；③ 历史不被改动；
+//   ④ OOM 时 fail closed + 失败码常量；⑤ 大量短赋值时按
+//   `request_bytes_needed` 开的缓冲不溢出。
+// 不变量：① 假值一律 `sk-FAKE-0000` 这类夹具串，不读真环境、
+//   不联网、不 fork；② 断言只看构好的请求体字节与 `History` 本身；③ 红了逐条
+//   点名、不早退；④ 不重复 `tools/redact.uya` 的规则细节（那是 REDACT 轮的
+//   事），这里只钉「请求体这个出口」。
+// 依赖：见锚点 selftest.uya 的文件头（合并命名空间，无本地 use）；
+//   `agent/ag_egress`（`agent_egress_redact_buf`）、`agent/ag_tools_schema`
+//   （`build_model_request` / `request_bytes_needed` / `REQ_BUILD_FAIL_*`）、
+//   `agent/ag_config`（`cfg_default` / `cfg_free` / `hist_init` / `hist_push*` /
+//   `msg_at`）、`tools/redact`（`redact_json_buf`）、`st_tty_sse`（`ty_fail`）、
+//   `foundation/jsonx`（`js_parse` / `arena_init`）。
+// 命名：对外 `redact_egress_round`；私有 `rde_*`；常量 `RDE_*`。
+
+// OOM 夹具的假容量（1<<61）：与 st_redact_jobs.uya 腿J 同款 —— len/cap 改成它
+// 之后下一次分配必须失败。
+const RDE_OOM_CAP: usize = 2305843009213693952;
+// 假密钥原值：出现在任何一份出站请求体里就是红。
+const RDE_LEAK: &const byte = "sk-FAKE-0000" as &const byte;
+// 敏感赋值的原文（行首形态）与它脱敏后的形状。
+const RDE_ASSIGN: &const byte =
+    "OPENAI_API_KEY=sk-FAKE-0000" as &const byte;
+const RDE_ASSIGN_MASK: &const byte =
+    "OPENAI_API_KEY=***" as &const byte;
+// 无关行：必须逐字节原样留在请求体里。
+const RDE_PLAIN: &const byte = "PATH=/usr/bin:/bin" as &const byte;
+// 固定掩码。
+const RDE_MASK: &const byte = "***" as &const byte;
+// 私钥块的起止行（假内容）：整块必须被盖掉。
+const RDE_PK_BEGIN: &const byte =
+    "-----BEGIN RSA PRIVATE KEY-----" as &const byte;
+const RDE_PK_END: &const byte =
+    "-----END RSA PRIVATE KEY-----" as &const byte;
+
+// 一段字节是不是合法 JSON（拿本仓解析器判，不靠肉眼）
+fn rde_json_ok(p: &const byte, n: usize) bool {
+    const raw: &void = malloc(1 << 20);
+    if ((raw as &byte) as usize) == 0 {
+        return false;
+    }
+    defer { free(raw); }
+    var arena: Arena = Arena{ buffer: null, size: 0, used: 0 };
+    arena_init(&arena, raw as &byte, 1 << 20);
+    var root: JsonValue = JsonValue.json_null();
+    return js_parse(&arena, p, n, &root);
+}
+
+// 一条历史消息的正文里有没有字面量 lit（「历史没被改」的断言用）
+fn rde_msg_has(h: &const History, i: usize, lit: &const byte,
+                n: usize) bool {
+    if i >= h.len {
+        return false;
+    }
+    const m: &const Msg = msg_at(h, i);
+    if n == 0 || m.text_len < n {
+        return false;
+    }
+    var i2: usize = 0;
+    while i2 + n <= m.text_len {
+        if bufx_mem_eq(m.text + i2, lit, n) {
+            return true;
+        }
+        i2 = i2 + 1;
+    }
+    return false;
+}
+
+// 造一份含敏感内容的夹具历史：user 一条赋值、tool 一条裸 token + 私钥块 +
+// 无关行；assistant 的 tool_calls 只为让 tool 消息配对（三协议都收）。
+fn rde_secret_history(h: &History) bool {
+    if !hist_push(h, ROLE_SYSTEM, "SYS-REDEGR" as &const byte, 10) {
+        return false;
+    }
+    if !hist_push(h, ROLE_USER, RDE_ASSIGN,
+                  bufx_cstr_len(RDE_ASSIGN)) {
+        return false;
+    }
+    // 行宽豁免：tool_calls 是一段不可断的 JSON 字面量（拆开就不是合法 JSON）
+    const calls: &const byte = `[{"id":"call_x|fc_y","type":"function","function":{"name":"bash","arguments":"{}"}}]`;
+    if !hist_push_msg(h, ROLE_ASSISTANT_CALLS, "working" as &const byte, 7,
+                      calls as &byte, bufx_cstr_len(calls)) {
+        return false;
+    }
+    var body: Buf = buf_new(512);
+    defer { buf_free(&body); }
+    if !buf_append_cstr(&body, RDE_LEAK)
+        || !buf_append_byte(&body, 10)
+        || !buf_append_cstr(&body, RDE_PK_BEGIN)
+        || !buf_append_byte(&body, 10)
+        || !buf_append_cstr(&body, "FAKEKEYBODY" as &const byte)
+        || !buf_append_byte(&body, 10)
+        || !buf_append_cstr(&body, RDE_PK_END)
+        || !buf_append_byte(&body, 10)
+        || !buf_append_cstr(&body, RDE_PLAIN) {
+        return false;
+    }
+    return hist_push_msg(h, ROLE_TOOL, body.ptr as &const byte, body.len,
+        "call_x|fc_y" as &byte, 11);
+}
+
+// 造一份默认配置（model / 假 key / base_url 都是夹具值），协议固定成 style
+fn rde_cfg_new(cfg: &Config, style: u8) void {
+    cfg.model = buf_new(32);
+    _ = buf_append_cstr(&cfg.model, "selftest-model");
+    cfg.api_key = buf_new(32);
+    _ = buf_append_cstr(&cfg.api_key, "selftest-key");
+    cfg.base_url = buf_new(64);
+    _ = buf_append_cstr(&cfg.base_url, "https://api.example.com/v1");
+    cfg.api_style = style;
+    cfg.src_api = 2;
+    cfg.max_tokens = 0;
+    cfg.context_window = -1;
+    cfg.temperature = -1;
+    cfg.stream = true;
+    cfg.stream_options = true;
+    cfg.opencode_free = false;
+}
+
+// 一份构好的请求体必须满足的六条（三协议共用）
+fn rde_check_request(tag: &const byte, req: &const Buf, ok: &bool) void {
+    if bufx_contains(req, RDE_LEAK) {
+        ty_fail(tag, "腿1：请求体里还留着裸 token 原值" as &const byte, ok);
+    }
+    if !bufx_contains(req, RDE_ASSIGN_MASK) {
+        ty_fail(tag, "腿1：敏感赋值没被盖成 OPENAI_API_KEY=***"
+            as &const byte, ok);
+    }
+    if !bufx_contains(req, RDE_MASK) {
+        ty_fail(tag, "腿1：请求体里一个 *** 都没有" as &const byte, ok);
+    }
+    if !bufx_contains(req, RDE_PLAIN) {
+        ty_fail(tag, "腿1：无关行 PATH 被误伤" as &const byte, ok);
+    }
+    if bufx_contains(req, RDE_PK_BEGIN)
+        || bufx_contains(req, RDE_PK_END) {
+        ty_fail(tag, "腿1：私钥块标记还留在请求体里" as &const byte, ok);
+    }
+    if !rde_json_ok(req.ptr as &const byte, req.len) {
+        ty_fail(tag, "腿1：脱敏后的请求体不是合法 JSON" as &const byte, ok);
+    }
+}
+
+// 单个协议：造 cfg、按估算开缓冲、构请求并断言
+fn rde_one_style(tag: &const byte, style: u8, h: &const History,
+                 ok: &bool) void {
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    rde_cfg_new(&cfg, style);
+    var req: Buf = buf_new(request_bytes_needed(h, &cfg));
+    defer { buf_free(&req); }
+    if !buf_valid(&req) {
+        ty_fail(tag, "腿1：按 request_bytes_needed 开缓冲失败"
+            as &const byte, ok);
+        return;
+    }
+    if !build_model_request(&cfg, h, &req, style) {
+        ty_fail(tag, "腿1：build_model_request 失败" as &const byte, ok);
+        return;
+    }
+    rde_check_request(tag, &req, ok);
+}
+
+// 腿 1：三协议请求体都过闸
+fn rde_leg_build(tag: &const byte, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !rde_secret_history(&h) {
+        ty_fail(tag, "腿1：夹具历史拼不起来" as &const byte, ok);
+        return;
+    }
+    rde_one_style(tag, LLM_STYLE_CHAT, &h, ok);
+    rde_one_style(tag, LLM_STYLE_RESPONSES, &h, ok);
+    rde_one_style(tag, LLM_STYLE_ANTHROPIC, &h, ok);
+}
+
+// 干净历史：只有普通对话，不含任何敏感模式
+fn rde_clean_history(h: &History) bool {
+    return hist_push(h, ROLE_SYSTEM, "SYS-CLEAN" as &const byte, 9)
+        && hist_push(h, ROLE_USER, "hello world" as &const byte, 11)
+        && hist_push(h, ROLE_ASSISTANT, "ok" as &const byte, 2);
+}
+
+// 干净请求的单个协议断言：过闸前后字节相同、仍是合法 JSON、再过一遍不变
+fn rde_clean_one(tag: &const byte, style: u8, h: &const History,
+                 ok: &bool) void {
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    rde_cfg_new(&cfg, style);
+    const need: usize = request_bytes_needed(h, &cfg);
+    var req: Buf = buf_new(need);
+    defer { buf_free(&req); }
+    if !buf_valid(&req) {
+        ty_fail(tag, "腿2：按 request_bytes_needed 开缓冲失败"
+            as &const byte, ok);
+        return;
+    }
+    if !build_model_request(&cfg, h, &req, style) {
+        ty_fail(tag, "腿2：干净请求构不出来" as &const byte, ok);
+        return;
+    }
+    if bufx_contains(&req, RDE_MASK) {
+        ty_fail(tag, "腿2：干净请求里冒出了 ***（误伤）" as &const byte, ok);
+    }
+    if !rde_json_ok(req.ptr as &const byte, req.len) {
+        ty_fail(tag, "腿2：干净请求不是合法 JSON" as &const byte, ok);
+    }
+    // 对照：不走闸门的裸构造器必须与过闸结果逐字节相同
+    var raw: Buf = buf_new(need);
+    defer { buf_free(&raw); }
+    var built: bool = false;
+    if !buf_valid(&raw) {
+        ty_fail(tag, "腿2：对照缓冲分配失败" as &const byte, ok);
+        return;
+    }
+    if style == LLM_STYLE_RESPONSES {
+        built = build_responses_request(&cfg, h, &raw);
+    } else if style == LLM_STYLE_ANTHROPIC {
+        built = build_anthropic_request(&cfg, h, &raw);
+    } else {
+        built = build_chat_request(&cfg, h, &raw);
+    }
+    if !built {
+        ty_fail(tag, "腿2：裸构造器失败" as &const byte, ok);
+        return;
+    }
+    if raw.len != req.len
+        || !bufx_mem_eq(raw.ptr as &const byte,
+                        req.ptr as &const byte, raw.len) {
+        ty_fail(tag, "腿2：干净请求过闸前后字节不相同" as &const byte, ok);
+    }
+    // 幂等：已经过闸的字节再过一遍 redact_json_buf 必须不变
+    var before: Buf = buf_new(req.len + 16);
+    defer { buf_free(&before); }
+    if !buf_valid(&before)
+        || !buf_append(&before, req.ptr as &const byte, req.len) {
+        ty_fail(tag, "腿2：快照缓冲分配失败" as &const byte, ok);
+        return;
+    }
+    if !redact_json_buf(&req) {
+        ty_fail(tag, "腿2：干净请求再过 redact_json_buf 失败"
+            as &const byte, ok);
+        return;
+    }
+    if req.len != before.len
+        || !bufx_mem_eq(req.ptr as &const byte,
+                        before.ptr as &const byte, before.len) {
+        ty_fail(tag, "腿2：干净请求过闸后字节变了（不幂等）"
+            as &const byte, ok);
+    }
+}
+
+// 腿 2：三协议干净请求过闸前后字节相同 + 幂等
+fn rde_leg_clean(tag: &const byte, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !rde_clean_history(&h) {
+        ty_fail(tag, "腿2：夹具历史拼不起来" as &const byte, ok);
+        return;
+    }
+    rde_clean_one(tag, LLM_STYLE_CHAT, &h, ok);
+    rde_clean_one(tag, LLM_STYLE_RESPONSES, &h, ok);
+    rde_clean_one(tag, LLM_STYLE_ANTHROPIC, &h, ok);
+}
+
+// 腿 3：历史不被改动（脱敏只改这一发要发出去的缓冲）
+fn rde_leg_history(tag: &const byte, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !rde_secret_history(&h) {
+        ty_fail(tag, "腿3：夹具历史拼不起来" as &const byte, ok);
+        return;
+    }
+    const tool_len0: usize = msg_at(&h, 3).text_len;
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    rde_cfg_new(&cfg, LLM_STYLE_CHAT);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !buf_valid(&req)
+        || !build_model_request(&cfg, &h, &req, LLM_STYLE_CHAT) {
+        ty_fail(tag, "腿3：构请求失败" as &const byte, ok);
+        return;
+    }
+    if !rde_msg_has(&h, 1, RDE_ASSIGN, bufx_cstr_len(RDE_ASSIGN)) {
+        ty_fail(tag, "腿3：user 消息的赋值原值被改了" as &const byte, ok);
+    }
+    if !rde_msg_has(&h, 3, RDE_LEAK, bufx_cstr_len(RDE_LEAK)) {
+        ty_fail(tag, "腿3：tool 消息的裸 token 原值被改了"
+            as &const byte, ok);
+    }
+    if msg_at(&h, 3).text_len != tool_len0 {
+        ty_fail(tag, "腿3：tool 消息正文长度被改了" as &const byte, ok);
+    }
+}
+
+// 腿 4：OOM 时 fail closed（不放行原文）+ 失败码常量约定
+fn rde_leg_oom(tag: &const byte, ok: &bool) void {
+    var empty: Buf = buf_empty();
+    if !agent_egress_redact_buf(&empty) {
+        ty_fail(tag, "腿4：空缓冲应当直接成功" as &const byte, ok);
+    }
+    var bad: Buf = buf_new(64);
+    defer { buf_free(&bad); }
+    if !buf_valid(&bad) {
+        ty_fail(tag, "腿4：夹具 buf_new 失败" as &const byte, ok);
+        return;
+    }
+    bad.len = RDE_OOM_CAP;
+    bad.cap = RDE_OOM_CAP;
+    if agent_egress_redact_buf(&bad) {
+        ty_fail(tag, "腿4：OOM 时闸门居然放行（应 fail closed）"
+            as &const byte, ok);
+    }
+    if bad.len != 0 {
+        ty_fail(tag, "腿4：失败后 out 没被清空（fail closed 要清原文）"
+            as &const byte, ok);
+    }
+    if REQ_BUILD_FAIL_REDACT == REQ_BUILD_FAIL_TOOLS {
+        ty_fail(tag, "腿4：REQ_BUILD_FAIL_REDACT 与 TOOLS 撞号"
+            as &const byte, ok);
+    }
+    if REQ_BUILD_FAIL_REDACT != 5 {
+        ty_fail(tag, "腿4：REQ_BUILD_FAIL_REDACT 应为 5" as &const byte,
+            ok);
+    }
+}
+
+// 腿 5：大量短赋值（每处掩码 +1 字节）仍按 request_bytes_needed 装得下
+fn rde_leg_capacity(tag: &const byte, ok: &bool) void {
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    var body: Buf = buf_new(4096);
+    defer { buf_free(&body); }
+    if !buf_valid(&body) {
+        ty_fail(tag, "腿5：夹具缓冲分配失败" as &const byte, ok);
+        return;
+    }
+    var i: usize = 0;
+    while i < 200 {
+        if !buf_append_cstr(&body, "X_KEY=ab" as &const byte)
+            || !buf_append_byte(&body, 10) {
+            ty_fail(tag, "腿5：夹具拼接失败" as &const byte, ok);
+            return;
+        }
+        i = i + 1;
+    }
+    if !hist_push(&h, ROLE_SYSTEM, "SYS-CAP" as &const byte, 7)
+        || !hist_push(&h, ROLE_USER, body.ptr as &const byte, body.len) {
+        ty_fail(tag, "腿5：夹具历史拼不起来" as &const byte, ok);
+        return;
+    }
+    var cfg: Config = cfg_default();
+    defer { cfg_free(&cfg); }
+    rde_cfg_new(&cfg, LLM_STYLE_CHAT);
+    var req: Buf = buf_new(request_bytes_needed(&h, &cfg));
+    defer { buf_free(&req); }
+    if !buf_valid(&req) {
+        ty_fail(tag, "腿5：按 request_bytes_needed 开缓冲失败"
+            as &const byte, ok);
+        return;
+    }
+    if !build_model_request(&cfg, &h, &req, LLM_STYLE_CHAT) {
+        ty_fail(tag, "腿5：大量短赋值时构请求失败" as &const byte, ok);
+        return;
+    }
+    if !bufx_contains(&req, "X_KEY=***" as &const byte) {
+        ty_fail(tag, "腿5：短赋值没被盖成 X_KEY=***" as &const byte, ok);
+    }
+    if bufx_contains(&req, "X_KEY=ab" as &const byte) {
+        ty_fail(tag, "腿5：短赋值原值还在请求体里" as &const byte, ok);
+    }
+    if !rde_json_ok(req.ptr as &const byte, req.len) {
+        ty_fail(tag, "腿5：脱敏后的请求体不是合法 JSON" as &const byte, ok);
+    }
+}
+
+// 入口：五条腿都跑（一条红不挡后面的，一次看全）
+export fn redact_egress_round(tag: &const byte) bool {
+    var ok: bool = true;
+    rde_leg_build(tag, &ok);
+    rde_leg_clean(tag, &ok);
+    rde_leg_history(tag, &ok);
+    rde_leg_oom(tag, &ok);
+    rde_leg_capacity(tag, &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（三协议赋值/token/私钥块/PATH/JSON / 干净幂等 /");
+        out_err(" 历史不动 / OOM fail closed / 短赋值容量）\n");
+    }
+    return ok;
+}
