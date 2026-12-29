@@ -9017,7 +9017,6 @@ DEEPSEEK_API_KEY=sk-xxx ./build/uya-agent \
 | `read-bin` | P197：`fs_window_binary` 判定 + 短说明 + hex 预览，二进制不吐正文 |
 | `redact-jobs` | P197 三条腿：交付缝回退 / `tail_lost` 销账 / OOM fail closed |
 | `redact-deleg` | 子代理同口径 + 终答封口（`deleg_persist.uya:326`） |
-| `redact-egress` | 出口E：三协议请求体过闸（敏感赋值/裸 token/私钥块盖掉、PATH 原样、合法 JSON）+ 干净请求逐字节不变 + 历史不被改 + OOM fail closed + 容量不溢出 |
 | `dsh-config` | 假 `$DSH_HOME`：YAML 预处理与四层凭据来源 |
 | `resp-text` | `output_text.delta`；`input_tokens(100)-cached(40)=60`；`event:` 行忽略 |
 | `resp-tools` | `reasoning_summary_text.delta` + 两 `function_call` arguments 交错分片 |
