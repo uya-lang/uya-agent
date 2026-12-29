@@ -1,0 +1,769 @@
+// src/selftest/st_maxout.uya — P260：端点硬拒超大 max_tokens 时自动降上限重发
+//
+// 本文件：`maxout_round`（一轮跑完下面全部腿）与夹具/小工具 ——
+//   `mxo_clf_round`（纯函数：`rtx_max_tokens_limit` 正例/反例/溢出/上限解析）、
+//   `mxo_cfg_round`（`effective_max_tokens` 尊重运行时上限；`agent_maxtokens_settle`
+//   保留 src=4 不被模型目录 maxTokens 覆盖；env/cli 仍优先；`cfg_src_name(4)`）、
+//   `mxo_e2e_round`（假网关：流式 + 非流式两条路各跑一次「400 上限 → 降上限 →
+//   同一步重发成功」）、`mxo_loop_round`（同一个 400 再回一次 ⇒ 不循环、按协议错收口）。
+// 不变量：① 判据看**值 + 来源码**两个字段（只看值分不出「运行时学的」与「目录命中」）；
+//   ② 假网关与夹具都自带（不往 `st_mock_server.uya` 的存量里塞 mode）；
+//   ③ 回合级自动继续在自测里默认关（`selftest_main` 的 `turn_retry_set_max(0)`），
+//   本轮也不开它 —— 红了就是协议错收口，不会撞一个关掉的端口无限续；
+//   ④ 轮末把进程级钳制状态、模型目录、回合级预算/中断意图还原，不带给后面的轮次。
+// 依赖：net/retryx（`rtx_max_tokens_limit`）、agent（`effective_max_tokens` /
+//   `agent_maxtokens_settle` / `agent_turn_loop` / `cfg_src_name`）、selftest
+//   公共 helper（`ty_fail` / `stx_num_eq` / `mock_read_request` /
+//   `mock_send_sse` / `mock_final_body` / `mock_send` / `wait_child` /
+//   `ws_prepare` / `contains`）。
+// 命名：私有 `mxo_` 前缀。
+// 这一轮的 DSH home（与 MT_HOME / MX_HOME 等分开）
+const MXO_HOME: &const byte = "build/selftest_p260_home" as &const byte;
+
+// openscale 真机原文（逐字节取自会话-cedabf37 的 HTTP 400）：`above the
+// <N>-token output limit` + `code=max_tokens_exceeded`。
+// 行宽豁免：错误体是网关原文，判据认的就是这串措辞，不可断
+const MXO_BODY_OPENSCALE: &const byte = "{\"error\":{\"message\":\"`max_tokens` is 924000, above the 384000-token output limit of 'deepseek/deepseek-v4.1-flash'.\",\"type\":\"invalid_request_error\",\"param\":\"max_tokens\",\"code\":\"max_tokens_exceeded\"}}" as &const byte;
+
+// airouter 新文案：`allows at most <N> output tokens`。
+// 行宽豁免：错误体是网关原文，判据认的就是这串措辞，不可断
+const MXO_BODY_ALLOWS: &const byte = "{\"error\":{\"message\":\"model deepseek-v4.1-flash on provider openscale-plan allows at most 384000 output tokens\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"max_tokens_exceeded\"}}" as &const byte;
+
+// airouter 兜底文案：`max_tokens exceeds limit <N>`。
+// 行宽豁免：错误体是网关原文，判据认的就是这串措辞，不可断
+const MXO_BODY_FALLBACK: &const byte = "{\"error\":{\"message\":\"max_tokens exceeds limit 384000\",\"type\":\"invalid_request_error\",\"param\":\"max_tokens\",\"code\":\"max_tokens_exceeded\"}}" as &const byte;
+
+// P133 现场原文（claude-fable-5-1）：`max_tokens: <A> > <B>` + `maximum allowed
+// number of output tokens` 后面**没有** N（模型名里那个 5 不许被当成上限）。
+// 行宽豁免：错误体是网关原文，判据认的就是这串措辞，不可断
+const MXO_BODY_P133: &const byte = "{\"error\":{\"message\":\"max_tokens: 256000 > 128000, which is the maximum allowed number of output tokens for claude-fable-5-1\"}}" as &const byte;
+
+// 假网关回给父进程的 400 上限体（新文案；上限写 100000 便于与配置名义值区分）。
+// 行宽豁免：错误体是网关原文，判据认的就是这串措辞，不可断
+const MXO_GW_BODY: &const byte = "{\"error\":{\"message\":\"model selftest-model on provider test allows at most 100000 output tokens\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"max_tokens_exceeded\"}}" as &const byte;
+
+// 假网关的 400 状态行
+// 行宽豁免：HTTP 状态行是一整行不可断
+const MXO_HTTP_400: &const byte = "HTTP/1.1 400 Bad Request" as &const byte;
+
+// 假网关的三种形态（fork 之前设好，子进程继承）。
+const MXO_GW_ADAPT: i32 = 0;    // 第 1 发回 400，第 2 发断言 max_tokens=100000 后回成功
+const MXO_GW_REPEAT: i32 = 1;   // 两发都回同一个 400（不循环的负控）
+const MXO_GW_WRAP500: i32 = 2;  // 同一个上限 400 被网关包成 HTTP 500（也不许重试）
+var g_mxo_mode: i32 = 0;
+// 包装 500 的状态行（网关把上游 400 包成 500 的现场形状）
+// 行宽豁免：HTTP 状态行是一整行不可断
+const MXO_HTTP_500: &const byte =
+    "HTTP/1.1 500 Internal Server Error" as &const byte;
+// 假网关按请求体判流式/非流式与轮次，不需要额外全局。父进程侧要断言「第二发
+// 变成 100000」由假网关的 verdict 负责（判据落在线上字节上）。
+
+// 造这一轮的 settings.yaml：alpha/m-cap 声明 maxTokens: 4096（目录命中那条腿）。
+fn mxo_fixture_write() bool {
+    _ = sess_mkdir_p(MXO_HOME);
+    var p: Buf = buf_new(256);
+    defer { buf_free(&p); }
+    _ = buf_append_cstr(&p, MXO_HOME);
+    _ = buf_append_cstr_z(&p, "/settings.yaml");
+    var b: Buf = buf_new(1024);
+    defer { buf_free(&b); }
+    // 行宽豁免：夹具就是 settings.yaml 的原文（断行会把这些条目切碎）
+    _ = buf_append_cstr(&b,
+        "llm-pi-ai:\n  providers:\n    {\n      alpha:\n        {\n");
+    _ = buf_append_cstr(&b, "          api: openai-responses,\n");
+    _ = buf_append_cstr(&b, "          baseURL: https://alpha.example/v1,\n");
+    _ = buf_append_cstr(&b, "          models:\n            [\n");
+    _ = buf_append_cstr(&b, "              { id: m-cap, maxTokens: 4096 }\n");
+    _ = buf_append_cstr(&b, "            ]\n        }\n    }\n");
+    return write_text_file(p.ptr as &const byte, b.ptr as &const byte);
+}
+
+// 把 DSH home 指到这一轮的 fixture（口径与 mt_set_home 同）
+fn mxo_set_home() void {
+    var hb: Buf = buf_new(128);
+    defer { buf_free(&hb); }
+    _ = buf_append_cstr(&hb, MXO_HOME);
+    _ = agent_set_dsh_home(hb.ptr[0: hb.len]);
+}
+
+// 断言一条 body 的判据：want 命中与否 + 期望解析到的上限值（want_lim）。
+fn mxo_clf_case(tag: &const byte, what: &const byte, body: &const Buf,
+        want_hit: i64, want_lim: i64, ok: &bool) void {
+    var lim: i64 = -777;
+    const hit: bool = rtx_max_tokens_limit(body, &lim);
+    stx_num_eq(tag, what, b2i(hit), want_hit, ok);
+    if want_hit == 1 {
+        stx_num_eq(tag, what, lim, want_lim, ok);
+    }
+}
+
+// 把一段 C 串装进 Buf（先 reset），返回 false = 追加失败（调用方报红）。
+fn mxo_body_set(b: &Buf, lit: &const byte) bool {
+    buf_reset(b);
+    return buf_append_cstr(b, lit);
+}
+
+// 分类器正例：五种结构性措辞都要认出，且解析出的上限 N 必须对。
+fn mxo_clf_pos(tag: &const byte, ok: &bool) void {
+    var b: Buf = buf_new(512);
+    defer { buf_free(&b); }
+    _ = mxo_body_set(&b, MXO_BODY_OPENSCALE);
+    mxo_clf_case(tag, "真机 openscale 原文：认出 + N=384000", &b, 1, 384000,
+        ok);
+    _ = mxo_body_set(&b, MXO_BODY_ALLOWS);
+    mxo_clf_case(tag, "allows at most：认出 + N=384000", &b, 1, 384000, ok);
+    _ = mxo_body_set(&b, MXO_BODY_FALLBACK);
+    mxo_clf_case(tag, "max_tokens exceeds limit：认出 + N=384000", &b, 1,
+        384000, ok);
+    _ = mxo_body_set(&b,
+        "max_tokens exceeds limit 100000" as &const byte);
+    mxo_clf_case(tag, "exceeds limit 100000：N=100000", &b, 1, 100000, ok);
+    _ = mxo_body_set(&b,
+        "max_output_tokens exceeds limit 8192" as &const byte);
+    mxo_clf_case(tag, "max_output_tokens exceeds limit：N=8192", &b, 1, 8192,
+        ok);
+    _ = mxo_body_set(&b, MXO_BODY_P133);
+    mxo_clf_case(tag, "P133 原文：max_tokens: A > B 取 B=128000", &b, 1,
+        128000, ok);
+    _ = mxo_body_set(&b,
+        "max_output_tokens: 900000 > 128000" as &const byte);
+    mxo_clf_case(tag, "max_output_tokens: A > B 取 B", &b, 1, 128000, ok);
+    _ = mxo_body_set(&b,
+        "The maximum allowed number of output tokens is 64000." as &const byte);
+    mxo_clf_case(tag, "maximum allowed ... is N：N=64000", &b, 1, 64000, ok);
+    _ = mxo_body_set(&b,
+        "maximum allowed number of output tokens: 32000" as &const byte);
+    mxo_clf_case(tag, "maximum allowed ...: N：N=32000", &b, 1, 32000, ok);
+    // 只有 code（没带上限）：认出是上限错，但 N=0（调用方不许拿 0 改配置）
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"code\":\"max_tokens_exceeded\"}}" as &const byte);
+    mxo_clf_case(tag, "只有 max_tokens_exceeded code：选出 N=0", &b, 1, 0, ok);
+    // 只有 `maximum allowed ... for <模型名>`（无上限数）：认出、N=0，
+    // 绝不许把模型名 `claude-fable-5-1` 里的 5 当上限（P133 现场）。
+    _ = mxo_body_set(&b,
+        "which is the maximum allowed number of output tokens for claude-fable-5-1"
+        as &const byte);
+    mxo_clf_case(tag, "maximum allowed for <模型名>：N=0", &b, 1, 0, ok);
+}
+
+// 分类器反例：只带 max_tokens 字样 / 超窗 / 限流 / 鉴权 / 图片 / 泛 400 一律不认。
+fn mxo_clf_neg(tag: &const byte, ok: &bool) void {
+    var b: Buf = buf_new(512);
+    defer { buf_free(&b); }
+    _ = mxo_body_set(&b,
+        "Input exceeds the context limit (1048568 tokens). Please shorten"
+        as &const byte);
+    mxo_clf_case(tag, "超窗原文不算输出上限错", &b, 0, 0, ok);
+    _ = mxo_body_set(&b, "error code: context_length_exceeded" as &const byte);
+    mxo_clf_case(tag, "context_length_exceeded 不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "This model's maximum context length is 65536 tokens" as &const byte);
+    mxo_clf_case(tag, "maximum context length 不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"message\":\"bad request: max_tokens field is 8000\"}}"
+        as &const byte);
+    mxo_clf_case(tag, "只提到 max_tokens 没上限数：不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"message\":\"max_tokens must be a positive integer\"}}"
+        as &const byte);
+    mxo_clf_case(tag, "max_tokens 类型错不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"message\":\"max_tokens exceeds the limit of another kind\"}}"
+        as &const byte);
+    mxo_clf_case(tag, "exceeds 但后面不是 limit：不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}}"
+        as &const byte);
+    mxo_clf_case(tag, "限流不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"message\":\"Invalid API key\",\"code\":\"invalid_api_key\"}}"
+        as &const byte);
+    mxo_clf_case(tag, "鉴权错不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"code\":\"invalid_image_data\"}}" as &const byte);
+    mxo_clf_case(tag, "图片错不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b,
+        "{\"error\":{\"message\":\"Internal server error\"}}" as &const byte);
+    mxo_clf_case(tag, "泛 400/500 不认", &b, 0, 0, ok);
+    _ = mxo_body_set(&b, "model endpoint returned HTTP 400" as &const byte);
+    mxo_clf_case(tag, "只有状态码不认", &b, 0, 0, ok);
+    buf_reset(&b);
+    mxo_clf_case(tag, "空体不认", &b, 0, 0, ok);
+    // 数字溢出：仍认出是上限错，但 N 必须留 0（不许回绕成一个可信的上限）
+    _ = mxo_body_set(&b,
+        "allows at most 99999999999999999999999999 output tokens"
+        as &const byte);
+    mxo_clf_case(tag, "超大数字溢出：认出但 N=0", &b, 1, 0, ok);
+}
+
+// 分类器一轮（纯函数，不起 mock、不碰网络，几微秒跑完）。
+fn mxo_clf_round(tag: &const byte) bool {
+    var ok: bool = true;
+    mxo_clf_pos(tag, &ok);
+    mxo_clf_neg(tag, &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（上限判据 12 正例 / 12 反例 / 溢出守卫）\n");
+    }
+    return ok;
+}
+
+// 断言一段配置的 (max_tokens, src_max_tokens) 两个字段。
+fn mxo_cfg_case(tag: &const byte, what: &const byte, cfg: &const Config,
+        want_mt: i64, want_src: u8, ok: &bool) void {
+    if cfg.max_tokens != want_mt || cfg.src_max_tokens != want_src {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] FAIL: ");
+        out_err(what);
+        out_err(" 期望 max_tokens=");
+        out_err_dec(want_mt as usize);
+        out_err(" src=");
+        out_err_dec(want_src as usize);
+        out_err("，实际 ");
+        out_err_dec(cfg.max_tokens as usize);
+        out_err(" / ");
+        out_err_dec(cfg.src_max_tokens as usize);
+        out_err("\n");
+        ok[0] = false;
+    }
+}
+
+// (a) effective_max_tokens 与 clamp_output_to_window 尊重运行时上限（src=4）
+fn mxo_cfg_effective(tag: &const byte, ok: &bool) void {
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    const used: usize = 30222;      // 2.5 B/token ⇒ 约 12089
+    c.max_tokens = 384000;
+    c.src_max_tokens = 4;
+    c.context_window = 1000000;
+    stx_num_eq(tag, "(a) 运行时上限 effective 原样返回 384000",
+        effective_max_tokens(&c, used), 384000, ok);
+    stx_num_eq(tag, "(a) 运行时上限窗口够大时 clamp 后仍是 384000",
+        clamp_output_to_window(&c, used,
+            effective_max_tokens(&c, used)), 384000, ok);
+    // 窗口装不下时钳制只降不升（既有语义不变）
+    c.context_window = 20000;
+    const room: i64 = 20000 -% cmp_est_tokens(used);
+    stx_num_eq(tag, "(a) 窗口装不下时运行时上限仍被钳到 room",
+        clamp_output_to_window(&c, used,
+            effective_max_tokens(&c, used)), room, ok);
+    // 来源名：4 → runtime（--print-config 印的是它）
+    if !bufx_eq_cstr(cfg_src_name(4), bufx_cstr_len("runtime" as &const byte),
+        "runtime" as &const byte) {
+        ty_fail(tag, "(a) cfg_src_name(4) 不是 runtime", ok);
+    }
+}
+
+// (b) agent_maxtokens_settle 保留 src=4（目录 maxTokens 不许覆盖/清空）
+fn mxo_cfg_settle(tag: &const byte, ok: &bool) void {
+    agent_models_reset();
+    if !mxo_fixture_write() {
+        ty_fail(tag, "(b) 造 settings.yaml fixture 失败", ok);
+        return;
+    }
+    mxo_set_home();
+    var c: Config = cfg_default();
+    defer { cfg_free(&c); }
+    c.model = buf_from_cstr("m-cap");
+    c.provider = buf_from_cstr("alpha");
+    c.provider_set = true;
+    agent_models_ensure(&c);
+    // 先确认目录本身能命中（否则「没被覆盖」可能只是目录没加载）
+    agent_maxtokens_settle(&c);
+    mxo_cfg_case(tag, "(b) 目录命中仍采用 4096/1", &c, 4096, 1, ok);
+    // 运行时上限（src=4）：切到目录里的模型也不动
+    c.max_tokens = 384000;
+    c.src_max_tokens = 4;
+    agent_maxtokens_settle(&c);
+    mxo_cfg_case(tag, "(b) src=4 不被目录 maxTokens 覆盖", &c, 384000, 4,
+        ok);
+    // 切到另一个 (provider, model)（目录外）也不清成 0
+    buf_free(&c.model);
+    c.model = buf_from_cstr("m-ghost");
+    agent_maxtokens_settle(&c);
+    mxo_cfg_case(tag, "(b) src=4 切目录外模型不清 0", &c, 384000, 4, ok);
+    // 幂等
+    agent_maxtokens_settle(&c);
+    mxo_cfg_case(tag, "(b) src=4 settle 幂等", &c, 384000, 4, ok);
+    // env（2）/ cli（3）仍压过目录
+    c.max_tokens = 11111;
+    c.src_max_tokens = 2;
+    agent_maxtokens_settle(&c);
+    mxo_cfg_case(tag, "(b) env 钉住仍优先", &c, 11111, 2, ok);
+    c.max_tokens = 22222;
+    c.src_max_tokens = 3;
+    agent_maxtokens_settle(&c);
+    mxo_cfg_case(tag, "(b) cli 钉住仍优先", &c, 22222, 3, ok);
+    // --no-dsh-config（目录没加载）：src=4 同样保留
+    var nc: Config = cfg_default();
+    defer { cfg_free(&nc); }
+    nc.no_dsh_config = true;
+    nc.model = buf_from_cstr("m-cap");
+    nc.provider = buf_from_cstr("alpha");
+    nc.provider_set = true;
+    nc.max_tokens = 384000;
+    nc.src_max_tokens = 4;
+    agent_maxtokens_settle(&nc);
+    mxo_cfg_case(tag, "(b) --no-dsh-config 也保留 src=4", &nc, 384000, 4, ok);
+    agent_models_reset();
+}
+
+// 配置一轮（纯函数 + 假目录，几毫秒）。
+fn mxo_cfg_round(tag: &const byte) bool {
+    var ok: bool = true;
+    agent_models_reset();
+    mxo_cfg_effective(tag, &ok);
+    mxo_cfg_settle(tag, &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（effective 尊重运行时上限；settle 保留 src=4；");
+        out_err("目录命中仍 4096/1；env/cli 优先；--no-dsh-config 保留）\n");
+    }
+    return ok;
+}
+
+// 起本地监听 + fork 出假网关，返回 pid（< 0 = 起不来），端口写进 port。
+fn mxo_spawn_mock(port: &i32) i32 {
+    const lfd: i32 = sys_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) catch {
+        return -1;
+    };
+    var one: i32 = 1;
+    _ = sys_setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one as &void,
+        4 as u32) catch {};
+    var addr: [byte: 16] = [0: 16];
+    fill_sockaddr_ipv4(127, 0, 0, 1, 0, &addr[0]);
+    _ = sys_bind(lfd, &addr[0] as &void, 16 as u32) catch {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    };
+    _ = sys_listen(lfd, 4) catch {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    };
+    var got: [byte: 16] = [0: 16];
+    var glen: u32 = 16;
+    _ = sys_getsockname(lfd, &got[0] as &void, &glen) catch {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    };
+    const port16: u16 = ((got[2] as u16) << (8 as i32)) | (got[3] as u16);
+    port[0] = port16 as i32;
+    const pid64: i64 = sys_fork() catch {
+        _ = sys_close(lfd) catch {};
+        return -1;
+    };
+    if pid64 == 0 {
+        sys_exit(mxo_mock_main(lfd));
+    }
+    _ = sys_close(lfd) catch {};
+    return i64_to_i32(pid64);
+}
+
+// 接一个连接（最多等 10 s；超时返回 -1，避免红了挂住整轮）。
+fn mxo_accept(lfd: i32) i32 {
+    var pfds: [PollFd: 1] = [PollFd{ fd: lfd, events: POLLIN, revents: 0 }];
+    const pr: i32 = sys_poll(&pfds[0], 1, 10000) catch { 0; };
+    if pr <= 0 || (pfds[0].revents & POLLIN) == 0 {
+        return -1;
+    }
+    var peer: [byte: 16] = [0: 16];
+    var alen: u32 = 16;
+    return sys_accept(lfd, &peer[0] as &void, &alen) catch { -1; };
+}
+
+// 假网关：按 g_mxo_mode 服务请求，返回 verdict（0 = 全过）。
+//   ADAPT ：第 1 发断言带着 `"max_tokens":` 且 > 100000（原样大值）→ 回 400 上限
+//           100000；第 2 发断言 `"max_tokens":100000` → 回成功（流式 SSE / 非流式
+//           JSON 按请求体判）。
+//   REPEAT：两发都回同一个 400（上限 100000）；第 1 发断言 384000，第 2 发断言
+//           100000，之后退出（第 3 发若真出现会撞已退出端口 ⇒ 红）。
+fn mxo_mock_main(lfd: i32) i32 {
+    var verdict: i32 = 0;
+    var rounds: i32 = 0;
+    var total: i32 = 2;
+    if g_mxo_mode == MXO_GW_WRAP500 {
+        total = 1;          // 只许发一次：被包成 500 也不许走瞬时重试
+    }
+    while rounds < total {
+        const cfd: i32 = mxo_accept(lfd);
+        if cfd < 0 {
+            _ = sys_close(lfd) catch {};
+            return 201;
+        }
+        var rx: Buf = buf_new(32768);
+        if !mock_read_request(cfd, &rx) {
+            buf_free(&rx);
+            _ = sys_close(cfd) catch {};
+            _ = sys_close(lfd) catch {};
+            return 202;
+        }
+        const is_stream: bool = contains(&rx, "\"stream\":true");
+        if g_mxo_mode == MXO_GW_ADAPT {
+            if rounds == 0 {
+                if !contains(&rx, "\"max_tokens\":") {
+                    verdict = 210;
+                } else if contains(&rx, "\"max_tokens\":100000") {
+                    verdict = 211;   // 第一发不该已经是降下来的值
+                }
+                var eb: Buf = buf_new(512);
+                _ = buf_append_cstr(&eb, MXO_GW_BODY);
+                if !mock_send_status(cfd, MXO_HTTP_400, &eb) {
+                    verdict = 212;
+                }
+                buf_free(&eb);
+            } else {
+                if !contains(&rx, "\"max_tokens\":100000") {
+                    verdict = 213;   // 降上限后重发必须带新值
+                }
+                var body: Buf = buf_new(512);
+                if !mock_final_body(&body, "SELFTEST_MAXOUT_OK" as &const byte) {
+                    verdict = 214;
+                }
+                var sent: bool = false;
+                if is_stream {
+                    sent = mock_send_sse(cfd, &body);
+                } else {
+                    sent = mock_send(cfd, &body);
+                }
+                if !sent {
+                    verdict = 215;
+                }
+                buf_free(&body);
+            }
+        } else if g_mxo_mode == MXO_GW_WRAP500 {
+            // 上限 100000 已被配置钉住（sent == lim）⇒ 降无可降；网关把 400 包成
+            // 500。正确行为：立刻按协议错收口，**不许**走传输层重试（mock 只服务
+            // 一次，再发就是违规）。
+            var eb3: Buf = buf_new(512);
+            _ = buf_append_cstr(&eb3, MXO_GW_BODY);
+            if !mock_send_status(cfd, MXO_HTTP_500, &eb3) {
+                verdict = 230;
+            }
+            buf_free(&eb3);
+        } else {
+            if rounds == 0 && !contains(&rx, "\"max_tokens\":384000") {
+                verdict = 220;
+            }
+            if rounds == 1 && !contains(&rx, "\"max_tokens\":100000") {
+                verdict = 221;
+            }
+            var eb2: Buf = buf_new(512);
+            _ = buf_append_cstr(&eb2, MXO_GW_BODY);
+            if !mock_send_status(cfd, MXO_HTTP_400, &eb2) {
+                verdict = 222;
+            }
+            buf_free(&eb2);
+        }
+        buf_free(&rx);
+        _ = sys_close(cfd) catch {};
+        rounds = rounds + 1;
+    }
+    _ = sys_close(lfd) catch {};
+    return verdict;
+}
+
+// 造一份跑一个回合的 Config（本地假网关 + chat 协议）。
+fn mxo_make_cfg(ws: &const byte, port: i32) Config {
+    var c: Config = cfg_default();
+    c.build = true;
+    cfg_pin_api(&c, LLM_STYLE_CHAT);
+    c.base_url = buf_new(64);
+    _ = buf_append_cstr(&c.base_url, "http://127.0.0.1:");
+    _ = buf_append_u64(&c.base_url, port as u64);
+    _ = buf_append_cstr(&c.base_url, "/v1");
+    c.model = buf_new(32);
+    _ = buf_append_cstr(&c.model, "selftest-model");
+    c.api_key = buf_new(32);
+    _ = buf_append_cstr(&c.api_key, "selftest-key");
+    c.workspace = buf_new(strlen(ws) + 8);
+    _ = buf_append_cstr(&c.workspace, ws);
+    c.task = buf_new(64);
+    _ = buf_append_cstr(&c.task, "maxout selftest" as &const byte);
+    c.verify = HC_VERIFY_NONE;
+    c.allow_shell = false;
+    c.stream = true;
+    c.sandbox = SAN_OFF;
+    c.max_steps = 4;
+    c.timeout_ms = 15000;
+    c.quiet = true;
+    // 自动起标题会在回合收尾再发一个请求（假网关已经退出），会弄脏「发了几次」。
+    c.title = false;
+    c.title_auto = false;
+    c.agent_home = buf_new(64);
+    _ = buf_append_cstr(&c.agent_home, "build/selftest_agent_home");
+    return c;
+}
+
+// 跑一个回合（建历史 → agent_turn_loop → 关会话），返回退出码。
+fn mxo_run_turn(c: &Config, rc_out: &i32) bool {
+    var task: Buf = buf_new(64);
+    defer { buf_free(&task); }
+    _ = buf_append(&task, c.task.ptr as &const byte, c.task.len);
+    var h: History = hist_init();
+    defer { hist_free(&h); }
+    if !agent_history_begin(c, &h, &task) {
+        return false;
+    }
+    rc_out[0] = agent_turn_loop(c, &h);
+    agent_session_close();
+    return true;
+}
+
+// 一条 e2e 腿：ADAPT 形态，stream 决定流式还是非流式（两条 code path 都要覆盖）。
+//   * cfg.max_tokens = 0 + 窗口 400000（复刻「没配上限 → 按窗口报的大值」）；
+//   * 假网关回 400 上限 100000 ⇒ 自动降成 100000/src=4 并同一步重发；
+//   * 第二发必须带 `"max_tokens":100000`（判据在假网关端），回合以 AGENT_OK 收口。
+fn mxo_e2e_leg(tag: &const byte, ws: &const byte, stream: bool,
+        ok: &bool) bool {
+    g_mxo_mode = MXO_GW_ADAPT;
+    if !ws_prepare(ws) {
+        ty_fail(tag, "e2e：准备不了工作区", ok);
+        return false;
+    }
+    var port: i32 = 0;
+    const pid: i32 = mxo_spawn_mock(&port);
+    if pid < 0 {
+        ty_fail(tag, "e2e：起不来假网关", ok);
+        return false;
+    }
+    var c: Config = mxo_make_cfg(ws, port);
+    c.stream = stream;
+    c.max_tokens = 0;
+    c.src_max_tokens = 0;
+    c.context_window = 400000;
+    var cap_path: [byte: 64] = "build/selftest_mxo_stderr.txt";
+    var cfd: i32 = -1;
+    const saved: i32 = vw_cap_on(&cap_path[0] as &const byte, &cfd);
+    var rc: i32 = AGENT_PROTO;
+    const drove: bool = mxo_run_turn(&c, &rc);
+    var cap: Buf = buf_new(16384);
+    vw_cap_off(&cap_path[0] as &const byte, saved, cfd, &cap);
+    const mock_rc: i32 = wait_child(pid);
+    var pass: bool = true;
+    if !drove {
+        ty_fail(tag, "e2e：建不出历史", &pass);
+    }
+    if rc != AGENT_OK {
+        ty_fail(tag, "e2e：回合没以 AGENT_OK 收口（降上限重发没成功？）",
+            &pass);
+    }
+    if mock_rc != 0 {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] FAIL: 假网关 verdict=");
+        out_err_dec(mock_rc as usize);
+        out_err("（请求里的 max_tokens 没按期望变？）\n");
+        pass = false;
+    }
+    stx_num_eq(tag, "e2e：cfg.max_tokens 降为 100000", c.max_tokens,
+        100000, &pass);
+    stx_num_eq(tag, "e2e：src_max_tokens = 4（运行时学的）",
+        c.src_max_tokens as i64, 4, &pass);
+    if !contains(&cap, "[max-tokens] 端点限制输出上限为 100000") {
+        ty_fail(tag, "e2e：转录里没有降上限那行人话", &pass);
+    }
+    if !contains(&cap, "并重发本步") {
+        ty_fail(tag, "e2e：降上限那行没说会重发本步", &pass);
+    }
+    // 只印一行（每一步只降一次，不许反复刷屏）
+    if trc_count(cap.ptr as &const byte, cap.len,
+        "[max-tokens] 端点限制" as &const byte,
+        bufx_cstr_len("[max-tokens] 端点限制" as &const byte)) != 1 {
+        ty_fail(tag, "e2e：降上限那行不是恰好一条", &pass);
+    }
+    cfg_free(&c);
+    buf_free(&cap);
+    if !pass {
+        ok[0] = false;
+    }
+    return pass;
+}
+
+// 不循环负控：同一个 400 连续回两次 ⇒ 只降一次，第二次按协议错收口（AGENT_PROTO）。
+fn mxo_loop_leg(tag: &const byte, ws: &const byte, ok: &bool) bool {
+    // 上下文窗口未知（-1）：clamp 不再缩值，于是第一发正好是配置里的 384000，
+    // 第二发正好是降下来的 100000 —— 两发可逐字节断言。
+    g_mxo_mode = MXO_GW_REPEAT;
+    if !ws_prepare(ws) {
+        ty_fail(tag, "不循环：准备不了工作区", ok);
+        return false;
+    }
+    var port: i32 = 0;
+    const pid: i32 = mxo_spawn_mock(&port);
+    if pid < 0 {
+        ty_fail(tag, "不循环：起不来假网关", ok);
+        return false;
+    }
+    var c: Config = mxo_make_cfg(ws, port);
+    c.max_tokens = 384000;
+    c.src_max_tokens = 0;
+    c.context_window = -1;
+    var cap_path: [byte: 64] = "build/selftest_mxo_loop.txt";
+    var cfd: i32 = -1;
+    const saved: i32 = vw_cap_on(&cap_path[0] as &const byte, &cfd);
+    var rc: i32 = AGENT_OK;
+    const drove: bool = mxo_run_turn(&c, &rc);
+    var cap: Buf = buf_new(16384);
+    vw_cap_off(&cap_path[0] as &const byte, saved, cfd, &cap);
+    const mock_rc: i32 = wait_child(pid);
+    var pass: bool = true;
+    if !drove {
+        ty_fail(tag, "不循环：建不出历史", &pass);
+    }
+    if rc != AGENT_PROTO {
+        ty_fail(tag, "不循环：第二次 400 没按协议错收口（还在循环？）",
+            &pass);
+    }
+    if mock_rc != 0 {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] FAIL: 假网关 verdict=");
+        out_err_dec(mock_rc as usize);
+        out_err("\n");
+        pass = false;
+    }
+    stx_num_eq(tag, "不循环：cfg.max_tokens 停在 100000", c.max_tokens,
+        100000, &pass);
+    stx_num_eq(tag, "不循环：src_max_tokens = 4",
+        c.src_max_tokens as i64, 4, &pass);
+    if trc_count(cap.ptr as &const byte, cap.len,
+        "[max-tokens] 端点限制" as &const byte,
+        bufx_cstr_len("[max-tokens] 端点限制" as &const byte)) != 1 {
+        ty_fail(tag, "不循环：降上限那行不是恰好一条", &pass);
+    }
+    // 不许走传输层重试（400 不是瞬时错，这里是负控）
+    if contains(&cap, "[retry] ") {
+        ty_fail(tag, "不循环：混进了传输层 [retry] 行", &pass);
+    }
+    cfg_free(&c);
+    buf_free(&cap);
+    if !pass {
+        ok[0] = false;
+    }
+    return pass;
+}
+
+// 包装 500 负控：上限已经钉在 100000（sent == lim，降无可降），网关把同一个 400
+// 包成 HTTP 500 发回来 —— 这是「瞬时状态码集合」里那种会被无限重发的形态。
+// 正确行为：立刻以 AGENT_PROTO 收口、没有 [retry] 行、只发了一次请求。
+fn mxo_wrap500_leg(tag: &const byte, ws: &const byte, ok: &bool) bool {
+    g_mxo_mode = MXO_GW_WRAP500;
+    if !ws_prepare(ws) {
+        ty_fail(tag, "包装 500：准备不了工作区", ok);
+        return false;
+    }
+    var port: i32 = 0;
+    const pid: i32 = mxo_spawn_mock(&port);
+    if pid < 0 {
+        ty_fail(tag, "包装 500：起不来假网关", ok);
+        return false;
+    }
+    var c: Config = mxo_make_cfg(ws, port);
+    c.max_tokens = 100000;
+    c.src_max_tokens = 4;
+    c.context_window = -1;
+    var cap_path: [byte: 64] = "build/selftest_mxo_wrap500.txt";
+    var cfd: i32 = -1;
+    const saved: i32 = vw_cap_on(&cap_path[0] as &const byte, &cfd);
+    var rc: i32 = AGENT_OK;
+    const drove: bool = mxo_run_turn(&c, &rc);
+    var cap: Buf = buf_new(16384);
+    vw_cap_off(&cap_path[0] as &const byte, saved, cfd, &cap);
+    const mock_rc: i32 = wait_child(pid);
+    var pass: bool = true;
+    if !drove {
+        ty_fail(tag, "包装 500：建不出历史", &pass);
+    }
+    if rc != AGENT_PROTO {
+        ty_fail(tag, "包装 500：没按协议错收口（是不是掉进瞬时 500 重试了？）",
+            &pass);
+    }
+    if mock_rc != 0 {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] FAIL: 假网关 verdict=");
+        out_err_dec(mock_rc as usize);
+        out_err("（500 包装那发被重试了？）\n");
+        pass = false;
+    }
+    stx_num_eq(tag, "包装 500：cfg.max_tokens 保持 100000", c.max_tokens,
+        100000, &pass);
+    stx_num_eq(tag, "包装 500：src_max_tokens 保持 4",
+        c.src_max_tokens as i64, 4, &pass);
+    if contains(&cap, "[retry] ") {
+        ty_fail(tag, "包装 500：混进了传输层 [retry] 行（确定性错不许重试）",
+            &pass);
+    }
+    cfg_free(&c);
+    buf_free(&cap);
+    if !pass {
+        ok[0] = false;
+    }
+    return pass;
+}
+
+// e2e 一轮：流式 + 非流式各一条 ADAPT 腿 + 一条不循环负控腿 + 一条 500 包装负控腿。
+fn mxo_e2e_round(tag: &const byte) bool {
+    if wincon_target() {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] SKIP（Windows 没有 fork：这一轮要起假网关）\n");
+        return true;
+    }
+    var ok: bool = true;
+    const saved_tokens: i64 = g_clamp_real_tokens;
+    const saved_bytes: usize = g_clamp_body_bytes;
+    const saved_sent: i64 = g_clamp_sent_tokens;
+    const saved_noted: bool = g_clamp_floor_noted;
+    const saved_starved: bool = g_clamp_starved;
+    const saved_inter: bool = g_interactive;
+    defer {
+        g_clamp_real_tokens = saved_tokens;
+        g_clamp_body_bytes = saved_bytes;
+        g_clamp_sent_tokens = saved_sent;
+        g_clamp_floor_noted = saved_noted;
+        g_clamp_starved = saved_starved;
+        g_interactive = saved_inter;
+        turn_retry_set_max(0);
+        rtx_set_max(0);
+        tui_interrupt_clear();
+    }
+    clamp_reset_measurement();
+    g_clamp_sent_tokens = 0;
+    g_clamp_floor_noted = false;
+    g_clamp_starved = false;
+    g_interactive = false;
+    turn_retry_set_max(0);
+    rtx_set_max(0);
+    tui_interrupt_clear();
+    _ = mxo_e2e_leg(tag, "build/selftest_ws_mxo_stream" as &const byte, true,
+        &ok);
+    _ = mxo_e2e_leg(tag, "build/selftest_ws_mxo_plain" as &const byte, false,
+        &ok);
+    _ = mxo_loop_leg(tag, "build/selftest_ws_mxo_loop" as &const byte, &ok);
+    _ = mxo_wrap500_leg(tag, "build/selftest_ws_mxo_w500" as &const byte, &ok);
+    if ok {
+        out_err("selftest[");
+        out_err(tag);
+        out_err("] ok（流式/非流式两级都降上限重发成功；");
+        out_err("同一 400 第二次按协议错收口、不循环）\n");
+    }
+    return ok;
+}
+
+// 入口：P260 的一轮（分类器 / 配置与 settle / 两条 e2e 路径 + 不循环负控）。
+fn maxout_round(tag: &const byte) bool {
+    if !mxo_clf_round(tag) {
+        return false;
+    }
+    if !mxo_cfg_round(tag) {
+        return false;
+    }
+    if !mxo_e2e_round(tag) {
+        return false;
+    }
+    return true;
+}

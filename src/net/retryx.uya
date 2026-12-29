@@ -362,6 +362,222 @@ fn rtx_has_image_cn_phrase(body: &const Buf) bool {
     return bufx_contains(body, "图片仅支持 base64 内嵌" as &const byte);
 }
 
+// ============================================================
+// 输出上限被端点硬拒：**唯一**判据（P260）
+// ============================================================
+// 为什么单开一条（与溢出 / 图片拒收同构）：这类 400 是**确定性**失败，重发同一个
+// 配置一百次还是同一个 400；但错因不是历史太长，而是 `max_tokens` 超过端点声明的
+// 输出上限。唯一出路是**把上限降到端点给的那个数**、同一步重发（接线见
+// `ag_request_stream` 的 STEP_RETRY_MAXTOK）。
+//
+// 只认**结构性**措辞（不拿散文泛匹配），且要能从原文里**解析出上限 N**：
+//   * 错误码 `max_tokens_exceeded`（本机 airouter 与 OpenAI 风格都用它）；
+//   * `allows at most <N> output tokens`（本机 airouter 的新文案）；
+//   * `max_tokens exceeds limit <N>`（本机 airouter 的兜底文案）；
+//   * `above the <N>-token output limit`（openscale / 上游那句原文）；
+//   * `max_tokens: <A> > <B>`（P133 现场 claude-fable 那句，B 是上限）；
+//   * `maximum allowed number of output tokens` 后面跟 `is`/`:`/`=` 与数字。
+// 返回 true 只表示「这是确定性的输出上限拒绝」；`out_limit` 给解析出的正整数上限，
+// 解析不到（或数字溢出）时为 0 —— 调用方看到 0 就不改配置、落回普通协议错。
+// 认不出的**一律不认**：把普通 400 误判成上限错会白改一次 `max_tokens`（良性），
+// 把上限错误判成普通错则会把用户钉死在每回合同一发 400 上（恶性）。
+export const RTX_MT_CAP_MAX: i64 = 1000000000000000;
+
+// 从 body[from..] 跳过空格后扫十进制正整数，写 *val 并返回数字结束下标。
+// 没有数字返回 -1；数值超过 RTX_MT_CAP_MAX 按溢出处理（返回结束下标、*val 留 0）——
+// 判据仍认出这是上限错，但调用方拿不到可信上限，不许拿它改配置。
+fn rtx_scan_cap(body: &const Buf, from: usize, val: &i64) isize {
+    val[0] = 0;
+    const p: &const byte = body.ptr as &const byte;
+    var i: usize = from;
+    while i < body.len && (p[i] == 32 as byte || p[i] == 9 as byte) {
+        i = i + 1;
+    }
+    const start: usize = i;
+    var v: i64 = 0;
+    var overflow: bool = false;
+    while i < body.len && p[i] >= 48 as byte && p[i] <= 57 as byte {
+        const d: i64 = (p[i] as i64) -% 48;
+        if !overflow {
+            const lim10: i64 = (RTX_MT_CAP_MAX -% d) / 10;
+            if v > lim10 {
+                overflow = true;
+            } else {
+                const v10: i64 = v *% 10;
+                v = v10 +% d;
+            }
+        }
+        i = i + 1;
+    }
+    if i == start {
+        return -1;
+    }
+    if !overflow && v > 0 {
+        val[0] = v;
+    }
+    return i as isize;
+}
+
+// ① `allows at most <N> output tokens`（整短语 + 数字 + 后缀都必须在）。
+fn rtx_mt_allows_at_most(body: &const Buf, out: &i64) bool {
+    const at: isize = rtx_find_ci(body, "allows at most" as &const byte);
+    if at < 0 {
+        return false;
+    }
+    const end: isize = rtx_scan_cap(body, (at as usize) + 14, out);
+    if end < 0 {
+        return false;
+    }
+    return rtx_ci_at(body, end as usize, " output tokens" as &const byte);
+}
+
+// ② `above the <N>-token output limit`（N 在短语中间）。
+fn rtx_mt_above_output_limit(body: &const Buf, out: &i64) bool {
+    const at: isize = rtx_find_ci(body, "above the " as &const byte);
+    if at < 0 {
+        return false;
+    }
+    const end: isize = rtx_scan_cap(body, (at as usize) + 10, out);
+    if end < 0 {
+        return false;
+    }
+    return rtx_ci_at(body, end as usize,
+        "-token output limit" as &const byte);
+}
+
+// ③ 单个键名的 `<key> exceeds limit <N>`（键名绑定死，不许脱离键名泛匹配
+//    `exceeds limit` —— 那会把 `context length exceeds limit N` 也吃进来）。
+fn rtx_mt_exceeds_one(body: &const Buf, key: &const byte, out: &i64) bool {
+    const at: isize = rtx_find_ci(body, key);
+    if at < 0 {
+        return false;
+    }
+    const after: usize = (at as usize) + bufx_cstr_len(key);
+    if !rtx_ci_at(body, after, " exceeds limit" as &const byte) {
+        return false;
+    }
+    const end: isize = rtx_scan_cap(body, after + 14, out);
+    return end >= 0;
+}
+
+// ③ 的实装：三个键名（chat / responses / 免费门户各发一个）。
+fn rtx_mt_exceeds_limit(body: &const Buf, out: &i64) bool {
+    if rtx_mt_exceeds_one(body, "max_tokens" as &const byte, out) {
+        return true;
+    }
+    if rtx_mt_exceeds_one(body, "max_output_tokens" as &const byte, out) {
+        return true;
+    }
+    return rtx_mt_exceeds_one(body,
+        "max_completion_tokens" as &const byte, out);
+}
+
+// ④ 单个键名的 `<key>: <A> > <B>` / `<key> is <A> > <B>`，取 B（上限）。
+fn rtx_mt_gt_one(body: &const Buf, key: &const byte, out: &i64) bool {
+    const at: isize = rtx_find_ci(body, key);
+    if at < 0 {
+        return false;
+    }
+    const p: &const byte = body.ptr as &const byte;
+    var i: usize = (at as usize) + bufx_cstr_len(key);
+    while i < body.len && (p[i] == 32 as byte || p[i] == 9 as byte) {
+        i = i + 1;
+    }
+    if i < body.len && p[i] == 58 as byte {
+        i = i + 1;
+    } else if rtx_ci_at(body, i, "is" as &const byte) {
+        i = i + 2;
+    } else {
+        return false;
+    }
+    var first: i64 = 0;
+    const e1: isize = rtx_scan_cap(body, i, &first);
+    if e1 < 0 {
+        return false;
+    }
+    i = e1 as usize;
+    while i < body.len && (p[i] == 32 as byte || p[i] == 9 as byte) {
+        i = i + 1;
+    }
+    if i >= body.len || p[i] != 62 as byte {
+        return false;
+    }
+    i = i + 1;
+    const e2: isize = rtx_scan_cap(body, i, out);
+    return e2 >= 0;
+}
+
+// ④ 的实装：三个键名。
+fn rtx_mt_gt_pair(body: &const Buf, out: &i64) bool {
+    if rtx_mt_gt_one(body, "max_tokens" as &const byte, out) {
+        return true;
+    }
+    if rtx_mt_gt_one(body, "max_output_tokens" as &const byte, out) {
+        return true;
+    }
+    return rtx_mt_gt_one(body,
+        "max_completion_tokens" as &const byte, out);
+}
+
+// ⑤ `maximum allowed number of output tokens`：认出这句就成立；紧跟着
+//    `is`/`are`/`:`/`=` 与正整数时把那个数当上限（后面是 `for <模型名>` 时没有上限，
+//    不猜模型名里的数字 —— 把 `claude-fable-5-1` 的 5 当上限会改错配置）。
+fn rtx_mt_max_allowed(body: &const Buf, out: &i64) bool {
+    const lit: &const byte =
+        "maximum allowed number of output tokens" as &const byte;
+    const at: isize = rtx_find_ci(body, lit);
+    if at < 0 {
+        return false;
+    }
+    const p: &const byte = body.ptr as &const byte;
+    var i: usize = (at as usize) + bufx_cstr_len(lit);
+    while i < body.len && (p[i] == 32 as byte || p[i] == 9 as byte) {
+        i = i + 1;
+    }
+    if rtx_ci_at(body, i, "is" as &const byte) {
+        i = i + 2;
+    } else if rtx_ci_at(body, i, "are" as &const byte) {
+        i = i + 3;
+    } else if i < body.len && (p[i] == 58 as byte || p[i] == 61 as byte) {
+        i = i + 1;
+    } else {
+        return true;
+    }
+    while i < body.len && (p[i] == 32 as byte || p[i] == 9 as byte) {
+        i = i + 1;
+    }
+    if i < body.len && (p[i] == 58 as byte || p[i] == 61 as byte) {
+        i = i + 1;
+    }
+    _ = rtx_scan_cap(body, i, out);
+    return true;
+}
+
+// 输出上限被硬拒的唯一判据。返回 true = 确定性上限错；out_limit = 解析到的上限
+// （> 0 才可用于自动降上限，0 = 认得错但拿不到可信上限）。
+export fn rtx_max_tokens_limit(body: &const Buf, out_limit: &i64) bool {
+    out_limit[0] = 0;
+    if body.len == 0 {
+        return false;
+    }
+    if rtx_mt_allows_at_most(body, out_limit) {
+        return true;
+    }
+    if rtx_mt_above_output_limit(body, out_limit) {
+        return true;
+    }
+    if rtx_mt_exceeds_limit(body, out_limit) {
+        return true;
+    }
+    if rtx_mt_gt_pair(body, out_limit) {
+        return true;
+    }
+    if rtx_mt_max_allowed(body, out_limit) {
+        return true;
+    }
+    return rtx_has_ci(body, "max_tokens_exceeded" as &const byte);
+}
+
 // 整短语的 **ASCII 大小写无关**匹配（上面两条英文族用它；中文族按字节原样比）。
 // 为什么要折大小写：网关那句英文是**句首**（实测原话就是 `Invalid image data …`、
 // `Failed to decode image …` 这种首字母大写的写法），不折就会漏判 —— 而漏判的代价是
@@ -369,20 +585,36 @@ fn rtx_has_image_cn_phrase(body: &const Buf) bool {
 // 折的**边界**：只折 ASCII `A–Z ↔ a–z`，匹配仍然是**整短语逐字节**（长度、空格、
 // 下划线都算），所以它没有把判据放宽成关键词泛化 —— 泛化被禁的理由（把限流/缺字段
 // 也算成图坏了）一条都没松动。非 ASCII 字节（中文）原样比，语义与 `bufx_contains` 同。
-fn rtx_has_ci(body: &const Buf, lit: &const byte) bool {
+// 大小写无关地找一段字面量首次出现的位置；找不到返回 -1。
+fn rtx_find_ci(body: &const Buf, lit: &const byte) isize {
     const ln: usize = bufx_cstr_len(lit);
     if ln == 0 || body.len < ln {
-        return false;
+        return -1;
     }
     const head: &const byte = body.ptr as &const byte;
     var i: usize = 0;
     while i + ln <= body.len {
         if rtx_mem_ci_eq(head + i, lit, ln) {
-            return true;
+            return i as isize;
         }
         i = i + 1;
     }
-    return false;
+    return -1;
+}
+
+// body[at..] 是否以 lit 开头（ASCII 大小写无关的整短语匹配）。
+fn rtx_ci_at(body: &const Buf, at: usize, lit: &const byte) bool {
+    const ln: usize = bufx_cstr_len(lit);
+    if ln == 0 || at > body.len || body.len - at < ln {
+        return false;
+    }
+    const head: &const byte = body.ptr as &const byte;
+    return rtx_mem_ci_eq(head + at, lit, ln);
+}
+
+// body 里是否存在某段整短语（ASCII 大小写无关）。
+fn rtx_has_ci(body: &const Buf, lit: &const byte) bool {
+    return rtx_find_ci(body, lit) >= 0;
 }
 
 // 两个等长片段是否逐字节相同（字母忽略大小写）。`n == 0` 返回 false（空短语不算命中，

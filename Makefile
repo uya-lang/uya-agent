@@ -205,6 +205,8 @@ SRC := src/foundation/bufx.uya src/foundation/verx.uya src/foundation/jsonx.uya 
 SRC += src/selftest/st_clip_incr.uya
 # P202：DSH 默认模型的 maxTokens 不泄漏到 env 覆盖后的模型
 SRC += src/selftest/st_maxtokens.uya
+# P260：端点硬拒超大 max_tokens 时自动降上限重发
+SRC += src/selftest/st_maxout.uya
 OUT := build/uya-agent
 
 BASE ?= https://api.deepseek.com/v1

@@ -75,6 +75,47 @@ export const STEP_RETRY_REROUTE: i32 = 104;
 // 时不再换），所以这条码最多把同一步重发一次，绝不原地抖动。
 export const STEP_RETRY_DOWNGRADE: i32 = 105;
 
+// P260：**端点拒绝超大 `max_tokens` → 降上限后同一步重发**（第六个 step 循环的内部码）。
+//
+// 为什么单独一条码而不是 `STEP_RETRY_NET` 的一种：那一条重发的是**同一份**请求，
+// 而这里必须先改 `cfg.max_tokens`（降到端点 400 里声明的 N）再重建请求体，重发的
+// 请求与上一发**不同**（只有 `max_tokens` 那一处变了）。它与改路/降级同形：换的是
+// 一条能过的请求，**不占** `--api-retry-max` 的失败预算（上一发不是瞬时失败，是
+// 端点明确告诉了我们上限）；改完再被同一个上限拒绝时改口为普通协议错，绝不循环。
+export const STEP_RETRY_MAXTOK: i32 = 106;
+
+// P260：端点回「`max_tokens` 超过输出上限」→ 把上限降到端点给的 N、同一步重发。
+//
+// 判据只认**结构性**措辞（`net/retryx::rtx_max_tokens_limit`，调用方先判）；这里
+// 负责「值不值当改」与改完的记账。只在 **N < 上一发实际发出去的上限** 时改：
+// 改完配置后 `effective_max_tokens` / `clamp_output_to_window` 会用新值重算，下一发
+// 的上限 `<= N`；若端点仍回同一个 N 的 400，这里 `sent <= N` ⇒ 返回 false，调用方
+// 落回原来的协议错收口 —— 绝不会原地抖动。
+// 为什么 `src_max_tokens = 4`：这是**运行时学到的端点上限**（`ag_config.uya:45` 已
+// 留码 4），`agent_maxtokens_settle` 让它与 env/cli 一样是钉子，切模型/恢复会话时
+// 不被模型目录的 maxTokens 盖掉（见 `docs/diag-maxtokens-endpoint-limit.md`）。
+fn agent_adapt_max_tokens(cfg: &Config, lim: i64) bool {
+    if lim <= 0 {
+        return false;
+    }
+    // 上一发**实际**发出去的上限（窗口钳制之后）；还没发过就退回配置名义值。
+    var sent: i64 = g_clamp_sent_tokens;
+    if sent <= 0 {
+        sent = cfg.max_tokens;
+    }
+    if sent <= lim {
+        return false;
+    }
+    cfg.max_tokens = lim;
+    cfg.src_max_tokens = 4;
+    out_err("[max-tokens] 端点限制输出上限为 ");
+    out_err_dec(lim as usize);
+    out_err("，自动把 max_tokens 降到 ");
+    out_err_dec(lim as usize);
+    out_err(" 并重发本步\n");
+    return true;
+}
+
 // 交互模式：本回合被用户 Ctrl-C 打断（不是错误，回到提示符即可）
 export const AGENT_INTERRUPTED: i32 = 130;
 
@@ -1597,6 +1638,24 @@ fn agent_step_stream(cfg: &Config, style: u8, url: &const Buf, hdrs: &const Buf,
             agent_img_reject_stop(status, &o.err_text);
             return AGENT_PROTO;
         }
+        // P260：端点硬拒超大 `max_tokens`（本机网关/上游回 400 结构化错误）→ 把
+        // 上限降到它给的 N 再同一步重发。判据在 `net/retryx`（只认结构性措辞，不
+        // 匹配散文）；必须在瞬时状态码分类**之前** —— 有的网关会把上游 400 包成
+        // 500，落到 `rtx_should_retry_status` 里就变成无限重发同一个必败请求。
+        var mt_lim: i64 = 0;
+        const mt_hit: bool = rtx_max_tokens_limit(&o.err_text, &mt_lim);
+        if mt_hit && agent_adapt_max_tokens(cfg, mt_lim) {
+            return STEP_RETRY_MAXTOK;
+        }
+        // 认得出是输出上限错、但降无可降（配置已等于端点上限）：这是确定性失败，
+        // 不许落进瞬时状态码重试（网关把 400 包成 500 会无限重发同一个必败请求）。
+        // 400 照旧走下面的协议错收口；只有非 400 的包装形态要在这里提前拦下。
+        if mt_hit && status != 400 {
+            dump_stream_error(cfg, status, &o.err_text);
+            turn_retry_note_proto_fail(status,
+                o.err_text.ptr as &const byte, o.err_text.len);
+            return AGENT_PROTO;
+        }
         // P82：瞬时状态码（408/409/425/429/5xx）走重试那条路，其余照旧当场收口。
         // W4-7：x-should-retry 响应头优先于状态码（明确 false ⇒ 不重试；明确 true
         // ⇒ 重试；无该头 ⇒ 走 rtx_retryable_status）。
@@ -2521,7 +2580,9 @@ fn agent_parse_nonstream(style: u8, root: &JsonValue, o: &ChatOut) !void {
 
 // 非流式一步（--no-stream）：与流式共用 agent_finish_step 收尾。
 // style 必须与 req 的组装协议一致；out_status 回传 HTTP 状态码（协商回退要用）。
-fn agent_step_plain(cfg: &const Config, style: u8, url: &const Buf, hdrs: &const Buf, req: &const Buf, arena: &Arena, h: &History, step: i32, out_status: &i32, retry_ok: &bool) i32 {
+fn agent_step_plain(cfg: &Config, style: u8, url: &const Buf,
+        hdrs: &const Buf, req: &const Buf, arena: &Arena, h: &History,
+        step: i32, out_status: &i32, retry_ok: &bool) i32 {
     var resp: Resp = resp_empty();
     var tc: TlsConn = tls_conn_empty();
     var guard: FdGuard = FdGuard{ saved: -1, nullfd: -1, active: false };
@@ -2597,6 +2658,22 @@ fn agent_step_plain(cfg: &const Config, style: u8, url: &const Buf, hdrs: &const
         // 先 `resp_free` —— 与非流式其余支路同一条释放纪律。
         if rtx_invalid_image(&resp.body) {
             agent_img_reject_stop(resp.status, &resp.body);
+            resp_free(&resp);
+            return AGENT_PROTO;
+        }
+        // P260：与流式那条路同一条判据、同一顺序（为什么要先于状态码分类见流式那段）。
+        // 收口前照旧先 `resp_free` —— 与非流式其余支路同一条释放纪律。
+        var mt_lim: i64 = 0;
+        const mt_hit: bool = rtx_max_tokens_limit(&resp.body, &mt_lim);
+        if mt_hit && agent_adapt_max_tokens(cfg, mt_lim) {
+            resp_free(&resp);
+            return STEP_RETRY_MAXTOK;
+        }
+        // 与流式同一条：降无可降的非 400 包装形态直接按协议错收口，不进无限重试。
+        if mt_hit && resp.status != 400 {
+            dump_http_error(cfg, resp.status, &resp.body);
+            turn_retry_note_proto_fail(resp.status,
+                resp.body.ptr as &const byte, resp.body.len);
             resp_free(&resp);
             return AGENT_PROTO;
         }
@@ -2995,6 +3072,17 @@ fn agent_turn_loop_inner(cfg: &Config, h: &History) i32 {
                 // 上一发是问路，真失败时用户看到的仍是「第 1 次」）再来一轮。
                 // 缓冲不变量：req 在本步入口按 uya 表量好，官方清单那份更小 ⇒
                 // 重算一定放得下（见 ag_tools_schema 的 tools_budget_bytes_for）。
+                attempt = attempt - 1;
+                continue;
+            }
+            if rc == STEP_RETRY_MAXTOK {
+                // P260：端点拒绝超大 `max_tokens` —— 上限已经降到端点给的 N
+                // （`agent_adapt_max_tokens` 改了 cfg.max_tokens / src=4 并印了
+                // 一行人话）。同一步重算请求体（新的 max_tokens）再发；这一发不是
+                // 瞬时失败，同样**不占** --api-retry-max 的失败预算。内层循环每轮
+                // 都会重新 `build_model_request`，所以这里只需退计数再来一轮。
+                // 第二次仍被同一个上限拒绝时 `agent_adapt_max_tokens` 回 false，
+                // 走下面的协议错收口，所以这条循环最多发生一次且必然收敛。
                 attempt = attempt - 1;
                 continue;
             }
