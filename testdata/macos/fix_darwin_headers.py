@@ -51,6 +51,15 @@ ELF 里未定义的 weak 声明解析为 0，代码也照 0 判断，所以 Linu
 `rename` / `dup`。macOS 目标生成的 C 会调用它们，交叉编译直接报
 「call to undeclared function」。本脚本按上游原文补上（dlsym 解析 libSystem），
 按函数是否存在判断幂等；`--macos-wrappers` 只做这一段、只改头文件。
+
+## 另一处：macOS 的 dirent / stat 函数体（缺上游 e2368089）
+
+旧编译器在 macOS 目标上把 `stdlib.uya` 里带函数体的 `opendir` / `readdir` /
+`closedir` / `stat` 当成裸 hosted libc 符号，跳过它们的 Uya 实现：生成头只剩
+`extern` 声明、生成的 `uya/stdlib/lib/libc/stdlib.c` 里没有定义，调用方直接链到
+Darwin libc，`struct dirent` 布局与 Uya 的 `Dirent` 对不上（README §4.1）。
+`--macos-dirent` 在 `stdlib.c` 末尾补回 4 个定义（走头文件里的
+`uya_macos_host_*` 与 `sys_stat` 桥接），按标记判幂等；只改这一个文件。
 """
 
 import re
@@ -308,15 +317,113 @@ def add_macos_wrappers(root: Path) -> int:
     return len(missing)
 
 
+DIRENT_MARKER = "UYA_DARWIN_MACOS_DIRENT_BODIES"
+
+# 旧编译器（v0.11.0，缺上游 e2368089）在 macOS 目标上把 opendir/readdir/
+# closedir/stat 当裸 hosted libc 符号，跳过 stdlib.uya 里的 Uya 函数体：
+# uya_part1_types.h 里只有 extern 声明，生成的 stdlib.c 里没有定义，调用方
+# 直接链到 Darwin libc ⇒ struct dirent 布局错位（README §4.1）。
+# 按旧编译器生成物（pre-Dec-9 的 stdlib.c）补回同语义的 4 个定义：
+# opendir/readdir/closedir 走头文件里的 uya_macos_host_* 桥接，stat 走
+# sys_stat；签名对齐新头文件的 extern 声明（void * / int）。
+DIRENT_BODIES = """\
+/* UYA_DARWIN_MACOS_DIRENT_BODIES: 见 testdata/macos/fix_darwin_headers.py */
+static struct Dirent readdir_result;
+__attribute__((used)) void * opendir(const char * name) {
+    if (name == NULL) return NULL;
+    void * const host_dir = uya_macos_host_opendir(name);
+    if (host_dir == NULL) return NULL;
+    return host_dir;
+}
+__attribute__((used)) void * readdir(void * dirp) {
+    if (dirp == NULL) return NULL;
+    const int32_t host_result = uya_macos_host_readdir_fill(
+        dirp, (void *)(&readdir_result));
+    if (host_result <= 0) return NULL;
+    return (void *)(&readdir_result);
+}
+__attribute__((used)) int closedir(void * dirp) {
+    if (dirp == NULL) return -1;
+    return uya_macos_host_closedir(dirp);
+}
+__attribute__((used)) int stat(const char * path, struct Stat * buf) {
+    if (path == NULL || buf == NULL) return -1;
+    struct err_union_int32_t result = sys_stat(path, buf);
+    if (result.error_id != 0) return -1;
+    return 0;
+}
+"""
+
+
+def has_dirent_body(text: str) -> bool:
+    """stdlib.c 里是否已经有 dirent/stat 定义（判断幂等）。"""
+    if DIRENT_MARKER in text or "readdir_result" in text:
+        return True
+    return re.search(r"\breaddir\s*\([^)]*\)\s*\{", text) is not None
+
+
+def add_macos_dirent_bodies(root: Path) -> int:
+    """给旧编译器生成的 stdlib.c 补回 opendir/readdir/closedir/stat。
+
+    返回新增的块数（1）；已齐（幂等）或文件不存在返回 0；自检失败退出码 3。
+    """
+    path = root / "uya/stdlib/lib/libc/stdlib.c"
+    if not path.is_file():
+        return 0
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if has_dirent_body(text):
+        return 0
+    header = root / "uya_part1_types.h"
+    if not header.is_file():
+        return 0
+    header_text = header.read_text(
+        encoding="utf-8", errors="surrogateescape")
+    missing = [
+        n for n in (
+            "uya_macos_host_opendir",
+            "uya_macos_host_readdir_fill",
+            "uya_macos_host_closedir",
+        ) if n not in header_text
+    ]
+    if missing:
+        sys.stderr.write(
+            "fix_darwin_headers: uya_part1_types.h 缺 macOS dirent 桥接: "
+            + ", ".join(missing) + "\n"
+        )
+        sys.exit(3)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    new_text = text + ("\n" if text else "") + DIRENT_BODIES
+    for name in ("opendir", "readdir", "closedir", "stat"):
+        pat = r"__attribute__\(\(used\)\)\s+[^\n]*\b" + name + r"\s*\("
+        if not re.search(pat, new_text):
+            sys.stderr.write(
+                f"fix_darwin_headers: macOS dirent 自检失败，缺 {name}\n"
+            )
+            sys.exit(3)
+    if "readdir_result" not in new_text:
+        sys.stderr.write(
+            "fix_darwin_headers: macOS dirent 自检失败，缺 readdir_result\n"
+        )
+        sys.exit(3)
+    path.write_text(new_text, encoding="utf-8", errors="surrogateescape")
+    return 1
+
+
 def main(argv: list[str]) -> int:
     args = list(argv[1:])
     only_wrappers = False
+    only_dirent = False
     if args and args[0] == "--macos-wrappers":
         only_wrappers = True
         args = args[1:]
+    elif args and args[0] == "--macos-dirent":
+        only_dirent = True
+        args = args[1:]
     if len(args) != 1:
         sys.stderr.write(
-            "用法: fix_darwin_headers.py [--macos-wrappers] <生成物目录>\n"
+            "用法: fix_darwin_headers.py "
+            "[--macos-wrappers|--macos-dirent] <生成物目录>\n"
         )
         return 2
     root = Path(args[0])
@@ -326,6 +433,10 @@ def main(argv: list[str]) -> int:
     if only_wrappers:
         added = add_macos_wrappers(root)
         print(f"fix_darwin_headers: macOS 桥接 +{added}（{root}）")
+        return 0
+    if only_dirent:
+        added = add_macos_dirent_bodies(root)
+        print(f"fix_darwin_headers: macOS dirent +{added}（{root}）")
         return 0
     touched = 0
     for path in sorted(root.rglob("*")):
@@ -345,9 +456,10 @@ def main(argv: list[str]) -> int:
         touched += 1
     hook = fix_pipeline_hook(root)
     wrappers = add_macos_wrappers(root)
+    dirent = add_macos_dirent_bodies(root)
     print(
         f"fix_darwin_headers: 处理 {touched} 个文件（{root}）, "
-        f"钩子 {hook}, 桥接 +{wrappers}"
+        f"钩子 {hook}, 桥接 +{wrappers}, dirent +{dirent}"
     )
     return 0
 
